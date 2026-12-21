@@ -2686,6 +2686,57 @@ def scenario_mementos(w, updates=("revise", "progress")):
         g.stop()
 
 
+
+ASK_REQUIRED = ["ask.send", "ask.revise", "ask.answer", "ask.progress", "ask.close", "ask.settle"]
+
+
+def asks(g):
+    R = g.R
+    ask = "--Summarize the request  ☃\nInclude the second step "
+
+    def check(op, item, changed, detail):
+        message = (g.item(item)[0].get("message") or {}) if item else {}
+        R.check(op, changed and message.get("ask") == ask, f"{detail}: server ask={message.get('ask')!r}")
+
+    ok, sent, raw = g.send("--type", "request", "--title", "Request", "--choices-json", CHOICES, "--ask", ask)
+    item = sent.get("messageId")
+    check("ask.send", item, ok, raw)
+    if needs(R, ["ask.revise", "ask.answer"], "the request with an ask", item):
+        rc, _, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "Revised request")
+        title = (g.item(item)[0].get("message") or {}).get("title")
+        check("ask.revise", item, rc == 0 and title == "Revised request", raw)
+        rc, _, raw = g.person("answer", "--item-id", item, "--request-revision", "2", "--choice", "choice-1")
+        state = (g.item(item)[0].get("terminal") or {}).get("state")
+        check("ask.answer", item, rc == 0 and state == "answered", raw)
+
+    ok, sent, raw = g.send("--type", "progress", "--title", "Progress", "--progress", "10", "--progress-stage", "Build", "--ask", ask)
+    item = sent.get("messageId")
+    if needs(R, ["ask.progress", "ask.close"], "the Progress message with an ask", item):
+        rc, _, raw = g.tb("harklight-progress", "--message", item, "--percent", "50", "--stage", "Verification")
+        progress = (g.item(item)[0].get("message") or {}).get("progress") or {}
+        check("ask.progress", item, rc == 0 and progress.get("percent") == 50, raw)
+        rc, _, raw = g.tb("harklight-retract", "--message", item)
+        state = (g.item(item)[0].get("terminal") or {}).get("state")
+        check("ask.close", item, rc == 0 and state == "retracted", raw)
+
+    with g.w.proxy:
+        _, sent, raw = g.send("--type", "fyi", "--title", "Lost send response", "--body", BIG, "--ask", ask)
+    outcome, op_id = sent.get("outcome"), sent.get("opId")
+    if needs(R, ["ask.settle"], f"the send with a lost response ({raw})", op_id):
+        rc, settled, raw = g.tb("harklight-settle", "--op-id", op_id)
+        check("ask.settle", settled.get("messageId"),
+              outcome == "outcome_unknown" and rc == 0 and settled.get("outcome") == "committed", raw)
+
+
+def scenario_asks(w):
+    g = Gateway(w, "asks")
+    g.start()
+    try:
+        g.setup_org()
+        step(g.R, "ask.send", lambda: asks(g))
+    finally:
+        g.stop()
+
 LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared),
         "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr),
         "setup-naming": (SETUP_NAMING_REQUIRED, scenario_setup_naming)}
@@ -2693,6 +2744,7 @@ LONG["direct-sends"] = (DIRECT_REQUIRED, scenario_direct)
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
 LONG["refused-receipt"] = (REFUSED_RECEIPT_REQUIRED, scenario_refused_receipt)
 LONG["threads"] = (THREADS_REQUIRED, scenario_threads)
+LONG["asks"] = (ASK_REQUIRED, scenario_asks)
 LONG["display-names"] = (DISPLAY_NAMES_REQUIRED, scenario_display_names)
 LONG["mementos"] = (MEMENTOS_REQUIRED, scenario_mementos)
 LONG["mementos-progress"] = (

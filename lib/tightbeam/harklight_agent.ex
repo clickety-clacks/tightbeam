@@ -270,6 +270,7 @@ defmodule Tightbeam.HarklightAgent do
 
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
+    args = if is_nil(input[:ask]), do: args, else: args ++ ["--ask=#{input.ask}"]
     args = if input.stake, do: args ++ ["--stake", input.stake], else: args
     args = if input.by_when, do: args ++ ["--by-when", input.by_when], else: args
     args = thread_args(args, input[:thread])

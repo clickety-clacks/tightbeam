@@ -437,6 +437,7 @@ defmodule Tightbeam.Wire.SeamTest do
       ["send", "--prepare", "--op-id", op | _] = args ->
         refute "--reply" in args
         refute "--vendor-session-id" in args
+        assert "--ask=" in args
 
         for pair <- [
               ["--session", "new"],
@@ -478,6 +479,18 @@ defmodule Tightbeam.Wire.SeamTest do
     session = create_session(ctx.db, "wire-harklight", "carla")
     Org.set_host(ctx.db, session.session_key, Tightbeam.Placement.local_host_name())
 
+    for ask <- [42, false, %{"summary" => "text"}, ["text"]] do
+      invalid =
+        dispatch_cli(%{ctx | opts: opts}, session.cli_token, %{
+          verb: "harklight-send",
+          params: %{harklightSession: "new", senderId: "sender", title: "Question", ask: ask}
+        })
+
+      assert JSON.decode!(invalid.resp_body)["error"]["code"] == "invalid_harklight_send"
+    end
+
+    refute_received {:wire_prepared, _}
+
     response =
       dispatch_cli(%{ctx | opts: opts}, session.cli_token, %{
         verb: "harklight-send",
@@ -486,6 +499,7 @@ defmodule Tightbeam.Wire.SeamTest do
           senderId: "sender",
           title: "Question",
           body: "Body",
+          ask: "",
           messageType: "request",
           messageKind: "blocker",
           importance: "high",

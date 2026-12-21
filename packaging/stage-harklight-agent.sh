@@ -13,7 +13,7 @@ case "$2-$3" in
   *) echo "harklight agent: unsupported platform $2-$3" >&2; exit 1 ;;
 esac
 repository=https://github.com/clickety-clacks/harklight-agent
-tag=v0.2.39
+tag=v0.2.50
 download=$(mktemp -d)
 trap 'rm -rf "$download"' EXIT HUP INT TERM
 fetch() {
