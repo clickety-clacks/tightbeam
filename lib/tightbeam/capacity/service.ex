@@ -178,8 +178,29 @@ defmodule Tightbeam.Capacity.Service do
        ) do
     module = Harness.enabled_module(account["harness"])
 
-    if module && Harness.capacity_credential_renewal?(module) do
-      renewal = fn %{target: target, home: home} ->
+    with true <- module != nil and Harness.capacity_credential_renewal?(module),
+         {:ok, %{target: target, home: home}} <- Credentials.account_target(config, account) do
+      path = Credentials.credential_path(home, module.credential_provider())
+
+      metadata_context = Map.put(target, :options, %{sh: stdout_runner(config)})
+
+      renewal =
+        Support.renewal_by_file(metadata_context, path, fn ->
+          renew_capacity_login(config, account, module)
+        end)
+
+      if renewal == :renewed,
+        do: Tightbeam.HarnessHealth.RecoverySchedule.sign_in_renewed(config.db, account)
+    end
+
+    :ok
+  end
+
+  defp maybe_renew_credential(_, _, _), do: :ok
+
+  defp renew_capacity_login(config, account, module) do
+    result =
+      Credentials.with_idle_account_writer(config, account, fn %{target: target, home: home} ->
         case ProviderAccounts.get(config.db, account["id"]) do
           %{"loginState" => "signed_in"} ->
             Harness.capacity_credential_renewal(module, CapacityProbe.executable(target), home)
@@ -187,19 +208,15 @@ defmodule Tightbeam.Capacity.Service do
           _ ->
             {:error, :account_writer_target_changed}
         end
-      end
+      end)
 
-      result = Credentials.with_idle_account_writer(config, account, renewal)
+    CapacityProbe.log_renewal_diagnostics(result, Harness.capacity_renewal_diagnostics(module))
 
-      CapacityProbe.log_renewal_diagnostics(result, Harness.capacity_renewal_diagnostics(module))
-
-      result
-    else
-      :ok
+    case result do
+      {:ok, {_output, 0}} -> :ok
+      _ -> {:refused, :capacity_renewal_failed}
     end
   end
-
-  defp maybe_renew_credential(_, _, _), do: :ok
 
   # A shared login discovery found is unverified until its provider answers.
   defp maybe_mark_found_login(config, %{"loginState" => state} = account, {:ok, _sample})
@@ -230,7 +247,7 @@ defmodule Tightbeam.Capacity.Service do
       module ->
         case Credentials.account_target(config, account) do
           {:ok, %{target: target, home: home}} ->
-            target = Map.put(target, :sh, config[:sh_out] || (&Support.system_cmd_out/1))
+            target = Map.put(target, :sh, stdout_runner(config))
 
             request = %{
               account: account,
@@ -248,6 +265,8 @@ defmodule Tightbeam.Capacity.Service do
         end
     end
   end
+
+  defp stdout_runner(config), do: config[:sh_out] || (&Support.system_cmd_out/1)
 
   defp now, do: System.system_time(:millisecond)
 end

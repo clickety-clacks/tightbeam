@@ -75,6 +75,16 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     host = "stdinhost"
     assert {:ok, _} = Placement.register_host(ctx.db, host, %{ssh: ssh, base_dir: dir})
 
+    if harness == "claude" do
+      path = Credentials.credential_path(dir, host, :anthropic)
+      File.mkdir_p!(Path.dirname(path))
+
+      File.write!(
+        path,
+        JSON.encode!(%{claudeAiOauth: %{accessToken: "synthetic-probe-token"}})
+      )
+    end
+
     pin_name = if harness == "codex", do: "CODEX_PATH", else: "CLAUDE_CODE_EXECUTABLE"
 
     if binary do
@@ -126,6 +136,12 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     curl = Path.join(ctx.tmp_dir, "curl")
     File.write!(curl, """
     #!/bin/sh
+    [ "$1" = "--disable" ] || exit 9
+    case "$*" in
+      *"synthetic-api-key"*) exit 9 ;;
+    esac
+    IFS= read -r header
+    [ "$header" = "Authorization: Bearer synthetic-api-key" ] || exit 9
     case "$*" in
       *"/v1/models") printf '%s\\n' '{"data":[{"id":"offered-model"}]}' 200 ;;
       *) exit 9 ;;

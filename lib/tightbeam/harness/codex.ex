@@ -1007,13 +1007,63 @@ defmodule Tightbeam.Harness.Codex do
 
   @impl true
   def recovery_models(%{home: home, command: command, kind: kind, run: run}, refused) do
-    script = probe_script(kind, Path.join(home, "auth.json"), {:command, command})
+    url = if kind == :subscription, do: @models_url, else: @api_models_url
+
+    argv = [
+      "node",
+      "-e",
+      recovery_catalog_js(),
+      "--",
+      Path.join(home, "auth.json"),
+      Atom.to_string(kind),
+      Tightbeam.ProviderEndpoints.url(url)
+      | command
+    ]
+
+    script = Enum.map_join(argv, " ", &Support.shell_quote/1)
 
     with {:ok, body, _trailer} <- Support.catalog_probe(run, ["sh", "-c", script]),
          {:ok, models} <- decode_catalog(kind, body),
          {:ok, entries} <- derive_catalog_entries(kind, models) do
       {:ok, for(%{family: model} <- entries, model != refused, uniq: true, do: model)}
     end
+  end
+
+  defp recovery_catalog_js do
+    """
+    const fs = require("node:fs");
+    const {spawnSync} = require("node:child_process");
+    const [path, kind, endpoint, executable, ...args] = process.argv.slice(1);
+    let login;
+    try { login = JSON.parse(fs.readFileSync(path, "utf8")); }
+    catch { process.exit(66); }
+    const token = kind === "subscription" ? login.tokens?.access_token : login.OPENAI_API_KEY;
+    if (typeof token !== "string" || !token || /[\\r\\n]/.test(token)) process.exit(67);
+    const headers = ["Authorization: Bearer " + token];
+    const url = new URL(endpoint);
+    if (kind === "subscription") {
+      const version = spawnSync(executable, [...args, "--version"], {encoding:"utf8"});
+      if (version.status !== 0) process.exit(69);
+      url.searchParams.set("client_version", version.stdout.trim().split(/\\s+/).at(-1));
+      const account = login.tokens?.account_id;
+      if (typeof account === "string" && account && !/[\\r\\n]/.test(account))
+        headers.push("ChatGPT-Account-ID: " + account);
+    }
+    const result = spawnSync("curl", [
+      "--disable", "-sS", "--max-time", "#{Support.catalog_probe_timeout_s()}",
+      "-w", "\\n%{http_code}", "--header", "@-", url.href
+    ], {input: headers.join("\\n") + "\\n", stdio: ["pipe", "inherit", "inherit"]});
+    process.exit(result.status ?? 1);
+    """
+  end
+
+  @impl true
+  def recovery_cli(%{home: home, path: path}, executable, args, _ordinary) do
+    home = Support.shell_quote(home)
+    auth_store = Support.shell_quote(~s(cli_auth_credentials_store="file"))
+
+    "env -i PATH=#{path} HOME=#{home} CODEX_HOME=#{home} " <>
+      "#{executable} -c #{auth_store} #{args}"
   end
 
   # An empty answer means two different things on the two routes, and saying the
@@ -1401,51 +1451,22 @@ defmodule Tightbeam.Harness.Codex do
     # torn read, transient), 67 EX_NOUSER (parsed, but carries no access token —
     # a real credential-shape problem). `set -e` propagates the substitution's
     # status, so the script exits with whichever one node chose.
-    account_prefix =
-      case executable do
-        {:command, _} ->
-          ~s|process.stdout.write((d.tokens.account_id ?? "") + "\\n");|
-
-        _ ->
-          ""
-      end
-
     node_program =
       ~s|const fs=require("fs");let raw;| <>
         ~s|try{raw=fs.readFileSync("#{auth_path}","utf8")}catch(e){process.exit(66)}| <>
         ~s|let d;try{d=JSON.parse(raw)}catch(e){process.exit(75)}| <>
         ~s|const t=d&&d.tokens?d.tokens.access_token:undefined;| <>
-        ~s|if(!(typeof t==="string"&&t.length)){process.exit(67)}| <>
-        account_prefix <> "process.stdout.write(t)"
-
-    {token_setup, headers} =
-      case executable do
-        {:command, _} ->
-          {"""
-           login=$(node -e '#{node_program}')
-           newline='
-           '
-           account=${login%%"$newline"*}
-           token=${login#*"$newline"}
-           """, [~s|authorization: Bearer $token|, "ChatGPT-Account-ID: $account"]}
-
-        _ ->
-          {"token=$(node -e '#{node_program}')", [~s|authorization: Bearer $token|]}
-      end
+        ~s|if(!(typeof t==="string"&&t.length)){process.exit(67)}process.stdout.write(t)|
 
     curl =
       Support.catalog_curl(
         "#{Tightbeam.ProviderEndpoints.url(@models_url)}?client_version=${raw##* }",
-        headers,
+        [~s|authorization: Bearer $token|],
         " ${raw##* }"
       )
 
     version =
       case executable do
-        {:command, command} ->
-          command = Enum.map_join(command, " ", &Support.shell_quote/1)
-          "raw=$(#{command} --version)"
-
         {:adapter, _adapter} ->
           """
           #{engine_assignment(executable)}
@@ -1467,7 +1488,7 @@ defmodule Tightbeam.Harness.Codex do
     """
     exec 2>&1
     set -eu
-    #{token_setup}
+    token=$(node -e '#{node_program}')
     #{version}
     exec #{curl}
     """
