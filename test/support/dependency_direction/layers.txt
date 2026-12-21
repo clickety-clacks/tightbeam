@@ -206,6 +206,7 @@ edges Tightbeam.AdapterCoordinator
 edges Tightbeam.AdapterHealthSnapshot
 edges Tightbeam.Assets
 edges Tightbeam.Capacity.Collector
+edges Tightbeam.Capacity.Discovery
 edges Tightbeam.Capacity.Service
 edges Tightbeam.Credentials
 edges Tightbeam.DecisionRelay
@@ -223,6 +224,7 @@ edges Tightbeam.HarklightBounces
 edges Tightbeam.HarklightBriefings
 edges Tightbeam.HarklightChild
 edges Tightbeam.HarklightCompatibility
+edges Tightbeam.HarklightEnrollment
 edges Tightbeam.HarklightFailures
 edges Tightbeam.HarklightFeedCustody
 edges Tightbeam.HarklightFocus
@@ -236,6 +238,7 @@ edges Tightbeam.HarklightMessageView
 edges Tightbeam.HarklightReceipts
 edges Tightbeam.HarklightSend
 edges Tightbeam.HarklightSendRecovery
+edges Tightbeam.HarklightUserAccounts
 edges Tightbeam.HarklightWakes
 edges Tightbeam.Harness
 edges Tightbeam.Harness.AdapterPatch
@@ -259,6 +262,7 @@ edges Tightbeam.Homes
 edges Tightbeam.KnownModels
 edges Tightbeam.LocalOpenAi
 edges Tightbeam.LocalOpenAi.Providers
+edges Tightbeam.MainSession
 edges Tightbeam.ModelCatalog
 edges Tightbeam.PeopleMessages
 edges Tightbeam.PiProvider
@@ -268,7 +272,6 @@ edges Tightbeam.ProductionIdentityEnv
 edges Tightbeam.ProviderAccounts
 wire Tightbeam.AdminProjection
 wire Tightbeam.CliCompatibility
-wire Tightbeam.ConnRegistry
 wire Tightbeam.D1Read
 wire Tightbeam.ListenerLifecycle
 wire Tightbeam.ListenerLifecycle.Plug
@@ -286,7 +289,6 @@ wire Tightbeam.Wire.Payloads
 wire Tightbeam.Wire.RequestObservation
 wire Tightbeam.Wire.ResponseObservationAdapter
 wire Tightbeam.Wire.Router
-wire Tightbeam.Wire.Socket
 composition Tightbeam.Application
 composition Tightbeam.Boot
 composition Tightbeam.Delivery.AdmissionEffects

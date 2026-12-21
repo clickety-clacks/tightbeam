@@ -134,6 +134,12 @@ defmodule Tightbeam.AdapterCoordinator do
     GenServer.call(server, {:adapter_for, key}, :infinity)
   end
 
+  @doc "The adapter running for a key right now. Never starts one or waits for one to boot."
+  @spec running_adapter(GenServer.server(), adapter_key()) :: {:ok, pid()} | :not_running
+  def running_adapter(server \\ __MODULE__, key) do
+    GenServer.call(server, {:running_adapter, key}, :infinity)
+  end
+
   @doc "Use the ordinary checkout rules with the temporary compactor's remaining time."
   def adapter_for_compaction(server, key, timeout) do
     GenServer.call(server, {:adapter_for, key}, timeout)
@@ -484,6 +490,17 @@ defmodule Tightbeam.AdapterCoordinator do
 
     {:noreply,
      order_close_operation(state, &close_keys(&1, key), checkout, checkout_dependencies(key))}
+  end
+
+  def handle_call({:running_adapter, key}, _from, state) do
+    entry = Map.get(state.adapters, key, fresh_entry())
+
+    reply =
+      if live_entry?(entry) and not readiness_pending?(entry),
+        do: {:ok, entry.pid},
+        else: :not_running
+
+    {:reply, reply, state}
   end
 
   def handle_call({:ready?, key}, _from, state) do
@@ -1591,7 +1608,11 @@ defmodule Tightbeam.AdapterCoordinator do
               )
           end
 
-          failures = entry.failures + 1
+          # An engine whose account is out of usage is not a failing engine:
+          # starting it again cannot succeed until the account has usage. The
+          # next checkout starts it.
+          out_of_usage? = Tightbeam.Acp.Adapter.account_limit(reason) != nil
+          failures = if out_of_usage?, do: 0, else: entry.failures + 1
 
           circuit = if failures >= state.failure_circuit, do: :open, else: :closed
 
@@ -1600,7 +1621,7 @@ defmodule Tightbeam.AdapterCoordinator do
           # this adapter checked out, and the only one it can ask about.
           died_at = entry.generation
           generation = entry.generation + 1
-          timer = schedule_restart(state, key, generation, failures)
+          timer = if not out_of_usage?, do: schedule_restart(state, key, generation, failures)
 
           entry = %{
             entry

@@ -5,7 +5,7 @@
     {
       "id": "HB-01-BEHAVIOUR-CONFORMANCE",
       "title": "Behaviour module and conformance vectors",
-      "description": "Implement every Tightbeam.Harness callback and supply every standardized conformance vector or an explicit named-divergence unsupported vector."
+      "description": "Implement every Tightbeam.Harness callback, including capacity_reporting? and capacity_usage (real quota usage, or an explicit {:unsupported, reason}), and supply every standardized conformance vector or an explicit named-divergence unsupported vector."
     },
     {
       "id": "HB-02-REGISTRY",
@@ -46,16 +46,46 @@
       "id": "HB-09-HOME-OWNERSHIP",
       "title": "Projected-home ownership",
       "description": "Declare the harness-owned leaf entries of a projected home and prove they exactly match the write-set produced by fresh home reconciliation."
+    },
+    {
+      "id": "HB-10-PROVIDER-ACCOUNTS",
+      "title": "Provider accounts",
+      "description": "Implement the account callbacks so every login of the harness signs in to its own home with the vendor's own sign-in, shares conversation entries with the harness's other logins, is confirmed and identified after sign-in, can be removed, and reports capacity or an explicit CAPACITY_UNSUPPORTED."
+    },
+    {
+      "id": "HB-11-CREDENTIAL-LIFECYCLE",
+      "title": "Credential lifecycle",
+      "description": "Implement the credential callbacks so the gateway banks, checks, rechecks and retires the harness's shared credential without naming the harness: its credential file and format, hollow-credential reasons, the banked bytes, onboarding metadata, recheck support, terminal-authentication confirmation and its credential directory."
+    },
+    {
+      "id": "HB-12-ACCOUNT-OUT",
+      "title": "Account ran out",
+      "description": "Recognise the provider's own error for an account that has used up its plan in failure_evidence, so automatic account switching can move unpinned sessions without core knowing the provider's wording. A harness with one login per machine declares a named divergence."
+    },
+    {
+      "id": "HB-13-CONVERSATION-MISSING",
+      "title": "Conversation missing",
+      "description": "Recognise the harness's own answer to loading a conversation it does not have in conversation_missing?, so the session starts a fresh conversation with its recent history instead of failing every turn. Every other load failure answers false."
+    },
+    {
+      "id": "HB-14-SIGN-IN-RENEWAL",
+      "title": "Sign-in renewal",
+      "description": "Implement sign_in_renewal_due/1, renew_sign_in/1 and renews_as_account_writer?/0 so the gateway renews each of the harness's sign-ins, the one named in the context, before it expires through the vendor's own mechanism, judging when it is due without reading token bytes, or reports plainly that there is nothing to renew. Answer renews_as_account_writer?/0 true only when the renewal runs as the sign-in home's account writer, which must not share that home with a running harness. A sign-in the adapter renews counts as working again, and the gateway clears the rejected marks recorded against it."
     }
   ],
   "constant_accessor_callbacks": [
+    "capacity_reporting?",
     "cli_binary",
     "conformance_vectors",
     "credential_env_vars",
+    "credential_file",
+    "credential_format",
     "credential_provider",
     "default_model",
     "id",
     "install_package",
+    "rechecks_credential?",
+    "renews_as_account_writer?",
     "wire_name"
   ],
   "vector_contract": {
@@ -154,6 +184,20 @@
       ],
       "oracle": "exact classification equals the expected classification; a missing positive envelope is an explicit named-divergence unsupported case"
     },
+    "failure_evidence": {
+      "required_cases": [
+        "account_out",
+        "other_failure"
+      ],
+      "oracle": "the provider's used-up-account error is reported as rate-limit-dead with account evidence, and another failure is not; a harness without a second account is an explicit named-divergence unsupported case"
+    },
+    "conversation_missing?": {
+      "required_cases": [
+        "missing",
+        "other_failure"
+      ],
+      "oracle": "the harness's own answer for a conversation it does not have is recognised, and another load failure is not"
+    },
     "fetch_catalog": {
       "required_cases": [
         "valid",
@@ -163,11 +207,35 @@
       ],
       "oracle": "provider-stamped entries or the exact source error equal the vector's expected result"
     },
+    "capacity_usage": {
+      "required_cases": [
+        "usage_report"
+      ],
+      "oracle": "the normalized usage result for the recorded provider response equals the vector's expected result, or the harness explicitly returns {:unsupported, reason}; a harness never omits the report"
+    },
     "wire_projection": {
       "required_cases": [
         "round_trip"
       ],
       "oracle": "decoded fields round-trip the manifest field list exactly"
+    },
+    "account_shared_entries/account_sign_in/account_complete_sign_in/account_credential_entries": {
+      "required_cases": [
+        "login_home"
+      ],
+      "oracle": "the vendor sign-in step targets a fresh login home (its program environment or argv names the home, or its secret is written inside it), credential and shared entries are relative paths inside a login home, and a harness that cannot sign a login home in refuses with a named divergence"
+    },
+    "credential_hollow_reason/banked_credential/onboarded_metadata/recheck_credential/confirm_terminal_auth/credential_auth_dir": {
+      "required_cases": [
+        "banked_credential"
+      ],
+      "oracle": "the harness names its banked credential file (or none) and banks a credential without dropping its secret, explains a hollow credential with a reason or reports none, returns metadata maps for both kinds, answers a recheck only when it says it rechecks, treats unknown authentication evidence as non-terminal, and names its credential directory as an absolute path or none"
+    },
+    "sign_in_renewal_due/renew_sign_in": {
+      "required_cases": [
+        "no_sign_in"
+      ],
+      "oracle": "on a host with no sign-in and a vendor command that fails, the harness says plainly that nothing is due for renewal, and asking it to renew is refused with a reason or reported as not renewed, never as renewed"
     }
   },
   "wire_projection_fields": [

@@ -29,12 +29,21 @@ defmodule Tightbeam.ModelCatalog do
     Id,
     Model,
     Placement,
+    ProviderAccountRows,
+    ProviderAccounts,
     TerminalCredentialFailure,
     Unroutable
   }
 
+  alias Tightbeam.Harness.SignInRenewal
+
   @default_ttl_ms :timer.minutes(15)
   @credential_retry_ms :timer.seconds(60)
+  # The earliest a renewal of one sign-in is asked for again after the last
+  # request, whatever it did. A renewal that worked moves the sign-in file
+  # forward and is not due again for days; one that did not is asked for again
+  # on the hour rather than on every catalog pass.
+  @sign_in_renewal_retry_ms :timer.hours(1)
 
   defguardp credential_probe_failure?(reason)
             when is_tuple(reason) and tuple_size(reason) == 2 and
@@ -324,6 +333,10 @@ defmodule Tightbeam.ModelCatalog do
     GenServer.cast(server, {:credential_present, host, provider})
   end
 
+  @doc false
+  def account_changed(host, harness, server \\ __MODULE__),
+    do: GenServer.cast(server, {:account_changed, host, harness})
+
   @doc "Consume one committed credential transition through the durable recovery owner."
   @spec credential_transition(String.t(), atom(), pos_integer(), GenServer.server()) :: :ok
   def credential_transition(host, provider, fact_id, server \\ __MODULE__)
@@ -346,6 +359,10 @@ defmodule Tightbeam.ModelCatalog do
       credential_kind: Keyword.get(opts, :credential_kind, &default_credential_kind/2),
       entries: %{},
       versions: %{},
+      sign_in_renewal_retry_at: %{},
+      sign_in_renewal_enabled?:
+        Keyword.get_lazy(opts, :sign_in_renewal_enabled?, &SignInRenewal.enabled?/0),
+      on_sign_in_renewed: Keyword.get(opts, :on_sign_in_renewed, &default_sign_in_renewed/3),
       owner: self(),
       background: nil,
       pending: :queue.new()
@@ -466,6 +483,9 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
+  def handle_info({:sign_in_renewal_asked, _key, _retry_at} = message, state),
+    do: {:noreply, enqueue_background({:info, message}, state)}
+
   def handle_info(message, state) when message in [:refresh_due, :resume_terminal_recoveries],
     do: {:noreply, enqueue_background({:info, message}, state)}
 
@@ -521,6 +541,9 @@ defmodule Tightbeam.ModelCatalog do
     {:noreply, Enum.reduce(keys, state, &force_rederive(&2, &1))}
   end
 
+  defp background_cast({:account_changed, host, harness}, state),
+    do: {:noreply, force_rederive(state, {host, harness})}
+
   defp background_cast({:credential_transition, host, provider, fact_id}, state) do
     keys = credential_keys(host, provider)
 
@@ -564,6 +587,9 @@ defmodule Tightbeam.ModelCatalog do
 
   defp background_info(:refresh_due, state), do: {:noreply, refresh_due(state)}
 
+  defp background_info({:sign_in_renewal_asked, key, retry_at}, state),
+    do: {:noreply, put_in(state, [:sign_in_renewal_retry_at, key], retry_at)}
+
   defp background_info(:resume_terminal_recoveries, state) do
     state =
       state.db
@@ -589,6 +615,26 @@ defmodule Tightbeam.ModelCatalog do
         state = put_in(state, [:entries, key], cache)
         {:noreply, maybe_recheck(state, key, recheck?)}
     end
+  end
+
+  defp background_info({:serving_catalog, key, account_id, result}, state) do
+    cache = Map.get(state.entries, key, new_cache())
+
+    cache =
+      case {serving_added_account(state, key), result} do
+        {%{"id" => ^account_id}, {:ok, entries, omitted}} ->
+          successful_cache(entries, omitted, now_ms(state))
+          |> Map.put(:added_account_id, account_id)
+
+        {%{"id" => ^account_id}, {:ok, entries}} ->
+          successful_cache(entries, 0, now_ms(state))
+          |> Map.put(:added_account_id, account_id)
+
+        _ ->
+          Map.put(cache, :refreshing, false)
+      end
+
+    {:noreply, put_in(state, [:entries, key], cache)}
   end
 
   defp background_info(
@@ -696,15 +742,23 @@ defmodule Tightbeam.ModelCatalog do
     state =
       case {resolution, entries} do
         {{:resolved, _incident}, [_ | _]} ->
+          {host, harness} = key
+
+          Logger.info(
+            "model catalog #{harness} on #{host} terminal credential failure resolved: " <>
+              "incident=#{incident_id}"
+          )
+
           put_in(state, [:entries, key], successful_cache(entries, omitted, now_ms(state)))
 
         {{:open, incident, successor}, _} ->
           state =
             update_in(state, [:entries, key], fn cache ->
-              (cache || new_cache())
-              |> Map.put(:reason, {:terminal_credential_failure, incident.id})
-              |> Map.put(:refreshing, false)
-              |> Map.put(:recheck, false)
+              if is_map_key(cache || %{}, :added_account_id) do
+                cache
+              else
+                terminal_cache(cache || new_cache(), incident.id)
+              end
             end)
 
           if successor, do: start_recovery(state, successor), else: state
@@ -731,7 +785,7 @@ defmodule Tightbeam.ModelCatalog do
         end)
       end)
 
-    drop_unconfigured(state, hosts)
+    state |> renew_separate_accounts(hosts) |> drop_unconfigured(hosts)
   end
 
   defp enumerate_hosts(%{hosts: fun}) when is_function(fun, 0), do: fun.()
@@ -755,8 +809,15 @@ defmodule Tightbeam.ModelCatalog do
 
       true ->
         case terminal_incident(state, key) do
-          nil -> refresh_unsuppressed(state, key, host_config, force?, now, cache)
-          incident -> put_in(state, [:entries, key], terminal_cache(cache, incident.id))
+          nil ->
+            refresh_unsuppressed(state, key, host_config, force?, now, cache)
+
+          incident ->
+            reconcile_initial_account(state, key, :unavailable)
+
+            state
+            |> refresh_serving_catalog(key, host_config, incident, cache, now)
+            |> renew_rejected_sign_in(key, host_config)
         end
     end
   end
@@ -779,16 +840,50 @@ defmodule Tightbeam.ModelCatalog do
 
   defp terminal_cache(cache, incident_id) do
     cache
+    |> Map.delete(:added_account_id)
     |> Map.put(:entries, [])
     |> Map.put(:reason, {:terminal_credential_failure, incident_id})
     |> Map.put(:refreshing, false)
     |> Map.put(:recheck, false)
   end
 
+  defp refresh_serving_catalog(state, key, host_config, incident, cache, now) do
+    case serving_added_account(state, key) do
+      nil ->
+        put_in(state, [:entries, key], terminal_cache(cache, incident.id))
+
+      %{"id" => id} = account ->
+        cache =
+          if Map.get(cache, :added_account_id) in [nil, id],
+            do: cache,
+            else: terminal_cache(cache, incident.id)
+
+        state = put_in(state, [:entries, key], cache)
+
+        if not cache.refreshing and expired?(cache, now, state.ttl_ms) do
+          owner = state.owner
+          version = Map.get(state.versions, key, 0)
+          {host, harness} = key
+          probe = probe_state(state, key, host_config)
+
+          {:ok, _pid} =
+            Task.start(fn ->
+              result = derive_added_account(Harness.parse!(harness), probe, host, account)
+              send(owner, {:catalog_result, key, version, {:serving_catalog, key, id, result}})
+            end)
+
+          put_in(state, [:entries, key], %{cache | refreshing: true, attempted_at: now})
+        else
+          state
+        end
+    end
+  end
+
   defp refresh_unsuppressed(state, key, host_config, force?, now, cache) do
     if not cache.refreshing and (force? or expired?(cache, now, state.ttl_ms)) do
       owner = state.owner
-      probe = probe_state(state, key, host_config)
+      {renew?, state} = take_sign_in_renewal(state, key)
+      probe = Map.put(probe_state(state, key, host_config), :renew_sign_in?, renew?)
       snapshot = state
 
       {:ok, _pid} =
@@ -808,6 +903,157 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
+  # Proactive sign-in renewal (`TIGHTBEAM_SIGN_IN_RENEWAL`). Whether this pass
+  # may ask the adapter about the sign-in in `slot`. Once the adapter has been
+  # asked, the next hour is reserved (`sign_in_renewal_asked`), so a renewal
+  # that keeps failing is asked for hourly rather than on every pass.
+  defp take_sign_in_renewal(state, key, slot \\ "shared")
+
+  defp take_sign_in_renewal(%{sign_in_renewal_enabled?: true} = state, {host, harness}, slot) do
+    now = wall_ms()
+    {Map.get(state.sign_in_renewal_retry_at, {host, harness, slot}, now) <= now, state}
+  end
+
+  defp take_sign_in_renewal(state, _key, _slot), do: {false, state}
+
+  defp reserve_sign_in_renewal(state, {host, harness}, slot) do
+    put_in(
+      state,
+      [:sign_in_renewal_retry_at, {host, harness, slot}],
+      wall_ms() + @sign_in_renewal_retry_ms
+    )
+  end
+
+  # Ask the harness adapter to renew `sign_in` when the adapter says it is due;
+  # for the shared login, before the model list reads it. A renewed sign-in
+  # works, so its rejected marks are cleared. What the renewal did otherwise
+  # only shapes the log line: the model-list check that follows judges the
+  # shared login as it always has.
+  defp renew_sign_in(state, module, probe, sign_in, kind) do
+    %{"host" => host, "harness" => harness, "slot" => slot} = sign_in
+
+    send(
+      state.owner,
+      {:sign_in_renewal_asked, {host, harness, slot}, wall_ms() + @sign_in_renewal_retry_ms}
+    )
+
+    context = Map.merge(probe, %{credential_kind: kind, sign_in: sign_in})
+    name = if slot == "shared", do: harness, else: "#{harness} account #{slot}"
+
+    case SignInRenewal.renew_if_due(module, context, wall_ms()) do
+      :renewed ->
+        Logger.info("sign-in for #{name} on #{host} renewed before it expired")
+        state.on_sign_in_renewed.(state, sign_in, module)
+
+      {:not_renewed, result} ->
+        Logger.warning(
+          "sign-in renewal for #{name} on #{host} did not renew it: " <>
+            SignInRenewal.not_renewed_reason(result)
+        )
+
+      {:no_renewal, reason} ->
+        Logger.info("sign-in renewal for #{name} on #{host}: nothing to renew: #{reason}")
+
+      {:not_due, _remaining} ->
+        :ok
+    end
+
+    :ok
+  end
+
+  defp renew_shared_sign_in(state, module, probe, host) do
+    case catalog_credential_kind(module, probe, state, host) do
+      kind when kind in [:subscription, :api_key] ->
+        renew_sign_in(state, module, probe, shared_sign_in(state, host, module), kind)
+
+      _ ->
+        :ok
+    end
+  end
+
+  # A {host, harness} under a terminal credential incident gets no catalog
+  # checks, so nothing else would notice that its sign-in works again. Asking
+  # the harness to renew it is the check.
+  defp renew_rejected_sign_in(state, {host, harness} = key, host_config) do
+    case take_sign_in_renewal(state, key) do
+      {true, state} ->
+        # Catalog reads re-run this pass often; reserve now so only one ask runs.
+        state = reserve_sign_in_renewal(state, key, "shared")
+        probe = probe_state(state, key, host_config)
+        snapshot = state
+
+        {:ok, _pid} =
+          Task.start(fn ->
+            renew_shared_sign_in(snapshot, Harness.parse!(harness), probe, host)
+          end)
+
+        state
+
+      {false, state} ->
+        state
+    end
+  end
+
+  # The accounts signed in beside the shared login. No model-list check reads
+  # them, so each is asked about in its own task.
+  defp renew_separate_accounts(%{sign_in_renewal_enabled?: true} = state, hosts) do
+    for %{"host" => host, "harness" => harness, "slot" => "acct_" <> _ = slot} = account <-
+          separate_accounts(state),
+        account["loginState"] != "removed",
+        host_config = hosts[host],
+        module = Harness.enabled_module(harness),
+        reduce: state do
+      state ->
+        key = {host, harness}
+
+        case take_sign_in_renewal(state, key, slot) do
+          {true, state} ->
+            state = reserve_sign_in_renewal(state, key, slot)
+            probe = probe_state(state, key, host_config)
+            kind = if account["kind"] == "api_key", do: :api_key, else: :subscription
+            snapshot = state
+
+            {:ok, _pid} =
+              Task.start(fn -> renew_sign_in(snapshot, module, probe, account, kind) end)
+
+            state
+
+          {false, state} ->
+            state
+        end
+    end
+  end
+
+  defp renew_separate_accounts(state, _hosts), do: state
+
+  defp separate_accounts(state),
+    do: if(provider_accounts?(state), do: ProviderAccountRows.list(state.db), else: [])
+
+  # The shared login's account row as it stands before the renewal is asked, so
+  # its mark is cleared only for the sign-in that was renewed. Without provider
+  # accounts it has no row.
+  defp shared_sign_in(state, host, module) do
+    harness = module.wire_name()
+
+    (provider_accounts?(state) &&
+       ProviderAccountRows.for_slot(state.db, host, harness, "shared")) ||
+      %{"host" => host, "harness" => harness, "slot" => "shared"}
+  end
+
+  defp provider_accounts?(%{db: db, options: options}) do
+    db != nil and
+      match?(%{provider_accounts_enabled: true}, Map.get(options, :account_writer_config))
+  end
+
+  defp default_sign_in_renewed(%{db: nil}, _sign_in, _module), do: :ok
+
+  defp default_sign_in_renewed(%{db: db}, sign_in, module) do
+    :ok = SignInRenewal.sign_in_works(db, sign_in, module)
+    Tightbeam.HarnessHealth.RecoverySchedule.sign_in_renewed(db, sign_in)
+  end
+
+  defp wall_ms, do: System.system_time(:millisecond)
+
   defp start_recovery(
          state,
          %{host: host, harness: harness, incident_id: incident_id, fact_id: fact_id} = claim
@@ -820,7 +1066,8 @@ defmodule Tightbeam.ModelCatalog do
 
       host_config ->
         owner = state.owner
-        probe = probe_state(state, key, host_config)
+        # The incident is the shared login's, so only its own answer may end it.
+        probe = state |> probe_state(key, host_config) |> Map.put(:shared_login_only?, true)
         snapshot = state
 
         {:ok, _pid} =
@@ -833,10 +1080,14 @@ defmodule Tightbeam.ModelCatalog do
           end)
 
         update_in(state, [:entries, key], fn cache ->
-          (cache || new_cache())
-          |> Map.put(:reason, {:terminal_credential_failure, claim.incident_id})
-          |> Map.put(:refreshing, true)
-          |> Map.put(:recheck, false)
+          if is_map_key(cache || %{}, :added_account_id) do
+            cache
+          else
+            (cache || new_cache())
+            |> Map.put(:reason, {:terminal_credential_failure, claim.incident_id})
+            |> Map.put(:refreshing, true)
+            |> Map.put(:recheck, false)
+          end
         end)
     end
   end
@@ -921,33 +1172,27 @@ defmodule Tightbeam.ModelCatalog do
           credential_status(state, provider, machine)
         end)
 
-      with :onboarded <- catalog_onboarding_status(module, catalog_state, state, host),
-           kind when kind in [:api_key, :subscription] <-
-             catalog_credential_kind(module, catalog_state, state, host) do
-        probe = Map.put(probe, :credential_kind, kind)
+      # Renewal is asked before the onboarding check: a sign-in recorded as
+      # rejected fails that check, and renewing it is how it is seen working.
+      if Map.get(probe, :renew_sign_in?, false),
+        do: renew_shared_sign_in(state, module, probe, host)
 
-        module.fetch_catalog(probe)
-      else
-        {:needs_onboarding, reason} ->
-          {:error, {:needs_onboarding, reason}}
+      result = derive_shared(module, catalog_state, probe, state, host)
 
-        {:unavailable, detail} ->
-          {:error, {:credential_status_unavailable, detail}}
+      if provider_accounts?(state) and not Map.has_key?(probe, :shared_login_only?) do
+        readiness =
+          Harness.shared_login_readiness(module, &credential_status(state, &1, host), result)
 
-        {:pending, nil} ->
-          {:error, :credential_status_pending}
+        reconcile_initial_account(state, {host, harness}, readiness)
+      end
 
-        # Onboarded, but the harness-home metadata records no kind. Refused rather than
-        # defaulted: the two kinds read different routes, so a catalog derived
-        # against a guessed kind would be a confident answer about the wrong
-        # account. Production cannot reach this — `:onboarded` and a readable
-        # kind have the same preconditions — but a half-migrated or
-        # hand-assembled home can, and it deserves a refusal, not a guess.
-        :none ->
-          {:error, {:needs_onboarding, :missing}}
+      case result do
+        {:error, {:needs_onboarding, _reason}} when not is_map_key(probe, :shared_login_only?) ->
+          derive_added_account(module, probe, host, added_account(state, host, harness)) ||
+            result
 
-        {:error, reason} ->
-          {:error, reason}
+        _ ->
+          result
       end
     rescue
       # Keep the old health classification for existing callers and attach the
@@ -984,6 +1229,84 @@ defmodule Tightbeam.ModelCatalog do
         classification = {kind, redact_caught_reason(reason)}
         {:error, ErrorDiagnostic.diagnosed(classification, diagnostic)}
     end
+  end
+
+  defp reconcile_initial_account(state, {host, harness}, readiness) do
+    if readiness && provider_accounts?(state) do
+      Tightbeam.AccountServing.reconcile_initial_account(state.db, harness, host, readiness)
+    end
+  end
+
+  defp derive_shared(module, catalog_state, probe, state, host) do
+    with :onboarded <- catalog_onboarding_status(module, catalog_state, state, host),
+         kind when kind in [:api_key, :subscription] <-
+           catalog_credential_kind(module, catalog_state, state, host) do
+      module.fetch_catalog(Map.put(probe, :credential_kind, kind))
+    else
+      {:needs_onboarding, reason} ->
+        {:error, {:needs_onboarding, reason}}
+
+      {:unavailable, detail} ->
+        {:error, {:credential_status_unavailable, detail}}
+
+      {:pending, nil} ->
+        {:error, :credential_status_pending}
+
+      # Onboarded, but the harness-home metadata records no kind. Refused rather than
+      # defaulted: the two kinds read different routes, so a catalog derived
+      # against a guessed kind would be a confident answer about the wrong
+      # account. Production cannot reach this — `:onboarded` and a readable
+      # kind have the same preconditions — but a half-migrated or
+      # hand-assembled home can, and it deserves a refusal, not a guess.
+      :none ->
+        {:error, {:needs_onboarding, :missing}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # A host can hold no usable shared login and still be signed in through an
+  # added account, whose sessions need a model list too. `nil` when there is no
+  # such account or it gave no list, so the shared login's answer stands.
+  defp derive_added_account(_module, _probe, _host, nil), do: nil
+
+  defp derive_added_account(module, probe, host, account) do
+    kind = if account["kind"] == "api_key", do: :api_key, else: :subscription
+
+    case module.fetch_catalog(Map.merge(probe, %{credential_kind: kind, sign_in: account})) do
+      {:error, reason} when reason != :subscription_catalog_unavailable ->
+        Logger.warning(
+          "model catalog #{module.wire_name()} on #{host} could not be read from account " <>
+            "#{account["id"]}: " <> ErrorDiagnostic.log_summary(:error, reason)
+        )
+
+        nil
+
+      result ->
+        result
+    end
+  end
+
+  defp serving_added_account(state, {host, harness}) do
+    if provider_accounts?(state) do
+      case Tightbeam.SessionAccountPins.route(state.db, nil, harness, host) do
+        %{account_id: id, account_slot: "acct_" <> _} -> ProviderAccountRows.get(state.db, id)
+        _ -> nil
+      end
+    end
+  end
+
+  # The account serving the harness, else the first one signed in.
+  defp added_account(state, host, harness) do
+    accounts =
+      for %{"host" => ^host, "harness" => ^harness, "slot" => "acct_" <> _} = account <-
+            separate_accounts(state),
+          account["loginState"] == "signed_in" and account["enabled"],
+          do: account
+
+    serving = accounts != [] && ProviderAccounts.serving(state.db, harness, host)
+    Enum.find(accounts, List.first(accounts), &(serving && &1["id"] == serving["accountId"]))
   end
 
   defp redact_caught_reason(reason) when is_binary(reason),

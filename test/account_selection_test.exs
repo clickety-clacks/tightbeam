@@ -445,7 +445,9 @@ defmodule Tightbeam.AccountSelectionTest do
              end)
 
     park = {:codex, "shared", "fixture-host"}
-    assert {:ok, :no_launch} = Tightbeam.HarnessProcess.begin_park(db, park)
+
+    assert {:ok, :ok} =
+             DB.transaction(db, &Tightbeam.HarnessProcess.begin_route_park_in_txn(&1, park))
 
     assert {:ok, :ok} =
              ProviderAccounts.mark_signed_in(
@@ -617,7 +619,7 @@ defmodule Tightbeam.AccountSelectionTest do
 
     assert :ok = ProviderAccounts.ensure_home_schema(db)
     slot_home = Homes.home_path(base, host, :claude, slot)
-    home = Homes.claude_epoch_home(slot_home, "probe-fixture")
+    home = Homes.login_home(slot_home, "probe-fixture")
 
     assert {:ok, :ok} =
              ProviderAccounts.mark_signed_in(
@@ -711,8 +713,10 @@ defmodule Tightbeam.AccountSelectionTest do
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
     assert {:ok, []} = DB.query(db, "SELECT accountId FROM account_recovery_due")
 
-    {:ok, :no_launch} =
-      Tightbeam.HarnessProcess.begin_park(db, {:codex, "shared", "fixture-host"})
+    park = {:codex, "shared", "fixture-host"}
+
+    assert {:ok, :ok} =
+             DB.transaction(db, &Tightbeam.HarnessProcess.begin_route_park_in_txn(&1, park))
 
     assert {:ok, :changed} =
              DB.transaction(db, &AccountSelection.set_switching_in_txn(&1, "codex", "on", false))
@@ -734,9 +738,7 @@ defmodule Tightbeam.AccountSelectionTest do
     assert Enum.sort(due) == Enum.sort([[first], [second], [third]])
   end
 
-  test "a fence without an incident resumes the held turn without replaying an older failure", %{
-    db: db
-  } do
+  test "a route-wide park with no incident resumes held work without replay", %{db: db} do
     first = account(db, "First")
     other = account(db, "Other")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
@@ -759,7 +761,10 @@ defmodule Tightbeam.AccountSelectionTest do
       })
 
     key = {:codex, "shared", "fixture-host"}
-    assert {:ok, :no_launch} = Tightbeam.HarnessProcess.begin_park(db, key)
+
+    assert {:ok, :ok} =
+             DB.transaction(db, &Tightbeam.HarnessProcess.begin_route_park_in_txn(&1, key))
+
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 1)
     assert :held = Ledger.claim_next(db, "fixture", "fixture-lane", true)
 

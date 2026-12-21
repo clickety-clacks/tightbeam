@@ -5,7 +5,6 @@ defmodule Tightbeam.ReminderDeliveryProof do
   import ExUnit.Assertions
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     EventLog,
     Gateway,
@@ -51,8 +50,8 @@ defmodule Tightbeam.ReminderDeliveryProof do
     end)
   end
 
-  # When the terminal transaction cannot record the reply, the fallback
-  # terminal transaction still consumes the reminder exactly once.
+  # When a side record refuses the terminal transaction, the second attempt
+  # gives up that record, saves the reply and consumes the reminder once.
   def fallback(ctx) do
     with_consumer(ctx, fn ctx ->
       {reminder, initial} = schedule_reminder!(ctx)
@@ -62,16 +61,16 @@ defmodule Tightbeam.ReminderDeliveryProof do
                DB.execute(
                  ctx.db,
                  """
-                 CREATE TRIGGER reminder_proof_refuse_reply BEFORE INSERT ON messages
-                 WHEN NEW.role='assistant' AND NEW.sender='tightbeam'
-                 BEGIN SELECT RAISE(ABORT,'reminder proof refuses assistant replies'); END
+                 CREATE TRIGGER reminder_proof_refuse_status
+                 BEFORE UPDATE OF mechanicalStatus ON sessions WHEN NEW.mechanicalStatus='idle'
+                 BEGIN SELECT RAISE(ABORT,'reminder proof refuses the idle status'); END
                  """
                )
 
       run_lane!(ctx, seq)
 
       assert_consumed!(ctx, seq, initial, %{"wake" => reminder.wake_id})
-      assert assistant_replies(ctx.db, seq) == []
+      assert assistant_replies(ctx.db, seq) != []
       assert lifecycle_count(ctx.db, "turn_finalize_transaction_failed", seq) == 1
       assert lifecycle_count(ctx.db, "turn_finalize_fallback_failed", seq) == 0
     end)
@@ -90,7 +89,6 @@ defmodule Tightbeam.ReminderDeliveryProof do
                  sender: reminder.origin,
                  target_gate: reminder,
                  fire_wake_in_txn: true,
-                 conn_registry: ConnRegistry,
                  lane_manager: ctx.doorbell
                )
 
@@ -302,7 +300,6 @@ defmodule Tightbeam.ReminderDeliveryProof do
 
     assert [carrier] =
              NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1_000,
-               conn_registry: ConnRegistry,
                lane_manager: ctx.doorbell
              )
 

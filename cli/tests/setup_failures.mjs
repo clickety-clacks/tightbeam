@@ -138,7 +138,16 @@ if (process.env.SETUP_FAILURE_CASE) {
         fs.writeFileSync(file, text, { mode });
       };
       for (const file of serviceFiles) write(path.join(home, file));
-      write(path.join(home, '.local/share/tightbeam-chat/current/server/chat-server.mjs'));
+      if (process.platform === 'darwin') {
+        write(path.join(home, '.local/share/tightbeam-chat/current/server/chat-server.mjs'));
+      } else {
+        // Linux Chat is already on the updater layout with its release watcher.
+        const release = path.join(home, '.local/share/tightbeam-chat/releases/v0.1.155');
+        write(path.join(release, 'server/chat-server.mjs'));
+        fs.symlinkSync(release, path.join(home, '.local/share/tightbeam-chat/current'));
+        write(path.join(home, '.config/tightbeam-chat/server.env'));
+        write(path.join(home, '.config/systemd/user/tightbeam-chat-release-watch.timer'));
+      }
       write(path.join(build, 'bin/tightbeam-gateway'));
       fs.symlinkSync(build, path.join(quick, 'current'));
       fs.mkdirSync(path.join(home, '.local/bin'));

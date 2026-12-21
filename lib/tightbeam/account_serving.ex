@@ -3,18 +3,87 @@ defmodule Tightbeam.AccountServing do
 
   alias Tightbeam.DB.Txn
 
+  # An initial selection is a default. A manual selection or a later switch is
+  # already the source of truth for turns, even if that account needs sign-in.
+  def reconcile_initial_account(db, harness, host, shared_readiness) do
+    Tightbeam.DB.transaction(db, fn txn ->
+      case Txn.q(
+             txn,
+             """
+             SELECT serving.revision, serving.reason, account.slot
+             FROM account_serving AS serving
+             LEFT JOIN provider_accounts AS account ON account.id=serving.accountId
+             WHERE serving.harness=?1 AND serving.host=?2
+             """,
+             [harness, host]
+           ) do
+        [] when shared_readiness == :unavailable ->
+          choose_sole_added(txn, harness, host, 0, nil)
+
+        [[revision, "initial", slot]] when shared_readiness == :unavailable ->
+          choose_sole_added(txn, harness, host, revision, slot)
+
+        [[revision, "initial", slot]] when shared_readiness == :ready and slot != "shared" ->
+          restore_initial_shared(txn, harness, host, revision)
+
+        _ ->
+          :ok
+      end
+    end)
+  end
+
+  defp choose_sole_added(txn, harness, host, revision, slot) do
+    case Txn.q(
+           txn,
+           """
+           SELECT id FROM provider_accounts
+           WHERE harness=?1 AND host=?2 AND slot GLOB 'acct_*'
+             AND loginState='signed_in' AND enabled=1
+           """,
+           [harness, host]
+         ) do
+      [[id]] ->
+        choose_serving_in_txn(txn, harness, host, id, revision, "initial")
+
+      _ when is_binary(slot) and slot != "shared" ->
+        choose_serving_in_txn(txn, harness, host, nil, revision, "initial")
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp restore_initial_shared(txn, harness, host, revision) do
+    case Txn.q(
+           txn,
+           """
+           SELECT id FROM provider_accounts
+           WHERE harness=?1 AND host=?2 AND slot='shared' AND loginState='signed_in' AND enabled=1
+           """,
+           [harness, host]
+         ) do
+      [[id]] ->
+        choose_serving_in_txn(txn, harness, host, id, revision, "initial")
+
+      [] ->
+        Txn.q(txn, "DELETE FROM account_serving WHERE harness=?1 AND host=?2", [harness, host])
+        Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+    end
+  end
+
   def choose_serving_in_txn(txn, harness, host, account_id, revision, reason) do
     now = System.system_time(:millisecond)
 
     case Txn.q(
            txn,
-           "SELECT accountId, revision FROM account_serving WHERE harness = ?1 AND host = ?2",
+           "SELECT accountId, revision, reason FROM account_serving WHERE harness = ?1 AND host = ?2",
            [harness, host]
          ) do
-      [[^account_id, ^revision]] ->
+      [[^account_id, ^revision, previous_reason]]
+      when reason != "operator" or previous_reason == "operator" ->
         {:ok, revision}
 
-      [[_previous, ^revision]] ->
+      [[_previous, ^revision, _previous_reason]] ->
         Txn.q(
           txn,
           """

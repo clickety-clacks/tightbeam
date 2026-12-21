@@ -509,7 +509,6 @@ defmodule Tightbeam.CliIntegrationTest do
   test "session-connect composes explicit organization identity with automatic session identity",
        ctx do
     start_supervised!({Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub})
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
 
     env = [
       {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
@@ -774,7 +773,6 @@ defmodule Tightbeam.CliIntegrationTest do
   end
 
   test "session rename uses stable keys and preserves history, assignment, and ownership", ctx do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
     owner_id = ctx.session.owner_user_id
 
@@ -1130,6 +1128,70 @@ defmodule Tightbeam.CliIntegrationTest do
              JSON.decode!(read)
   end
 
+  # Regression: a cannot-proceed release tuple names its principal as
+  # `session:<key>`, while that session's `condition` records origin
+  # `agent:<key>`. The matcher compared the two strings, so the named principal's
+  # release fact never settled the block and completion stayed refused.
+  test "real CLI release fact from the named session principal settles cannot-proceed", ctx do
+    holder = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
+    worker_dir = session_workdir!(ctx, ctx.worker)
+    worker = fn args -> System.cmd(ctx.binary, args, cd: worker_dir, stderr_to_stdout: true) end
+
+    assert {assigned, 0} =
+             holder.([
+               "assign",
+               "--session",
+               ctx.worker.session_key,
+               "--subject",
+               "release fact principal",
+               "--effect-kind",
+               "coordination"
+             ])
+
+    assignment = JSON.decode!(assigned)["id"]
+
+    assert {_filed, 0} =
+             worker.([
+               "attest",
+               assignment,
+               "--kind",
+               "cannot-proceed",
+               "--note",
+               "waiting for sign-in",
+               "--release-fact-kind",
+               "signin-ready",
+               "--release-fact-scope",
+               assignment,
+               "--release-fact-principal-ref",
+               "session:" <> ctx.session.session_key
+             ])
+
+    assert {refused, 1} =
+             worker.(["attest", assignment, "--kind", "completion", "--note", "done"])
+
+    assert refused =~ "cannot_proceed_standing"
+
+    assert {fact, 0} =
+             holder.(["condition", "--kind", "signin-ready", "--scope", assignment])
+
+    fact_id = JSON.decode!(fact)["factId"]
+
+    assert {:ok, [["settled", "release-fact", ^fact_id]]} =
+             DB.query(
+               ctx.db,
+               "SELECT state, settlementKind, settlementFactId FROM assignment_cannot_proceed WHERE assignmentId=?1",
+               [assignment]
+             )
+
+    assert {checked, 0} =
+             holder.(["assignment-get", assignment, "--fact-id", Integer.to_string(fact_id)])
+
+    assert %{"matcherPredicate" => true} = JSON.decode!(checked)["releaseFactCheck"]
+
+    assert {_completed, 0} =
+             worker.(["attest", assignment, "--kind", "completion", "--note", "done"])
+  end
+
   test "real CLI scheduled wakes retain their assignment link", ctx do
     {assignment_output, 0} =
       System.cmd(
@@ -1336,7 +1398,6 @@ defmodule Tightbeam.CliIntegrationTest do
     assert help =~ "--after-turn"
     assert help =~ "--predicate"
     assert help =~ "--fallback-after"
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: :d3_cli_registry})
     # Stop at the durable notification boundary; do not start an agent/provider lane.
     lane =
       spawn_link(fn ->
@@ -1365,11 +1426,10 @@ defmodule Tightbeam.CliIntegrationTest do
            sender: wake.origin,
            target_gate: if(wake.target_gate == 0, do: nil, else: wake),
            fire_wake_in_txn: wake.origin == "process:tightbeam",
-           conn_registry: registry,
            lane_manager: lane
          )
        end,
-       delivery_opts: [conn_registry: registry, lane_manager: lane]}
+       delivery_opts: [lane_manager: lane]}
     )
 
     ids =
@@ -1736,8 +1796,18 @@ defmodule Tightbeam.CliIntegrationTest do
 
     put_cache.("testhost", %{complete_cache | entries: []})
 
+    # With no live entries the list offers the known models instead of nothing.
+    known =
+      Application.app_dir(:tightbeam, "priv/known-models-v1.json")
+      |> File.read!()
+      |> JSON.decode!()
+      |> get_in(["harnesses", "claude"])
+      |> Map.keys()
+
     unavailable = list.()
-    assert unavailable["models"]["testhost"]["claude"] == []
+    unavailable_ids = Enum.map(unavailable["models"]["testhost"]["claude"], & &1["id"])
+    assert unavailable_ids != []
+    assert Enum.sort(unavailable_ids) == Enum.sort(known)
     refute Map.has_key?(unavailable, "modelCatalogPartial")
   end
 
@@ -1995,11 +2065,33 @@ defmodule Tightbeam.CliIntegrationTest do
     assert unavailable =~ "unpinned"
 
     {list, 0} = run.(["artifacts", "--work-item", item.id])
+    native_artifacts = JSON.decode!(list)["artifacts"]
 
     assert Enum.any?(
-             JSON.decode!(list)["artifacts"],
+             native_artifacts,
              &(&1["artifactId"] == id and &1["custody"] == "unpinned")
            )
+
+    list_page = fn query ->
+      url = ~c"http://127.0.0.1:#{ctx.port}/api/artifacts?workItemId=#{item.id}&#{query}"
+      headers = [{~c"authorization", ~c"Bearer #{ctx.session.cli_token}"}]
+
+      assert {:ok, {{_, 200, _}, _, body}} =
+               :httpc.request(:get, {url, headers}, [], body_format: :binary)
+
+      JSON.decode!(body)
+    end
+
+    first_page = list_page.("limit=1&tail=false")
+    assert first_page["page"]["hasMoreAfter"]
+    cursor = URI.encode_www_form(first_page["page"]["newestCursor"])
+    last_page = list_page.("limit=500&after=" <> cursor)
+    refute last_page["page"]["hasMoreAfter"]
+
+    identity_and_custody = &{&1["artifactId"], &1["custody"]}
+
+    assert Enum.map(first_page["items"] ++ last_page["items"], identity_and_custody) ==
+             Enum.map(Enum.reverse(native_artifacts), identity_and_custody)
 
     {capacity, 0} = run.(["artifact-content-capacity"])
 
@@ -2286,7 +2378,6 @@ defmodule Tightbeam.CliIntegrationTest do
     end
 
     start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
 
     {:ok, _seq} =
@@ -3143,13 +3234,12 @@ defmodule Tightbeam.CliIntegrationTest do
     end
 
     Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     start_supervised!(
       {Wakes,
        db: ctx.db,
-       delivery_opts: [conn_registry: Tightbeam.ConnRegistry, lane_manager: Tightbeam.LaneManager],
+       delivery_opts: [lane_manager: Tightbeam.LaneManager],
        deliver: fn _wake -> flunk("normal papertrail used the legacy delivery callback") end,
        tick_ms: 60_000,
        name: Tightbeam.WakeScheduler}

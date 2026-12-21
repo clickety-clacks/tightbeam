@@ -594,7 +594,8 @@ defmodule Tightbeam.HarklightBounces do
   """
   def read_pass(db, opts \\ []) do
     with {:ok, remaining} <- HarklightItemIds.capture_status(db),
-         {:ok, result} <- read_registered(db, opts, remaining),
+         {:ok, registered} <- Tightbeam.HarklightUserAccounts.connected_references(db),
+         {:ok, result} <- read_registered(db, opts, remaining, registered),
          {:ok, after_read} <- HarklightItemIds.capture_status(db) do
       if HarklightItemIds.capture_enabled?() do
         Logger.info("Harklight item ID capture remaining=#{after_read}")
@@ -607,11 +608,11 @@ defmodule Tightbeam.HarklightBounces do
   # Each Harklight account lists its own sent messages. One account's failed
   # read does not hold back the others: their summary is returned with the
   # failures listed under `failed`. Only when every read fails is it an error.
-  defp read_registered(db, opts, remaining) do
+  defp read_registered(db, opts, remaining, registered) do
     if registered_requests?(db) do
       results =
         Enum.map(
-          [nil | HarklightAccounts.names()],
+          [nil | HarklightAccounts.names() ++ registered],
           &read_account(db, HarklightAccounts.put(opts, &1), remaining)
         )
 

@@ -666,12 +666,15 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             mementos,
             session,
             sender_id,
+            display_name,
             title,
             message_type,
             message_kind,
             importance,
+            ask,
             stake,
             by_when,
+            thread,
             reply,
             body,
             choices,
@@ -727,11 +730,20 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = importance {
                 params.push(string_field("importance", value));
             }
+            if let Some(value) = ask {
+                params.push(string_field("ask", value));
+            }
             if let Some(value) = stake {
                 params.push(string_field("stake", value));
             }
             if let Some(value) = by_when {
                 params.push(string_field("byWhen", value));
+            }
+            if let Some(value) = thread {
+                params.push(string_field("thread", value));
+            }
+            if let Some(value) = display_name {
+                params.push(string_field("displayName", value));
             }
             if let Some(value) = decision_request_id {
                 params.push(string_field("decisionRequestId", value));
@@ -1047,6 +1059,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             handle,
             host,
             work_item_id,
+            account,
         } => {
             let mut params = vec![
                 string_field("displayName", display_name),
@@ -1066,6 +1079,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 ("handle", handle.clone().map(Some)),
                 ("host", host.clone().map(Some)),
                 ("workItemId", work_item_id.clone().map(Some)),
+                ("account", account.clone().map(Some)),
             ] {
                 match value {
                     Some(Some(value)) => params.push(string_field(name, &value)),
@@ -1228,6 +1242,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 TuneControl::Host(host) => vec![
                     string_field("setting", "set_host"),
                     string_field("host", host),
+                ],
+                TuneControl::Account(account) => vec![
+                    string_field("setting", "set_account"),
+                    string_field("account", account),
                 ],
             };
             Ok(request(
@@ -4592,14 +4610,14 @@ pub fn run(command: Command) -> Result<(), String> {
     // A ceremony has its own lease. The resumable identity sweep bounds each
     // step so a large fleet can finish the sweep across multiple requests.
     let budget_each_exchange = matches!(
-        command,
+        &command,
         Command::Onboard { .. }
             | Command::IdentityApply {
                 session_key: None,
                 all: true,
                 ..
             }
-    );
+    ) || matches!(&command, Command::Described { verb, .. } if verb == "harklight-connect");
     run_with(
         command,
         move || {
@@ -4647,6 +4665,69 @@ where
             identity,
             json,
         } => crate::accounts_cli::run_accounts(&discover_endpoint()?, &identity, &action, json),
+        Command::Described {
+            identity,
+            verb,
+            mut params,
+        } if verb == "harklight-connect" => {
+            let endpoint = discover_endpoint()?;
+            if let Some((_, value)) = params.iter_mut().find(|(key, _)| key == "caPem") {
+                let path = value.as_str().ok_or("--ca-file requires a file path")?;
+                let pem = std::fs::read_to_string(path)
+                    .map_err(|error| format!("could not read the Harklight CA file: {error}"))?;
+                *value = Value::String(pem);
+            }
+            let account = params
+                .iter()
+                .find(|(key, _)| key == "account")
+                .and_then(|(_, value)| value.as_str())
+                .ok_or("harklight-connect requires an account name")?
+                .to_owned();
+            let start = build_request(&Command::Described {
+                identity: identity.clone(),
+                verb,
+                params,
+            })?;
+            let mut response = send_request(&endpoint, &start, None)?;
+            let status = response
+                .as_ref()
+                .and_then(|result| result["attemptId"].as_str())
+                .map(|attempt_id| {
+                    request(
+                        &identity,
+                        "harklight-connect-status",
+                        vec![],
+                        vec![
+                            string_field("account", &account),
+                            string_field("attemptId", attempt_id),
+                        ],
+                    )
+                });
+            let mut shown_url = None;
+            loop {
+                let result = response.ok_or("the gateway returned no Harklight enrollment status")?;
+                match result["state"].as_str() {
+                    Some("connected") => {
+                        println!("{result}");
+                        return Ok(());
+                    }
+                    Some("starting") => {}
+                    Some("approval_required") => {
+                        let url = result["url"]
+                            .as_str()
+                            .ok_or("the gateway returned no Harklight approval link")?;
+                        if shown_url.as_deref() != Some(url) {
+                            eprintln!("Open this link to approve your Harklight connection:\n{url}");
+                            shown_url = Some(url.to_owned());
+                        }
+                    }
+                    _ => return Err("the gateway returned an unknown Harklight enrollment status".to_owned()),
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                let status = status.as_ref().ok_or("the gateway returned no enrollment attempt")?;
+                response = send_request(&endpoint, status, None)?;
+            }
+        }
         Command::Capacity {
             identity,
             action,
@@ -4746,6 +4827,7 @@ where
                 &provider,
                 api_key,
                 daemon_credential,
+                account.is_some(),
                 local_endpoint.as_deref(),
                 local_provider_name.as_deref(),
                 &endpoint,
@@ -4868,6 +4950,36 @@ where
                     {
                         return Err("capability_missing: transcript-filters-v1; upgrade the gateway to use transcript filters".to_owned());
                     }
+                }
+            }
+            // A keyed immediate wake comes from a caller that relies on it being
+            // passed on when its recipient has retired.
+            if let Command::Wake {
+                idempotency_key: Some(_),
+                after_ms: None,
+                at: None,
+                after_turn: false,
+                ..
+            } = &command
+            {
+                let version = RequestSpec {
+                    attempt_context,
+                    receipt_base_override: None,
+                    path: "/version",
+                    body_json: String::new(),
+                };
+                let advertised = send_request(&endpoint, &version, None)?;
+                if !advertised
+                    .as_ref()
+                    .and_then(|v| v.get("features"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|features| {
+                        features
+                            .iter()
+                            .any(|f| f.as_str() == Some("wake-successor-v1"))
+                    })
+                {
+                    return Err("capability_missing: wake-successor-v1; upgrade the gateway to use --key on an immediate wake".to_owned());
                 }
             }
             let request = build_request(&command)?;
@@ -5223,7 +5335,7 @@ fn print_current_session_identity() -> Result<(), String> {
     Ok(())
 }
 
-fn current_session_key_from(cwd: &Path) -> Result<String, String> {
+pub(crate) fn current_session_key_from(cwd: &Path) -> Result<String, String> {
     let root = std::env::var_os("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
     for directory in cwd.ancestors() {
         if root
@@ -7270,6 +7382,12 @@ mod tests {
                 if phase == "begin" {
                     Ok(Some(serde_json::json!({
                         "stagingPath": staging,
+                        "signIn": {
+                            "method": "program",
+                            "argv": ["true"],
+                            "env": {"CODEX_HOME": staging},
+                            "unset": []
+                        },
                         "leaseId": "lease-7",
                         "leaseTtlMs": 60_000
                     })))
@@ -7310,9 +7428,9 @@ mod tests {
 
         result.unwrap();
         assert_eq!(discoveries.get(), 1);
-        let catalog_calls = catalog_calls.into_inner();
-        assert_eq!(catalog_calls.len(), 1);
-        assert_eq!(catalog_calls[0].0, gateway);
+        // The gateway's sign-in step names the program, so a subscription sign-in
+        // needs no harness catalog of its own.
+        assert!(catalog_calls.into_inner().is_empty());
         assert_eq!(
             calls.into_inner(),
             vec![(gateway.clone(), "begin", false), (gateway, "finish", true),]
@@ -7384,6 +7502,12 @@ mod tests {
                 match phase {
                     "begin" => Ok(Some(serde_json::json!({
                         "stagingPath": staging,
+                        "signIn": {
+                            "method": "program",
+                            "argv": ["true"],
+                            "env": {"CODEX_HOME": staging},
+                            "unset": []
+                        },
                         "leaseId": "lease-7",
                         "leaseTtlMs": 60_000
                     }))),
@@ -7560,6 +7684,7 @@ mod tests {
                 token: "test-token".to_owned(),
                 origin: Origin::Provisioned,
             };
+            let (release, held) = std::sync::mpsc::channel::<()>();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
@@ -7583,6 +7708,9 @@ mod tests {
                     stream
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"result\":{}}")
                         .unwrap();
+                    // macOS refuses a socket timeout once the peer has closed,
+                    // so stay open until the client has read the reply.
+                    let _ = held.recv();
                 }
                 request_id.unwrap()
             });
@@ -7607,6 +7735,7 @@ mod tests {
                 GatewayBudget::Default(budget),
                 &state,
             );
+            drop(release);
             assert_eq!(result.is_ok(), reply, "{result:?}");
 
             // Force the caller's deadline branch after I/O finishes, before

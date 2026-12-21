@@ -22,8 +22,11 @@ definitions. On Linux, reload systemd in the scopes you changed.
 Remove the setup-created `~/.local/bin/tightbeam` symlink. The gateway
 release files are under `~/.local/share/tightbeam` in quick mode and
 `/opt/tightbeam` in full mode. Chat's program files are under
-`~/.local/share/tightbeam-chat`. Remove the release files belonging to the
-installation you're removing.
+`~/.local/share/tightbeam-chat`. On Linux, Chat also has settings in
+`~/.config/tightbeam-chat/server.env` and an hourly release check,
+`tightbeam-chat-release-watch.timer` and its `.service`, under
+`~/.config/systemd/user`; disable the timer before removing them. Remove the
+release files belonging to the installation you're removing.
 
 If you installed with Homebrew, uninstall the formula to remove its copy.
 For an npx install, remove its downloaded release files under

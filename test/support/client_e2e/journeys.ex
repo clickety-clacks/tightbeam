@@ -8,8 +8,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
   ## The two-column oracle contract
 
   `oracles/0` is the declarative half: for every SMOKE step this driver walks,
-  one row naming the CLIENT assertion (what arrives on the socket / comes back
-  from a route — the sim client's analog of the accessibility tree) and the
+  one row naming the CLIENT assertion (what arrives on the Firehose change
+  stream / comes back from a route — the sim client's analog of the
+  accessibility tree) and the
   SUBSTRATE assertion (the `state.db` row SMOKE.md names). Both columns must
   hold for the step to pass; "may" is not part of this contract.
 
@@ -25,10 +26,11 @@ defmodule Tightbeam.ClientE2E.Journeys do
   gateway emits everything a client needs to render each journey, in the right
   order, with the right correlation. Two of the spec's surfaces are outside
   what any wire-level driver can witness and are named as such in the oracle
-  table — the rendered typing INDICATOR (the driver asserts the typing frames
-  it is rendered from) and the model FOOTER (the driver asserts the payload
-  satisfies the client's decode contract; the rendered assertion is the app's
-  own regression test, `ClawlineTests/SessionStatusDecodeResilienceTests.swift`).
+  table — the rendered working INDICATOR (the driver asserts the
+  `turn.started` / `turn.ended` notices it is rendered from) and the model
+  FOOTER (the driver asserts the payload satisfies the client's decode
+  contract; the rendered assertion is the app's own regression test,
+  `ClawlineTests/SessionStatusDecodeResilienceTests.swift`).
   """
 
   alias Tightbeam.ClientE2E.{LegGateway, Scorecard, SimClient, Substrate}
@@ -72,9 +74,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
       journey: "J0",
       step: "2",
       label: "pair",
-      action: "pair_request with a claimed name, then auth on a second socket",
+      action:
+        "POST /api/setup/device with a claimed name, POST /api/setup/main-session, then open the Firehose change stream and read GET /api/streams",
       client:
-        "pair_result success; auth_result success; stream_snapshot carries the built-in Main; sync_complete arrives (the app leaves its connecting state)",
+        "the device is enrolled with a token; the change stream answers auth_result success and subscription_ready (the app leaves its connecting state); GET /api/streams carries the built-in Main",
       substrate: "one devices row `allowlisted`; one users row with isAdmin=1"
     },
     %{
@@ -83,7 +86,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       label: "converse",
       action: ~s(post "hello, who are you?" in Main),
       client:
-        "echo message frame carrying our clientMessageId; typing active=true; assistant message replying to that clientMessageId; typing active=false and no further typing=true through the settle window. The indicator is the INVARIANT; its LABEL is not asserted here — the substrate relays only labels the harness reports and a plain turn legitimately has none (SMOKE step 3, measured 0e40b93). Step 4 asserts the label where an event backs it.",
+        "message.created echo carrying our clientMessageId; turn.started for the session; message.created assistant reply to that clientMessageId; the session's turn notices END with turn.ended after the reply and no further turn.started through the settle window. The indicator (turn lifecycle) is the INVARIANT; a label is not asserted here — a plain turn legitimately has none (SMOKE step 3, measured 0e40b93). Step 4 asserts a tool call where one backs it.",
       substrate: "turn row for that clientMessageId reaches `delivered`"
     },
     %{
@@ -92,7 +95,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       label: "tool use",
       action: "post a prompt that provokes a tool call (uname)",
       client:
-        "a progress label during the turn (tool-title vocabulary is [divergent] per harness); assistant bubble reports the command's real output; indicator clears",
+        "a tool_call.started notice for the session during the turn (tool-title vocabulary is [divergent] per harness); assistant bubble reports the command's real output; indicator clears",
       substrate: "turn row `delivered`"
     },
     %{
@@ -101,7 +104,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       label: "create stream",
       action: "POST /api/streams, then post in the new stream",
       client:
-        "stream_created arrives on the EXISTING socket (no reconnect); the new stream is in the frame; posting in it completes a turn",
+        "session.spawned for the new stream arrives on the EXISTING change stream (no reconnect); posting in it completes a turn",
       substrate: "sessions row exists with origin = the creating user"
     },
     %{
@@ -109,7 +112,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       step: "6",
       label: "rename stream",
       action: "PATCH /api/streams/:key with a new displayName",
-      client: "stream_updated carries the new displayName live",
+      client: "session.updated carries the new displayName live",
       substrate: "sessions.displayName is the new name"
     },
     %{
@@ -117,7 +120,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       step: "7",
       label: "retire stream",
       action: "DELETE /api/streams/:key",
-      client: "stream_deleted for that sessionKey arrives live",
+      client: "session.retired for that sessionKey arrives live",
       substrate: "sessions.state = 'retired' AND the stream's messages REMAIN (soft retention)"
     },
     %{
@@ -126,7 +129,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       label: "cancel",
       action: "post a long task, then POST /api/session-control cancel_current_run mid-turn",
       client:
-        "prompt_turn_state state=canceled with terminalState=true; typing clears; NO assistant bubble for that turn through the settle window; a following post completes normally (lane drained)",
+        "turn.ended with status=canceled for the turn; the indicator clears; NO assistant bubble for that turn through the settle window; a following post completes normally (lane drained)",
       substrate: "turn row `canceled`; the following turn row `delivered`"
     },
     %{
@@ -135,7 +138,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       label: "queueing",
       action: ~s(post "say ONE", "say TWO", "say THREE" back-to-back without waiting),
       client:
-        "three identified echoes arrive in post order before any assistant reply (a direct post on the device connection, a post queued behind a running turn on the Firehose change stream, which is what Chat reads); ONE has its own correlated assistant reply. A later post accepted while an earlier direct turn or carrier is pending has no own turn or post-specific reply and is delivered through ordered batch membership; later posts may use separate carriers when readiness changes, or a direct turn once no earlier path is pending. If ONE ended before TWO was accepted and TWO has no staged membership, report INCOMPLETE because this setup did not exercise the batch path",
+        "three identified message.created echoes arrive on the Firehose change stream, which is what Chat reads, in post order before any assistant reply; ONE has its own correlated assistant reply. A later post accepted while an earlier direct turn or carrier is pending has no own turn or post-specific reply and is delivered through ordered batch membership; later posts may use separate carriers when readiness changes, or a direct turn once no earlier path is pending. If ONE ended before TWO was accepted and TWO has no staged membership, report INCOMPLETE because this setup did not exercise the batch path",
       substrate:
         "one identified user history row per post in source order, each retaining deviceId and clientMessageId; ONE has a delivered direct turn; each post staged while earlier work is pending has exactly one included membership and a delivered batch-carrier turn, with no own turn; never more than one `running` turn for the session (sampled DURING the run). Back-to-back posts do not guarantee ONE reached running; queued is busy"
     },
@@ -145,7 +148,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       label: "concurrency",
       action: "slow prompt in Main, immediate post in Smoke B, then a second post in Main",
       client:
-        "every assistant bubble carries the store seq of its own reply row (delivery is a hint and may arrive out of commit order; the seq is what the client settles order with, so a missing or wrong seq fails), each before its own turn's terminal state and in the stream it was posted to (no cross-talk), each within a second of the store stamping it; and one of them ARRIVES, by the driver's clock, strictly inside another of these turns by the substrate's; Main's two turns complete in post order. A missing reply, cross-talk, a non-delivered turn row and Main's own two turns out of order fail the row whatever the lanes did. Past those, when the substrate never ran the lanes together the delivery legs are not asked at all: FAIL if Smoke B was enqueued while Main was still running yet never ran beside it (the lanes are not parallel), otherwise INCOMPLETE, because there was no overlap to observe",
+        "each expected stored assistant message, including a hook-trust warning, arrives exactly once with its own server ID, stream and store seq. The client receives each post's turn.ended, and each ordinary answer arrives within a second of the store stamping it; and one of them ARRIVES, by the driver's clock, strictly inside another of these turns by the substrate's; Main's ordinary answers arrive in post order. A missing reply, cross-talk, a non-delivered turn row and Main's own two turns out of order fail the row whatever the lanes did. Past those, when the substrate never ran the lanes together the delivery legs are not asked at all: FAIL if Smoke B was enqueued while Main was still running yet never ran beside it (the lanes are not parallel), otherwise INCOMPLETE, because there was no overlap to observe",
       substrate:
         "at peak, two `running` rows with DIFFERENT sessionKeys (sampled DURING the run); all turns `delivered`"
     },
@@ -204,7 +207,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       action:
         "post a slow prompt, then SIGTERM the gateway's captured pid mid-turn, await process exit AND the health endpoint going unreachable, restart on the SAME port and base_dir, confirm a NEW pid, reconnect the same client",
       client:
-        "the client reconnects onto a healed connection (auth_result, stream_snapshot, sync_complete) with its history replayed; the interrupted turn is never left as a silent spinning indicator; a fresh post afterwards completes",
+        "the client reconnects onto a healed connection (auth_result, subscription_ready, GET /api/streams carrying Main) and GET history returns every message from before the restart; the interrupted turn is never left as a silent spinning indicator; a fresh post afterwards completes",
       substrate:
         "a NEW gateway pid; no delivered message rows lost across the restart; the interrupted turn row reaches a TERMINAL status (delivered | failed | failed_unknown); the harness pointer is recorded"
     },
@@ -215,7 +218,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       action:
         "queue a second post behind a running one, restart before the first completes, re-send NOTHING",
       client:
-        "the client reconnects with the second post's same identified history row replayed; no re-send is needed, and the staged post has no own turn or post-specific reply while its ready-time carrier is delivered after restart",
+        "after reconnecting, GET history returns the second post's same identified history row once; no re-send is needed, and the staged post has no own turn or post-specific reply while its ready-time carrier is delivered after restart",
       substrate:
         "the second post's identified user history row and exactly one included batch membership survive; the linked carrier turn is created and delivered after the restarted gateway is up, and the first turn reaches a terminal status"
     },
@@ -372,10 +375,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
       end
 
     client = ctx.client
-    snapshot = SimClient.find(client, 0, &(&1["type"] == "stream_snapshot"))
-    streams = (snapshot && snapshot["streams"]) || []
+    streams = client.streams || []
     main = Enum.find(streams, &(&1["kind"] == "main"))
-    sync = SimClient.find(client, 0, &(&1["type"] == "sync_complete"))
+    sync = connected?(client)
     devices = Substrate.devices(ctx.base_dir)
     users = Substrate.users(ctx.base_dir)
     admin? = Enum.any?(users, &(&1["isAdmin"] == 1))
@@ -384,12 +386,16 @@ defmodule Tightbeam.ClientE2E.Journeys do
     pair =
       cond do
         is_nil(main) ->
-          Scorecard.fail("2", "pair", "stream_snapshot carried no Main: #{inspect(streams)}",
+          Scorecard.fail("2", "pair", "GET /api/streams carried no Main: #{inspect(streams)}",
             journey: "J0"
           )
 
-        is_nil(sync) ->
-          Scorecard.fail("2", "pair", "no sync_complete — the app never leaves connecting",
+        not sync ->
+          Scorecard.fail(
+            "2",
+            "pair",
+            "no auth_result success and subscription_ready on the change stream — the app " <>
+              "never leaves connecting",
             journey: "J0"
           )
 
@@ -427,7 +433,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
           Scorecard.fail("4", "tool use", result.error, journey: "J1")
 
         result.progress == [] ->
-          Scorecard.fail("4", "tool use", "no progress label arrived during the turn",
+          Scorecard.fail(
+            "4",
+            "tool use",
+            "no labeled tool_call.started notice arrived during the turn",
             journey: "J1"
           )
 
@@ -491,21 +500,19 @@ defmodule Tightbeam.ClientE2E.Journeys do
     {:ok, client, cmid} =
       SimClient.post(ctx.client, ctx.main_key, "Count to 200 slowly, one line per number.")
 
-    case SimClient.await(
-           client,
-           watermark,
-           &(&1["type"] == "typing" and &1["active"] == true and &1["sessionKey"] == ctx.main_key),
-           ctx.turn_wait_ms
-         ) do
+    # The turn to cancel is the one that delivers THIS post: its turn.started
+    # names the echo's server id, so a turn of an earlier post cannot stand in.
+    case await_post_turn_started(client, watermark, ctx.main_key, cmid, ctx.turn_wait_ms) do
       {:error, reason, client} ->
         {%{ctx | client: client},
          [
-           Scorecard.fail("8", "cancel", "no typing indicator to cancel (#{inspect(reason)})",
+           Scorecard.fail("8", "cancel", "no running turn to cancel (#{inspect(reason)})",
              journey: "J3"
            )
          ]}
 
-      {:ok, _typing, client} ->
+      {:ok, started, client} ->
+        turn_message_id = started["payload"]["messageId"]
         cancel_watermark = SimClient.mark(client)
         ctx = %{ctx | client: client}
 
@@ -515,15 +522,12 @@ defmodule Tightbeam.ClientE2E.Journeys do
             "action" => "cancel_current_run"
           })
 
+        ended? =
+          &(turn_notice?(&1, "turn.ended", ctx.main_key) and
+              &1["payload"]["messageId"] == turn_message_id)
+
         {canceled, client} =
-          case SimClient.await(
-                 ctx.client,
-                 cancel_watermark,
-                 &(&1["type"] == "event" and &1["event"] == "prompt_turn_state" and
-                     get_in(&1, ["payload", "messageId"]) == cmid and
-                     get_in(&1, ["payload", "state"]) == "canceled"),
-                 ctx.turn_wait_ms
-               ) do
+          case SimClient.await(ctx.client, watermark, ended?, ctx.turn_wait_ms) do
             {:ok, frame, client} -> {frame, client}
             {:error, _reason, client} -> {nil, client}
           end
@@ -531,30 +535,14 @@ defmodule Tightbeam.ClientE2E.Journeys do
         client = SimClient.settle(client, ctx.settle_ms)
         ctx = %{ctx | client: client}
 
-        stray_reply =
-          SimClient.find(
-            ctx.client,
-            cancel_watermark,
-            &(&1["type"] == "message" and &1["role"] == "assistant" and
-                &1["replyToClientMessageId"] == cmid)
-          )
+        stray_reply = SimClient.find(ctx.client, cancel_watermark, &reply_to?(&1, cmid))
 
         # SMOKE step 8 requires the indicator to CLEAR on cancel, not merely to
-        # avoid coming back. Checking only for a later typing=true would pass a
-        # cancel that leaves the indicator spinning forever — the exact stuck
+        # avoid coming back. Checking only for a later turn.started would pass a
+        # cancel that leaves the turn running forever — the exact stuck
         # indicator this journey exists to catch.
-        cancel_frames = SimClient.frames_since(ctx.client, cancel_watermark)
-
-        canceled_at =
-          if canceled,
-            do:
-              Enum.find_index(
-                cancel_frames,
-                &(&1["type"] == "event" and &1["event"] == "prompt_turn_state" and
-                    get_in(&1, ["payload", "messageId"]) == cmid and
-                    get_in(&1, ["payload", "state"]) == "canceled")
-              ),
-            else: nil
+        cancel_frames = SimClient.frames_since(ctx.client, watermark)
+        canceled_at = if canceled, do: Enum.find_index(cancel_frames, ended?), else: nil
 
         indicator_error =
           if canceled_at,
@@ -579,12 +567,15 @@ defmodule Tightbeam.ClientE2E.Journeys do
               Scorecard.fail("8", "cancel", "session-control cancel → #{status}", journey: "J3")
 
             is_nil(canceled) ->
-              Scorecard.fail("8", "cancel", "no canceled prompt_turn_state for the turn",
+              Scorecard.fail("8", "cancel", "no turn.ended for the canceled turn", journey: "J3")
+
+            canceled["payload"]["status"] != "canceled" ->
+              Scorecard.fail(
+                "8",
+                "cancel",
+                "the turn ended #{inspect(canceled["payload"]["status"])}, not canceled",
                 journey: "J3"
               )
-
-            get_in(canceled, ["payload", "terminalState"]) != true ->
-              Scorecard.fail("8", "cancel", "canceled state was not terminal", journey: "J3")
 
             not is_nil(stray_reply) ->
               Scorecard.fail("8", "cancel", "an assistant bubble arrived for the canceled turn",
@@ -618,32 +609,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
   # --- J4: queueing ------------------------------------------------------------
 
   defp walk(ctx, "J4") do
-    # A post queued behind a running turn is echoed on the Firehose change
-    # stream, which is where Chat builds its timeline from (Chat's owner,
-    # 2026-12-08); a post delivered directly is also echoed on the device
-    # connection. Subscribe before posting so no echo can be missed.
-    changes =
-      SimClient.changes(ctx.client, %{
-        "classes" => ["message.created"],
-        "sessionKey" => ctx.main_key
-      })
-
-    walk_j4(ctx, changes)
-  end
-
-  defp walk_j4(ctx, {:error, reason}) do
-    {ctx,
-     [
-       Scorecard.fail(
-         "9",
-         "queueing",
-         "could not open the Firehose change stream: #{inspect(reason)}",
-         journey: "J4"
-       )
-     ]}
-  end
-
-  defp walk_j4(ctx, {:ok, changes}) do
+    # Every post is echoed on the Firehose change stream, which is where Chat
+    # builds its timeline from (Chat's owner, 2026-12-08), whether it was
+    # delivered directly or queued behind a running turn. The client's stream
+    # is subscribed before anything is posted, so no echo can be missed.
     watermark = SimClient.mark(ctx.client)
     prompts = ["say ONE", "say TWO", "say THREE"]
 
@@ -691,82 +660,52 @@ defmodule Tightbeam.ClientE2E.Journeys do
     last_assistant_at =
       frames
       |> Enum.with_index()
-      |> Enum.reduce(nil, fn {f, i}, acc ->
-        if f["type"] == "message" and f["role"] == "assistant",
-          do: i,
-          else: acc
-      end)
+      |> Enum.reduce(nil, fn {f, i}, acc -> if assistant_reply?(f), do: i, else: acc end)
 
     indicator_error =
       cond do
-        is_nil(last_assistant_at) -> nil
-        is_nil(indicator_on_at(frames, ctx.main_key, 0)) -> "the typing indicator never turned on"
-        true -> indicator_settled_error(frames, ctx.main_key, last_assistant_at)
+        is_nil(last_assistant_at) ->
+          nil
+
+        is_nil(indicator_on_at(frames, ctx.main_key, 0)) ->
+          "no turn ever started"
+
+        true ->
+          indicator_settled_error(
+            frames,
+            ctx.main_key,
+            reply_turn_ended_at(frames, ctx.main_key, last_assistant_at)
+          )
       end
 
-    device_echoes =
-      for f <- frames,
-          f["type"] == "message",
-          f["role"] == "user",
-          f["clientMessageId"] in ids,
-          do: f["clientMessageId"]
-
-    changes = SimClient.settle(changes, ctx.settle_ms)
-    _ = SimClient.disconnect(changes)
-
-    messages_created =
-      for f <- SimClient.frames(changes), f["class"] == "message.created", do: f["payload"]
-
-    firehose_echoes =
-      for m <- messages_created,
-          m["role"] == "user",
-          m["clientMessageId"] in ids,
-          uniq: true,
-          do: m["clientMessageId"]
-
-    # The stream is in commit order, so an echo committed after the first
-    # assistant reply would follow it here. A queued post's row is published
-    # again when its batch is released (same row, same seq); its echo is the
-    # FIRST notice for it.
-    firehose_first_reply =
-      Enum.find_index(messages_created, &(&1["role"] == "assistant"))
-
-    firehose_first_echoes =
-      messages_created
+    # A queued post's row is published again when its batch is released (same
+    # row, same seq); its echo is the FIRST notice for it.
+    first_echoes =
+      frames
       |> Enum.with_index()
-      |> Enum.filter(fn {m, _i} -> m["role"] == "user" and m["clientMessageId"] in ids end)
-      |> Enum.uniq_by(fn {m, _i} -> m["clientMessageId"] end)
+      |> Enum.filter(fn {f, _i} -> Enum.any?(ids, &echo?(f, &1)) end)
+      |> Enum.uniq_by(fn {f, _i} -> SimClient.message(f)["clientMessageId"] end)
 
-    firehose_late_echo? =
-      is_integer(firehose_first_reply) and
-        Enum.any?(firehose_first_echoes, fn {_m, i} -> i > firehose_first_reply end)
+    echoes = Enum.map(first_echoes, fn {f, _i} -> SimClient.message(f)["clientMessageId"] end)
 
     replies =
       for f <- frames,
-          f["type"] == "message",
-          f["role"] == "assistant",
-          f["replyToClientMessageId"] in ids,
-          do: f["replyToClientMessageId"]
+          m = SimClient.message(f),
+          m["role"] == "assistant",
+          m["replyToClientMessageId"] in ids,
+          do: m["replyToClientMessageId"]
 
     direct_ids = Enum.filter(ids, &(observations[&1].direct_turn != nil))
     staged_ids = Enum.filter(ids, &(observations[&1].staged_members != []))
 
-    # Each post echoed on its own path, by identity: a direct post on the
-    # device connection, in post order; a queued post on the Firehose, in post
-    # order (the stream delivers in commit order).
+    # Each post echoed by identity, in post order: the stream delivers in
+    # commit order.
     echo_error =
-      cond do
-        Enum.filter(device_echoes, &(&1 in direct_ids)) != direct_ids ->
-          "device-connection echoes of the directly delivered posts were " <>
-            "#{inspect(Enum.filter(device_echoes, &(&1 in direct_ids)))}, expected #{inspect(direct_ids)}"
-
-        Enum.filter(firehose_echoes, &(&1 in staged_ids)) != staged_ids ->
-          "Firehose echoes of the queued posts were " <>
-            "#{inspect(Enum.filter(firehose_echoes, &(&1 in staged_ids)))}, expected #{inspect(staged_ids)}"
-
-        true ->
-          nil
-      end
+      if echoes != ids,
+        do:
+          "Firehose echoes of the posts were #{inspect(echoes)}, expected #{inspect(ids)} " <>
+            "(direct #{inspect(direct_ids)}, queued #{inspect(staged_ids)})",
+        else: nil
 
     history_error = j4_history_error(ids, observations, ctx.client.device_id)
     path_error = j4_path_error(ids, observations)
@@ -775,15 +714,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
     reply_error = j4_reply_error(ids, direct_ids, staged_ids, replies)
     setup_incomplete? = j4_too_fast_two?(ids, observations)
 
-    first_reply_index =
-      Enum.find_index(frames, &(&1["type"] == "message" and &1["role"] == "assistant"))
-
-    echo_indexes =
-      for {f, i} <- Enum.with_index(frames),
-          f["type"] == "message",
-          f["role"] == "user",
-          f["clientMessageId"] in ids,
-          do: i
+    first_reply_index = Enum.find_index(frames, &assistant_reply?/1)
+    echo_indexes = Enum.map(first_echoes, fn {_f, i} -> i end)
 
     peak = Substrate.busiest_lane(samples, ctx.main_key)
 
@@ -845,8 +777,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
             journey: "J4"
           )
 
-        (first_reply_index && Enum.any?(echo_indexes, &(&1 > first_reply_index))) or
-            firehose_late_echo? ->
+        first_reply_index && Enum.any?(echo_indexes, &(&1 > first_reply_index)) ->
           Scorecard.fail(
             "9",
             "queueing",
@@ -1174,13 +1105,13 @@ defmodule Tightbeam.ClientE2E.Journeys do
       {ctx, samples} =
         Substrate.sample_while(ctx.base_dir, 150, fn ->
           # The reply AND its turn's terminal state, for each post. `await/4`
-          # stops reading the moment its predicate matches, so waiting only on
-          # replies leaves the last turn's terminal frame sitting unread in the
-          # socket — and an oracle that asks where a reply sits relative to that
-          # frame would fail the healthy run for want of a frame nobody read.
+          # stops reading the moment its predicate matches, so waiting on both
+          # keeps the oracle from failing the healthy run for want of a turn end
+          # nobody read. (The change stream commits a turn's end before its
+          # reply; the oracle does not depend on which arrives first.)
           #
           # ONE deadline across all six, not six of them: six waits that each
-          # restart the turn wait let a socket that has gone quiet hold J5
+          # restart the turn wait let a stream that has gone quiet hold J5
           # for six times the observer's one-turn wait.
           deadline = System.monotonic_time(:millisecond) + ctx.turn_wait_ms
 
@@ -1192,22 +1123,15 @@ defmodule Tightbeam.ClientE2E.Journeys do
               |> await_frame_into(
                 watermark,
                 deadline,
-                &(&1["type"] == "message" and &1["role"] == "assistant" and
-                    (&1["replyToClientMessageId"] == id or
-                       carrier_reply_for?(ctx.base_dir, key, id, &1)))
+                &(assistant_reply?(&1) and
+                    (SimClient.message(&1)["replyToClientMessageId"] == id or
+                       carrier_reply_for?(ctx.base_dir, key, id, SimClient.message(&1))))
               )
               |> await_frame_into(
                 watermark,
                 deadline,
-                &(&1["type"] == "event" and &1["event"] == "prompt_turn_state" and
-                    get_in(&1, ["payload", "terminalState"]) == true and
-                    (get_in(&1, ["payload", "messageId"]) == id or
-                       carrier_message_id?(
-                         ctx.base_dir,
-                         key,
-                         id,
-                         get_in(&1, ["payload", "messageId"])
-                       )))
+                &(turn_notice?(&1, "turn.ended", key) and
+                    delivery_message_id?(ctx.base_dir, key, id, &1["payload"]["messageId"]))
               )
             end
           )
@@ -1220,35 +1144,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
         %{id: done_id, session_key: ctx.main_key}
       ]
 
-      # A post made to Main while its slow turn runs is queued and delivered in
-      # a notice batch: its reply and turn state name the carrier's message,
-      # not the post. Map each carrier back to the post it delivered, through
-      # the post's own source wake, so every check below reads it by identity.
+      # A queued post's source wake links it to the turn that delivered it.
       carriers = carrier_aliases(ctx.base_dir, posts)
-
-      frames =
-        ctx.client
-        |> SimClient.frames_since(watermark)
-        |> Enum.map(&alias_carrier_frame(&1, carriers))
-
-      reply_order =
-        for f <- frames,
-            f["type"] == "message",
-            f["role"] == "assistant",
-            do: f["replyToClientMessageId"]
-
-      b_reply =
-        Enum.find(
-          frames,
-          &(&1["type"] == "message" and &1["role"] == "assistant" and
-              &1["replyToClientMessageId"] == b_id)
-        )
-
-      # EVERY reply, not just Smoke B's, and BEFORE the concurrency gate: a
-      # bubble in the wrong stream is a defect whatever the lanes did, and the
-      # delivery oracle that also checks it is only reached once the substrate
-      # has been shown to have run them together.
-      cross_talk = wrong_stream_replies(frames, posts)
+      frames = SimClient.frames_since(ctx.client, watermark)
 
       turns =
         Enum.map(
@@ -1257,6 +1155,14 @@ defmodule Tightbeam.ClientE2E.Journeys do
         )
 
       [slow_turn, b_turn, done_turn] = turns
+
+      stored =
+        for key <- Enum.uniq(Enum.map(posts, & &1.session_key)),
+            row <- Substrate.messages(ctx.base_dir, key),
+            do: Map.put(row, "sessionKey", key)
+
+      expected = j5_expected_deliveries(posts, turns, stored, carriers)
+      reply_error = j5_reply_error(frames, expected)
 
       # SIMULTANEITY, two independent witnesses, both of which are about ONE
       # instant rather than a maximum merged across samples:
@@ -1287,39 +1193,16 @@ defmodule Tightbeam.ClientE2E.Journeys do
       witness =
         "sampled_together=#{sampled_together?} intervals_overlapped=#{intervals_overlapped?} widest_sample=#{Substrate.widest_sample(samples)}"
 
-      # The three posts, each with the stream it went to, the `messages.seq` the
-      # store gave its reply — the per-store COMMIT order — and its turn's own
-      # interval. Publication does NOT ride commit order and this row no longer
-      # pretends it does: delivery is a hint, and what the row asserts is that
-      # every frame carries the store seq that lets the client settle order.
-      expected = expected_deliveries(ctx.base_dir, posts, carriers)
-
       row =
         cond do
-          is_nil(b_reply) ->
-            Scorecard.fail("10", "concurrency", "Smoke B never replied", journey: "J5")
-
-          cross_talk != [] ->
-            Scorecard.fail(
-              "10",
-              "concurrency",
-              "cross-talk: #{inspect(cross_talk)} landed in a stream it was not posted to",
-              journey: "J5"
-            )
+          reply_error != nil ->
+            Scorecard.fail("10", "concurrency", reply_error, journey: "J5")
 
           Enum.any?(turns, &(is_nil(&1) or &1["status"] != "delivered")) ->
             Scorecard.fail(
               "10",
               "concurrency",
               "turn rows: #{inspect(Enum.map(turns, &(&1 && &1["status"])))}",
-              journey: "J5"
-            )
-
-          Enum.filter(reply_order, &(&1 in [slow_id, done_id])) != [slow_id, done_id] ->
-            Scorecard.fail(
-              "10",
-              "concurrency",
-              "Main's turns completed out of order: #{inspect(reply_order)}",
               journey: "J5"
             )
 
@@ -1415,161 +1298,50 @@ defmodule Tightbeam.ClientE2E.Journeys do
   @delivery_budget_ms 1_000
 
   @doc """
-  J5's client-side oracle: what a client must show while two lanes run at once.
+  J5 live-delivery checks, after the wire/store identity and ordinary Main
+  order checks pass and the substrate has demonstrated concurrency.
 
-  `expected` is one entry per post this journey made — `%{id: clientMessageId,
-  session_key: the stream it was posted to, committed_seq: and committed_at:
-  its reply's `messages.seq` and store stamp (nil when the store holds no
-  reply), started_at: and ended_at: its turn row's own interval}` — so every
-  leg is scoped to THIS journey's three turns and a frame belonging to any
-  other turn can neither satisfy a leg nor break one.
-
-  No leg asks which model answered first. A trivial prompt in a fresh stream
-  routinely outlives a deliberately slow one in a warm stream — it pays a new
-  harness session and whatever preamble the agent elects — and a model's speed
-  is not evidence about delivery. The legs, in order:
-
-  1. the store holds a reply for every post. Its silence must not read as the
-     client's success: the later legs would compare lists that agree on what
-     they both omit;
-  2. every one of those replies reached the client;
-  3. every reply frame carries the store seq of its own row — seq fidelity.
-     Arrival order is NOT asserted: delivery is a hint (ruled 2026-08-04),
-     frames may legally arrive out of commit order, and the seq on each frame
-     is what the client settles them with. A frame with a missing or wrong seq
-     is unplaceable, and that is the defect. This replaced an arrival-order
-     leg that the old registry filter enforced by deletion.
-
-     WHAT THIS LEG DOES NOT REACH, since the row should not claim it: J5's
-     three posts cannot produce two CONCURRENT writers to one stream. Main's
-     two turns are serialized by its own lane and Smoke B is a second stream
-     with its own cursor, so the drop this leg is shaped to catch — a publish
-     out of commit order inside ONE session, which the cursor then suppresses
-     forever — is not reachable from this journey. Reaching it needs two
-     writers to one session at once (a client post's echo against a marker
-     appended by something else), which is a different construction than three
-     posts from one client;
-  4. each reply carried the sessionKey of the stream it answers, and so did the
-     terminal turn-state frame it is judged against. Correlating that frame by
-     `messageId` alone would let one labelled with the wrong stream stand in for
-     a frame the client was never shown;
-  5. each reply arrived BEFORE its own turn's terminal `prompt_turn_state`.
-     The substrate publishes those back to back at the end of the turn, so
-     their order is the edge that catches a reply held behind the close of the
-     very turn that produced it — the case the order leg cannot see when the
-     held reply was committed last anyway. A turn whose terminal state never
-     reached the client fails here too: an indicator left spinning is not a
-     delivered turn;
-  6. EVERY reply reached the client within `budget_ms` of its own store stamp
-     (`committed_at`, `messages.timestamp`, taken as the row is inserted; a
-     reply with no stamp fails here rather than skipping the check). The
-     interval it measures is stamp -> commit -> publish -> frame, so a slow
-     COMMIT counts against it as well as a slow publication; that is honest
-     about what a client waited for, and the commit itself is microseconds of a
-     one-second budget.
-
-     Against the stamp and NOT against `turns.endedAt`, which is the timestamp
-     this leg used to trust: the lane writes `endedAt` after the runner returns
-     and the runner publishes before returning, so a stalled publication drags
-     `endedAt` along with it and the bound measured the delay against itself.
-
-     This is the one leg with a number in it. A frame that arrives eventually,
-     in the right order, behind its own already-closed turn has no edge to be
-     caught at — it is the last thing that happens in the run, so nothing else
-     moves while it waits, and no successor event can bound it. Where no edge
-     exists, the number: `@delivery_budget_ms`, three orders of magnitude above
-     the 0-1ms this path measures and an order below anything a person would
-     call waiting. What it names is a frame that WAITED for something, never a
-     slow one. THE RESIDUAL, recorded rather than papered over: a delay shorter
-     than the budget is invisible to this row, and no threshold can be chosen
-     that both catches every delay and never fires on a healthy run;
-  7. and some reply ARRIVED, by the driver's own clock, STRICTLY inside another
-     of these turns (`started_at`..`ended_at` by the substrate's). This is the
-     cross-lane liveness the journey exists to prove, and it holds whichever
-     lane finishes first. It is deliberately a clock question rather than a
-     frame-order one: a gateway that withheld every frame and flushed them in
-     perfect order at the end satisfies every order leg and fails this. Strict
-     bounds, because both clocks are millisecond truncations of one source: an
-     arrival landing exactly on a turn's boundary is ambiguous, and an oracle
-     must not accept ambiguity as proof. A flush timed to the millisecond of the
-     last close would otherwise pass as live delivery.
-
-  Returns nil when every leg holds, else the text of the first that did not.
+  The client must receive each post's turn end, and each ordinary answer must
+  arrive within the delivery budget of its stored message timestamp. At least one
+  ordinary answer must arrive strictly inside another lane's recorded turn.
+  Hook-trust warnings remain wire observations but cannot witness liveness.
   """
   @spec concurrency_delivery_error([map()], [map()], pos_integer()) :: String.t() | nil
   def concurrency_delivery_error(frames, expected, budget_ms \\ @delivery_budget_ms) do
     replies = reply_indexes(frames, expected)
     terminals = turn_state_indexes(frames, expected, &terminal_turn_state?/1)
 
-    uncommitted = for %{id: id, committed_seq: nil} <- expected, do: id
     missing = for %{id: id} <- expected, not is_map_key(replies, id), do: id
 
-    cond do
-      uncommitted != [] ->
-        "the store holds no reply row for #{inspect(uncommitted)} — the substrate never " <>
-          "produced what the client is being asked to have shown"
+    if missing != [] do
+      "the store committed replies the client never received: #{inspect(missing)}"
+    else
+      # The change stream commits a turn's end before the reply it produced,
+      # so the reply follows its own turn's end; what must hold is that the
+      # client sees each turn end at all.
+      held = for %{id: id} <- expected, is_nil(terminals[id]), do: id
 
-      missing != [] ->
-        "the store committed replies the client never received: #{inspect(missing)}"
+      undated = for %{id: id} <- expected, not is_integer(replies[id].received_at), do: id
 
-      true ->
-        # ARRIVAL order is deliberately not asserted. The wire contract (ruled
-        # 2026-08-04, "delivery is a hint, the store is truth") permits frames
-        # to arrive out of commit order; what it PROMISES is that every frame
-        # carries the store seq that lets the client settle order. So the leg
-        # asserts seq fidelity — frame seq present and equal to the store's —
-        # which is exactly the capability the settled view stands on. A frame
-        # with a missing or wrong seq is unplaceable, and THAT is the defect.
-        # EVERY reply frame for a post, not only the first: a truthful first
-        # frame must not launder a later duplicate whose seq is missing or
-        # wrong — a client that placed the duplicate would corrupt its view.
-        by_id = Map.new(expected, &{&1.id, &1.committed_seq})
+      cond do
+        held != [] ->
+          "the client never received the end of the turn that delivered #{inspect(held)}"
 
-        unplaceable =
-          for frame <- frames,
-              assistant_reply?(frame),
-              committed = Map.get(by_id, frame["replyToClientMessageId"]),
-              committed != nil,
-              frame["seq"] != committed,
-              do: {frame["replyToClientMessageId"], frame["seq"], committed}
+        undated != [] ->
+          "the driver recorded no arrival time for #{inspect(undated)}, so live delivery " <>
+            "cannot be judged for this run"
 
-        cross_talk = wrong_stream_replies(frames, expected)
+        (late = late_arrivals(expected, replies, budget_ms)) != [] ->
+          "#{inspect(late)} reached the client more than #{budget_ms}ms after the store " <>
+            "stamped it — delivered, but not delivered live"
 
-        held =
-          for %{id: id} <- expected,
-              is_nil(terminals[id]) or replies[id].index > terminals[id],
-              do: id
+        not cross_lane_live?(expected, replies) ->
+          "no reply arrived while another of these streams' turns was still open — " <>
+            "the frames were delivered, but not while the other lane was running"
 
-        undated = for %{id: id} <- expected, not is_integer(replies[id].received_at), do: id
-
-        cond do
-          unplaceable != [] ->
-            "frames whose seq does not match the store row they carry — the client " <>
-              "cannot settle these into commit order: " <>
-              "#{inspect(Enum.map(unplaceable, fn {id, got, want} -> "#{id} seq=#{inspect(got)} store=#{want}" end))}"
-
-          cross_talk != [] ->
-            "cross-talk: #{inspect(cross_talk)} answered in a stream it was not posted to"
-
-          held != [] ->
-            "#{inspect(held)} did not reach the client before its own turn's terminal state — " <>
-              "the reply was held behind the close of the very turn that produced it"
-
-          undated != [] ->
-            "the driver recorded no arrival time for #{inspect(undated)}, so live delivery " <>
-              "cannot be judged for this run"
-
-          (late = late_arrivals(expected, replies, budget_ms)) != [] ->
-            "#{inspect(late)} reached the client more than #{budget_ms}ms after the store " <>
-              "stamped it — delivered, but not delivered live"
-
-          not cross_lane_live?(expected, replies) ->
-            "no reply arrived while another of these streams' turns was still open — " <>
-              "the frames were delivered, but not while the other lane was running"
-
-          true ->
-            nil
-        end
+        true ->
+          nil
+      end
     end
   end
 
@@ -1658,28 +1430,22 @@ defmodule Tightbeam.ClientE2E.Journeys do
         do: {turn["messageId"], id}
   end
 
-  # A carrier's reply and turn-state frames name the carrier's message; give
-  # them the client id of the post that carrier delivered.
-  defp alias_carrier_frame(frame, carriers) do
-    cond do
-      assistant_reply?(frame) and frame["replyToClientMessageId"] in [nil, ""] and
-          is_map_key(carriers, frame["replyToMessageId"]) ->
-        Map.put(frame, "replyToClientMessageId", carriers[frame["replyToMessageId"]])
-
-      frame["type"] == "event" and frame["event"] == "prompt_turn_state" and
-          is_map_key(carriers, get_in(frame, ["payload", "messageId"])) ->
-        put_in(frame, ["payload", "messageId"], carriers[get_in(frame, ["payload", "messageId"])])
-
-      true ->
-        frame
-    end
-  end
-
   # Only a reply that names no post (a carrier's) is looked up, so the
-  # driver keeps reading at socket speed while the other replies stream in.
+  # driver keeps reading at stream speed while the other replies stream in.
   defp carrier_reply_for?(base_dir, session_key, id, frame) do
     frame["replyToClientMessageId"] in [nil, ""] and is_binary(frame["replyToMessageId"]) and
       carrier_message_id?(base_dir, session_key, id, frame["replyToMessageId"])
+  end
+
+  # Whether `message_id` is the message of the turn that delivered the post
+  # `id`: its own turn's (the post's echo) or its batch carrier's.
+  defp delivery_message_id?(_base_dir, _session_key, _id, nil), do: false
+
+  defp delivery_message_id?(base_dir, session_key, id, message_id) do
+    match?(
+      %{"messageId" => ^message_id},
+      Substrate.delivery_turn_for_client_message(base_dir, session_key, id)
+    )
   end
 
   # Whether `message_id` is the message of the carrier turn that delivered the
@@ -1697,96 +1463,139 @@ defmodule Tightbeam.ClientE2E.Journeys do
       )
   end
 
-  # Every post with ANY assistant frame answering it in a stream it was not
-  # posted to. All of its frames and not just the first: a second bubble for the
-  # same post, rendered in the wrong session, is the same defect and a check
-  # that stopped at the first correctly-labelled one could not see it.
-  defp wrong_stream_replies(frames, posts) do
-    for %{id: id, session_key: key} <- posts,
-        frame <- frames,
-        assistant_reply?(frame),
-        frame["replyToClientMessageId"] == id,
-        frame["sessionKey"] != key,
-        uniq: true,
-        do: id
-  end
-
-  # %{clientMessageId => %{frame, index, received_at}} for the replies to THESE
-  # posts, in the stream each was posted to. The FIRST frame answering a post is
-  # the one it was answered by; a later duplicate cannot move its place in the
-  # arrival order.
+  # Called after identity and multiplicity have been checked. Only ordinary answers
+  # can witness arrival time and cross-lane delivery.
   defp reply_indexes(frames, expected) do
-    ids = MapSet.new(expected, & &1.id)
+    ids = Map.new(expected, &{reply_key(&1.answer), &1.id})
 
-    frames
-    |> Enum.with_index()
-    |> Enum.reduce(%{}, fn {frame, index}, acc ->
-      id = frame["replyToClientMessageId"]
-
-      if assistant_reply?(frame) and MapSet.member?(ids, id) and not is_map_key(acc, id),
-        do: Map.put(acc, id, %{frame: frame, index: index, received_at: frame["receivedAt"]}),
-        else: acc
-    end)
+    for {frame, index} <- Enum.with_index(frames),
+        assistant_reply?(frame),
+        id = ids[reply_key(SimClient.message(frame))],
+        into: %{},
+        do: {id, %{index: index, received_at: frame["receivedAt"]}}
   end
 
-  # %{clientMessageId => index} of the FIRST matching turn-state frame for each
-  # post — matched on the post's stream as well as its id, so a frame carrying
-  # the wrong sessionKey cannot stand in for one the client never saw.
+  # %{clientMessageId => index} of the FIRST matching turn notice for each
+  # post — matched on the post's stream as well as the message of the turn
+  # that delivered it, so a notice carrying the wrong sessionKey cannot stand
+  # in for one the client never saw.
   defp turn_state_indexes(frames, expected, match?) do
-    posts = Map.new(expected, &{&1.id, &1.session_key})
+    posts = Map.new(expected, &{{&1.session_key, &1.message_id}, &1.id})
 
     frames
     |> Enum.with_index()
     |> Enum.reduce(%{}, fn {frame, index}, acc ->
-      id = get_in(frame, ["payload", "messageId"])
+      payload = frame["payload"] || %{}
 
-      if match?.(frame) and Map.get(posts, id) == get_in(frame, ["payload", "sessionKey"]) and
-           not is_map_key(acc, id),
-         do: Map.put(acc, id, index),
-         else: acc
+      if match?.(frame) do
+        case Map.fetch(posts, {payload["sessionKey"], payload["messageId"]}) do
+          {:ok, id} -> Map.put_new(acc, id, index)
+          :error -> acc
+        end
+      else
+        acc
+      end
     end)
   end
 
-  defp assistant_reply?(frame),
-    do: frame["type"] == "message" and frame["role"] == "assistant"
+  defp terminal_turn_state?(frame), do: SimClient.turn(frame)["class"] == "turn.ended"
 
-  defp terminal_turn_state?(frame) do
-    frame["type"] == "event" and frame["event"] == "prompt_turn_state" and
-      get_in(frame, ["payload", "terminalState"]) == true
-  end
+  @hook_trust_warning "Config warning: `--dangerously-bypass-hook-trust` is enabled. " <>
+                        "Enabled hooks may run without review for this invocation."
 
-  # Each post paired with the stream it went to, the `messages.seq` of the reply
-  # the store holds for it, and its turn row's own interval.
-  defp expected_deliveries(base_dir, posts, carriers \\ %{}) do
-    session_keys = posts |> Enum.map(& &1.session_key) |> Enum.uniq()
+  @doc false
+  def j5_expected_deliveries(posts, turns, stored, carriers) do
+    posts
+    |> Enum.zip(turns)
+    |> Enum.map(fn {post, turn} ->
+      message_id = (turn || %{})["messageId"]
 
-    committed =
-      session_keys
-      |> Enum.flat_map(&Substrate.messages(base_dir, &1))
-      |> Enum.map(fn row ->
-        id = Map.get(carriers, row["replyToMessageId"])
+      rows =
+        for row <- stored,
+            row["role"] == "assistant",
+            row["sessionKey"] == post.session_key,
+            is_binary(message_id) and row["replyToMessageId"] == message_id,
+            do: row
 
-        if id && row["replyToClientMessageId"] in [nil, ""],
-          do: Map.put(row, "replyToClientMessageId", id),
-          else: row
-      end)
-      |> Enum.filter(&is_binary(&1["replyToClientMessageId"]))
-      |> Map.new(&{&1["replyToClientMessageId"], {&1["seq"], &1["timestamp"]}})
-
-    Enum.map(posts, fn post ->
-      turn =
-        Substrate.delivery_turn_for_client_message(base_dir, post.session_key, post.id) || %{}
-
-      {seq, committed_at} = Map.get(committed, post.id, {nil, nil})
+      answers =
+        Enum.reject(rows, fn row ->
+          row["sender"] == "tightbeam" and
+            String.trim_trailing(row["content"] || "") ==
+              @hook_trust_warning
+        end)
 
       Map.merge(post, %{
-        committed_seq: seq,
-        committed_at: committed_at,
-        started_at: turn["startedAt"],
-        ended_at: turn["endedAt"]
+        carrier?: carriers[message_id] == post.id,
+        message_id: message_id,
+        rows: rows,
+        answers: answers,
+        answer: List.first(answers),
+        committed_at: (List.first(answers) || %{})["timestamp"],
+        started_at: (turn || %{})["startedAt"],
+        ended_at: (turn || %{})["endedAt"]
       })
     end)
   end
+
+  @doc false
+  def j5_reply_error(frames, [slow, _smoke_b, done] = expected) do
+    # The store supplies the expected set, even when the client missed a row.
+    # Include observations that name a post, a carrier, OR an expected server ID:
+    # a corrupt frame can still be diagnosed when one of its other fields is wrong.
+    stored = Map.new(for post <- expected, row <- post.rows, do: {reply_key(row), {post, row}})
+    post_ids = MapSet.new(expected, & &1.id)
+    turn_ids = MapSet.new(for post <- expected, is_binary(post.message_id), do: post.message_id)
+    server_ids = MapSet.new(Map.keys(stored), &elem(&1, 1))
+
+    observed =
+      for frame <- frames,
+          assistant_reply?(frame),
+          message = SimClient.message(frame),
+          message["replyToClientMessageId"] in post_ids or
+            message["replyToMessageId"] in turn_ids or message["id"] in server_ids,
+          do: message
+
+    keys = Enum.map(observed, &reply_key/1)
+    main_answers = Enum.map([slow, done], &reply_key(&1.answer || %{}))
+
+    cond do
+      invalid = Enum.find(expected, &(length(&1.answers) != 1)) ->
+        "expected one stored ordinary answer for #{invalid.id}, got #{length(invalid.answers)}"
+
+      frame = Enum.find(observed, &invalid_reply_frame?(&1, stored)) ->
+        "reply identity, stream, correlation or seq does not match the store: " <>
+          "#{inspect(reply_key(frame))} seq=#{inspect(frame["seq"])}"
+
+      length(keys) != MapSet.size(MapSet.new(keys)) ->
+        "duplicate assistant message observation"
+
+      map_size(stored) != length(keys) ->
+        "the store committed assistant messages the client never received: " <>
+          inspect(Map.keys(stored) -- keys)
+
+      Enum.filter(keys, &(&1 in main_answers)) != main_answers ->
+        "Main's ordinary answers arrived out of order"
+
+      true ->
+        nil
+    end
+  end
+
+  defp invalid_reply_frame?(frame, stored) do
+    case stored[reply_key(frame)] do
+      {post, row} ->
+        token = row["replyToClientMessageId"]
+        valid_token? = token == post.id or (post.carrier? and token in [nil, ""])
+
+        frame["seq"] != row["seq"] or frame["replyToMessageId"] != row["replyToMessageId"] or
+          (frame["replyToClientMessageId"] || "") != (token || "") or not valid_token?
+
+      nil ->
+        true
+    end
+  end
+
+  defp reply_key(row), do: {row["sessionKey"], row["id"]}
 
   defp j6_model_change(ctx) do
     {_status, before} = SimClient.get(ctx.client, "/api/session-status", sessionKey: ctx.main_key)
@@ -1996,17 +1805,15 @@ defmodule Tightbeam.ClientE2E.Journeys do
     {:ok, client, cmid} =
       SimClient.post(ctx.client, ctx.main_key, "Count to 300 slowly, one line per number.")
 
-    {typing, client} =
-      await_frame(
-        client,
-        watermark,
-        &(&1["type"] == "typing" and &1["active"] == true and &1["sessionKey"] == ctx.main_key),
-        ctx.turn_wait_ms
-      )
+    {running, client} =
+      case await_post_turn_started(client, watermark, ctx.main_key, cmid, ctx.turn_wait_ms) do
+        {:ok, frame, client} -> {frame, client}
+        {:error, _reason, client} -> {nil, client}
+      end
 
     ctx = %{ctx | client: client}
 
-    if is_nil(typing) do
+    if is_nil(running) do
       {ctx,
        Scorecard.fail("14", "restart resilience", "no turn was in flight to interrupt",
          journey: "J7"
@@ -2026,7 +1833,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
           # The sim client's stand-in for "the app stays running and reconnects
           # by itself": the same client process, same device identity, same
-          # token, a fresh socket.
+          # token, a fresh change stream.
           case reconnect(ctx) do
             {:error, reason} ->
               {ctx,
@@ -2045,13 +1852,15 @@ defmodule Tightbeam.ClientE2E.Journeys do
   end
 
   defp j7_drain_verdict(ctx, cmid, old_pid, new_pid, before_ids) do
-    snapshot = SimClient.find(ctx.client, 0, &(&1["type"] == "stream_snapshot"))
-    sync = SimClient.find(ctx.client, 0, &(&1["type"] == "sync_complete"))
+    main = Enum.find(ctx.client.streams || [], &(&1["sessionKey"] == ctx.main_key))
+    sync = connected?(ctx.client)
 
+    # Chat rebuilds a stream's timeline after reconnecting from REST history.
     replayed_ids =
-      SimClient.frames(ctx.client)
-      |> Enum.filter(&(&1["type"] == "message"))
-      |> MapSet.new(& &1["id"])
+      case SimClient.history(ctx.client, ctx.main_key) do
+        {:ok, rows} -> MapSet.new(rows, & &1["id"])
+        {:error, _reason} -> MapSet.new()
+      end
 
     kept_ids = ctx.base_dir |> Substrate.messages(ctx.main_key) |> MapSet.new(& &1["id"])
     lost = MapSet.difference(before_ids, kept_ids)
@@ -2085,11 +1894,12 @@ defmodule Tightbeam.ClientE2E.Journeys do
             journey: "J7"
           )
 
-        is_nil(snapshot) or is_nil(sync) ->
+        is_nil(main) or not sync ->
           Scorecard.fail(
             "14",
             "restart resilience",
-            "reconnect did not heal: no stream_snapshot/sync_complete",
+            "reconnect did not heal: no auth_result/subscription_ready on the change " <>
+              "stream, or GET /api/streams without Main",
             journey: "J7"
           )
 
@@ -2106,7 +1916,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
           Scorecard.fail(
             "14",
             "restart resilience",
-            "replay after reconnect did not carry the full history — missing " <>
+            "history after reconnect did not carry the full transcript — missing " <>
               "#{inspect(Enum.take(unreplayed, 5))}",
             journey: "J7"
           )
@@ -2321,16 +2131,15 @@ defmodule Tightbeam.ClientE2E.Journeys do
               frames = SimClient.frames(ctx.client)
 
               replayed_history =
-                Enum.filter(frames, fn frame ->
-                  frame["type"] == "message" and frame["role"] == "user" and
-                    frame["clientMessageId"] == second
-                end)
+                case SimClient.history(ctx.client, ctx.main_key) do
+                  {:ok, rows} ->
+                    Enum.filter(rows, &(&1["role"] == "user" and &1["clientMessageId"] == second))
 
-              staged_replies =
-                Enum.filter(frames, fn frame ->
-                  frame["type"] == "message" and frame["role"] == "assistant" and
-                    frame["replyToClientMessageId"] == second
-                end)
+                  {:error, _reason} ->
+                    []
+                end
+
+              staged_replies = Enum.filter(frames, &reply_to?(&1, second))
 
               row =
                 cond do
@@ -2405,7 +2214,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
                     Scorecard.fail(
                       "15",
                       "restart queue survival",
-                      "reconnect did not replay TWO's same identified user history row",
+                      "history after reconnect did not return TWO's same identified user row once",
                       journey: "J7"
                     )
 
@@ -2489,8 +2298,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
         await_frame(
           ctx.client,
           watermark,
-          &(&1["type"] == "message" and &1["role"] == "user" and &1["id"] == message_id and
-              is_binary(&1["sender"])),
+          &(SimClient.message(&1)["role"] == "user" and
+              SimClient.message(&1)["id"] == message_id and
+              is_binary(SimClient.message(&1)["sender"])),
           60_000
         )
       else
@@ -2502,8 +2312,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
         await_frame(
           client,
           watermark,
-          &(&1["type"] == "message" and &1["role"] == "assistant" and
-              &1["replyToMessageId"] == message_id),
+          &(assistant_reply?(&1) and SimClient.message(&1)["replyToMessageId"] == message_id),
           timeout_ms
         )
       else
@@ -2650,11 +2459,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
   end
 
   defp reconnect(ctx) do
-    _ = SimClient.disconnect(ctx.client)
-    device_id = ctx.client.device_id
-    token = ctx.client.token
-
-    case SimClient.connect(ctx.host, ctx.port, token, device_id: device_id, timeout: 30_000) do
+    case SimClient.reconnect(ctx.client) do
       {:ok, client} -> {:ok, %{ctx | client: client}}
       {:error, reason} -> {:error, reason}
     end
@@ -2667,8 +2472,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       case SimClient.await(
              ctx.client,
              watermark,
-             &(&1["type"] == "stream_created" and
-                 get_in(&1, ["stream", "sessionKey"]) == session_key),
+             &(SimClient.notice(&1, "session.spawned")["sessionKey"] == session_key),
              15_000
            ) do
         {:ok, frame, client} -> {frame, client}
@@ -2685,7 +2489,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
          Scorecard.fail(
            "5",
            "create stream",
-           "no live stream_created frame (client had to reconnect to see it)",
+           "no live session.spawned notice (client had to reconnect to see it)",
            journey: "J2"
          )}
 
@@ -2723,8 +2527,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
       case SimClient.await(
              ctx.client,
              watermark,
-             &(&1["type"] == "stream_updated" and
-                 get_in(&1, ["stream", "sessionKey"]) == session_key),
+             &(SimClient.notice(&1, "session.updated")["sessionKey"] == session_key and
+                 SimClient.notice(&1, "session.updated")["displayName"] == renamed),
              15_000
            ) do
         {:ok, frame, client} -> {frame, client}
@@ -2739,14 +2543,12 @@ defmodule Tightbeam.ClientE2E.Journeys do
         {ctx, Scorecard.fail("6", "rename stream", "PATCH → #{status}", journey: "J2")}
 
       is_nil(frame) ->
-        {ctx, Scorecard.fail("6", "rename stream", "no live stream_updated frame", journey: "J2")}
-
-      get_in(frame, ["stream", "displayName"]) != renamed ->
         {ctx,
          Scorecard.fail(
            "6",
            "rename stream",
-           "frame carried #{inspect(get_in(frame, ["stream", "displayName"]))}",
+           "no live session.updated notice carrying the new displayName (last seen: " <>
+             "#{inspect(last_display_name(ctx.client, watermark, session_key))})",
            journey: "J2"
          )}
 
@@ -2775,7 +2577,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       case SimClient.await(
              ctx.client,
              watermark,
-             &(&1["type"] == "stream_deleted" and &1["sessionKey"] == session_key),
+             &(SimClient.notice(&1, "session.retired")["sessionKey"] == session_key),
              15_000
            ) do
         {:ok, frame, client} -> {frame, client}
@@ -2791,7 +2593,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
         {ctx, Scorecard.fail("7", "retire stream", "DELETE → #{status}", journey: "J2")}
 
       is_nil(frame) ->
-        {ctx, Scorecard.fail("7", "retire stream", "no live stream_deleted frame", journey: "J2")}
+        {ctx,
+         Scorecard.fail("7", "retire stream", "no live session.retired notice", journey: "J2")}
 
       row["state"] != "retired" ->
         {ctx,
@@ -2816,8 +2619,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
   # --- shared turn oracle (J1's, reused verbatim by J2, J3 and J6) -------------
 
   @doc """
-  J1's turn-completion oracle: echo, indicator on with progress, assistant
-  reply, indicator clears, `delivered` row.
+  J1's turn-completion oracle: echo, indicator on (the turn starts), assistant
+  reply, indicator clears (the turn ends), `delivered` row.
 
   J6 exists to catch a slash command dying pre-model and hanging the indicator
   forever, so it reuses this function rather than a paraphrase of it — a
@@ -2851,21 +2654,20 @@ defmodule Tightbeam.ClientE2E.Journeys do
     # the oracle. Waiting per-frame from a shared watermark is what let a stale
     # clear vouch for a live indicator; the waits below only decide when to
     # stop reading, never what held.
-    {_echo, client} =
+    {_echo, client} = await_frame(client, watermark, &echo?(&1, cmid), 30_000)
+
+    {reply, client} = await_reply(client, watermark, cmid, ctx)
+
+    # The change stream commits the turn's end just before its reply, so both
+    # are read by now or arrive together. Waiting for the end of the turn that
+    # answered (the reply names its message) rather than for any turn.ended is
+    # what keeps a stale end from an earlier turn from closing the wait early.
+    {_turn_ended, client} =
       await_frame(
         client,
         watermark,
-        &(&1["type"] == "message" and &1["clientMessageId"] == cmid),
-        30_000
-      )
-
-    {_reply, client} = await_reply(client, watermark, cmid, ctx)
-
-    {_typing_off, client} =
-      await_frame(
-        client,
-        watermark,
-        &(&1["type"] == "typing" and &1["active"] == false and &1["sessionKey"] == session_key),
+        &(turn_notice?(&1, "turn.ended", session_key) and is_map(reply) and
+            &1["payload"]["messageId"] == SimClient.message(reply)["replyToMessageId"]),
         30_000
       )
 
@@ -2876,11 +2678,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
     frames = SimClient.frames_since(client, watermark)
 
     progress =
-      Enum.filter(
-        frames,
-        &(&1["type"] == "agent_progress" and &1["sessionKey"] == session_key and
-            (&1["progressText"] || "") != "")
-      )
+      Enum.filter(frames, fn frame ->
+        notice = SimClient.notice(frame, "tool_call.started")
+        notice["sessionKey"] == session_key and (notice["title"] || "") != ""
+      end)
 
     turn =
       case Substrate.await_turn_terminal(ctx.base_dir, cmid, 30_000) do
@@ -2888,12 +2689,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
         {:error, :timeout, row} -> row
       end
 
-    reply =
-      Enum.find(
-        frames,
-        &(&1["type"] == "message" and &1["role"] == "assistant" and
-            &1["replyToClientMessageId"] == cmid)
-      )
+    reply = frames |> Enum.find(&reply_to?(&1, cmid)) |> then(&(&1 && SimClient.message(&1)))
 
     error =
       turn_oracle_error(%{
@@ -2917,9 +2713,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
   end
 
   defp await_reply(client, watermark, cmid, ctx) do
-    predicate =
-      &(&1["type"] == "message" and &1["role"] == "assistant" and
-          &1["replyToClientMessageId"] == cmid)
+    predicate = &reply_to?(&1, cmid)
 
     deadline = System.monotonic_time(:millisecond) + ctx.turn_wait_ms
     await_reply(client, watermark, cmid, ctx, predicate, deadline)
@@ -2939,10 +2733,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
           is_map(turn) and turn["status"] in ~w(failed failed_unknown canceled) ->
             {nil, client}
 
-          # A closed socket returns instantly, so without this the loop would
+          # A closed stream returns instantly, so without this the loop would
           # spin on the database until the full turn timeout — burning minutes
-          # per step to learn something the socket already said. No frame can
-          # arrive on a closed socket; stop and let the oracle report it.
+          # per step to learn something the stream already said. No frame can
+          # arrive on a closed stream; stop and let the oracle report it.
           client.closed ->
             {nil, client}
 
@@ -2960,23 +2754,25 @@ defmodule Tightbeam.ClientE2E.Journeys do
   SEQUENCE; nil means every leg held.
 
   It takes frames rather than pre-resolved booleans, and that is the whole
-  design. The first version asked "is there a typing=false somewhere after the
+  design. The first version asked "is there a clear somewhere after the
   post?", which a STALE clear from the previous turn answers happily: the
-  broken sequence `typing=false → typing=true → reply` passed with the
-  indicator left ON, because the clear check matched the old false while the
-  lingering check started after the final true. An indicator invariant that
-  cannot see order is not an invariant. Order is now the input.
+  broken sequence `clear → on → reply` passed with the indicator left ON,
+  because the clear check matched the old clear while the lingering check
+  started after the final on. An indicator invariant that cannot see order is
+  not an invariant. Order is now the input. The indicator is the session's
+  turn lifecycle on the change stream: `turn.started` turns it on and
+  `turn.ended` clears it.
 
   ORDER OF REPORTING: when the turn row already says what went wrong, that is
   reported ahead of the client-side symptom it caused. "no assistant reply
   within 180000ms" sends a reader looking at the client; "turn row is failed
   (Invalid value for config option model: …)" sends them to the fault.
 
-  WHAT IS NOT HERE: the indicator's LABEL. ON and OFF are invariants and fail
-  hard; the label is harness-reported and the substrate fabricates none, so a
+  WHAT IS NOT HERE: a progress LABEL. ON and OFF are invariants and fail
+  hard; a label is harness-reported and the substrate fabricates none, so a
   plain conversational turn legitimately runs unlabeled (SMOKE step 3 as
-  amended, measured in run 0e40b93). Step 4 asserts the label where a
-  `tool_call*` event backs it.
+  amended, measured in run 0e40b93). Step 4 asserts a labeled
+  `tool_call.started` notice (non-empty `title`) where a tool call backs it.
 
   `observed` keys: `:frames` (ordered, from the post watermark through the
   settle window), `:session_key`, `:client_message_id`, `:turn`, `:timeout_ms`.
@@ -2988,14 +2784,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
     cmid = observed.client_message_id
     key = observed.session_key
 
-    echo_at = index_where(frames, &(&1["type"] == "message" and &1["clientMessageId"] == cmid))
-
-    reply_at =
-      index_where(
-        frames,
-        &(&1["type"] == "message" and &1["role"] == "assistant" and
-            &1["replyToClientMessageId"] == cmid)
-      )
+    echo_at = index_where(frames, &echo?(&1, cmid))
+    reply_at = index_where(frames, &reply_to?(&1, cmid))
 
     cond do
       is_nil(echo_at) ->
@@ -3008,12 +2798,12 @@ defmodule Tightbeam.ClientE2E.Journeys do
         "turn row is #{turn["status"]}#{turn_error(turn)}"
 
       is_nil(indicator_on_at(frames, key, echo_at)) ->
-        "typing indicator never turned on"
+        "the indicator never turned on (no turn.started after the echo)"
 
       is_nil(reply_at) ->
         "no assistant reply within #{observed.timeout_ms}ms"
 
-      error = indicator_settled_error(frames, key, reply_at) ->
+      error = indicator_settled_error(frames, key, reply_turn_ended_at(frames, key, reply_at)) ->
         error
 
       turn["status"] != "delivered" ->
@@ -3027,22 +2817,28 @@ defmodule Tightbeam.ClientE2E.Journeys do
   @doc """
   The indicator invariant: after `after_at`, the indicator must END cleared.
 
-  Returns nil when the LAST typing frame for the session is a clear that came
-  after `after_at`, and a reason otherwise. "Ends cleared" is the only form of
-  this check that survives out-of-order frames — asking whether a clear exists
-  anywhere lets a stale one vouch for a live indicator.
+  The indicator is the session's turn lifecycle: `turn.started` turns it on,
+  `turn.ended` clears it. Returns nil when the LAST turn notice for the
+  session is a `turn.ended` that came after `after_at`, and a reason
+  otherwise. "Ends cleared" is the only form of this check that survives
+  out-of-order frames — asking whether a clear exists anywhere lets a stale
+  one vouch for a live indicator.
   """
-  @spec indicator_settled_error([map()], String.t(), non_neg_integer()) :: String.t() | nil
+  @spec indicator_settled_error([map()], String.t(), non_neg_integer() | nil) ::
+          String.t() | nil
+  def indicator_settled_error(_frames, _session_key, nil),
+    do: "the indicator never cleared for the turn that replied (no turn.ended for it)"
+
   def indicator_settled_error(frames, session_key, after_at) do
     case last_indicator(frames, session_key) do
       nil ->
-        "typing indicator never cleared (no typing frame at all)"
+        "the indicator never cleared (no turn notice at all)"
 
       {at, true} ->
-        "typing indicator was left ON (last indicator frame at position #{at} is active)"
+        "the indicator was left ON (the last turn notice, at position #{at}, is turn.started)"
 
       {at, false} when at < after_at ->
-        "typing indicator never cleared after the turn ended (its last clear at position " <>
+        "the indicator never cleared after the turn ended (its last turn.ended at position " <>
           "#{at} predates position #{after_at})"
 
       {_at, false} ->
@@ -3050,13 +2846,32 @@ defmodule Tightbeam.ClientE2E.Journeys do
     end
   end
 
-  @doc "Position of the first typing=true for the session after `after_at`, or nil."
+  @doc """
+  Position of the `turn.ended` of the turn that produced the reply at
+  `reply_at` (the reply names that turn's message), or nil.
+
+  The change stream commits a turn's end before the reply message it
+  produced, so the two arrive in that order; the reply's own turn is found by
+  correlation, not by position, so an earlier turn's end cannot stand in.
+  """
+  @spec reply_turn_ended_at([map()], String.t(), non_neg_integer()) :: non_neg_integer() | nil
+  def reply_turn_ended_at(frames, session_key, reply_at) do
+    message_id = SimClient.message(Enum.at(frames, reply_at))["replyToMessageId"]
+
+    index_where(
+      frames,
+      &(turn_notice?(&1, "turn.ended", session_key) and is_binary(message_id) and
+          &1["payload"]["messageId"] == message_id)
+    )
+  end
+
+  @doc "Position of the first turn.started for the session after `after_at`, or nil."
   @spec indicator_on_at([map()], String.t(), non_neg_integer()) :: non_neg_integer() | nil
   def indicator_on_at(frames, session_key, after_at) do
     frames
     |> Enum.with_index()
     |> Enum.find_value(fn {frame, at} ->
-      if at > after_at and typing?(frame, session_key) and frame["active"] == true, do: at
+      if at > after_at and turn_notice?(frame, "turn.started", session_key), do: at
     end)
   end
 
@@ -3064,12 +2879,81 @@ defmodule Tightbeam.ClientE2E.Journeys do
     frames
     |> Enum.with_index()
     |> Enum.reduce(nil, fn {frame, at}, acc ->
-      if typing?(frame, session_key), do: {at, frame["active"] == true}, else: acc
+      cond do
+        turn_notice?(frame, "turn.started", session_key) -> {at, true}
+        turn_notice?(frame, "turn.ended", session_key) -> {at, false}
+        true -> acc
+      end
     end)
   end
 
-  defp typing?(frame, session_key),
-    do: frame["type"] == "typing" and frame["sessionKey"] == session_key
+  @doc "Whether `frame` is a `class` turn notice for `session_key`."
+  @spec turn_notice?(map(), String.t(), String.t()) :: boolean()
+  def turn_notice?(frame, class, session_key) do
+    case SimClient.turn(frame) do
+      %{"class" => ^class, "sessionKey" => ^session_key} -> true
+      _ -> false
+    end
+  end
+
+  # The echo of the post with this clientMessageId.
+  defp echo?(frame, cmid) do
+    case SimClient.message(frame) do
+      %{"role" => "user", "clientMessageId" => ^cmid} -> true
+      _ -> false
+    end
+  end
+
+  defp assistant_reply?(frame), do: match?(%{"role" => "assistant"}, SimClient.message(frame))
+
+  # An assistant message replying to the post with this clientMessageId.
+  defp reply_to?(frame, cmid) do
+    case SimClient.message(frame) do
+      %{"role" => "assistant", "replyToClientMessageId" => ^cmid} -> true
+      _ -> false
+    end
+  end
+
+  # The change stream authenticated the device and its subscription is live:
+  # the point at which the app leaves its connecting state.
+  defp connected?(client) do
+    match?(
+      %{},
+      SimClient.find(client, 0, &(&1["type"] == "auth_result" and &1["success"] == true))
+    ) and
+      match?(%{}, SimClient.find(client, 0, &(&1["type"] == "subscription_ready")))
+  end
+
+  # Waits for the echo of the post, then for the turn.started that names the
+  # echo as its message: the turn that delivers THIS post.
+  defp await_post_turn_started(client, watermark, session_key, cmid, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+
+    case SimClient.await(client, watermark, &echo?(&1, cmid), timeout_ms) do
+      {:ok, echo, client} ->
+        id = SimClient.message(echo)["id"]
+        remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+        SimClient.await(
+          client,
+          watermark,
+          &(turn_notice?(&1, "turn.started", session_key) and &1["payload"]["messageId"] == id),
+          remaining
+        )
+
+      error ->
+        error
+    end
+  end
+
+  defp last_display_name(client, watermark, session_key) do
+    client
+    |> SimClient.frames_since(watermark)
+    |> Enum.map(&SimClient.notice(&1, "session.updated"))
+    |> Enum.filter(&(is_map(&1) and &1["sessionKey"] == session_key))
+    |> List.last()
+    |> then(&(&1 && &1["displayName"]))
+  end
 
   defp index_where(frames, predicate) do
     frames |> Enum.with_index() |> Enum.find_value(fn {f, i} -> if predicate.(f), do: i end)

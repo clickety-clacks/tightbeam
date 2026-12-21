@@ -1,6 +1,6 @@
 defmodule Tightbeam.E2E.Case do
   @moduledoc """
-  Shared setup for e2e tests: one sandbox per test, a paired sim client, and
+  Shared setup for e2e tests: one sandbox per test, an enrolled sim client, and
   the client_e2e journeys as the oracles.
 
       use Tightbeam.E2E.Case, area: "wakes"
@@ -8,6 +8,11 @@ defmodule Tightbeam.E2E.Case do
   runs the module once per harness leg (ExUnit `parameterize`) whose model
   source is `scripted` (the default) or, with `source: "real"`, once per real
   signed-in leg (`full` only). It tags every test with its area, and gives each test `journey_ctx/1` and `assert_rows/2`.
+
+      use Tightbeam.E2E.Case, area: "converse", harnesses: ["claude"]
+
+  runs the module only on the named harnesses' legs, for a test of one
+  harness's own behaviour.
 
       use Tightbeam.E2E.Case, area: "harklight", legs: :none
 
@@ -27,6 +32,7 @@ defmodule Tightbeam.E2E.Case do
     area = Keyword.fetch!(opts, :area)
     source = Keyword.get(opts, :source, "scripted")
     async = Keyword.get(opts, :async, true)
+    harnesses = Keyword.get(opts, :harnesses)
 
     case Keyword.get(opts, :legs) do
       :none ->
@@ -39,7 +45,7 @@ defmodule Tightbeam.E2E.Case do
         quote do
           use ExUnit.Case,
             async: true,
-            parameterize: Tightbeam.E2E.leg_parameters(unquote(source))
+            parameterize: Tightbeam.E2E.leg_parameters(unquote(source), unquote(harnesses))
 
           import Tightbeam.E2E.Case
           @moduletag area: unquote(area)
@@ -51,48 +57,63 @@ defmodule Tightbeam.E2E.Case do
   @default_settle_ms 2_500
 
   @doc """
-  Starts the test's sandbox and pairs a fresh sim client with its gateway,
+  Starts the test's sandbox and enrolls a fresh sim client with its gateway,
   returning the journey context `Tightbeam.ClientE2E.Journeys` walks.
+
+  `prepare` runs before the gateway's first start, for a test that changes what
+  that start finds. It gets the context's `:base_dir`, `:leg` and `:sandbox`, and
+  returns gateway environment variables to add.
   """
-  def journey_ctx(context) do
-    sandbox = Sandbox.start!(context)
-    harness = sandbox.harness
-    device_id = "e2e-#{System.unique_integer([:positive])}"
+  def journey_ctx(context, prepare \\ fn _ctx -> [] end) do
+    sandbox = Sandbox.start!(context, &prepare.(sandbox_ctx(&1)))
+    {:ok, %{token: token}} = Sandbox.pair(sandbox)
+    {:ok, _main_key} = SimClient.seed_main("127.0.0.1", sandbox.port, token)
+    {:ok, cli_token} = Tightbeam.ClientE2E.Substrate.cli_token(sandbox.base)
 
-    {:ok, %{token: token}} =
-      SimClient.pair("127.0.0.1", sandbox.port, device_id: device_id, claimed_name: "e2e")
+    {:ok, client} =
+      SimClient.connect("127.0.0.1", sandbox.port, token,
+        device_id: sandbox.device_id,
+        cli_token: cli_token
+      )
 
-    {:ok, client} = SimClient.connect("127.0.0.1", sandbox.port, token, device_id: device_id)
-
-    %{
-      base_dir: sandbox.base,
+    Map.merge(sandbox_ctx(sandbox), %{
       host: "127.0.0.1",
       port: sandbox.port,
       client: client,
       main_key: nil,
       gateway: sandbox.gateway,
+      turn_wait_ms: @default_turn_wait_ms,
+      settle_ms: @default_settle_ms
+    })
+  end
+
+  defp sandbox_ctx(%{harness: harness} = sandbox) do
+    %{
+      base_dir: sandbox.base,
       leg: %{
         harness: harness.name,
         host: E2E.machine(),
         model: harness.model,
         source: sandbox.source
       },
-      turn_wait_ms: @default_turn_wait_ms,
-      settle_ms: @default_settle_ms,
       sandbox: sandbox
     }
   end
 
   @doc """
-  Walks the given journeys in order (J0 first: it pairs and finds Main) and
+  Walks the given journeys in order (J0 first: it checks enrollment and finds Main) and
   returns the context and every row. Keeps the sandbox's gateway handle
-  current, because J7 replaces the gateway.
+  current, because J7 replaces the gateway. `script` is added to the scripted
+  model server's script for these journeys.
   """
-  def walk(ctx, ids) do
-    Tightbeam.E2E.ModelSource.script!(ctx.sandbox.scripted, %{
-      "rules" => Tightbeam.ClientE2E.Journeys.fake_model_rules(ids),
-      "default" => %{"text" => "OK"}
-    })
+  def walk(ctx, ids, script \\ %{}) do
+    Tightbeam.E2E.ModelSource.script!(
+      ctx.sandbox.scripted,
+      Map.merge(script, %{
+        "rules" => Tightbeam.ClientE2E.Journeys.fake_model_rules(ids),
+        "default" => %{"text" => "OK"}
+      })
+    )
 
     Enum.reduce(ids, {ctx, []}, fn id, {ctx, rows} ->
       {ctx, new_rows} = Tightbeam.ClientE2E.Journeys.run(ctx, id)

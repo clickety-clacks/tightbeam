@@ -181,7 +181,14 @@ release payload without rebuilding them. It rechecks the payload before
 creating the GitHub Release. The provenance records the candidate run,
 candidate workflow, source SHA, proof-manifest hash, approval SHA, `healthy`
 soak, and publication workflow at top level. The published assets include the
-same native package bytes, candidate manifest, checksums, and provenance.
+same native package bytes, candidate manifest, checksums, and provenance, plus
+`known-models-v1.json`, the candidate commit's `priv/known-models-v1.json`
+byte for byte and listed in `SHA256SUMS`. The web server copies the latest
+release's `known-models-v1.json` to `https://tightbeam.ing/known-models/v1.json`
+every 5 minutes (`packaging/known-models-site-pull`). After the release is
+published, the `known-models-site-check` job waits up to 15 minutes for that URL
+to serve the released bytes. It publishes nothing; if it goes red, the release
+stands and the web server's pull needs a look.
 
 Use an unused tag exactly in the form
 `v<major>.<minor>.<patch>+<build>`. Its version must match

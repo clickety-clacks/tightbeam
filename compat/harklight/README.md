@@ -33,6 +33,10 @@ Network: the npm registry (the pi CLI, and the harness adapters the gateway inst
 
 Output: `OUT/result.json`, one `COMPAT <operation> PASS|FAIL <detail>` line per check, `OUT/logs/`.
 Exit 0 only if every operation passed; an operation that did not run counts against the result.
+Every Tightbeam CLI the harness starts looks for `.tightbeam-session` only inside `OUT`, so `OUT` may sit
+anywhere, including inside an agent's session workdir, without reaching that agent's gateway. The action
+in this directory checks this as the `scratch_only` operation: it runs the harness under a decoy
+`.tightbeam-session` and fails the cell if the decoy's listener is contacted.
 Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
 
 ## Opt-in scenarios
@@ -40,6 +44,9 @@ Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
 `--scenario NAME` runs one long scenario instead of the compatibility set, with its own operations.
 The compatibility cells never run these.
 
+- `asks`: requires an Agent and Server with `ask` support. An exact `--ask` value survives
+  sending, revision, answering, a Progress update, retraction, and settling a send after its
+  response is lost.
 - `quiet-conversations` (about thirty-five minutes): several conversations are opened and answered.
   Chat right after an answer and nine minutes after it reaches the sending session; fifteen minutes
   after the last answer every listener process is gone and the conversations are finished; a gateway
@@ -55,6 +62,16 @@ The compatibility cells never run these.
   waiting answer reaches the sending session exactly once, the earlier conversation shows nothing before its
   retry, and a further restart replays neither. Agent 0.2.21, whose `focus --follow` marks answers delivered,
   fails this scenario; 0.2.22 and newer pass.
+- `refused-receipt` (about six minutes): the Server refuses the handoff receipt (400 `unsupported`) for
+  a request answered by its automatic default, and for one answered on the connection that sent it. The
+  gateway tries each once, ends it, and `harklight-ack` says Harklight refused it. A held receipt is not
+  tried until `harklight-ack` settles it. A row an earlier gateway kept retrying ends after one
+  attempt and stays ended across a restart, as does one refused as 409 `not_answered`. A receipt
+  refused for a key conflict completes under a new key, and one sent while the Server is down keeps
+  its key and journal and completes when the Server is back.
+- `threads` (about two minutes): `harklight-send --thread` stores the value on the message exactly as given,
+  and the message keeps it when it is revised, when its Progress is updated, when the person answers it, and
+  when its send lost the response and was settled.
 - `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
   `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
@@ -71,15 +88,28 @@ The compatibility cells never run these.
   close time: it keeps its ten-minute window and the two close checks fail. A Server older than 0.2.49
   does not take the stream's declaration, so the stream does not start.
 - `setup-naming` (a few minutes, needs Agent 0.2.28 or newer and the released Server's
-  `--stack-fixture`): two setups run through `tightbeam harklight-agent`. The Server reports
+  `--stack-fixture`): two setups run through `tightbeam harklight-agent setup --server`. A fixture owner signs in over verified HTTPS, checks the exact name on the consent page, and chooses Connect. The Server reports
   `Tightbeam on <short hostname>` for the default and the chosen name for `--label`.
   Both connections keep the same local account key and separate identity and state directories.
+  Browser setup is complete when Connect is confirmed, the Agent reports approved enrollment,
+  and the native identity can read its connection from `/v2/me`. If setup emits a test
+  question, the scenario verifies it in the person inbox and answers it.
   This scenario uses the actual bundled Agent, which must match `--agent-binary`; it does not
   replace it with the compatibility recording shim.
 - `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:
   Tightbeam decodes an Agent command's stdout alone.
+- `direct-sends` (about fifteen minutes, needs Agent 0.2.39 or newer): sessions send with their own
+  `harklight-agent`, so Tightbeam has no record of the send, and the Agent's reply service (run in the
+  foreground, with the service manager's commands stood in for) hands each Chat and answer to
+  `tightbeam harklight-capture`. Chat wakes the sender once and a reply sent with the command in the wake
+  reaches the person; an answer shows as handed and then its result; a sender retired before or after its
+  first reply is replaced by its parent; Chat sent while the gateway is down arrives once after the start;
+  and a send whose response was lost and then settled still gets its replies. Tightbeam's own Agent never
+  listens to those conversations, reports their handoff or ends them. One sent through Tightbeam stays open beside them, so the shared stream
+  is up, and works as before; each Chat and answer still makes one turn. The set runs
+  with a listener per conversation and again with `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`.
 
 
 ### Mementos released-package qualification

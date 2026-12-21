@@ -1,6 +1,6 @@
 defmodule GuardMissingHost do
   import ExUnit.Assertions
-  alias Tightbeam.{ConnRegistry, Gateway, LaneManager, Model, Org}
+  alias Tightbeam.{DB, Gateway, LaneManager, Model, Org, Projection}
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
 
   def run do
@@ -22,15 +22,6 @@ defmodule GuardMissingHost do
       {:ok, registry} = Registry.start_link(keys: :unique, name: Tightbeam.LaneRegistry)
       {:ok, tasks} = Task.Supervisor.start_link()
       {:ok, lanes} = DynamicSupervisor.start_link(strategy: :one_for_one)
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(Tightbeam.ConnRegistry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "placement-refusal",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       {LaneManager, lane_opts} =
         Gateway.children(config) |> Enum.find(&match?({LaneManager, _}, &1))
@@ -56,36 +47,19 @@ defmodule GuardMissingHost do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "try vanished host",
                    db: db,
-                   conn_registry: Tightbeam.ConnRegistry,
                    lane_manager: manager,
                    device_id: "placement-refusal",
                    client_message_id: "c_placement_refusal"
                  )
 
-        frames = collect_pushes(10, [])
+        # The turn row records the refusal by name, and the chat transcript
+        # carries it as the durable `[turn failed]` marker.
+        assert {"failed", error} = await_terminal(db, "k1")
+        assert error == expected
 
-        failed =
-          Enum.find(frames, fn
-            %{
-              "type" => "event",
-              "event" => "prompt_turn_state",
-              "payload" => %{"state" => "failed"}
-            } ->
-              true
-
-            _ ->
-              false
-          end)
-
-        assert failed["payload"]["error"] == expected
-
-        assert Enum.any?(frames, fn
-                 %{"type" => "message", "content" => content} ->
-                   content ==
-                     "[turn failed]\n\nThe agent could not answer the message above: " <> expected
-
-                 _ ->
-                   false
+        assert Enum.any?(Projection.list_after(db, "k1", nil, 100), fn message ->
+                 message.content ==
+                   "[turn failed]\n\nThe agent could not answer the message above: " <> expected
                end)
       after
         GenServer.stop(manager)
@@ -99,37 +73,26 @@ defmodule GuardMissingHost do
     end)
   end
 
-  defp collect_pushes(0, acc), do: Enum.reverse(acc)
+  defp await_terminal(db, session_key, remaining \\ 500) do
+    {:ok, rows} =
+      DB.query(db, "SELECT status, error, publishedAt FROM turns WHERE sessionKey = ?1", [
+        session_key
+      ])
 
-  defp collect_pushes(n, acc) do
-    receive do
-      {:push, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:push_message, _key, _seq, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:ensure_lane, _key} -> collect_pushes(n, acc)
-    after
-      1_000 -> flunk("timed out collecting golden frames")
+    # publishedAt is stamped after the lane writes the terminal marker.
+    case rows do
+      [[status, error, published_at]]
+      when status in ["delivered", "failed", "canceled"] and not is_nil(published_at) ->
+        {status, error}
+
+      _ when remaining > 0 ->
+        Process.sleep(10)
+        await_terminal(db, session_key, remaining - 1)
+
+      _ ->
+        flunk("turn never reached a published terminal state: #{inspect(rows)}")
     end
   end
-
-  defp frame_name(%{"type" => "message", "role" => role}), do: "message:#{role}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "prompt_turn_state",
-         "payload" => %{"state" => state}
-       }),
-       do: "turn:#{state}"
-
-  defp frame_name(%{"type" => "typing", "active" => active}), do: "typing:#{active}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "activity",
-         "payload" => %{"isActive" => active}
-       }),
-       do: "activity:#{active}"
-
-  defp frame_name(%{"type" => "ack"}), do: "ack"
 end
 
 GuardMissingHost.run()

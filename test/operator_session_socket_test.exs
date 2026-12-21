@@ -1,7 +1,7 @@
 defmodule Tightbeam.Wire.OperatorSessionSocketTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, DB, Devices, Gateway, Model, Org, Rules}
+  alias Tightbeam.{DB, Devices, Gateway, Model, Org, Rules}
   alias Tightbeam.ClientE2E.WS
   alias Tightbeam.Firehose.Hub
   alias Tightbeam.Wire.Router
@@ -25,7 +25,6 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     hub = Hub
     start_supervised!({DB, path: ":memory:", name: db})
     start_supervised!({Hub, name: hub})
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
     :ok = Tightbeam.Schema.ensure_all(db)
     Devices.add_user(db, "reader", false)
@@ -52,7 +51,6 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
         cli_token: "operator-fixture",
         firehose_hub: hub,
         model_catalog: %{},
-        conn_registry: Tightbeam.ConnRegistry,
         ping_interval_ms: 60_000,
         pong_timeout_ms: 60_000
       )
@@ -76,7 +74,7 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     }
   end
 
-  test "operator service gets scoped Firehose and real human post ack with stable retry identity",
+  test "operator service gets scoped Firehose and a REST human post with stable retry identity",
        ctx do
     changes = connect(ctx, "/ws/changes?protocolVersion=2")
     send_frame(changes, auth())
@@ -110,21 +108,6 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     {ready, changes} = recv_frame(changes)
     assert ready == %{"type" => "subscription_ready", "subscriptionId" => "selected"}
 
-    chat = connect(ctx, "/ws")
-
-    send_frame(
-      chat,
-      Map.merge(auth(), %{deviceId: "browser-continuity", subscriptions: ["chat"]})
-    )
-
-    {ready, chat} = recv_frame(chat)
-    assert ready["success"] == true
-    assert ready["sessionKeys"] == ["selected"]
-    assert ready["replayCount"] == 0
-    {sync, chat} = recv_frame(chat)
-    assert sync == %{"type" => "sync_complete"}
-    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM devices")
-
     {:appended, _} =
       Tightbeam.Projection.append(ctx.db, %{
         session_key: "sibling",
@@ -132,11 +115,11 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
         content: "another conversation"
       })
 
-    post = %{type: "message", id: "c_once", sessionKey: "selected", content: "hello exactly"}
-    send_frame(chat, post)
-    {ack, chat} = recv_frame(chat)
-    assert ack == %{"type" => "ack", "id" => "c_once"}
+    post = rest_post("selected", "c_once", "browser-continuity", "hello exactly")
+    assert {200, %{"result" => _}} = http_post(ctx.port, JSON.encode!(post))
     assert_receive {:ensure_lane, "selected"}
+    # The org bearer sends as the named user; it enrolls no device.
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM devices")
 
     assert {:ok, [[message_id, "browser-continuity", "c_once", "hello exactly"]]} =
              DB.query(
@@ -158,30 +141,24 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     assert notice["refs"]["sessionKey"] == "selected"
     assert notice["refs"]["messageId"] == message_id
 
-    WS.close(chat)
-    retry = connect(ctx, "/ws")
-    send_frame(retry, Map.put(auth(), :deviceId, "browser-continuity"))
-    {_auth, retry} = recv_frame(retry)
-    {_sync, retry} = recv_frame(retry)
-    send_frame(retry, post)
-    {ack, retry} = recv_frame(retry)
-    assert ack == %{"type" => "ack", "id" => "c_once"}
-    send_frame(retry, %{post | content: "changed"})
-    {conflict, retry} = recv_frame(retry)
-    assert %{"code" => "invalid_message", "messageId" => "c_once"} = conflict
+    # A retry with the same identity is the same post; changed content under
+    # that identity is a conflict, and a malformed identity is refused.
+    assert {200, %{"result" => _}} = http_post(ctx.port, JSON.encode!(post))
 
-    for key <- ["sibling", "foreign"] do
-      send_frame(retry, %{post | sessionKey: key, id: "c_wrong"})
-      {error, _} = recv_frame(retry)
-      assert %{"code" => "not_found", "messageId" => "c_wrong"} = error
-    end
+    assert {409, %{"error" => %{"code" => "client_message_conflict"}}} =
+             http_post(ctx.port, JSON.encode!(put_in(post, [:params, :content], "changed")))
 
-    send_frame(retry, %{post | id: "invalid"})
-    {error, retry} = recv_frame(retry)
-    assert error["code"] == "invalid_message"
-    send_frame(retry, %{type: "stream_read", sessionKey: "sibling", lastReadMessageId: "other"})
-    {error, _} = recv_frame(retry)
-    assert error["code"] == "invalid_message"
+    assert {400, %{"error" => %{"code" => "invalid_message"}}} =
+             http_post(
+               ctx.port,
+               JSON.encode!(put_in(post, [:params, :clientMessageId], "invalid"))
+             )
+
+    assert {404, %{"error" => %{"code" => "not_found"}}} =
+             http_post(
+               ctx.port,
+               JSON.encode!(rest_post("missing", "c_wrong", "browser-continuity", "hi"))
+             )
 
     assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM messages WHERE sessionKey='selected'")
@@ -189,23 +166,12 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     assert {:ok, [[1]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM turns")
   end
 
-  test "an ordinary user selects another owner's session and posts with their own identity",
-       ctx do
-    chat = connect(ctx, "/ws")
-
-    send_frame(
-      chat,
-      auth() |> Map.put(:sessionKey, "foreign") |> Map.put(:deviceId, "browser-guest")
-    )
-
-    {ready, chat} = recv_frame(chat)
-    assert ready["success"] == true
-    assert ready["userId"] == "reader"
-    assert ready["sessionKeys"] == ["foreign"]
-    {_sync, chat} = recv_frame(chat)
-    send_frame(chat, %{type: "message", id: "c_guest", sessionKey: "foreign", content: "hello"})
-    {ack, _chat} = recv_frame(chat)
-    assert ack == %{"type" => "ack", "id" => "c_guest"}
+  test "an ordinary user posts in another owner's session with their own identity", ctx do
+    assert {200, %{"result" => _}} =
+             http_post(
+               ctx.port,
+               JSON.encode!(rest_post("foreign", "c_guest", "browser-guest", "hello"))
+             )
 
     assert {:ok, [["foreign", "user:reader"]]} =
              DB.query(
@@ -243,29 +209,12 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     {ready, changes} = recv_frame(changes)
     assert ready == %{"type" => "subscription_ready", "subscriptionId" => "large-prompt"}
 
-    chat = connect(ctx, "/ws")
-    send_frame(chat, Map.put(auth(), :deviceId, "browser-large-prompt"))
-    {auth_reply, chat} = recv_frame(chat)
-    assert auth_reply["success"] == true
-    {_sync, chat} = recv_frame(chat)
-
     content = String.duplicate("x", 65_537)
     bytes = byte_size(content)
     assert bytes > 64 * 1024
 
-    message = %{
-      type: "message",
-      id: "c_multi_mib",
-      sessionKey: "selected",
-      content: content
-    }
-
-    frame = JSON.encode!(message)
-    assert byte_size(frame) < 2 * 1024 * 1024
-    assert :ok = WS.send_text(chat, frame)
-
-    {ack, chat} = recv_frame(chat)
-    assert ack == %{"type" => "ack", "id" => "c_multi_mib"}
+    post = rest_post("selected", "c_multi_mib", "browser-large-prompt", content)
+    assert {200, %{"result" => _}} = http_post(ctx.port, JSON.encode!(post))
     assert_receive {:ensure_lane, "selected"}
 
     assert {:ok, [[message_id, stored, stored_bytes]]} =
@@ -288,7 +237,7 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
   end
 
   test "missing user identity and unavailable selected sessions cannot authenticate", ctx do
-    for path <- ["/ws", "/ws/changes?protocolVersion=2"],
+    for path <- ["/ws/changes?protocolVersion=2"],
         overrides <- [
           %{asUser: nil},
           %{asUser: "missing"},
@@ -461,7 +410,7 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     assert {:error, :timeout, _changes} = WS.recv(changes, 100)
   end
 
-  test "ordinary post rule refusal is correlated and creates no message or ack", ctx do
+  test "ordinary post rule refusal is refused and creates no message", ctx do
     rules_dir = Path.join(ctx.base, "identity/rules")
     File.mkdir_p!(rules_dir)
 
@@ -476,17 +425,15 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
 
     Rules.load!(ctx.base, Map.keys(ctx.handlers))
 
-    chat = connect(ctx, "/ws")
-    send_frame(chat, Map.put(auth(), :deviceId, "browser"))
-    {_auth, chat} = recv_frame(chat)
-    {_sync, chat} = recv_frame(chat)
-    send_frame(chat, %{type: "message", id: "c_denied", sessionKey: "selected", content: "no"})
-    {error, _} = recv_frame(chat)
-    assert %{"type" => "error", "code" => "rule_denied", "messageId" => "c_denied"} = error
+    {status, body} =
+      http_post(ctx.port, JSON.encode!(rest_post("selected", "c_denied", "browser", "no")))
+
+    assert status >= 400
+    assert body["error"]["code"] == "rule_denied"
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM messages")
   end
 
-  test "ordinary post escalation returns a correlated pending decision without an ack", ctx do
+  test "ordinary post escalation returns a pending decision and records no message", ctx do
     rules_dir = Path.join(ctx.base, "identity/rules")
     File.mkdir_p!(rules_dir)
 
@@ -501,13 +448,12 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     """)
 
     Rules.load!(ctx.base, Map.keys(ctx.handlers))
-    chat = connect(ctx, "/ws")
-    send_frame(chat, Map.put(auth(), :deviceId, "browser"))
-    {_auth, chat} = recv_frame(chat)
-    {_sync, chat} = recv_frame(chat)
-    send_frame(chat, %{type: "message", id: "c_pending", sessionKey: "selected", content: "no"})
-    {reply, _} = recv_frame(chat)
-    assert %{"type" => "error", "code" => "decision_pending", "messageId" => "c_pending"} = reply
+
+    assert {202, %{"decisionPending" => %{"code" => "decision_pending"}}} =
+             http_post(
+               ctx.port,
+               JSON.encode!(rest_post("selected", "c_pending", "browser", "no"))
+             )
 
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM messages WHERE sessionKey='selected'")
@@ -548,15 +494,14 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     ChangeSocket.terminate(:normal, live)
   end
 
-  test "unavailable selected session does not acknowledge an unaccepted post", ctx do
-    chat = connect(ctx, "/ws")
-    send_frame(chat, Map.put(auth(), :deviceId, "browser"))
-    {_auth, chat} = recv_frame(chat)
-    {_sync, chat} = recv_frame(chat)
+  test "an unavailable session does not accept a post", ctx do
     :ok = DB.execute(ctx.db, "DELETE FROM sessions WHERE sessionKey='selected'")
-    send_frame(chat, %{type: "message", id: "c_missing", sessionKey: "selected", content: "no"})
-    {error, _} = recv_frame(chat)
-    assert %{"type" => "error", "code" => "not_found", "messageId" => "c_missing"} = error
+
+    assert {404, %{"error" => %{"code" => "not_found"}}} =
+             http_post(
+               ctx.port,
+               JSON.encode!(rest_post("selected", "c_missing", "browser", "no"))
+             )
 
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM messages WHERE sessionKey='selected'")
@@ -693,6 +638,16 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
 
   defp auth,
     do: %{type: "auth", token: "operator-fixture", asUser: "reader", sessionKey: "selected"}
+
+  # A human post over REST, as Chat sends it: the org bearer naming the user.
+  defp rest_post(session_key, client_message_id, device_id, content) do
+    %{
+      verb: "post",
+      sessionKey: session_key,
+      asUser: "reader",
+      params: %{clientMessageId: client_message_id, deviceId: device_id, content: content}
+    }
+  end
 
   defp connect(ctx, path) do
     {:ok, socket} = WS.connect("127.0.0.1", ctx.port, path)

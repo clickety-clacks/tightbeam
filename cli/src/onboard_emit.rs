@@ -202,33 +202,38 @@ pub(crate) fn strip_ansi(raw: &str) -> String {
     out
 }
 
-/// Claude 2.1.280 prints the manual browser URL on one complete stdout line.
-pub(crate) fn extract_claude_sign_in(raw: &str) -> Option<Deliverable> {
+/// A browser URL printed on one complete output line. With the text the
+/// adapter's step names (`deliverableAfter`), it is what follows that text, on
+/// the same line or the next; with none, it may be anywhere on a line.
+pub(crate) fn extract_browser_url(raw: &str, after: Option<&str>) -> Option<Deliverable> {
     let text = strip_ansi(raw);
     let (complete, _) = text.rsplit_once('\n')?;
+    let marker = after.map_or("https://", str::trim_end);
     complete
-        .lines()
-        .filter_map(|line| {
-            line.trim()
-                .strip_prefix("If the browser didn't open, visit: ")
+        .match_indices(marker)
+        .filter_map(|(start, _)| {
+            let from = start + after.map_or(0, |_| marker.len());
+            complete[from..].trim_start().lines().next()
         })
+        .map(str::trim_end)
         .find(|url| url.starts_with("https://") && !url.contains(char::is_whitespace))
         .map(|url| Deliverable::SignInUrl {
             url: url.to_owned(),
         })
 }
 
-/// Pull the verification URL and one-time code out of a teed `codex login --device-auth`
-/// stream. Best-effort and ansi-tolerant: strips ANSI first, then reads the URL as the first
-/// `https://` token and the code as the first `XXXX-XXXX` group AFTER the "one-time code"
-/// marker, so neither the version string nor the trailing warning line is mistaken for it.
+/// Pull the verification URL and device code out of a teed device-code sign-in. Best-effort
+/// and ansi-tolerant: strips ANSI first, then reads the URL as the first `https://` token and
+/// the code as the first `XXXX-XXXX` group after the text the adapter's step names
+/// (`deliverableAfter`), so neither a version string nor a trailing warning line is mistaken
+/// for it.
 ///
 /// Returns `None` when either piece is absent -- the caller then records the raw tail rather
 /// than emitting a half deliverable.
-pub(crate) fn extract_codex_device(raw: &str) -> Option<Deliverable> {
+pub(crate) fn extract_device_code(raw: &str, after: Option<&str>) -> Option<Deliverable> {
     let text = strip_ansi(raw);
     let url = first_https(&text)?;
-    let code = first_code_after(&text, "one-time code")?;
+    let code = first_code_after(&text, after.unwrap_or(""))?;
     Some(Deliverable::DeviceCode { url, code })
 }
 
@@ -307,9 +312,13 @@ mod tests {
     /// file, base64-round-tripped. NOT hand-authored -- the fixture is the wire truth.
     const CODEX_REAL: &str = include_str!("../tests/fixtures/codex-device-auth-0.146.0.txt");
 
+    /// What the Claude adapter's step names as the text before its browser URL.
+    const CLAUDE_URL_AFTER: &str = "If the browser didn't open, visit: ";
+
     #[test]
     fn extracts_url_and_code_from_the_real_codex_stream() {
-        let deliverable = extract_codex_device(CODEX_REAL).expect("extracts from real output");
+        let deliverable = extract_device_code(CODEX_REAL, Some("one-time code"))
+            .expect("extracts from real output");
         assert_eq!(
             deliverable,
             Deliverable::DeviceCode {
@@ -323,9 +332,12 @@ mod tests {
     fn claude_delivery_waits_for_a_complete_url() {
         let prompt = "Opening browser to sign in…\nIf the browser didn't open, visit: ";
         let url = "https://provider.example/authorize?state=fixture";
-        assert!(extract_claude_sign_in(&format!("{prompt}{url}")).is_none());
+        assert!(extract_browser_url(&format!("{prompt}{url}"), Some(CLAUDE_URL_AFTER)).is_none());
         assert_eq!(
-            extract_claude_sign_in(&format!("{prompt}{url}\nPaste code here if prompted > ")),
+            extract_browser_url(
+                &format!("{prompt}{url}\nPaste code here if prompted > "),
+                Some(CLAUDE_URL_AFTER)
+            ),
             Some(Deliverable::SignInUrl {
                 url: url.to_owned(),
             })
@@ -335,7 +347,7 @@ mod tests {
     #[test]
     fn missing_code_yields_none_so_the_caller_records_the_tail() {
         let only_url = "Open this link\n   https://auth.openai.com/codex/device\n";
-        assert!(extract_codex_device(only_url).is_none());
+        assert!(extract_device_code(only_url, Some("one-time code")).is_none());
     }
 
     #[test]

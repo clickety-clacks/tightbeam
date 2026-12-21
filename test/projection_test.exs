@@ -52,7 +52,11 @@ defmodule Tightbeam.ProjectionTest do
     assert JSON.decode!(encoded) == message.attachments
   end
 
-  test "submitter stays separate from sender and survives canonical replay", %{db: db} do
+  test "submitter stays separate from sender and survives canonical replay" do
+    # The public projection reads the full transcript schema.
+    db = :"db_full_#{System.unique_integer([:positive])}"
+    start_supervised!({DB, path: ":memory:", name: db}, id: :full_schema_db)
+    :ok = Tightbeam.Schema.ensure_all(db)
     submitter = %{"identity" => nil, "displayName" => "Avery"}
 
     assert {:appended, message} =
@@ -67,12 +71,17 @@ defmodule Tightbeam.ProjectionTest do
     assert message.sender == "user:deployment"
     assert message.submitter == submitter
     assert [%{submitter: ^submitter}] = Projection.list_after(db, "shared", nil, 10)
-    assert Tightbeam.Wire.Payloads.server_message(message)["submitter"] == submitter
+    assert public_message(db, message)["submitter"] == submitter
 
     assert {:appended, older} =
-             Projection.append(db, %{session_key: "shared", role: "user", content: "old"})
+             Projection.append(db, %{
+               session_key: "shared",
+               role: "user",
+               content: "old",
+               sender: "user:deployment"
+             })
 
-    refute Map.has_key?(Tightbeam.Wire.Payloads.server_message(older), "submitter")
+    refute Map.has_key?(public_message(db, older), "submitter")
   end
 
   test "client dedupe is idempotent for same content and conflicts for different content", %{
@@ -264,20 +273,6 @@ defmodule Tightbeam.ProjectionTest do
     assert Projection.list_after(db, "k1", List.last(messages).id, 10) == []
   end
 
-  test "tail reports the latest row per session", %{db: db} do
-    {:appended, _} = Projection.append(db, %{session_key: "k1", role: "user", content: "q"})
-
-    {:appended, assistant} =
-      Projection.append(db, %{session_key: "k1", role: "assistant", content: "a"})
-
-    assert Projection.tail(db, "k1") == %{
-             last_message_id: assistant.id,
-             last_message_role: "assistant"
-           }
-
-    assert Projection.tail(db, "empty") == nil
-  end
-
   test "schema cleanup drops legacy read state without migrating it", %{db: db} do
     :ok =
       DB.execute(
@@ -323,4 +318,8 @@ defmodule Tightbeam.ProjectionTest do
 
     assert message =~ "UNIQUE constraint"
   end
+
+  # The public transcript projection served by REST and the change stream.
+  defp public_message(db, message),
+    do: Tightbeam.StateResources.message(Tightbeam.StateResources.query_message(db, message.id))
 end

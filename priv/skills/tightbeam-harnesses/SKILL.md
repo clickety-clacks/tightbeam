@@ -92,6 +92,31 @@ The full proof table lives in `harness-support.md`.
   `:unknown` is always INCOMPLETE.
   Cursor has no captured live/dead fixture pair and returns unknown under
   `DIV-CREDENTIAL-LIVE-CURSOR-NO-FIXTURES`; unknown is INCOMPLETE.
+- CAP-019 quota usage: every harness implements `capacity_reporting?/0` and
+  `capacity_usage/2`, so `tightbeam capacity` discovers usage probing from the
+  registered adapters alone. Claude and Codex read their OAuth usage windows.
+  Antigravity reads `agy usage --json` for each host that holds its shared
+  login; a host registered or provisioned later shows up on the next capacity
+  refresh cycle, without a restart. Pi and Cursor answer
+  `{:unsupported, reason}` and report `CAPACITY_UNSUPPORTED`.
+- CAP-020 provider accounts: every harness adapter implements the account
+  callbacks in `Tightbeam.Harness`, so Claude, Codex, Pi and Antigravity each
+  sign in, serve and remove more than one account, each in its own login home
+  (`tightbeam onboard <provider> --account new --label <label>`). Claude, Codex
+  and Antigravity run their vendor's own sign-in, for the machine default too;
+  Pi banks an OpenCode Go key read from stdin. Adapters also name how an API
+  key is checked and staged, and any local-only launch work. Cursor keeps one
+  API key per machine under `DIV-CURSOR-MACHINE-WIDE-API-KEY`. With
+  `account-switching` on for a harness (off by default), unpinned Claude,
+  Codex, Pi and Antigravity sessions move to another account when theirs runs
+  out; each adapter recognises its own provider's error in
+  `failure_evidence/2`. A conversation its harness no longer has is replaced by
+  a fresh one that receives the session's recent history, on every harness;
+  each adapter recognises that answer in `conversation_missing?/1`. If the
+  adapter reports that a prompt could not start because its unused
+  conversation disappeared, Tightbeam replaces it and retries the same
+  prompt. See
+  `docs/provider-accounts.md`.
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 

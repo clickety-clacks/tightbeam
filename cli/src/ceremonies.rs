@@ -1,7 +1,7 @@
 //! Interactive `setup` and `assimilate` ceremonies.
 
 use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -22,6 +22,7 @@ use crate::dispatch::{self, Endpoint, RequestSpec};
 use crate::harnesses::{self, HarnessCatalog, Onboarding};
 use crate::onboard_emit::{self, Deliverable, Notified};
 use crate::preflight;
+use crate::sign_in_terminal::SignInTerminal;
 
 /// Onboarding ceremony for a provider command.
 pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
@@ -44,15 +45,6 @@ fn staging_path(ready: &serde_json::Value) -> Result<&str, String> {
         .get("stagingPath")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "onboarding did not return a staging path".to_owned())
-}
-
-fn native_claude_executable(ready: &serde_json::Value) -> Result<&Path, String> {
-    ready
-        .get("claudeExecutable")
-        .and_then(serde_json::Value::as_str)
-        .map(Path::new)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| "onboarding did not return an absolute Claude executable".to_owned())
 }
 
 fn lease_id(ready: &serde_json::Value) -> Result<&str, String> {
@@ -119,6 +111,12 @@ struct StageFailure {
     interrupted: bool,
 }
 
+impl From<&str> for StageFailure {
+    fn from(reason: &str) -> Self {
+        reason.to_owned().into()
+    }
+}
+
 impl From<String> for StageFailure {
     fn from(reason: String) -> Self {
         Self {
@@ -137,11 +135,13 @@ impl From<RunError> for StageFailure {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn onboard<S, H>(
     identity: &Identity,
     provider: &str,
     api_key: bool,
     daemon_credential: bool,
+    account: bool,
     local_endpoint: Option<&str>,
     provider_name: Option<&str>,
     endpoint: &Endpoint,
@@ -157,6 +157,7 @@ where
         provider,
         api_key,
         daemon_credential,
+        account,
         local_endpoint,
         provider_name,
         endpoint,
@@ -173,6 +174,7 @@ fn onboard_with_cursor_prerequisite_and_provisioning<S, H, P>(
     provider: &str,
     api_key: bool,
     daemon_credential: bool,
+    account: bool,
     local_endpoint: Option<&str>,
     provider_name: Option<&str>,
     endpoint: &Endpoint,
@@ -190,7 +192,7 @@ where
         optional_setting("TIGHTBEAM_MACHINE").filter(|name| !name.is_empty()),
         provisioned,
     )?;
-    if onboarding(provider) == Some(Onboarding::CursorApiKey) {
+    if onboarding(provider) == Some(Onboarding::CursorApiKey) && !account {
         let cursor_machine = machine.clone().unwrap_or_else(this_host);
         cursor_prerequisite(&cursor_machine)?;
     }
@@ -199,6 +201,7 @@ where
         provider,
         api_key,
         daemon_credential,
+        account,
         local_endpoint,
         provider_name,
         endpoint,
@@ -214,6 +217,7 @@ fn onboard_for_machine<S, H>(
     provider: &str,
     api_key: bool,
     daemon_credential: bool,
+    account: bool,
     local_endpoint: Option<&str>,
     provider_name: Option<&str>,
     endpoint: &Endpoint,
@@ -227,26 +231,18 @@ where
 {
     let implementation = onboarding(provider)
         .ok_or_else(|| format!("no supported onboarding ceremony for {provider}"))?;
-    if implementation == Onboarding::AntigravityNativeLogin {
-        if api_key || daemon_credential {
-            return Err("Antigravity uses its native terminal sign-in.".to_owned());
-        }
-        return onboard_antigravity(
-            identity,
-            endpoint,
-            machine,
-            io::stdin().is_terminal(),
-            send_request,
-            |mut command| command.status(),
-        );
-    }
     let named_endpoint = implementation == Onboarding::NamedOpenAiEndpoint;
     let kind = if named_endpoint || api_key || daemon_credential {
         "apiKey"
     } else {
         "subscription"
     };
-    let native_source = native_onboard_source(provider, kind);
+    // A machine-default subscription whose harness signs in to a login home
+    // asks the gateway for one; released gateways name that source nativeCli.
+    // An account sign-in always gets a login home.
+    let native_source = native_onboard_source(provider, kind).filter(|_| !account);
+    // The gateway prepared the sign-in home and removes it on cancel.
+    let gateway_owns_staging = account || native_source.is_some();
     let begin = dispatch::build_onboard_phase_request(
         identity,
         provider,
@@ -376,17 +372,15 @@ where
         )
         .map_err(StageFailure::from)
     } else if api_key {
-        run_api_key_onboarding(provider, staging, machine, &ceremony).map_err(StageFailure::from)
-    } else if native_source.is_some() {
-        native_claude_executable(&ready)
+        run_api_key_onboarding(provider, machine, &ready["signIn"], &ceremony)
             .map_err(StageFailure::from)
-            .and_then(|claude| run_anthropic_onboarding(claude, staging, &ceremony))
     } else {
-        run_provider_onboarding(provider, staging, &ceremony)
+        // Every subscription sign-in is the step the harness adapter names.
+        run_account_sign_in(&ready["signIn"], &ceremony)
     };
 
     if let Err(failure) = staged {
-        if native_source.is_none() {
+        if !gateway_owns_staging {
             report_cleanup(
                 fs::remove_dir_all(staging),
                 "remove onboarding staging",
@@ -454,7 +448,7 @@ where
             );
         }
         Err(reason) => {
-            if native_source.is_none() {
+            if !gateway_owns_staging {
                 report_cleanup(
                     fs::remove_dir_all(staging),
                     "remove onboarding staging",
@@ -475,104 +469,6 @@ where
         }
     }
     Ok(())
-}
-
-fn onboard_antigravity<S, R>(
-    identity: &Identity,
-    endpoint: &Endpoint,
-    machine: Option<&str>,
-    terminal: bool,
-    send: S,
-    run: R,
-) -> Result<(), String>
-where
-    S: FnOnce(
-        &Endpoint,
-        &RequestSpec,
-        Option<Instant>,
-    ) -> Result<Option<serde_json::Value>, String>,
-    R: FnOnce(ProcessCommand) -> io::Result<ExitStatus>,
-{
-    if !terminal {
-        return Err(
-            "Run tightbeam onboard antigravity in a terminal on the execution host.".into(),
-        );
-    }
-    let begin = dispatch::build_onboard_phase_request(
-        identity,
-        "antigravity",
-        "begin",
-        "subscription",
-        machine,
-        None,
-        None,
-        None,
-    );
-    let plan = send(
-        endpoint,
-        &begin,
-        Some(Instant::now() + Duration::from_secs(130)),
-    )?
-    .ok_or("The gateway did not return a native Antigravity login plan.")?;
-    let path = |field| {
-        plan[field]
-            .as_str()
-            .filter(|value| Path::new(value).is_absolute())
-    };
-    let (Some(binary), Some(home)) = (path("binary"), path("home")) else {
-        return Err("The gateway did not return verified Antigravity paths.".into());
-    };
-    if plan["status"] != "native_login"
-        || machine.is_some_and(|expected| plan["machine"].as_str() != Some(expected))
-    {
-        return Err("The gateway did not confirm the selected Antigravity execution host.".into());
-    }
-
-    // Render only a fixed vendor ceremony. The gateway supplies paths, never a
-    // command or credential. Verify the local binary again before the exec.
-    let releases: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../../priv/antigravity/releases.json"))
-            .expect("invalid packaged Antigravity releases");
-    let pins: serde_json::Map<String, serde_json::Value> = releases
-        .into_iter()
-        .map(|pin| {
-            (
-                pin["sha256"]
-                    .as_str()
-                    .expect("missing packaged Antigravity digest")
-                    .to_owned(),
-                pin,
-            )
-        })
-        .collect();
-    let request = serde_json::json!({"binary": binary, "home": home, "pins": pins});
-    let mut command = ProcessCommand::new("/usr/bin/python3");
-    command.args([
-        "-I",
-        "-c",
-        include_str!("../../priv/antigravity/target_runtime.py"),
-        "login",
-        &request.to_string(),
-    ]);
-    command
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    match run(command) {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => match status.code() {
-            Some(code) => Err(format!(
-                "Antigravity sign-in did not complete (exit {code}). Retry on the execution host."
-            )),
-            None => Err(
-                "Antigravity sign-in did not complete (terminated by signal). Retry on the execution host."
-                    .into(),
-            ),
-        },
-        Err(error) => Err(format!(
-            "Could not start Antigravity sign-in on the execution host: {error}"
-        )),
-    }
 }
 
 /// The gateway has to SAY it onboarded. A 2xx only says the request arrived.
@@ -922,7 +818,11 @@ fn run_local_openai_onboarding(
     let provider_name = normalize_local_openai_name(provider_name)?;
     let endpoint = normalize_local_openai_endpoint(endpoint)?;
     let optional_key = if api_key {
-        Some(read_api_key("local-openai")?)
+        Some(read_api_key(
+            "local-openai",
+            harnesses::packaged_provider("local-openai")
+                .and_then(|(_, provider)| provider.key_variable.as_deref()),
+        )?)
     } else {
         None
     };
@@ -1107,19 +1007,224 @@ fn bank_local_openai_credential(
     })
 }
 
-fn native_onboard_source(provider: &str, kind: &str) -> Option<&'static str> {
-    (provider == "anthropic" && kind == "subscription").then_some("nativeCli")
-}
-
-fn run_provider_onboarding(
-    provider: &str,
-    staging: &str,
+/// Carry out the sign-in step a harness adapter named for one account's login
+/// home. A program is the vendor's own sign-in, run interactively. A secret is
+/// read from stdin and written into the login home in the adapter's format.
+fn run_account_sign_in(
+    step: &serde_json::Value,
     ceremony: &Ceremony<'_>,
 ) -> Result<(), StageFailure> {
-    match onboarding(provider) {
-        Some(Onboarding::OpenAiLogin) => run_openai_onboarding(staging, ceremony),
-        _ => Err(format!("unsupported provider: {provider}").into()),
+    match step["method"].as_str() {
+        Some("program") => {
+            let argv = step["argv"]
+                .as_array()
+                .and_then(|argv| {
+                    argv.iter()
+                        .map(|arg| arg.as_str())
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|argv| !argv.is_empty())
+                .ok_or("the gateway returned a sign-in program without a command")?;
+            let program = sign_in_program(argv[0], &search_path()).map_err(StageFailure::from)?;
+            let mut command = ProcessCommand::new(program);
+            command
+                .args(&argv[1..])
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            if let Some(env) = step["env"].as_object() {
+                for (name, value) in env {
+                    let value = value
+                        .as_str()
+                        .ok_or("the gateway returned a non-text sign-in environment value")?;
+                    command.env(name, value);
+                }
+            }
+            if let Some(unset) = step["unset"].as_array() {
+                for name in unset.iter().filter_map(|name| name.as_str()) {
+                    command.env_remove(name);
+                }
+            }
+            let drive = SignInDrive::from_step(step);
+            let mut emitted = false;
+            let mut buffer = Vec::new();
+            let outcome = supervise_teed(command, &drive, ceremony, &mut emitted, &mut buffer);
+
+            // A sign-in that prints a deliverable (a URL, a device code) the
+            // parser did not recognise still reaches the operator: any output
+            // that was not an operator cancel is delivered as its raw tail.
+            // The fallback never gates on vendor wording, because wording drift
+            // is exactly what it exists to survive.
+            let interrupted = matches!(&outcome, Err(error) if error.is_interrupted());
+            if drive.deliverable.is_some() && !emitted && !interrupted {
+                let text = String::from_utf8_lossy(&buffer);
+                let tail = onboard_emit::raw_tail(&text, 4096);
+                if !tail.is_empty() {
+                    emit_delivery(ceremony, &Deliverable::RawTail { tail }, None);
+                }
+            }
+
+            let status = outcome.map_err(StageFailure::from)?;
+            let what = drive.label;
+            if !status.success() {
+                return Err(format!("{what} failed: {status}").into());
+            }
+            for path in step["expect"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.as_str())
+            {
+                sign_in_left_credential(Path::new(path), &what).map_err(StageFailure::from)?;
+            }
+            Ok(())
+        }
+        Some("secret") => {
+            let path = step["path"]
+                .as_str()
+                .filter(|path| Path::new(path).is_absolute())
+                .ok_or("the gateway returned a sign-in secret without an absolute path")?;
+            if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
+                let prompt = step["prompt"].as_str().unwrap_or("the secret");
+                return Err(format!(
+                    "pipe {prompt} on stdin, for example: printf '%s' \"$KEY\" | tightbeam onboard {} --account ...",
+                    ceremony.provider
+                )
+                .into());
+            }
+            let secret = read_api_key_from(&mut io::stdin()).map_err(StageFailure::from)?;
+            let bytes = account_secret_bytes(&step["template"], &secret)?;
+            write_private_file(Path::new(path), &bytes).map_err(StageFailure::from)
+        }
+        _ => Err("the gateway returned an unsupported sign-in step"
+            .to_owned()
+            .into()),
     }
+}
+
+/// What one vendor sign-in prints that the operator may need while it runs: a
+/// browser URL, or a device code the vendor then polls on. The adapter names it,
+/// so no provider name is consulted here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignInDeliverable {
+    BrowserUrl,
+    DeviceCode,
+}
+
+/// How to supervise one sign-in program, as the adapter's spec describes it.
+#[derive(Clone, Debug)]
+struct SignInDrive {
+    label: String,
+    deliverable: Option<SignInDeliverable>,
+    /// The vendor's own words the deliverable follows, as the adapter names them.
+    deliverable_after: Option<String>,
+    deliverable_timeout: Option<Duration>,
+}
+
+impl SignInDrive {
+    fn from_step(step: &serde_json::Value) -> Self {
+        Self {
+            label: step["label"]
+                .as_str()
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or("sign-in")
+                .to_owned(),
+            deliverable: match step["deliverable"].as_str() {
+                Some("browserUrl") => Some(SignInDeliverable::BrowserUrl),
+                Some("deviceCode") => Some(SignInDeliverable::DeviceCode),
+                _ => None,
+            },
+            deliverable_after: step["deliverableAfter"]
+                .as_str()
+                .filter(|after| !after.is_empty())
+                .map(str::to_owned),
+            deliverable_timeout: step["deliverableTimeoutSeconds"]
+                .as_u64()
+                .map(Duration::from_secs),
+        }
+    }
+
+    fn extract(&self, output: &str) -> Option<Deliverable> {
+        match self.deliverable? {
+            SignInDeliverable::BrowserUrl => {
+                onboard_emit::extract_browser_url(output, self.deliverable_after.as_deref())
+            }
+            SignInDeliverable::DeviceCode => {
+                onboard_emit::extract_device_code(output, self.deliverable_after.as_deref())
+            }
+        }
+    }
+}
+
+/// A subscription on a harness whose registry entry signs in to a login home
+/// names that source; released gateways call it nativeCli.
+fn native_onboard_source(provider: &str, kind: &str) -> Option<&'static str> {
+    (kind == "subscription" && harnesses::login_home_sign_in(provider)).then_some("nativeCli")
+}
+
+/// A bare program name is found on this host's search path before it runs, so
+/// a missing vendor CLI is reported by name instead of as a raw spawn error.
+fn sign_in_program(program: &str, search_path: &str) -> Result<PathBuf, String> {
+    if program.contains('/') {
+        return Ok(PathBuf::from(program));
+    }
+    preflight::on_path(program, search_path)
+        .ok_or_else(|| preflight::missing_harness_cli(program, program, &this_host(), search_path))
+}
+
+/// The verdict on a sign-in whose adapter names the file it must leave behind:
+/// the exit status AND that file, because a vendor login that is cancelled can
+/// exit zero and write nothing. Reading the file answers "is there one", not
+/// "does it work"; the gateway's finish step validates it.
+fn sign_in_left_credential(path: &Path, what: &str) -> Result<(), String> {
+    let staged = match fs::metadata(&path) {
+        Ok(metadata) if metadata.len() > 0 => return Ok(()),
+        Ok(_) => "left an empty credential file".to_owned(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "wrote no credential".to_owned(),
+        Err(error) => format!("left a credential this host cannot read ({error})"),
+    };
+    // Named as the LIKELY cause: a cancelled login and a vendor failure that
+    // also exits zero look the same from here.
+    Err(format!(
+        "{what} reported success but {staged} at {}. A vendor sign-in that is \
+         cancelled can exit zero, so the likely cause is that the sign-in was \
+         interrupted or declined. Nothing was banked -- the credential on this \
+         host is unchanged. Re-run the ceremony.",
+        path.display()
+    ))
+}
+
+/// Render a sign-in secret into the adapter's template: every string equal to
+/// `{{secret}}` becomes the secret.
+fn account_secret_bytes(template: &serde_json::Value, secret: &str) -> Result<Vec<u8>, String> {
+    fn fill(value: &mut serde_json::Value, secret: &str) {
+        match value {
+            serde_json::Value::String(text) if text == "{{secret}}" => *text = secret.to_owned(),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|item| fill(item, secret)),
+            serde_json::Value::Object(map) => map.values_mut().for_each(|item| fill(item, secret)),
+            _ => {}
+        }
+    }
+    if template.is_null() {
+        return Err("the gateway returned a sign-in secret without a template".to_owned());
+    }
+    let mut value = template.clone();
+    fill(&mut value, secret);
+    match value {
+        serde_json::Value::String(text) => Ok(text.into_bytes()),
+        other => Ok(serde_json::to_vec(&other).expect("JSON value serializes")),
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| format!("could not write the sign-in to {}: {error}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("could not write the sign-in to {}: {error}", path.display()))
 }
 
 /// The non-interactive credential ceremony: a key on stdin, one live validation
@@ -1131,30 +1236,81 @@ fn run_provider_onboarding(
 /// error, which is exactly the masquerade the preflight exists to end.
 fn run_api_key_onboarding(
     provider: &str,
-    staging: &str,
     machine: Option<&str>,
+    step: &serde_json::Value,
     ceremony: &Ceremony<'_>,
 ) -> Result<(), String> {
-    let key = read_api_key(provider)?;
-    let implementation = onboarding(provider);
-    let configured_model = if implementation == Some(Onboarding::OpenCodeGoKey) {
-        optional_setting("TIGHTBEAM_DEFAULT_MODEL")
-    } else {
-        None
-    };
-    validate_api_key(
-        provider,
-        &key,
-        machine,
-        configured_model.as_deref(),
-        ceremony.deadline,
-    )?;
-    match implementation {
-        Some(Onboarding::OpenAiLogin) => bank_openai_api_key(staging, &key, ceremony),
-        Some(Onboarding::AnthropicOAuth) => bank_anthropic_api_key(staging, &key),
-        Some(Onboarding::CursorApiKey) => bank_cursor_api_key(staging, &key),
-        Some(Onboarding::OpenCodeGoKey) => bank_opencode_go_api_key(staging, &key),
-        _ => Err(format!("unsupported provider: {provider}")),
+    let key = read_api_key(provider, step["keyVariable"].as_str())?;
+    validate_api_key(&step["validate"], &key, machine, ceremony.deadline)?;
+    run_api_key_step(step, &key, ceremony)
+}
+
+/// Stage a validated API key the way the harness adapter names: write it
+/// through the step's template, or hand it to the step's program on stdin.
+/// The key never reaches an argument or an environment variable.
+fn run_api_key_step(
+    step: &serde_json::Value,
+    key: &str,
+    ceremony: &Ceremony<'_>,
+) -> Result<(), String> {
+    match step["method"].as_str() {
+        Some("secret") => {
+            let path = step["path"]
+                .as_str()
+                .filter(|path| Path::new(path).is_absolute())
+                .ok_or("the gateway returned an API-key step without an absolute path")?;
+            let bytes = account_secret_bytes(&step["template"], key)?;
+            write_private_file(Path::new(path), &bytes)
+        }
+        Some("program") if step["stdin"].as_str() == Some("secret") => {
+            let argv = step["argv"]
+                .as_array()
+                .and_then(|argv| {
+                    argv.iter()
+                        .map(|arg| arg.as_str())
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|argv| !argv.is_empty())
+                .ok_or("the gateway returned an API-key program without a command")?;
+            let program = sign_in_program(argv[0], &search_path())?;
+            let mut command = ProcessCommand::new(program);
+            command
+                .args(&argv[1..])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            if let Some(env) = step["env"].as_object() {
+                for (name, value) in env {
+                    let value = value
+                        .as_str()
+                        .ok_or("the gateway returned a non-text API-key environment value")?;
+                    command.env(name, value);
+                }
+            }
+            if let Some(unset) = step["unset"].as_array() {
+                for name in unset.iter().filter_map(|name| name.as_str()) {
+                    command.env_remove(name);
+                }
+            }
+            let what = SignInDrive::from_step(step).label;
+            let status = run_bounded(command, &what, ceremony.deadline, Some(key.as_bytes()))?;
+            if !status.success() {
+                return Err(format!("{what} failed: {status}"));
+            }
+            for path in step["expect"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.as_str())
+            {
+                sign_in_left_credential(Path::new(path), &what)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "the gateway named no API-key step for {}; update the gateway to this CLI's version",
+            ceremony.provider
+        )),
     }
 }
 
@@ -1167,9 +1323,9 @@ fn run_api_key_onboarding(
 /// path is non-interactive by design anyway. So the terminal case is refused
 /// with the exact command that works, which is also the form codex's own
 /// `login --with-api-key` documents.
-fn read_api_key(provider: &str) -> Result<String, String> {
+fn read_api_key(provider: &str, variable: Option<&str>) -> Result<String, String> {
     if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-        return Err(api_key_needs_a_pipe(provider));
+        return Err(api_key_needs_a_pipe(provider, variable));
     }
     read_api_key_from(&mut io::stdin())
 }
@@ -1188,30 +1344,26 @@ fn read_api_key_from(reader: &mut impl io::Read) -> Result<String, String> {
 /// Split out so the sentence can be pinned by a test: `read_api_key` calls
 /// `isatty` directly and a unit test cannot stub that, but the remedy it prints
 /// is the whole value of the refusal. Same shape, and same reason, as
-/// `unnamed_machine`.
-fn api_key_needs_a_pipe(provider: &str) -> String {
-    let kind = onboarding(provider);
-    let variable = match kind {
-        Some(Onboarding::CursorApiKey) => "CURSOR_API_KEY",
-        Some(Onboarding::OpenAiLogin) => "OPENAI_API_KEY",
-        Some(Onboarding::OpenCodeGoKey) => "OPENCODE_API_KEY",
-        Some(Onboarding::NamedOpenAiEndpoint) => "LOCAL_OPENAI_API_KEY",
-        _ => "ANTHROPIC_API_KEY",
-    };
-    let options = if kind == Some(Onboarding::NamedOpenAiEndpoint) {
+/// `unnamed_machine`. The variable is the one the harness adapter names.
+fn api_key_needs_a_pipe(provider: &str, variable: Option<&str>) -> String {
+    let options = if onboarding(provider) == Some(Onboarding::NamedOpenAiEndpoint) {
         " --name NAME --endpoint URL"
     } else {
         ""
     };
     let command = format!("tightbeam onboard {provider}{options} --api-key");
+    let source = match variable {
+        Some(variable) => format!("printenv {variable}"),
+        None => "cat <file holding the key>".to_owned(),
+    };
     format!(
         "--api-key reads the key from stdin and will not read from a terminal, because a key \
          typed at a prompt ends up in your shell scrollback. Pipe it in instead, e.g.\n  \
-         printenv {variable} | {command}"
+         {source} | {command}"
     )
 }
 
-fn opencode_go_validation_request_id() -> String {
+fn validation_request_id() -> String {
     let minted = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1219,121 +1371,140 @@ fn opencode_go_validation_request_id() -> String {
     format!("tightbeam-onboard-{}-{minted}", std::process::id())
 }
 
-fn opencode_go_validation_model(configured: Option<&str>) -> Result<&str, String> {
+/// The vendor's name for messages, from the adapter's check.
+fn validation_name(check: &serde_json::Value) -> &str {
+    check["name"].as_str().unwrap_or("the provider")
+}
+
+/// The model the check names: the operator's setting with the adapter's prefix
+/// removed. A setting outside that prefix is not this vendor's model, so the
+/// check is not made.
+fn validation_model(
+    check: &serde_json::Value,
+    configured: Option<&str>,
+) -> Result<Option<String>, String> {
+    let rule = &check["model"];
+    if rule.is_null() {
+        return Ok(None);
+    }
+    let setting = rule["setting"].as_str().unwrap_or("the model setting");
+    let prefix = rule["prefix"].as_str().unwrap_or("");
+    let name = validation_name(check);
+    let remedy = format!(
+        "No authenticated request was made and nothing was banked. Set {setting} to a \
+         {prefix}<model> selection and retry."
+    );
     match configured {
         Some(configured) => configured
-            .strip_prefix("opencode-go/")
+            .strip_prefix(prefix)
             .filter(|model| !model.is_empty())
+            .map(|model| Some(model.to_owned()))
             .ok_or_else(|| {
                 format!(
-                    "OpenCode Go API-key validation is unverified because the configured model \
-                 selection {configured:?} is not an OpenCode Go model. No authenticated request \
-                 was made and nothing was banked. Set TIGHTBEAM_DEFAULT_MODEL to an \
-                 opencode-go/<model> selection and retry."
+                    "{name} API-key validation is unverified because the configured model \
+                     selection {configured:?} is not a {name} model. {remedy}"
                 )
             }),
-        None => Err(
-            "OpenCode Go API-key validation is unverified because no configured model selection \
-             is available. No authenticated request was made and nothing was banked. Set \
-             TIGHTBEAM_DEFAULT_MODEL to an opencode-go/<model> selection and retry."
-                .to_owned(),
-        ),
+        None => Err(format!(
+            "{name} API-key validation is unverified because no configured model selection \
+             is available. {remedy}"
+        )),
     }
 }
 
-fn opencode_go_validation_body(model: &str) -> serde_json::Value {
-    serde_json::json!({
-        "model": model,
-        "input": [{
-            "role": "user",
-            "content": [{"type": "input_text", "text": "Reply with OK."}]
-        }],
-        "max_output_tokens": 16,
-        "stream": false,
-        "store": false
-    })
+/// Fill the check's placeholders in one text value.
+fn validation_text(text: &str, key: &str, request_id: &str, model: Option<&str>) -> String {
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{key}:"));
+    text.replace("{{secretBasic}}", &basic)
+        .replace("{{secret}}", key)
+        .replace("{{requestId}}", request_id)
+        .replace("{{model}}", model.unwrap_or(""))
 }
 
-/// One authenticated models call, made from THIS host, before anything is banked.
+fn validation_body(
+    value: &serde_json::Value,
+    key: &str,
+    request_id: &str,
+    model: Option<&str>,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => {
+            serde_json::Value::String(validation_text(text, key, request_id, model))
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| validation_body(item, key, request_id, model))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(name, item)| (name.clone(), validation_body(item, key, request_id, model)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// One authenticated call, made from THIS host, before anything is banked.
+/// The harness adapter names the request (`validate` on its API-key step).
 ///
 /// Made in-process with the HTTP client the CLI already carries, so the key never
 /// reaches a command line -- not even a `curl` invocation this process would
 /// spawn, which would put a billing credential in the process table.
-///
-/// Recorded 2026-07-28 against both original routes with deliberately invalid keys:
-/// anthropic answers `x-api-key` with 401 "API key is invalid.", and openai
-/// answers a bearer key with 401 `invalid_api_key`. The openai result is the
-/// load-bearing one: a ChatGPT subscription token is refused from that same route
-/// with 403 naming the missing scope `api.model.read`, so the route does
-/// distinguish the two kinds. Recorded 2026-08-23 against OpenCode Go with a
-/// valid key: a Pi-shaped Responses request for `gpt-5.6-luna` returned 200 and
-/// Pi reported `stop_reason=stop`. The request floor of 16 output tokens is the
-/// provider minimum that Pi applies itself.
 fn validate_api_key(
-    provider: &str,
+    check: &serde_json::Value,
     key: &str,
     machine: Option<&str>,
-    configured_model: Option<&str>,
     deadline: Instant,
 ) -> Result<(), String> {
+    if !check.is_object() {
+        return Err(
+            "the gateway named no API-key check; update the gateway to this CLI's version"
+                .to_owned(),
+        );
+    }
     let host = machine.map(str::to_owned).unwrap_or_else(this_host);
-    let provider = provider.to_owned();
+    let configured_model = check["model"]["setting"]
+        .as_str()
+        .and_then(optional_setting);
+    let check = check.clone();
     let key = key.to_owned();
-    let configured_model = configured_model.map(str::to_owned);
     validation_before_deadline(deadline, "API-key validation", move |remaining| {
-        validate_api_key_with_timeout(
-            &provider,
-            &key,
-            &host,
-            configured_model.as_deref(),
-            remaining,
-        )
+        validate_api_key_with_timeout(&check, &key, &host, configured_model.as_deref(), remaining)
     })
 }
 
 fn validate_api_key_with_timeout(
-    provider: &str,
+    check: &serde_json::Value,
     key: &str,
     host: &str,
     configured_model: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
+    let name = validation_name(check);
+    let model = validation_model(check, configured_model)?;
+    let request_id = validation_request_id();
+    let url = check["url"]
+        .as_str()
+        .ok_or("the gateway returned an API-key check without a URL")?;
     let agent = validation_agent(timeout);
-    let response = match onboarding(provider) {
-        Some(Onboarding::AnthropicOAuth) => agent
-            .get(&crate::provider_endpoints::url(
-                "https://api.anthropic.com/v1/models?limit=1",
-            )?)
-            .set("x-api-key", key)
-            .set("anthropic-version", "2023-06-01")
-            .call(),
-        Some(Onboarding::OpenAiLogin) => agent
-            .get(&crate::provider_endpoints::url(
-                "https://api.openai.com/v1/models",
-            )?)
-            .set("authorization", &format!("Bearer {key}"))
-            .call(),
-        // Cursor documents /v0/me with HTTP Basic authentication: the API key
-        // is the username and the password is empty. A rejected key still comes
-        // back HTTP 401, handled by the shared Status(..) arm below exactly as
-        // anthropic/openai are.
-        Some(Onboarding::CursorApiKey) => {
-            let (url, (name, value)) = cursor_api_key_probe(key);
-            agent.get(url).set(name, &value).call()
-        }
-        Some(Onboarding::OpenCodeGoKey) => {
-            let model = opencode_go_validation_model(configured_model)?;
-            let request_id = opencode_go_validation_request_id();
-            agent
-                .post("https://opencode.ai/zen/go/v1/responses")
-                .set("authorization", &format!("Bearer {key}"))
-                .set("x-opencode-client", "pi")
-                .set("x-opencode-session", &request_id)
-                .set("x-client-request-id", &request_id)
-                .set("content-type", "application/json")
-                .send_string(&opencode_go_validation_body(model).to_string())
-        }
-        _ => return Err(format!("unsupported provider: {provider}")),
+    let method = check["method"].as_str().unwrap_or("GET");
+    let mut request = agent.request(method, &crate::provider_endpoints::url(url)?);
+    for (header, value) in check["headers"].as_object().into_iter().flatten() {
+        let value = value
+            .as_str()
+            .ok_or("the gateway returned a non-text API-key check header")?;
+        request = request.set(
+            header,
+            &validation_text(value, key, &request_id, model.as_deref()),
+        );
+    }
+    let response = if check["body"].is_null() {
+        request.call()
+    } else {
+        let body = validation_body(&check["body"], key, &request_id, model.as_deref());
+        request.send_string(&body.to_string())
     };
 
     match response {
@@ -1341,12 +1512,12 @@ fn validate_api_key_with_timeout(
         Err(ureq::Error::Status(status, response)) => {
             let body = match response.into_string() {
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                    return Err(unvalidated_api_key(provider, &error.to_string(), host));
+                    return Err(unvalidated_api_key(name, &error.to_string(), host));
                 }
                 read => rejected_body_text(read, key),
             };
             Err(api_key_status_error(
-                provider,
+                check,
                 configured_model,
                 status,
                 body.trim(),
@@ -1354,204 +1525,41 @@ fn validate_api_key_with_timeout(
             ))
         }
         Err(ureq::Error::Transport(error)) => {
-            Err(unvalidated_api_key(provider, &error.to_string(), host))
+            Err(unvalidated_api_key(name, &error.to_string(), host))
         }
     }
 }
 
+/// Only the statuses the adapter names as a bad key blame the key; any other
+/// refusal may be about the model or access.
 fn api_key_status_error(
-    provider: &str,
+    check: &serde_json::Value,
     configured_model: Option<&str>,
     status: u16,
     body: &str,
     host: &str,
 ) -> String {
-    if onboarding(provider) == Some(Onboarding::OpenCodeGoKey) && status != 401 {
+    let name = validation_name(check);
+    let rejects_key = match check["rejectedStatuses"].as_array() {
+        Some(statuses) => statuses
+            .iter()
+            .any(|code| code.as_u64() == Some(status.into())),
+        None => true,
+    };
+    if !rejects_key {
         let selection = configured_model.unwrap_or("<missing>");
         return format!(
-            "OpenCode Go validation did not establish that the API key is invalid on {host}: \
+            "{name} validation did not establish that the API key is invalid on {host}: \
              configured selection {selection:?} returned HTTP {status} {body}. This may be a \
-             model or access rejection. Nothing was banked and the opencode-go credential on \
+             model or access rejection. Nothing was banked and the {name} credential on \
              {host} is unchanged."
         );
     }
 
     format!(
-        "the {provider} API key was rejected on {host}: HTTP {status} {body}. Nothing was \
-         banked -- the {provider} credential on {host} is unchanged."
+        "the {name} API key was rejected on {host}: HTTP {status} {body}. Nothing was \
+         banked -- the {name} credential on {host} is unchanged."
     )
-}
-
-fn cursor_api_key_probe(key: &str) -> (&'static str, (&'static str, String)) {
-    let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{key}:"));
-    (
-        "https://api.cursor.com/v0/me",
-        ("authorization", format!("Basic {credentials}")),
-    )
-}
-
-/// Let codex write its own `auth.json`.
-///
-/// `codex login --with-api-key` reads the key from stdin (verified present in
-/// codex-cli 0.145.0) and banks it in `CODEX_HOME` in whatever shape that version
-/// of codex reads back. Writing that file ourselves would mean guessing at
-/// `auth_mode`'s api-key spelling and at which fields codex requires -- a guess
-/// that would rot the next time codex ships. The subscription leg already defers
-/// to `codex login --device-auth` for exactly this reason.
-///
-/// Bounded by the same watchdog as every other ceremony child: a new path that
-/// spawned an unbounded child would reopen the orphan leak the watchdog closed.
-fn bank_openai_api_key(staging: &str, key: &str, ceremony: &Ceremony<'_>) -> Result<(), String> {
-    let codex = harness_cli(ceremony.provider, ceremony)?;
-    let mut command = ProcessCommand::new(&codex);
-    command
-        .args(["login", "--with-api-key"])
-        .env("CODEX_HOME", staging)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    let status = run_bounded(
-        command,
-        "codex login --with-api-key",
-        ceremony.deadline,
-        Some(key.as_bytes()),
-    )?;
-
-    codex_staged_a_credential(status, staging, "`codex login --with-api-key`")
-}
-
-/// The verdict on a codex leg: its exit status AND the file it was supposed to leave
-/// behind, because for codex the first does not imply the second.
-///
-/// Measured against codex-cli 0.146.0: ctrl-c at the device-code prompt exits ZERO and
-/// writes nothing. Cancelling is a normal exit for codex -- its own screen offers cancel
-/// as the expected move -- so an exit code cannot distinguish "logged in" from "the
-/// operator changed their mind". Trusting it staged an empty home, ran on to `finish`, and
-/// let the GATEWAY be the first thing to notice: the operator's ctrl-c came back as
-/// `device_auth_failed`, a message blaming the device authorization for something they
-/// did deliberately. The same misattribution "not captured" used to make on the anthropic
-/// side, which is what that leg's refusal reasons exist to prevent.
-///
-/// The anthropic leg has never had this hole because it validates what it captured before
-/// staging it. This is the same check on the same axis. It reads a file rather than making
-/// a live call because for openai the credential is codex's to write and ours only to hand
-/// on -- so the question here is not "does this credential work" but "is there one".
-///
-/// The filename is DUPLICATED, not shared, and that is worth knowing before someone
-/// changes it. The gateway installs from `auth.json` in the staging directory by writing
-/// that literal out twice -- credentials.ex:734 for a local install and :796, reached from
-/// :762, for an ssh one -- and neither is reachable from here: `staged_path/2` is `defp`.
-/// So this is a third copy of a name three places already hardcode, and the only thing
-/// keeping them honest is that they agree. Making it one fact is a real change with its
-/// own review, not a comment.
-fn codex_staged_a_credential(status: ExitStatus, staging: &str, what: &str) -> Result<(), String> {
-    if !status.success() {
-        return Err(format!("{what} failed: {status}"));
-    }
-
-    let path = std::path::Path::new(staging).join("auth.json");
-    let staged = match fs::metadata(&path) {
-        Ok(metadata) if metadata.len() > 0 => return Ok(()),
-        Ok(_) => "left an empty credential file".to_owned(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => "wrote no credential".to_owned(),
-        Err(error) => format!("left a credential this host cannot read ({error})"),
-    };
-
-    // Named as the LIKELY cause, not the cause. A cancelled login and a codex that failed
-    // while exiting zero are indistinguishable from here, and inventing a way to tell them
-    // apart would mean guessing at codex's exit codes -- the thing that produced this bug.
-    Err(format!(
-        "{what} reported success but {staged} at {}. codex exits zero when a device-code \
-         login is cancelled, so the likely cause is that the login was interrupted or \
-         declined; a codex failure that also exits zero looks the same from here. Nothing \
-         was banked -- the openai credential on this host is unchanged. Re-run the ceremony.",
-        path.display()
-    ))
-}
-
-/// Claude has no equivalent CLI affordance -- it takes its credential from the
-/// environment -- so the key is staged directly, under the same filename the
-/// subscription ceremony stages, at the same 0600. Everything downstream (the
-/// install, the metadata, the home reconcile) is then identical between the two
-/// kinds; only the recorded kind differs.
-fn bank_anthropic_api_key(staging: &str, key: &str) -> Result<(), String> {
-    let path = std::path::Path::new(staging).join(".credentials.json");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|error| format!("could not stage the API key at {}: {error}", path.display()))?;
-    file.write_all(key.as_bytes())
-        .map_err(|error| format!("could not stage the API key at {}: {error}", path.display()))
-}
-
-/// Cursor, like anthropic, has no CLI login affordance a headless host can drive
-/// -- cursor-agent takes its key ONLY from the CURSOR_API_KEY environment
-/// variable -- so the validated key is staged directly, at 0600, under the
-/// `api-key` name the gateway's cursor install reads (credentials.ex
-/// `staged_path(:cursor, _)`). The bytes are the bare key; the harness injects
-/// them as CURSOR_API_KEY at spawn, so nothing downstream links this into a home.
-fn bank_cursor_api_key(staging: &str, key: &str) -> Result<(), String> {
-    let path = std::path::Path::new(staging).join("api-key");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|error| format!("could not stage the API key at {}: {error}", path.display()))?;
-    file.write_all(key.as_bytes())
-        .map_err(|error| format!("could not stage the API key at {}: {error}", path.display()))
-}
-
-/// Pi reads OpenCode Go credentials from its native `auth.json` provider map.
-/// The key is serialized directly into the file; it never reaches a child
-/// process, an argument, or an environment variable.
-fn bank_opencode_go_api_key(staging: &str, key: &str) -> Result<(), String> {
-    let path = std::path::Path::new(staging).join("auth.json");
-    let bytes = serde_json::to_vec(&serde_json::json!({
-        "opencode-go": {"type": "api_key", "key": key}
-    }))
-    .map_err(|error| format!("could not encode the Pi credential: {error}"))?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|error| format!("could not stage the API key at {}: {error}", path.display()))?;
-    file.write_all(&bytes)
-        .map_err(|error| format!("could not stage the API key at {}: {error}", path.display()))
-}
-
-/// The vendor binary a provider's ceremony invokes, checked to be reachable first.
-///
-/// Both legs used to discover this the hard way. openai exec'd `codex` and surfaced the
-/// raw `No such file or directory (os error 2)`, naming nothing. anthropic ran `claude`
-/// under script(1), which on linux exits 0 regardless of its child, so a missing claude
-/// produced an empty transcript and the message blamed token parsing for a
-/// `command not found` that had leaked past incidentally.
-///
-/// The NAME comes from the harness projection's `cli_binary`, the same field
-/// assimilate's probe uses, so a renamed vendor binary follows the catalog rather than
-/// this file. The existing lease authorizes the ceremony. A live descriptor
-/// selects the executable, and the packaged recipe supplies the legacy fallback.
-fn harness_cli(provider: &str, ceremony: &Ceremony<'_>) -> Result<String, String> {
-    let packaged = harnesses::packaged_provider(provider)
-        .ok_or_else(|| format!("unsupported provider: {provider}"))?;
-    let catalog = (ceremony.load_harnesses)(ceremony.endpoint, ceremony.deadline)?;
-    let selected = harnesses::onboarding_harness(packaged, catalog.as_ref())?;
-    let binary = &selected.cli_binary;
-    let search_path = search_path();
-    require_on_path(
-        binary,
-        &search_path,
-        &preflight::missing_harness_cli(binary, &selected.wire_name, &this_host(), &search_path),
-    )?;
-    Ok(binary.clone())
 }
 
 /// The search path is passed in rather than read here, so the check is exercisable
@@ -1761,115 +1769,83 @@ fn write_delivery_file(provider: &str, minted_ms: i64, contents: &str) -> Option
     }
 }
 
-/// codex's device code appears on stdout the instant it is minted, then codex POLLS for up to
-/// fifteen minutes for the operator to approve in a browser. The operator therefore needs the
-/// code BEFORE codex exits -- so this TEES stdout: the supervise drive forwards every byte to
-/// the real terminal (passthrough preserved for an operator who IS watching) while buffering
-/// it, and the moment the URL+code parse out it emits the delivery mid-run. This is not the
-/// old scrape it superseded: that echoed to an operator who could already see the screen;
-/// this delivers to one who cannot.
-///
-/// The tee is done SINGLE-THREADED inside a custom drive (`attend_teed`) that mirrors
-/// `attend`'s exit/interrupt/expire loop exactly and reads the same `Supervised` predicates,
-/// so the INTERRUPTED classification and lease watchdog are preserved. `attend` itself is
-/// untouched for every other ceremony.
-fn run_openai_onboarding(staging: &str, ceremony: &Ceremony<'_>) -> Result<(), StageFailure> {
-    let codex = harness_cli(ceremony.provider, ceremony).map_err(StageFailure::from)?;
-    let mut command = ProcessCommand::new(&codex);
-    command
-        .args(["login", "--device-auth"])
-        .env("CODEX_HOME", staging)
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    let mut emitted = false;
-    let mut buffer = Vec::<u8>::new();
-
-    let outcome = supervise_teed(command, ceremony, &mut emitted, &mut buffer);
-
-    // Miss path: codex produced a sign-in block we could not parse (a format drift), and it
-    // was not an operator cancel. Record the raw teed tail so the deliverable is never
-    // invisible -- loud degradation, exactly as ruled.
-    // The fallback must NOT gate on codex's vendor wording ("device", "one-time code"): the
-    // drift it exists to survive is precisely a change to that wording, so gating on it
-    // reintroduces the silent-loss class this work item removes. Any non-empty output we
-    // failed to parse into a code, that was not an operator cancel, earns the raw tail;
-    // raw_tail's own trim guards the whitespace-only case.
-    let interrupted = matches!(&outcome, Err(error) if error.is_interrupted());
-    if !emitted && !interrupted {
-        let text = String::from_utf8_lossy(&buffer);
-        let tail = onboard_emit::raw_tail(&text, 4096);
-        if !tail.is_empty() {
-            emit_delivery(ceremony, &Deliverable::RawTail { tail }, None);
-        }
-    }
-
-    let status = outcome.map_err(StageFailure::from)?;
-    codex_staged_a_credential(status, staging, "OpenAI device-code onboarding")
-        .map_err(StageFailure::from)
-}
-
 /// Spawn a device-auth child with its stdout TEED, and drive it under the lease with
 /// `attend_teed`. Forces the two things the tee needs and nothing provider-specific: a piped
-/// stdout, and the child's own process group (setpgid, so the lease watchdog can terminate the
-/// whole ceremony group -- the same setup `run_bounded_inner` does, replicated because the tee
-/// needs a custom `supervise` drive rather than the shared `attend`-only one). The caller
+/// stdout, and the child's own process group, so the lease watchdog can terminate the whole
+/// ceremony group: a session on a private terminal when the operator is at one
+/// (`SignInTerminal`), else setpgid as in `run_bounded_inner`. The setup is replicated because
+/// the tee needs a custom `supervise` drive rather than the shared `attend`-only one. The caller
 /// configures everything else (program, args, env, stdin, stderr).
 ///
-/// Extracted from `run_openai_onboarding` for one reason: so the teed drive -- the piped
-/// stdout flowing through `attend_teed`/`tee_pump` into `emit_delivery` mid-run -- is
-/// exercisable against a stub child. Production points it at codex; the tests point it at a
-/// `/bin/sh` stub that replays a real device-auth capture.
+/// The adapter's sign-in spec drives it: its label names the ceremony, and its
+/// deliverable says what to parse out of the teed stdout and deliver mid-run.
+/// The tests point it at a `/bin/sh` stub that replays a real capture.
 fn supervise_teed(
     mut command: ProcessCommand,
+    drive: &SignInDrive,
     ceremony: &Ceremony<'_>,
     emitted: &mut bool,
     buffer: &mut Vec<u8>,
 ) -> Result<ExitStatus, RunError> {
     command.stdout(Stdio::piped());
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    let mut terminal = SignInTerminal::open(&mut command).map_err(|error| {
+        RunError::from(format!(
+            "could not open a terminal for {}: {error}",
+            drive.label
+        ))
+    })?;
+    if terminal.is_none() {
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
-    supervise(
-        command,
-        if ceremony.provider == "anthropic" {
-            "Claude subscription login"
-        } else {
-            "codex device-code login"
-        },
-        ceremony.deadline,
-        |supervised| attend_teed(supervised, ceremony, emitted, buffer),
-    )
+    supervise(command, &drive.label, ceremony.deadline, |supervised| {
+        attend_teed(
+            supervised,
+            drive,
+            ceremony,
+            terminal.as_mut(),
+            emitted,
+            buffer,
+        )
+    })
     .map(|(_, status)| status)
 }
 
-/// `attend` with a teed stdout. Identical job-control and loop to `attend` -- setpgid, the
-/// terminal handoff, the SIGCONT, then the exact `exited?`/`interrupted?`/`leader_exited`/
-/// `expired?`/`wait` ordering -- with one addition: the piped stdout is drained each pass
-/// (and once more at exit) so the URL+code reach the operator while codex still polls. No
-/// stdin secret is delivered; codex reads none for device-auth.
+/// `attend` with a teed stdout. Without a private terminal its job control is `attend`'s:
+/// setpgid, the terminal handoff, the SIGCONT. With one, each pass also relays the operator's
+/// keys to the child's terminal. The loop is `attend`'s -- the exact `exited?`/`interrupted?`/
+/// `leader_exited`/`expired?`/`wait` ordering -- with one addition: the piped stdout is drained
+/// each pass (and once more at exit) so the URL+code reach the operator while codex still polls.
+/// No stdin secret is delivered; codex reads none for device-auth.
 fn attend_teed(
     supervised: &mut Supervised,
+    drive: &SignInDrive,
     ceremony: &Ceremony<'_>,
+    mut terminal: Option<&mut SignInTerminal>,
     emitted: &mut bool,
     buffer: &mut Vec<u8>,
 ) -> Result<(), RunError> {
-    let pgid = supervised.pgid();
-    unsafe {
-        libc::setpgid(pgid, pgid);
-    }
-
-    let _terminal = TerminalHandoff::to(pgid);
-
-    unsafe {
-        libc::killpg(pgid, libc::SIGCONT);
-    }
+    // A child on a private terminal leads its own session already.
+    let _handoff = if terminal.is_none() {
+        let pgid = supervised.pgid();
+        unsafe {
+            libc::setpgid(pgid, pgid);
+        }
+        let handoff = TerminalHandoff::to(pgid);
+        unsafe {
+            libc::killpg(pgid, libc::SIGCONT);
+        }
+        handoff
+    } else {
+        None
+    };
 
     // Take the piped stdout and make it non-blocking, so draining it never wedges the loop
     // that also has to notice the lease expiring. A child whose stdout cannot be made
@@ -1884,8 +1860,11 @@ fn attend_teed(
     }
 
     loop {
+        if let Some(terminal) = terminal.as_deref_mut() {
+            terminal.relay();
+        }
         if let Some(out) = piped.as_mut() {
-            tee_pump(out, ceremony, emitted, buffer);
+            tee_pump(out, drive, ceremony, emitted, buffer);
         }
 
         let leader_exited = supervised.exited()?;
@@ -1897,8 +1876,11 @@ fn attend_teed(
         if leader_exited {
             // A last drain: the bytes that carried the code may have landed between the final
             // pump and the exit.
+            if let Some(terminal) = terminal.as_deref_mut() {
+                terminal.relay();
+            }
             if let Some(out) = piped.as_mut() {
-                tee_pump(out, ceremony, emitted, buffer);
+                tee_pump(out, drive, ceremony, emitted, buffer);
             }
             return Ok(());
         }
@@ -1916,6 +1898,7 @@ fn attend_teed(
 /// emit the delivery. Returns when the pipe would block, is exhausted, or ends.
 fn tee_pump(
     out: &mut ChildStdout,
+    drive: &SignInDrive,
     ceremony: &Ceremony<'_>,
     emitted: &mut bool,
     buffer: &mut Vec<u8>,
@@ -1941,16 +1924,8 @@ fn tee_pump(
                 }
                 if !*emitted {
                     let output = String::from_utf8_lossy(buffer);
-                    let (deliverable, timeout) = if ceremony.provider == "anthropic" {
-                        (onboard_emit::extract_claude_sign_in(&output), None)
-                    } else {
-                        (
-                            onboard_emit::extract_codex_device(&output),
-                            Some(Duration::from_secs(15 * 60)),
-                        )
-                    };
-                    if let Some(deliverable) = deliverable {
-                        emit_delivery(ceremony, &deliverable, timeout);
+                    if let Some(deliverable) = drive.extract(&output) {
+                        emit_delivery(ceremony, &deliverable, drive.deliverable_timeout);
                         *emitted = true;
                     }
                 }
@@ -1965,37 +1940,6 @@ fn tee_pump(
                 break;
             }
         }
-    }
-}
-
-/// Claude handles the browser exchange and writes its own login in the staged home.
-fn run_anthropic_onboarding(
-    claude: &Path,
-    staging: &str,
-    ceremony: &Ceremony<'_>,
-) -> Result<(), StageFailure> {
-    let mut command = ProcessCommand::new(claude);
-    command
-        .args(["auth", "login", "--claudeai"])
-        .env("CLAUDE_CONFIG_DIR", staging)
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("ANTHROPIC_AUTH_TOKEN")
-        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDE_CODE_OAUTH_REFRESH_TOKEN")
-        .env_remove("CLAUDE_CODE_OAUTH_SCOPES")
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    let mut emitted = false;
-    let mut buffer = Vec::new();
-    let status =
-        supervise_teed(command, ceremony, &mut emitted, &mut buffer).map_err(StageFailure::from)?;
-    // Finish validates and publishes the prepared home. On macOS, successful
-    // native sign-in may have written a Keychain entry instead of a file.
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("Claude subscription login failed: {status}").into())
     }
 }
 
@@ -4218,6 +4162,7 @@ mod tests {
             "cursor",
             true,
             false,
+            false,
             None,
             None,
             &endpoint,
@@ -4238,117 +4183,6 @@ mod tests {
     /// assertion in one test must surface as that test's failure, not as a poison error masking it
     /// in the next.
     static DELIVERY_CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn antigravity_native_login_uses_only_the_owning_hosts_verified_plan() {
-        let endpoint = Endpoint {
-            base: "http://fixture.invalid".into(),
-            token: "fixture-token".into(),
-            origin: crate::dispatch::Origin::Provisioned,
-        };
-        let identity = Identity::User("fixture-user".into());
-        let plan = serde_json::json!({
-            "status": "native_login", "machine": "fixture-target",
-            "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
-        });
-        for code in [0, 130] {
-            let result = onboard_antigravity(
-                &identity,
-                &endpoint,
-                Some("fixture-target"),
-                true,
-                |_, request, _| {
-                    let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
-                    assert_eq!(body["params"]["phase"], "begin");
-                    assert_eq!(body["params"]["machine"], "fixture-target");
-                    assert!(body["params"].get("leaseId").is_none());
-                    Ok(Some(plan.clone()))
-                },
-                |command| {
-                    assert_eq!(command.get_program(), "/usr/bin/python3");
-                    let args: Vec<_> = command.get_args().collect();
-                    assert_eq!(args[3], "login");
-                    let request: serde_json::Value =
-                        serde_json::from_str(args[4].to_str().unwrap()).unwrap();
-                    assert_eq!(request["home"], plan["home"]);
-                    assert_eq!(request["binary"], plan["binary"]);
-                    assert!(request["pins"].as_object().unwrap().len() >= 3);
-                    ProcessCommand::new("/bin/sh")
-                        .args(["-c", &format!("exit {code}")])
-                        .status()
-                },
-            );
-            assert_eq!(result.is_ok(), code == 0);
-        }
-        let refusal = onboard_antigravity(
-            &identity,
-            &endpoint,
-            Some("wrong-target"),
-            true,
-            |_, _, _| Ok(Some(plan)),
-            |_| panic!("wrong host must not launch"),
-        );
-        assert!(refusal.unwrap_err().contains("execution host"));
-        let refusal = onboard_antigravity(
-            &identity,
-            &endpoint,
-            None,
-            false,
-            |_, _, _| panic!("no terminal must not provision"),
-            |_| panic!("no terminal must not launch"),
-        );
-        assert!(refusal.unwrap_err().contains("in a terminal"));
-        let refusal = onboard_antigravity(
-            &identity,
-            &endpoint,
-            None,
-            true,
-            |_, _, _| Err("Antigravity is disabled".into()),
-            |_| panic!("server refusal must not launch"),
-        );
-        assert_eq!(refusal.unwrap_err(), "Antigravity is disabled");
-
-        let spawn_err = onboard_antigravity(
-            &identity,
-            &endpoint,
-            Some("fixture-target"),
-            true,
-            |_, _, _| {
-                Ok(Some(serde_json::json!({
-                    "status": "native_login", "machine": "fixture-target",
-                    "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
-                })))
-            },
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "python3 missing",
-                ))
-            },
-        );
-        let spawn_err = spawn_err.unwrap_err();
-        assert!(spawn_err.contains("python3 missing"), "got: {spawn_err}");
-
-        let exit_err = onboard_antigravity(
-            &identity,
-            &endpoint,
-            Some("fixture-target"),
-            true,
-            |_, _, _| {
-                Ok(Some(serde_json::json!({
-                    "status": "native_login", "machine": "fixture-target",
-                    "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
-                })))
-            },
-            |_| {
-                ProcessCommand::new("/bin/sh")
-                    .args(["-c", "exit 42"])
-                    .status()
-            },
-        );
-        let exit_err = exit_err.unwrap_err();
-        assert!(exit_err.contains("exit 42"), "got: {exit_err}");
-    }
 
     #[test]
     fn embedded_antigravity_target_runtime_tolerates_omitted_defaults_and_reports_concrete_errors()
@@ -4468,20 +4302,20 @@ mod tests {
     /// guessing at an invocation that does not exist anywhere else.
     #[test]
     fn refusing_a_terminal_names_the_pipe_form() {
-        let anthropic = api_key_needs_a_pipe("anthropic");
+        let anthropic = api_key_needs_a_pipe("anthropic", Some("ANTHROPIC_API_KEY"));
         assert!(anthropic.contains("printenv ANTHROPIC_API_KEY"));
         assert!(anthropic.contains("tightbeam onboard anthropic --api-key"));
         assert!(anthropic.contains("scrollback"));
 
-        let cursor = api_key_needs_a_pipe("cursor");
-        assert!(cursor.contains("printenv CURSOR_API_KEY"));
-        assert!(cursor.contains("tightbeam onboard cursor --api-key"));
-        assert!(!cursor.contains("anthropic"));
+        let (_, named_endpoint) = harnesses::packaged_provider("local-openai").unwrap();
+        assert_eq!(
+            named_endpoint.key_variable.as_deref(),
+            Some("LOCAL_OPENAI_API_KEY")
+        );
 
-        let openai = api_key_needs_a_pipe("openai");
-        assert!(openai.contains("printenv OPENAI_API_KEY"));
-        assert!(openai.contains("tightbeam onboard openai --api-key"));
-        assert!(!openai.contains("anthropic"));
+        let unnamed = api_key_needs_a_pipe("cursor", None);
+        assert!(unnamed.contains("tightbeam onboard cursor --api-key"));
+        assert!(!unnamed.contains("printenv"));
     }
 
     #[test]
@@ -4535,206 +4369,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn opencode_go_validation_follows_provider_applicable_configuration() {
-        assert_eq!(
-            opencode_go_validation_model(Some("opencode-go/synthetic-alpha")),
-            Ok("synthetic-alpha")
-        );
-        assert_eq!(
-            opencode_go_validation_model(Some("opencode-go/synthetic-beta")),
-            Ok("synthetic-beta")
-        );
+    fn model_check() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Fixture Vendor",
+            "model": {"setting": "TIGHTBEAM_DEFAULT_MODEL", "prefix": "fixture/"},
+            "rejectedStatuses": [401]
+        })
+    }
 
-        for configured in [
-            None,
-            Some("local-lab/synthetic-alpha"),
-            Some("opencode-go/"),
-        ] {
-            let error = opencode_go_validation_model(configured).unwrap_err();
+    #[test]
+    fn a_check_naming_a_model_follows_the_configured_selection() {
+        let check = model_check();
+        assert_eq!(
+            validation_model(&check, Some("fixture/synthetic-alpha")),
+            Ok(Some("synthetic-alpha".to_owned()))
+        );
+        assert_eq!(validation_model(&serde_json::json!({}), None), Ok(None));
+
+        for configured in [None, Some("local-lab/synthetic-alpha"), Some("fixture/")] {
+            let error = validation_model(&check, configured).unwrap_err();
             assert!(error.contains("unverified"), "{error}");
             assert!(
                 error.contains("No authenticated request was made"),
                 "{error}"
             );
             assert!(error.contains("nothing was banked"), "{error}");
-            assert!(!error.contains("API key is invalid"), "{error}");
+            assert!(error.contains("fixture/<model>"), "{error}");
         }
     }
 
     #[test]
-    fn opencode_go_model_rejection_does_not_blame_the_credential() {
+    fn only_the_statuses_the_adapter_names_blame_the_key() {
+        let check = model_check();
         for status in [400, 403, 404, 422] {
             let error = api_key_status_error(
-                "opencode-go",
-                Some("opencode-go/synthetic-alpha"),
+                &check,
+                Some("fixture/a"),
                 status,
-                "model unavailable",
+                "no model",
                 "fixture-host",
             );
             assert!(
                 error.contains("may be a model or access rejection"),
                 "{error}"
             );
-            assert!(
-                error.contains("did not establish that the API key is invalid"),
-                "{error}"
-            );
             assert!(!error.contains("API key was rejected"), "{error}");
         }
-
-        let invalid = api_key_status_error(
-            "opencode-go",
-            Some("opencode-go/synthetic-alpha"),
-            401,
-            "invalid token",
-            "fixture-host",
-        );
+        let invalid = api_key_status_error(&check, Some("fixture/a"), 401, "bad", "fixture-host");
         assert!(invalid.contains("API key was rejected"), "{invalid}");
+
+        // Without a list, any refusal is the key's.
+        let any = api_key_status_error(&serde_json::json!({"name": "v"}), None, 403, "", "h");
+        assert!(any.contains("API key was rejected"), "{any}");
     }
 
+    /// `{{secretBasic}}` is HTTP Basic credentials with the key as the username
+    /// and an empty password, as Cursor's /v0/me documents.
     #[test]
-    fn claude_login_uses_only_the_executable_bound_to_the_lease() {
-        for value in [serde_json::Value::Null, serde_json::json!("claude")] {
-            let ready = serde_json::json!({"claudeExecutable": value});
-            assert!(native_claude_executable(&ready).is_err());
-        }
-
-        let ready = serde_json::json!({"claudeExecutable": "/fixture/tool chain/claude"});
+    fn check_placeholders_fill_from_the_key_request_and_model() {
         assert_eq!(
-            native_claude_executable(&ready),
-            Ok(Path::new("/fixture/tool chain/claude"))
+            validation_text("Basic {{secretBasic}}", "cur-test-key", "r", None),
+            "Basic Y3VyLXRlc3Qta2V5Og=="
         );
-    }
-
-    /// Cursor's documented user-key probe is GET /v0/me with the key as the
-    /// Basic-auth username and an empty password. The old /v1/me Bearer probe
-    /// returned the same 401 body for several invalid shapes, so a generic 401
-    /// fixture could not detect this request-shape regression.
-    #[test]
-    fn a_cursor_api_key_uses_the_documented_basic_auth_probe() {
-        let (url, (name, value)) = cursor_api_key_probe("cur-test-key");
-
-        assert_eq!(url, "https://api.cursor.com/v0/me");
-        assert_eq!(name, "authorization");
-        assert_eq!(value, "Basic Y3VyLXRlc3Qta2V5Og==");
-        assert!(!value.contains("Bearer"));
-    }
-
-    /// The actual filename emitted by Rust must be one the Elixir gateway accepts.
-    /// Testing each language's hard-coded belief separately missed this contract.
-    #[test]
-    fn an_anthropic_api_key_stages_a_filename_the_gateway_accepts() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let staging = std::env::temp_dir().join(format!(
-            "tightbeam-api-key-stage-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = fs::remove_dir_all(&staging);
-        fs::create_dir_all(&staging).unwrap();
-
-        bank_anthropic_api_key(staging.to_str().unwrap(), "sk-ant-api03-test").unwrap();
-
-        let entries = fs::read_dir(&staging)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect::<Vec<_>>();
+        let body = validation_body(
+            &serde_json::json!({"model": "{{model}}", "n": 16, "ids": ["{{requestId}}"]}),
+            "k",
+            "req-1",
+            Some("alpha"),
+        );
         assert_eq!(
-            entries.len(),
-            1,
-            "the ceremony must stage exactly one credential"
+            body,
+            serde_json::json!({"model": "alpha", "n": 16, "ids": ["req-1"]})
         );
-        let filename = &entries[0];
-        let gateway = include_str!("../../lib/tightbeam/credentials.ex");
-        assert!(
-            gateway.contains(&format!("File.read(Path.join(path, \"{filename}\"))")),
-            "Rust staged {filename}, but the Elixir gateway does not read that filename"
-        );
-
-        let staged = staging.join(filename);
-        assert_eq!(fs::read_to_string(&staged).unwrap(), "sk-ant-api03-test");
-        let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-
-        let _ = fs::remove_dir_all(&staging);
-    }
-
-    /// The same cross-language contract for cursor: the bare key is staged at
-    /// 0600 under a filename the Elixir gateway's `staged_credential(:cursor, _)`
-    /// reads. Cursor has no CLI login, so this direct stage IS the ceremony's
-    /// whole banking leg — if the filename drifts from the gateway's, the key is
-    /// staged where nothing installs it and onboarding fails silently.
-    #[test]
-    fn a_cursor_api_key_stages_a_filename_the_gateway_accepts() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let staging = std::env::temp_dir().join(format!(
-            "tightbeam-api-key-stage-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = fs::remove_dir_all(&staging);
-        fs::create_dir_all(&staging).unwrap();
-
-        bank_cursor_api_key(staging.to_str().unwrap(), "cur-test-key").unwrap();
-
-        let entries = fs::read_dir(&staging)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            entries.len(),
-            1,
-            "the ceremony must stage exactly one credential"
-        );
-        let filename = &entries[0];
-        let gateway = include_str!("../../lib/tightbeam/credentials.ex");
-        assert!(
-            gateway.contains(&format!("File.read(Path.join(path, \"{filename}\"))")),
-            "Rust staged {filename}, but the Elixir gateway does not read that filename"
-        );
-
-        let staged = staging.join(filename);
-        assert_eq!(fs::read_to_string(&staged).unwrap(), "cur-test-key");
-        let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-
-        let _ = fs::remove_dir_all(&staging);
     }
 
     #[test]
-    fn an_opencode_go_key_stages_native_pi_auth_without_an_argv_secret() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let staging = std::env::temp_dir().join(format!(
-            "tightbeam-opencode-go-stage-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = fs::remove_dir_all(&staging);
-        fs::create_dir_all(&staging).unwrap();
-
-        bank_opencode_go_api_key(staging.to_str().unwrap(), "fixture-go-key").unwrap();
-
-        let staged = staging.join("auth.json");
-        let decoded: serde_json::Value =
-            serde_json::from_slice(&fs::read(&staged).unwrap()).unwrap();
+    fn a_sign_in_program_runs_the_named_path_or_a_found_bare_name() {
         assert_eq!(
-            decoded,
-            serde_json::json!({
-                "opencode-go": {"type": "api_key", "key": "fixture-go-key"}
-            })
+            sign_in_program("/fixture/tool chain/claude", ""),
+            Ok(PathBuf::from("/fixture/tool chain/claude"))
         );
-        let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-
-        let gateway = include_str!("../../lib/tightbeam/credentials.ex");
-        assert!(gateway.contains("staged_credential(:opencode_go"));
-        assert!(gateway.contains("Path.join(path, \"auth.json\")"));
-
-        let _ = fs::remove_dir_all(&staging);
+        let missing = sign_in_program("no-such-vendor-cli", "/nonexistent").unwrap_err();
+        assert!(missing.contains("no-such-vendor-cli"), "{missing}");
     }
 
     #[test]
@@ -4824,6 +4540,7 @@ mod tests {
                 "openai",
                 false,
                 false,
+                false,
                 None,
                 None,
                 &endpoint,
@@ -4836,7 +4553,15 @@ mod tests {
                         Some("begin") => Ok(Some(serde_json::json!({
                             "stagingPath": staging,
                             "leaseId": "signal-fixture-lease",
-                            "leaseTtlMs": 300_000
+                            "leaseTtlMs": 300_000,
+                            "signIn": {
+                                "method": "program",
+                                "argv": ["codex", "login", "--device-auth"],
+                                "env": {"CODEX_HOME": staging},
+                                "unset": [],
+                                "label": "codex device-code login",
+                                "deliverable": "deviceCode"
+                            }
                         }))),
                         Some("cancel") => {
                             let lease = request
@@ -5081,7 +4806,7 @@ mod tests {
     /// returned Ok and the gateway was the first thing to notice, reporting
     /// `device_auth_failed` for an operator who had simply changed their mind.
     #[test]
-    fn a_codex_leg_that_exits_zero_without_a_credential_is_a_failure() {
+    fn a_sign_in_that_exits_zero_without_its_credential_is_a_failure() {
         let staging = std::env::temp_dir().join(format!(
             "tightbeam-codex-artifact-{}-{:?}",
             std::process::id(),
@@ -5091,16 +4816,9 @@ mod tests {
         // What a cancelled device-code login actually leaves behind.
         fs::create_dir_all(staging.join("log")).unwrap();
         fs::create_dir_all(staging.join("tmp")).unwrap();
-        let staging_path = staging.display().to_string();
+        let credential = staging.join("auth.json");
 
-        let exited_zero = ProcessCommand::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .status()
-            .unwrap();
-
-        let error =
-            codex_staged_a_credential(exited_zero, &staging_path, "OpenAI device-code onboarding")
-                .unwrap_err();
+        let error = sign_in_left_credential(&credential, "codex device-code login").unwrap_err();
         assert!(error.contains("wrote no credential"), "{error}");
         assert!(
             error.contains("cancelled"),
@@ -5113,30 +4831,15 @@ mod tests {
         );
 
         // An empty file is not a credential either, and says which of the two it was.
-        fs::write(staging.join("auth.json"), b"").unwrap();
-        let empty =
-            codex_staged_a_credential(exited_zero, &staging_path, "OpenAI device-code onboarding")
-                .unwrap_err();
+        fs::write(&credential, b"").unwrap();
+        let empty = sign_in_left_credential(&credential, "codex device-code login").unwrap_err();
         assert!(empty.contains("empty credential file"), "{empty}");
 
-        // The name is the one the gateway installs from -- credentials.ex staged_path/2.
-        fs::write(staging.join("auth.json"), b"{\"tokens\":{}}").unwrap();
+        fs::write(&credential, b"{\"tokens\":{}}").unwrap();
         assert_eq!(
-            codex_staged_a_credential(exited_zero, &staging_path, "OpenAI device-code onboarding"),
+            sign_in_left_credential(&credential, "codex device-code login"),
             Ok(())
         );
-
-        // A non-zero exit still reports the STATUS. The artifact check must not take over
-        // the message for a failure the exit code already explained.
-        let exited_three = ProcessCommand::new("/bin/sh")
-            .args(["-c", "exit 3"])
-            .status()
-            .unwrap();
-        let failed =
-            codex_staged_a_credential(exited_three, &staging_path, "OpenAI device-code onboarding")
-                .unwrap_err();
-        assert!(failed.contains("failed: exit status: 3"), "{failed}");
-        assert!(!failed.contains("cancelled"), "{failed}");
 
         let _ = fs::remove_dir_all(&staging);
     }
@@ -5201,19 +4904,42 @@ mod tests {
             .collect()
     }
 
-    /// The full OpenAI onboarding leg delivers the device code and banks the credential.
+    /// The sign-in spec the codex adapter returns, pointed at a stub.
+    fn codex_like_step(stub: &Path, staging: &Path) -> serde_json::Value {
+        serde_json::json!({
+            "method": "program",
+            "argv": [stub.to_string_lossy(), "login", "--device-auth"],
+            "env": {"CODEX_HOME": staging.to_string_lossy()},
+            "unset": [],
+            "label": "codex device-code login",
+            "deliverable": "deviceCode",
+            "deliverableAfter": "one-time code",
+            "deliverableTimeoutSeconds": 900,
+            "expect": [staging.join("auth.json").to_string_lossy()],
+        })
+    }
+
+    fn device_code_drive() -> SignInDrive {
+        SignInDrive {
+            label: "codex device-code login".to_owned(),
+            deliverable: Some(SignInDeliverable::DeviceCode),
+            deliverable_after: Some("one-time code".to_owned()),
+            deliverable_timeout: Some(Duration::from_secs(900)),
+        }
+    }
+
+    /// A device-code sign-in delivers the device code and banks the credential.
     ///
-    /// This drives the LITERAL `run_openai_onboarding` -- the entry an independent review named
-    /// as unproven -- against a codex stub, so every hop runs as one behavior path: `harness_cli`
-    /// (resolving the stub through the ceremony's harness catalog) -> `supervise_teed` ->
-    /// `attend_teed` -> `tee_pump` -> `extract_codex_device` -> `emit_delivery` -> operator wake
-    /// + `write_delivery_file` (0600) -> the structured line -> `codex_staged_a_credential`. The
+    /// This drives the LITERAL `run_account_sign_in` with a codex-shaped adapter spec against a
+    /// codex stub, so every hop runs as one behavior path: `sign_in_program` -> `supervise_teed` ->
+    /// `attend_teed` -> `tee_pump` -> `extract_device_code` -> `emit_delivery` -> operator wake
+    /// + `write_delivery_file` (0600) -> the structured line -> `sign_in_left_credential`. The
     /// stub replays the real codex 0.146.0 device-auth capture to its teed stdout, then banks a
     /// non-empty `auth.json` into `$CODEX_HOME` and exits 0, so the delivery must fire mid-run AND
     /// the leg must return Ok. Asserting the delivery FILE's mode and contents -- not just the
     /// wake -- is what makes `write_delivery_file` a proven step of this path, not an inferred one.
     #[test]
-    fn run_openai_onboarding_delivers_the_device_code_and_banks_the_credential() {
+    fn a_device_code_sign_in_delivers_the_code_and_banks_the_credential() {
         use std::os::unix::fs::PermissionsExt;
 
         let fixture = concat!(
@@ -5236,7 +4962,7 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
 
         // The codex stub: replay the real capture to (teed) stdout, then bank a credential into
-        // $CODEX_HOME and exit 0 -- exactly the success shape codex_staged_a_credential accepts.
+        // $CODEX_HOME and exit 0 -- exactly the success shape sign_in_left_credential accepts.
         let stub = root.join("codex-stub.sh");
         fs::write(
             &stub,
@@ -5286,7 +5012,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let before = openai_delivery_files(&cwd);
 
-        let result = run_openai_onboarding(staging.to_str().unwrap(), &ceremony);
+        let result = run_account_sign_in(&codex_like_step(&stub, &staging), &ceremony);
 
         // Capture the delivery file's mode and contents, then clean it and the scratch root before
         // any assertion can unwind and leak an artifact into the crate dir.
@@ -5392,7 +5118,14 @@ mod tests {
 
         let mut emitted = false;
         let mut buffer = Vec::<u8>::new();
-        let status = supervise_teed(command, &ceremony, &mut emitted, &mut buffer).unwrap();
+        let status = supervise_teed(
+            command,
+            &device_code_drive(),
+            &ceremony,
+            &mut emitted,
+            &mut buffer,
+        )
+        .unwrap();
 
         // Capture whether the file survived, then clean up before any assertion can unwind.
         let fresh: Vec<PathBuf> = openai_delivery_files(&cwd)
@@ -5472,7 +5205,7 @@ mod tests {
     /// `device` or `one-time code` -- so a sign-in block whose wording drifted past both phrases
     /// (the exact case the fallback exists to survive) took no path and vanished. This drives a
     /// synthetic drifted block -- a parse miss carrying NEITHER phrase -- through the LITERAL
-    /// `run_openai_onboarding`, and proves the raw tail still reaches the operator wake and the
+    /// `run_account_sign_in`, and proves the raw tail still reaches the operator wake and the
     /// local file.
     #[test]
     fn a_drifted_sign_in_block_records_the_raw_tail_without_vendor_wording() {
@@ -5482,7 +5215,7 @@ mod tests {
         // a format that does not exist yet -- the drift the fallback is built to survive.
         let drift = "To finish signing in, open https://auth.openai.com/activate and type the pairing key: WXYZ-1234";
         assert!(
-            onboard_emit::extract_codex_device(drift).is_none(),
+            onboard_emit::extract_device_code(drift, Some("one-time code")).is_none(),
             "the drifted block must be a genuine parse miss"
         );
         assert!(
@@ -5547,7 +5280,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let before = openai_delivery_files(&cwd);
 
-        let result = run_openai_onboarding(staging.to_str().unwrap(), &ceremony);
+        let result = run_account_sign_in(&codex_like_step(&stub, &staging), &ceremony);
 
         let fresh: Vec<PathBuf> = openai_delivery_files(&cwd)
             .difference(&before)
@@ -5627,7 +5360,14 @@ mod tests {
         let mut emitted = false;
         let mut buffer = Vec::<u8>::new();
         let started = Instant::now();
-        let error = supervise_teed(command, &ceremony, &mut emitted, &mut buffer).unwrap_err();
+        let error = supervise_teed(
+            command,
+            &device_code_drive(),
+            &ceremony,
+            &mut emitted,
+            &mut buffer,
+        )
+        .unwrap_err();
 
         assert!(
             error.to_string().contains("onboarding lease expired"),
@@ -7543,5 +7283,4 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
     }
-
 }

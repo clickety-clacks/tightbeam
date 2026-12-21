@@ -199,6 +199,9 @@ defmodule OnboardWireRuntime do
     case "$*" in
       "auth login --claudeai")
         printf '%s\n' "$CLAUDE_CONFIG_DIR" > "$CLAUDE_CONFIG_DIR/native-fixture-marker"
+        if [ -n "${NATIVE_FIXTURE_WRITES_LOGIN:-}" ]; then
+          printf '{"claudeAiOauth":{"accessToken":"fixture-token"}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+        fi
         ;;
       "auth status --json")
         test -f "$CLAUDE_CONFIG_DIR/native-fixture-marker"
@@ -234,7 +237,7 @@ defmodule OnboardWireRuntime do
         resume: fn :anthropic -> :ok end,
         sh: run,
         sh_out: run,
-        on_native_claude_present: Gateway.native_claude_present_hook(db, machine)
+        on_login_home_present: Gateway.login_home_present_hook(db, machine)
       )
 
     select_claude = fn argv ->
@@ -284,7 +287,7 @@ defmodule OnboardWireRuntime do
       assert Credentials.status(:anthropic, server) == :onboarded
       refute TerminalCredentialFailure.open?(db, machine, "claude")
 
-      assert {:ok, [["native-claude-login-confirmed", nil]]} =
+      assert {:ok, [["login-home-sign-in-confirmed", nil]]} =
                DB.query(
                  db,
                  "SELECT sourceKind, outcomeClass FROM terminal_credential_observations WHERE incidentId=?1 AND kind='resolution'",
@@ -297,7 +300,7 @@ defmodule OnboardWireRuntime do
       assert %{"nativeHome" => %{"epoch" => epoch, "path" => home}} =
                metadata |> File.read!() |> JSON.decode!()
 
-      assert home == Homes.claude_epoch_home(canonical, epoch)
+      assert home == Homes.login_home(canonical, epoch)
       assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
       refute File.exists?(Path.join(home, ".credentials.json"))
       assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM turns")
@@ -305,6 +308,121 @@ defmodule OnboardWireRuntime do
       Supervisor.stop(listener)
       GenServer.stop(server)
     end
+
+    sign_in_then_start_claude(config, db, base, machine, operator_path, run)
+  end
+
+  # A fresh install with provider accounts off: the Claude sign-in made through
+  # Tightbeam lands in its own login home, and starting a Claude agent finds it.
+  # A second sign-in moves to a new login home, and a Claude agent still starts.
+  defp sign_in_then_start_claude(config, db, base, machine, operator_path, run) do
+    alias Tightbeam.{Archetypes, Homes}
+
+    base = Path.join(base, "claude-first-use")
+    File.mkdir_p!(base)
+    install_fixture_adapters!(base)
+    Archetypes.load!(base)
+
+    {:ok, server} =
+      Credentials.start_link(
+        name: Credentials,
+        base_dir: base,
+        machine: machine,
+        gate: fn :anthropic -> :ok end,
+        stop: fn :anthropic -> :ok end,
+        resume: fn :anthropic -> :ok end,
+        sh: run,
+        sh_out: run
+      )
+
+    config =
+      Map.merge(config, %{
+        base_dir: base,
+        provider_accounts_enabled: false,
+        default_harness: :claude,
+        default_model: Tightbeam.Model.new("claude-fable-5"),
+        patch_adapter: fn _harness, _path -> :ok end
+      })
+
+    handlers = Gateway.handlers(config)
+
+    router =
+      Router.init(db: db, base_dir: base, handlers: handlers, cli_token: "synthetic-wire-token")
+
+    {:ok, listener} =
+      Bandit.start_link(plug: {Router, router}, port: 0, ip: {127, 0, 0, 1}, startup_log: false)
+
+    spawn_claude = fn key ->
+      handlers["spawn"].(%{
+        origin: "user:synthetic-admin",
+        session_key: nil,
+        params: %{display_name: "Claude first use #{key}", harness: "claude", idempotency_key: key}
+      })
+    end
+
+    sign_in = fn ->
+      {:ok, {_address, port}} = ThousandIsland.listener_info(listener)
+
+      {output, status} =
+        System.cmd(
+          Path.expand("cli/target/release/tightbeam"),
+          ["onboard", "anthropic", "--as-user", "synthetic-admin"],
+          env: [
+            {"PATH", operator_path},
+            {"TIGHTBEAM_BASE_DIR", base},
+            {"TIGHTBEAM_MACHINE", machine},
+            {"TIGHTBEAM_URL", "http://127.0.0.1:#{port}"},
+            {"TIGHTBEAM_TOKEN", "synthetic-wire-token"},
+            {"NATIVE_FIXTURE_WRITES_LOGIN", "1"}
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert status == 0, output
+      assert output =~ ~s("status": "onboarded")
+
+      canonical = Homes.home_path(base, machine, :claude)
+
+      %{"nativeHome" => %{"path" => home}} =
+        Path.join([canonical, ".tightbeam", "credential.json"]) |> File.read!() |> JSON.decode!()
+
+      # The login is in its own login home, not at the Claude home root.
+      assert File.regular?(Path.join(home, ".credentials.json"))
+      refute File.exists?(Path.join(canonical, ".credentials.json"))
+      home
+    end
+
+    try do
+      assert %{code: "placement_denied", message: message} =
+               spawn_claude.("claude-before-sign-in")
+
+      assert message =~ "Tightbeam has no credential for anthropic"
+
+      first_home = sign_in.()
+      assert %{session_key: first} = spawn_claude.("claude-first-sign-in")
+      assert Tightbeam.Org.get(db, first).harness == "claude"
+
+      second_home = sign_in.()
+      assert second_home != first_home
+      assert %{session_key: second} = spawn_claude.("claude-second-sign-in")
+      assert second != first
+    after
+      Supervisor.stop(listener)
+      GenServer.stop(server)
+      :persistent_term.erase(Archetypes)
+    end
+  end
+
+  defp install_fixture_adapters!(base) do
+    module = Tightbeam.Harness.Claude
+    root = Path.join([base, "adapters", "node_modules"])
+    adapter = Path.join([root, ".bin", "claude-agent-acp"])
+    manifest = Path.join([root, module.install_package(), "package.json"])
+    File.mkdir_p!(Path.dirname(manifest))
+    File.write!(manifest, JSON.encode!(%{"version" => module.adapter_version()}))
+    File.mkdir_p!(Path.dirname(adapter))
+    File.write!(adapter, "#!/bin/sh\nexit 0\n")
+    File.chmod!(adapter, 0o755)
   end
 
   defp managed_logins(config, db, base) do
@@ -390,9 +508,9 @@ defmodule OnboardWireRuntime do
               if harness == "claude" do
                 canonical = Homes.home_path(base, machine, :claude, id)
                 assert %{epoch: epoch, path: ^home} =
-                         ProviderAccounts.committed_claude_home(db, machine, id)
+                         ProviderAccounts.committed_home(db, machine, :claude, id)
 
-                assert home == Homes.claude_epoch_home(canonical, epoch)
+                assert home == Homes.login_home(canonical, epoch)
                 assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
               end
 

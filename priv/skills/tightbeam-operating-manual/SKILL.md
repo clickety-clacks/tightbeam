@@ -74,6 +74,21 @@ Tightbeam assignment, review custody or independent staffed office. You retain
 responsibility for adopted output and its evidence; a subsequent accepted handoff
 is not inferred reparenting. Use actual sessions for commissioned org responsibilities.
 
+## Provider accounts and rebalancing
+
+With provider accounts enabled, `tightbeam list` shows each session's `account`:
+the account its turns run on (`id`, `label`) and `pinned`, true when a pin chose it.
+Read `tightbeam capacity` (or `capacity forecast`) for each account's headroom, then
+move a session onto an account with room:
+
+    tightbeam tune --session <key> --account <accountId>
+
+The account must serve the session's harness on its host. The next turn runs there
+with the same conversation. A pinned session stays on its account: automatic
+switching and `accounts use` move only unpinned sessions. `--account none` returns a
+session to the serving account. `tightbeam spawn --account <accountId>` hires a
+session already pinned; the account supplies its harness and host.
+
 ## Identity changes
 
 Read `tightbeam identity --help` and `identity status`; use the supported edit,
@@ -116,3 +131,20 @@ After relearn (or `relearn --resolve`) publishes the merged identity, run
 `tightbeam identity apply --all` at a boundary that does not interrupt running
 turns, then read `tightbeam identity status`. Do not call the relearn done while
 any session you are responsible for remains stale.
+
+## Production deploys
+
+On a production systemd host, install and restart with `tightbeam deploy`; read
+`tightbeam deploy --help` first. Run it in the session that holds an open
+assignment on the deploy's work item, with the owner's existing yes as
+`--approval`: an operator decision request the owner ruled `approve`, or an
+artifact on the work item with the owner's `deploy-approval` line. The text the
+owner approved must hold one `deploy-change` line and a `deploy-item` line for
+each package or unit file, as the help shows, so ask with that block in the
+question or note. The command records a `deploy-attempt` attest and notifies the
+owner before it changes the host, and a readback artifact, a `deploy-result`
+attest and a second notice after. When a run ends without a result or records
+`unknown`, `tightbeam deploy --readback <attempt> --work-item <id>` reads the
+host again and files the result on an open assignment you hold on that work
+item. The command checks that the approval and records exist and match; it does
+not prove them, and it does not stop a change made another way.

@@ -1,6 +1,15 @@
 defmodule Tightbeam.HarklightFollows do
   @moduledoc false
-  alias Tightbeam.{DB, HarklightLifecycle, HarklightWakes, Id, Org, Placement}
+  alias Tightbeam.{
+    DB,
+    HarklightLifecycle,
+    HarklightUserAccounts,
+    HarklightWakes,
+    Id,
+    Org,
+    Placement
+  }
+
   alias Tightbeam.DB.Txn
 
   def follow(db, call, opts \\ []) do
@@ -15,7 +24,7 @@ defmodule Tightbeam.HarklightFollows do
 
   defp follow_target(db, call, kind, target, opts) do
     with :ok <- origin!(db, call),
-         {:ok, resolved} <- resolve(db, kind, target, call.params),
+         {:ok, resolved} <- resolve(db, kind, target, call),
          :ok <- origin_handle(db, resolved),
          {:ok, resolved} <- settled(resolved, kind, target) do
       record(db, call.session_key, kind, resolved, opts)
@@ -58,7 +67,12 @@ defmodule Tightbeam.HarklightFollows do
         )
 
       {:error, code} when is_binary(code) ->
-        failure(kind, selected_target(kind, target), "The follow could not be recorded: #{code}.")
+        failure(
+          kind,
+          selected_target(kind, target),
+          "The follow could not be recorded: #{code}.",
+          code
+        )
 
       {:error, reason} ->
         failure(
@@ -82,45 +96,48 @@ defmodule Tightbeam.HarklightFollows do
     end
   end
 
-  defp resolve(db, "message", message_id, params) do
-    case HarklightLifecycle.lookup_selected(db, message_id, params) do
-      nil ->
-        {:error, {:unknown, "message", message_id}}
+  defp resolve(db, "message", message_id, call) do
+    record = HarklightLifecycle.lookup_selected(db, message_id, call.params)
 
-      %{state: "pending", sender_id: sender_id, handle: handle} ->
-        {:error, {:unresolved, message_id, sender_id, handle}}
+    with :ok <- HarklightUserAccounts.authorize(db, call, record && record.account) do
+      case record do
+        %{state: "pending", sender_id: sender_id, handle: handle} ->
+          {:error, {:unresolved, message_id, sender_id, handle}}
 
-      %{state: "committed"} = record ->
-        {:ok,
-         %{
-           handle: record.handle,
-           sender_id: record.sender_id,
-           message_id: record.message_id || message_id
-         }}
+        %{state: "committed"} ->
+          {:ok,
+           %{
+             handle: record.handle,
+             sender_id: record.sender_id,
+             message_id: record.message_id || message_id
+           }}
 
-      _ ->
-        {:error, {:unknown, "message", message_id}}
+        _ ->
+          {:error, {:unknown, "message", message_id}}
+      end
     end
   end
 
-  defp resolve(db, "conversation", handle, _params) do
-    case DB.query(
-           db,
-           """
-           SELECT h.handle,s.senderId
-           FROM harklight_wake_handles h
-           JOIN harklight_send_operations s ON s.handle=h.handle AND s.state='bound'
-           WHERE h.handle=?1
-           ORDER BY s.createdAt,s.opId
-           LIMIT 1
-           """,
-           [handle]
-         ) do
-      {:ok, [[^handle, sender_id]]} ->
-        {:ok, %{handle: handle, sender_id: sender_id, message_id: nil}}
+  defp resolve(db, "conversation", handle, call) do
+    with :ok <- HarklightUserAccounts.authorize_handle(db, call, handle) do
+      case DB.query(
+             db,
+             """
+             SELECT h.handle,s.senderId
+             FROM harklight_wake_handles h
+             JOIN harklight_send_operations s ON s.handle=h.handle AND s.state='bound'
+             WHERE h.handle=?1
+             ORDER BY s.createdAt,s.opId
+             LIMIT 1
+             """,
+             [handle]
+           ) do
+        {:ok, [[^handle, sender_id]]} ->
+          {:ok, %{handle: handle, sender_id: sender_id, message_id: nil}}
 
-      _ ->
-        {:error, {:unknown, "conversation", handle}}
+        _ ->
+          {:error, {:unknown, "conversation", handle}}
+      end
     end
   end
 

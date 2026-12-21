@@ -43,6 +43,111 @@ are Unix epoch milliseconds. An unavailable reading may retain a stale sample
 with a reason. A missing usage percent or reset remains unknown. A forecast
 failure leaves usage readable.
 
+## Which harnesses report usage
+
+Each harness adapter supplies its own usage reading through the
+`Tightbeam.Harness` behaviour, so capacity tracking never lists harnesses or
+providers itself. A harness implements:
+
+- `capacity_reporting?/0`: whether it reports quota usage. `capacity health`
+  lists the harnesses that do.
+- `capacity_usage/2`: read one account's usage, as the normalized sample every
+  harness shares, or return `{:unsupported, reason}`. An account whose harness
+  has no usage reports the error `CAPACITY_UNSUPPORTED` (HTTP 501 on a single
+  account read) instead of being left out.
+
+Optional callbacks cover a command that renews an expired credential after a
+read (`capacity_credential_renewal/2`, `capacity_renewal_diagnostics/0`),
+whether the harness command is present (`capacity_cli_available?/0`) and a
+shared login the harness already holds on a host (`capacity_shared_account/1`).
+
+## Renewing sign-ins before they expire
+
+Behind `TIGHTBEAM_SIGN_IN_RENEWAL` (off by default; see the
+[feature-flag register](feature-flags.md)). A harness renews its own sign-in
+only while it runs, so a host where it sits idle can outlive its access token
+and be reported as needing a new sign-in. With the flag on, Tightbeam asks the
+harness to renew the sign-in before that happens.
+
+Every harness adapter implements three required callbacks.
+`sign_in_renewal_due/1` says when one sign-in is next due, judged from
+what the adapter can see without reading token bytes, usually the
+modification time of the sign-in file its harness rewrites on each renewal.
+`renew_sign_in/1` renews it through the vendor's own mechanism. An adapter with
+nothing to renew answers both with `{:no_renewal, reason}`, in plain words.
+A third, `renews_as_account_writer?/0`, says whether that renewal must not share
+the sign-in home with a running harness.
+Core holds no vendor knowledge. It names the sign-in it is asking about, and the
+model catalog's regular pass covers every sign-in Tightbeam holds on each host:
+the shared login, renewed just before its model-list check when the adapter
+says it is due, and each separate account. It asks about a sign-in at most once
+an hour.
+
+- **Codex** renews through `codex app-server` (`account/read` with
+  `refreshToken`) once `auth.json` is five days old; its access token lasts
+  about ten. An API key sign-in has nothing to renew.
+- **Claude** renews through `tightbeam capacity-probe --renew-claude`
+  (`claude plugin list`, which makes no model call) once `.credentials.json` is
+  eight hours old. If the sign-in service refuses the renewal, Claude signs
+  itself out; the gateway log then says "did not renew it" and "Claude renewal:
+  signed out".
+- **Antigravity** has no renew-only command. Its CLI refreshes and saves its
+  Google sign-in on any authenticated call, so it runs `agy usage` once the
+  sign-in file is a day old. That file is in the login home of a sign-in made
+  through Tightbeam, or in the native profile otherwise. This needs `agy`
+  1.5.22, the version Tightbeam installs; 1.5.21, which it used to install on
+  macOS, has no `usage` command. A host still on 1.5.21 keeps launching, but its
+  sign-in is not renewed (the gateway log says "did not renew it") and its
+  capacity cannot be read. Upgrading or restarting Tightbeam does not replace
+  `agy`. The next `tightbeam onboard antigravity` for that host does, as does
+  running `tightbeam setup` again on it with
+  `TIGHTBEAM_ANTIGRAVITY_INTERACTIVE=true` in its environment. If you set
+  `TIGHTBEAM_ANTIGRAVITY_CLI`, replace that binary yourself.
+- **Pi and Cursor** sign in with API keys (Pi: OpenCode Go and local
+  providers), which do not expire, and answer `no_renewal`.
+
+Codex and Claude renewals run as the sign-in home's account writer: they are
+refused while the harness runs in that home, which renews its own sign-in, and
+the harness does not start there until they finish. With the flag on this holds
+with provider accounts off too. Renewal adds no such lock to the other
+harnesses' launches, so Pi can run one process per session in its one home. An
+interrupted renewal's lease is settled when the harness next starts or is next
+renewed; a gateway started with both settings off before then refuses to boot
+and says so. To settle it, start with renewal on and run a turn on that harness;
+starting alone does not.
+
+A sign-in that the harness renewed, or that a provider answered a usage read
+with, works. With the flag on, Tightbeam then clears the marks that recorded
+it as rejected, without a new sign-in:
+
+- the provider account's `needs_sign_in` / `rejected_by_provider` state, back
+  to `signed_in`, for the same sign-in only. A parked route is then probed, as
+  after a sign-in, and a later rejection of that sign-in is recorded again;
+- the terminal mark in the shared login's credential metadata, which is where a
+  rejection is recorded with provider accounts off;
+- a terminal credential incident on that host and harness. That host gets no
+  model-list checks, so its harness is still asked for a renewal, and
+  Tightbeam files the same `credential-present` fact a completed
+  `tightbeam onboard` files. The incident's own recovery reruns the model list
+  and resolves the incident only if the list is served.
+
+- **Claude and Codex** read their OAuth usage windows.
+- **Antigravity** reads `agy usage --json` on each host whose native profile is
+  provisioned. The gateway registers that host's shared login as the account
+  labelled `default`, so it appears in `tightbeam accounts list` and
+  `tightbeam capacity`. Each quota bucket becomes a window scoped to its model
+  group, with percent used, window length and reset time. A bucket that does
+  not decode, or repeats a bucket already read, is left out with an
+  `ANTIGRAVITY_USAGE_WINDOW_OMITTED` diagnostic and the other windows are
+  kept. Registration adds an account for capacity only; it does not change
+  where turns run. The login state starts as `unknown`, and agents can already
+  run on the login. The first read that answers marks it `signed_in`; a usage
+  hold on Antigravity keeps its reset time. A read
+  reports `CREDENTIAL_MISSING` while the profile still needs `agy` sign-in.
+  Registration runs when the gateway starts and again on each capacity refresh
+  cycle, so a host registered or provisioned later appears without a restart.
+- **Pi and Cursor** have no subscription quota to report.
+
 ## Connect an API client
 
 Use the gateway's bearer authentication and normal resource visibility rules.

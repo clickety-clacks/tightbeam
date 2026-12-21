@@ -341,6 +341,8 @@ else: raise SystemExit('unexpected API request: '+path)
         for path in self.stage.glob('*.tgz'):
             shutil.copyfile(path, release_dir / path.name)
         shutil.copyfile(self.proof, release_dir / self.proof.name)
+        # The step before the one under test copies the bundled known-model list here.
+        (release_dir / 'known-models-v1.json').write_text('{"version": 1}\n')
         env.update(release_dir=str(release_dir), INSTALL_APPROVED_SHA=self.sha, SOAK_OUTCOME='healthy',
                    SOAKED_SHA=self.sha, darwin=next(release_dir.glob('*darwin*')).name,
                    linux=next(release_dir.glob('*linux*')).name)
@@ -938,6 +940,7 @@ else:
         for path in self.stage.glob('*.tgz'):
             shutil.copyfile(path, release_dir / path.name)
         shutil.copyfile(self.proof, release_dir / self.proof.name)
+        (release_dir / 'known-models-v1.json').write_text('{"version": 1}\n')
         env.update(release_dir=str(release_dir), INSTALL_APPROVED_SHA=self.sha,
                    SOAK_OUTCOME='healthy', SOAKED_SHA=self.sha,
                    darwin=next(release_dir.glob('*darwin*')).name,

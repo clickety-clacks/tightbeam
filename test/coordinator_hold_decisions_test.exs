@@ -268,6 +268,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     :ok = configure_switching(ctx, "on")
     limit_accounts(ctx, accounts)
     incident = account_hold(ctx, @worker)
+    assert {:ok, :ok} = DB.transaction(ctx.db, &HarnessProcess.begin_route_park_in_txn(&1, @park))
     at = System.system_time(:millisecond)
 
     assert {:ok, :ok} =
@@ -348,6 +349,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     :ok = configure_switching(ctx, "on")
     limit_accounts(ctx, accounts)
     incident = account_hold(ctx, @worker)
+    assert {:ok, :ok} = DB.transaction(ctx.db, &HarnessProcess.begin_route_park_in_txn(&1, @park))
     at = System.system_time(:millisecond)
 
     assert {:ok, :ok} =
@@ -389,6 +391,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     [first, second] = signed_in_accounts(ctx, "build-host", ["First", "Second"])
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(ctx.db, first, 0)
     incident = account_hold(ctx)
+    assert {:ok, :ok} = DB.transaction(ctx.db, &HarnessProcess.begin_route_park_in_txn(&1, @park))
 
     assert reconcile_accounts(ctx) == nil
     assert [%{question: question}] = requests(ctx)
@@ -515,6 +518,42 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
   end
 
   @tag provider_accounts: true
+  test "renewing the same login re-arms its expired recovery schedule", ctx do
+    load_recovery_policy(ctx)
+    session(ctx.db, @main, "generic", "build-host")
+    incident = account_hold(ctx)
+
+    assert {:ok, [[cycle, due_at]]} =
+             DB.query(
+               ctx.db,
+               "SELECT cycleId,dueAt FROM harness_health_recovery_schedules WHERE holdId=?1",
+               [incident]
+             )
+
+    assert [%{"cycle_id" => ^cycle}] = RecoverySchedule.fire_due(ctx.db, due_at)
+    record_failed_check(ctx, incident, cycle, due_at, "Claude OAuth access token has expired")
+
+    schedule = fn ->
+      DB.query(
+        ctx.db,
+        "SELECT cycleId,status FROM harness_health_recovery_schedules WHERE holdId=?1",
+        [incident]
+      )
+    end
+
+    assert schedule.() == {:ok, [[cycle, "withdrawn"]]}
+    assert HarnessProcess.parked?(ctx.db, @park)
+
+    sign_in = %{"host" => "build-host", "harness" => "claude", "slot" => "shared"}
+    assert :ok = RecoverySchedule.sign_in_renewed(ctx.db, %{sign_in | "slot" => "added"})
+    assert schedule.() == {:ok, [[cycle, "withdrawn"]]}
+
+    assert :ok = RecoverySchedule.sign_in_renewed(ctx.db, sign_in)
+    assert {:ok, [[next_cycle, "pending"]]} = schedule.()
+    refute next_cycle == cycle
+    assert HarnessProcess.parked?(ctx.db, @park)
+  end
+
   test "a scheduled retry survives scheduler restart and clears the hold after a successful probe",
        ctx do
     load_recovery_policy(ctx)

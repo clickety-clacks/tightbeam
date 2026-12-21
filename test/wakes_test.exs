@@ -602,9 +602,7 @@ defmodule Tightbeam.WakesTest do
   test "a delivery tick prepares each free recipient's source once and leaves a busy recipient's sources unprepared",
        %{db: db} do
     active_sessions!(db, ["free-a", "free-b", "busy-c"])
-    registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
     {:ok, _seq} =
@@ -641,7 +639,7 @@ defmodule Tightbeam.WakesTest do
 
     carriers =
       try do
-        NoticeBatcher.recover(db, due_at + 1_000, conn_registry: registry, lane_manager: lane)
+        NoticeBatcher.recover(db, due_at + 1_000, lane_manager: lane)
       after
         :erlang.trace(db_pid, false, [:call])
         :erlang.trace_pattern(traced, false, [:local])
@@ -745,9 +743,7 @@ defmodule Tightbeam.WakesTest do
   } do
     active_sessions!(db, ["k1"])
     test_pid = self()
-    registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
     start_supervised!(
@@ -755,7 +751,7 @@ defmodule Tightbeam.WakesTest do
        db: db,
        name: scheduler,
        tick_ms: 60_000,
-       delivery_opts: [conn_registry: registry, lane_manager: lane],
+       delivery_opts: [lane_manager: lane],
        deliver: fn wake -> send(test_pid, {:delivered, wake}) end}
     )
 
@@ -813,9 +809,7 @@ defmodule Tightbeam.WakesTest do
     active_sessions!(db, ["k1"])
     test_pid = self()
     fail_first = :counters.new(1, [])
-    registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
     deliver = fn wake ->
@@ -832,7 +826,7 @@ defmodule Tightbeam.WakesTest do
        db: db,
        name: scheduler,
        tick_ms: 60_000,
-       delivery_opts: [conn_registry: registry, lane_manager: lane],
+       delivery_opts: [lane_manager: lane],
        deliver: deliver}
     )
 
@@ -1320,9 +1314,7 @@ defmodule Tightbeam.WakesTest do
   } do
     active_sessions!(db, ["k1", "k2"])
     test_pid = self()
-    registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
     start_supervised!(
@@ -1330,7 +1322,7 @@ defmodule Tightbeam.WakesTest do
        db: db,
        name: scheduler,
        tick_ms: 60_000,
-       delivery_opts: [conn_registry: registry, lane_manager: lane],
+       delivery_opts: [lane_manager: lane],
        deliver: fn wake -> send(test_pid, {:nested_fired, wake.wake_id}) end,
        internal_consumers: %{
          "self_fire" => fn wake ->

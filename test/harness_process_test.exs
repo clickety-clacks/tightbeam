@@ -265,6 +265,59 @@ defmodule Tightbeam.HarnessProcessTest do
            ] = opts[:cmd]
   end
 
+  test "a Pi session's process and its shared login's writer keep each other out", %{tmp_dir: tmp} do
+    alias Tightbeam.AccountWriter
+
+    alias Tightbeam.ProviderAccounts
+
+    db = start_supervised!({DB, path: ":memory:", name: :writer_shared_home_fixture})
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: true)
+    home = "pi:shared@testhost"
+
+    assert {:ok, :ok} =
+             ProviderAccounts.record_existing_shared(
+               db,
+               "testhost",
+               :opencode_go,
+               :pi,
+               :api_key,
+               "signed_in",
+               "ok",
+               1
+             )
+
+    %{"id" => account} = ProviderAccounts.for_slot(db, "testhost", :pi, "shared")
+
+    launch = fn session ->
+      HarnessProcess.prepare_launch(
+        [
+          cmd: ["ssh", "fixture-host", "exec", "/bin/true"],
+          process_ssh: "fixture-host",
+          process_helper: "/fixture/bin/tightbeam",
+          process_identity_dir: tmp,
+          account_writer_shared_home: true
+        ],
+        db,
+        {:pi, "pi-session:" <> session, "testhost"}
+      )
+    end
+
+    assert {:ok, {:ok, lease}} = AccountWriter.reserve(db, home)
+    assert_raise RuntimeError, ~r/credential writer active/, fn -> launch.("one") end
+    assert {:ok, true} = AccountWriter.settle(db, home, lease)
+
+    # Both run at once, without the launcher's one-process lock file.
+    for session <- ["one", "two"], do: refute("--writer-lock" in launch.(session)[:cmd])
+    assert {:ok, {:error, :adapter_unresolved}} = AccountWriter.reserve(db, home)
+    assert {:ok, {:error, :account_in_use}} = ProviderAccounts.remove(db, account)
+    assert {:ok, {:ok, _}} = AccountWriter.reserve(db, "pi:acct_other@testhost")
+
+    :ok = DB.execute(db, "UPDATE harness_processes SET state='exited',resolvedAt=1")
+    assert {:ok, {:ok, lease}} = AccountWriter.reserve(db, home)
+    assert {:ok, true} = AccountWriter.settle(db, home, lease)
+    assert {:ok, :ok} = ProviderAccounts.remove(db, account)
+  end
+
   test "an orphan writer lease is retired only with owning-host revocation proof", %{tmp_dir: tmp} do
     alias Tightbeam.AccountWriter
     db = start_supervised!({DB, path: ":memory:", name: :writer_orphan_fixture})

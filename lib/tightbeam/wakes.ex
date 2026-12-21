@@ -1801,7 +1801,8 @@ defmodule Tightbeam.Wakes do
             txn,
             wake,
             Map.fetch!(input, :prod_sender),
-            input.prod_id
+            input.prod_id,
+            input[:prod_recipient_session_key] || wake.session_key
           )
 
         Map.put(wake, :replaced_wake_ids, replaced_ids)
@@ -3341,9 +3342,9 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def preserve_failed_intent_for_terminal_in_txn(txn, turn_seq, adapter_retry? \\ false)
+  def preserve_failed_intent_for_terminal_in_txn(txn, turn_seq, assessment \\ %{})
 
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq, adapter_retry?)
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq, assessment)
       when is_integer(turn_seq) and turn_seq > 0 do
     case Txn.q(
            txn,
@@ -3351,7 +3352,7 @@ defmodule Tightbeam.Wakes do
            [turn_seq]
          ) do
       [[^turn_seq, "failed", error, wake_id, request_ref, prompt, ended_at]] ->
-        disposition = Tightbeam.Harness.FailureEvidence.terminal_retry(error, adapter_retry?)
+        disposition = Tightbeam.Harness.FailureEvidence.terminal_retry(error, assessment)
 
         Txn.q(
           txn,
@@ -3389,7 +3390,7 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq, _adapter_retry?),
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq, _assessment),
     do: :not_retryable
 
   # A captured discussion remains in custody until its carrying turn finishes
@@ -3628,15 +3629,29 @@ defmodule Tightbeam.Wakes do
     :ok
   end
 
+  # A message whose turn failed on the account its session is pinned to stays
+  # held while that account's limit stands.
+  @pinned_account_limit_filter """
+  AND NOT EXISTS (
+    SELECT 1 FROM turns limited
+    JOIN sessions pinned_holder ON pinned_holder.sessionKey=a.sessionKey
+    JOIN account_limits standing
+      ON standing.accountId=limited.accountId AND standing.scope='account'
+        AND standing.clearedAt IS NULL
+    WHERE limited.seq=a.sourceTurnSeq
+      AND limited.accountId=#{Tightbeam.SessionAccountPins.pinned_sql("pinned_holder")}
+  )
+  """
+
   # A message whose model was refused by a provider login stays held while
   # that login serves the session's harness on its host.
   @account_model_hold_filter """
   AND NOT EXISTS (
     SELECT 1 FROM turns refused
     JOIN sessions holder ON holder.sessionKey=a.sessionKey
-    JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
+    LEFT JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
     WHERE a.failureClass='model_unavailable' AND refused.seq=a.sourceTurnSeq
-      AND refused.accountId=serving.accountId
+      AND refused.accountId=#{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")}
   )
   """
 
@@ -3656,10 +3671,11 @@ defmodule Tightbeam.Wakes do
       FROM health_redelivery_attempts a
       JOIN turns refused ON refused.seq=a.sourceTurnSeq
       JOIN sessions holder ON holder.sessionKey=a.sessionKey
-      JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
+      LEFT JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
       WHERE holder.harness=?1 AND holder.host=?2 AND a.failureClass='model_unavailable'
-        AND refused.accountId IS NOT NULL AND serving.accountId IS NOT NULL
-        AND refused.accountId!=serving.accountId
+        AND refused.accountId IS NOT NULL
+        AND #{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")} IS NOT NULL
+        AND refused.accountId!=#{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")}
         AND a.redeliveryTurnSeq IS NULL AND a.parentSessionKey IS NULL
         AND a.cycleReleaseCorrelation IS NULL AND a.cycleReleaseTurnSeq IS NULL
         AND NOT EXISTS (
@@ -3676,6 +3692,40 @@ defmodule Tightbeam.Wakes do
     end)
   end
 
+  @doc """
+  Redeliver messages held because the account their session is pinned to ran
+  out, once that account's limit `limit_id` clears.
+  """
+  def redeliver_pinned_account_holds_in_txn(%Txn{} = txn, limit_id) do
+    Txn.q(
+      txn,
+      """
+      SELECT a.idempotencyKey,a.sessionKey,a.sourceMessageId,a.sourceTurnSeq,
+             a.sourceWakeId,a.origin,a.prompt,a.roleRef,a.roleFallback,a.assignmentId,
+             a.jobRef,a.requestRef,a.cycleReleaseCorrelation
+      FROM account_limits cleared
+      JOIN turns failed ON failed.accountId=cleared.accountId
+      JOIN health_redelivery_attempts a ON a.sourceTurnSeq=failed.seq
+      JOIN sessions holder ON holder.sessionKey=a.sessionKey
+      WHERE cleared.id=?1
+        AND #{Tightbeam.SessionAccountPins.pinned_sql("holder")}=failed.accountId
+        AND a.redeliveryTurnSeq IS NULL AND a.parentSessionKey IS NULL
+        AND a.cycleReleaseCorrelation IS NULL AND a.cycleReleaseTurnSeq IS NULL
+        #{@pinned_account_limit_filter}
+        AND NOT EXISTS (
+          SELECT 1 FROM wake_retry_attempts retry
+          WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
+        )
+      ORDER BY a.sourceTurnSeq
+      """,
+      [limit_id]
+    )
+    |> Enum.reduce(0, fn [_, _, _, source_turn_seq | _] = source, count ->
+      # The failed turn is the causal turn recorded for this redelivery.
+      count + redeliver_health_source_in_txn(txn, source, source_turn_seq)
+    end)
+  end
+
   def redeliver_account_switch_in_txn(%Txn{} = txn, failed_turn_seq) do
     case Txn.q(
            txn,
@@ -3683,14 +3733,17 @@ defmodule Tightbeam.Wakes do
            SELECT source.idempotencyKey,source.sessionKey,source.sourceMessageId,
                   source.sourceTurnSeq,source.sourceWakeId,source.origin,source.prompt,
                   source.roleRef,source.roleFallback,source.assignmentId,source.jobRef,
-                  source.requestRef,source.cycleReleaseCorrelation,serving.accountId
+                  source.requestRef,source.cycleReleaseCorrelation,
+                  #{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")}
            FROM health_redelivery_attempts source
            JOIN account_turn_limit_attempts attempt ON attempt.failedTurnSeq=source.sourceTurnSeq
-           JOIN account_serving serving
+           JOIN sessions holder ON holder.sessionKey=source.sessionKey
+           LEFT JOIN account_serving serving
              ON serving.harness=source.sourceHarness AND serving.host=source.sourceHost
            WHERE source.sourceTurnSeq=?1 AND source.redeliveryTurnSeq IS NULL
              AND source.parentSessionKey IS NULL AND source.cycleReleaseCorrelation IS NULL
-             AND source.cycleReleaseTurnSeq IS NULL AND serving.accountId IS NOT NULL
+             AND source.cycleReleaseTurnSeq IS NULL
+             AND #{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")} IS NOT NULL
              AND NOT EXISTS (
                SELECT 1 FROM wake_retry_attempts retry
                WHERE retry.sourceTurnSeq=?1 AND retry.retryWakeId IS NOT NULL
@@ -3730,6 +3783,11 @@ defmodule Tightbeam.Wakes do
       # A session that has moved to another route can still consume its own
       # pending prompt on its next normal turn. Keep other sessions gated on
       # recovery of the source route; this does not resolve that shared incident.
+      pinned_limit_filter =
+        if Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_limits'") == [[1]],
+          do: @pinned_account_limit_filter,
+          else: ""
+
       model_hold_filter =
         if Tightbeam.ModelLimitReads.account_schema?(txn) do
           """
@@ -3742,7 +3800,7 @@ defmodule Tightbeam.Wakes do
               AND (
                 (scope.accountId IS NULL AND a.sessionKey!=?3)
                 OR (
-                  scope.accountId=serving.accountId
+                  scope.accountId=#{Tightbeam.SessionAccountPins.effective_sql("target", "serving.accountId")}
                   AND (a.sessionKey!=?3 OR target.model=held.model)
                 )
               )
@@ -3787,6 +3845,7 @@ defmodule Tightbeam.Wakes do
             )
           )
           #{model_hold_filter}
+          #{pinned_limit_filter}
           AND NOT EXISTS (
             SELECT 1 FROM wake_retry_attempts retry
             WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
@@ -6021,7 +6080,7 @@ defmodule Tightbeam.Wakes do
 
   @doc "Record a failed carrier's outcome in its sender's existing transcript, without a turn."
   def report_failed_delivery(db, seq) do
-    result =
+    _result =
       transaction!(db, fn txn ->
         case Txn.q(
                txn,
@@ -6070,23 +6129,6 @@ defmodule Tightbeam.Wakes do
             report_failed_dispatch_brief_in_txn(txn, seq)
         end
       end)
-
-    case result do
-      {:notices, notices} ->
-        Enum.each(notices, fn {recipient, owner, marker} ->
-          Tightbeam.ConnRegistry.publish_message(
-            Tightbeam.ConnRegistry,
-            recipient,
-            owner,
-            marker.seq,
-            Tightbeam.Wire.Payloads.server_message(marker),
-            fn pid, payload -> send(pid, {:push_message, recipient, marker.seq, payload}) end
-          )
-        end)
-
-      _ ->
-        :ok
-    end
 
     :ok
   end
@@ -7988,38 +8030,6 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  @doc false
-  def publish_undeliverable_notice({_wake_id, recipient, owner, marker}) do
-    try do
-      Tightbeam.ConnRegistry.publish_message(
-        Tightbeam.ConnRegistry,
-        recipient,
-        owner,
-        marker.seq,
-        Tightbeam.Wire.Payloads.server_message(marker),
-        fn pid, payload -> send(pid, {:push_message, recipient, marker.seq, payload}) end
-      )
-    rescue
-      error ->
-        Logger.warning(
-          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary(error)}"
-        )
-
-        :ok
-    catch
-      kind, reason ->
-        Logger.warning(
-          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
-        )
-
-        :ok
-    end
-  end
-
-  def publish_undeliverable_notice(_), do: :ok
-
-  defp publish_undeliverable_notice_safely(effect), do: publish_undeliverable_notice(effect)
-
   # A wake nobody can deliver is still CONSUMED — leaving it pending would spin the
   # sweep forever on what is necessarily a code bug — but it is recorded as
   # `canceled`, NEVER as `fired`. `fired` is this substrate's word for delivered,
@@ -8028,8 +8038,7 @@ defmodule Tightbeam.Wakes do
   # silently eat a decision request while the record showed it delivered.
   #
   # No new state value: `canceled` already means "will not be delivered", and the
-  # named lifecycle row carries WHY. The sender notice is stored with that outcome;
-  # only publishing it to a connected client happens after commit.
+  # named lifecycle row carries WHY. The sender notice is stored with that outcome.
   defp undeliverable(db, wake, reason) do
     Logger.error("wake #{wake.wake_id} undeliverable: #{reason}")
 
@@ -8042,8 +8051,7 @@ defmodule Tightbeam.Wakes do
              "consumer_unavailable"
            )
          end) do
-      {:canceled, {wake_id, sender_notice}} ->
-        publish_undeliverable_notice_safely(sender_notice)
+      {:canceled, {wake_id, _sender_notice}} ->
         delivery_outcome_committed(db, wake.session_key, wake_id)
 
       :unresolved ->

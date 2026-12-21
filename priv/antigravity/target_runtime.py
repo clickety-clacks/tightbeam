@@ -32,6 +32,18 @@ def private_directory(path):
         )
 
 
+def own_private(path):
+    """Make one of Tightbeam's own managed directories private.
+
+    Linking shared conversations can create these before the first sign-in, at
+    the umask's mode.
+    """
+    info = path.lstat()
+    if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077:
+        path.chmod(stat.S_IMODE(info.st_mode) & 0o700)
+    private_directory(path)
+
+
 def regular_bytes(path):
     try:
         info = path.lstat()
@@ -114,7 +126,7 @@ def provision(request):
     release = request["releases"][target_platform()]
     for directory in (root, home, home / ".gemini", home / ".gemini" / "antigravity-cli"):
         directory.mkdir(mode=0o700, exist_ok=True)
-        private_directory(directory)
+        own_private(directory)
 
     try:
         pin, _ = runtime(request)
@@ -238,6 +250,28 @@ def discard_identity_hook(request):
         hooks_path.unlink()
 
 
+def read_usage(request):
+    try:
+        result = subprocess.run(
+            [request["binary"], "usage", "--json"],
+            env=resolve_environment(request["environment"]),
+            cwd=request["home"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        return {"timeout": True}
+    # A signed-out profile exits 1 with its sign-in message on stderr and
+    # nothing on stdout, so both streams go back to be classified.
+    return {
+        "exit": result.returncode,
+        "output": result.stdout.decode("utf-8", "replace"),
+        "error": result.stderr.decode("utf-8", "replace"),
+    }
+
+
 def main(action, request):
     if action == "provision":
         provision(request)
@@ -271,6 +305,8 @@ def main(action, request):
         if action == "prepare_login":
             verified_settings(config, request["settings"])
             return {}
+        if action == "usage":
+            return read_usage(request)
         if action == "launch":
             verified_settings(config, request["settings"])
             os.execve(request["binary"],

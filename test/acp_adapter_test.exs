@@ -171,11 +171,32 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, %{fast: "on", option_id: "fast-mode"}} =
              Adapter.apply_fast(codex, "sess-1", "on")
 
-    assert [true] =
+    assert {:ok, %{fast: "off"}} = Adapter.apply_fast(codex, "sess-1", "off")
+
+    assert ["fast", "off"] =
              capture_path
              |> captured_requests()
              |> Enum.filter(
                &(&1["method"] == "session/set_config_option" and &1["configId"] == "fast-mode")
+             )
+             |> Enum.map(& &1["value"])
+
+    {ultrafast, _capture_path} =
+      start_adapter(harness: :codex, fail_mode: "fast-live-codex-ultrafast")
+
+    assert {:ok, "sess-1"} = Adapter.new_session(ultrafast, nil, "/tmp", [], "guidance")
+    assert {:ok, %{fast: "on"}} = Adapter.fast_status(ultrafast, "sess-1")
+
+    {boolean, capture_path} = start_adapter(fail_mode: "fast-live-boolean")
+    assert {:ok, "sess-1"} = Adapter.new_session(boolean, nil, "/tmp", [], "guidance")
+    assert {:ok, %{fast: "off"}} = Adapter.fast_status(boolean, "sess-1")
+    assert {:ok, %{fast: "on"}} = Adapter.apply_fast(boolean, "sess-1", "on")
+
+    assert [true] =
+             capture_path
+             |> captured_requests()
+             |> Enum.filter(
+               &(&1["method"] == "session/set_config_option" and &1["configId"] == "fast")
              )
              |> Enum.map(& &1["value"])
   end
@@ -295,17 +316,28 @@ defmodule Tightbeam.Acp.AdapterTest do
         return { value, name: value };
     }
   };
+  // codex-acp 2.16.1's speed option; Ultrafast only where the model has it.
+  const codexSpeed = failMode.startsWith("fast-live-codex");
+  const codexUltrafast = failMode === "fast-live-codex-ultrafast";
+  const booleanFast = failMode === "fast-live-boolean";
+  const fastOptions = codexSpeed
+    ? [
+        { value: "off", name: "Standard" },
+        { value: "fast", name: "Fast" },
+        ...(codexUltrafast ? [{ value: "ultrafast", name: "Ultrafast" }] : [])
+      ]
+    : booleanFast
+      ? [{ value: true, name: "On" }, { value: false, name: "Off" }]
+      : [{ value: "on", name: "On" }, { value: "off", name: "Off" }];
   const configOptions = (sid) => ({ configOptions: [
     ...(failMode.startsWith("fast-") ? [{
-      id: failMode === "fast-live-codex" ? "fast-mode" : "fast",
-      name: "Fast mode",
-      type: failMode === "fast-live-codex" ? "boolean" : "select",
+      id: codexSpeed ? "fast-mode" : "fast",
+      name: codexSpeed ? "Speed" : "Fast mode",
+      type: booleanFast ? "boolean" : "select",
       currentValue: Object.hasOwn(fastValues, sid)
         ? fastValues[sid]
-        : (failMode === "fast-live-codex" ? false : "off"),
-      options: failMode === "fast-live-codex"
-        ? [{ value: true, name: "On" }, { value: false, name: "Off" }]
-        : [{ value: "on", name: "On" }, { value: "off", name: "Off" }]
+        : (booleanFast ? false : codexUltrafast ? "ultrafast" : "off"),
+      options: fastOptions
     }] : []),
     {
       id: "model",
@@ -470,6 +502,9 @@ defmodule Tightbeam.Acp.AdapterTest do
           }
           models[m.params.sessionId] = m.params.value;
           return send({ id: m.id, result: configOptions(m.params.sessionId) });
+        }
+        if (codexSpeed && m.params.configId === "fast-mode" && !fastOptions.some((o) => o.value === m.params.value)) {
+          return send({ id: m.id, error: { code: -32602, message: "Invalid params" } });
         }
         if (failMode === "fast-refusal" && m.params.configId === "fast") {
           return send({ id: m.id, error: { code: -32000, message: "fast refused" } });
@@ -684,12 +719,6 @@ defmodule Tightbeam.Acp.AdapterTest do
             send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "delayed" } } } });
             send({ id: m.id, result: { stopReason: "end_turn" } });
           }, 75);
-        }
-        if (gateMode === "progress-turn") {
-          send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk" } } });
-          send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", title: "Read config/runtime.exs" } } });
-          send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "progressed" } } } });
-          return setTimeout(() => send({ id: m.id, result: { stopReason: "end_turn" } }), 75);
         }
         if (sid === "probe-sess") {
           if (gateMode === "pass-message") {
@@ -3098,58 +3127,6 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert Adapter.knows_session?(adapter, "sess-1")
   end
 
-  test "a progress consumer timeout does not block or crash the adapter" do
-    {adapter, _} = start_adapter(gate_mode: "progress-turn", probe: false)
-    owner = self()
-
-    consumer =
-      spawn(fn ->
-        receive do
-          :stop -> :ok
-        end
-      end)
-
-    caller =
-      Task.async(fn ->
-        Adapter.prompt(adapter, "progress", "hello",
-          progress: fn _, _ ->
-            send(owner, :progress_started)
-
-            try do
-              GenServer.call(consumer, :unanswered, 50)
-            after
-              send(owner, :progress_finished)
-            end
-          end
-        )
-      end)
-
-    assert_receive :progress_started, 2_000
-    assert {:ok, %{text: "progressed"}} = Task.await(caller)
-    assert_receive :progress_finished, 2_000
-    send(consumer, :stop)
-    assert Process.alive?(adapter)
-    assert {:ok, "probe-sess"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
-  end
-
-  test "thought and tool progress stay routed within the prompt budget" do
-    {adapter, _capture_path} = start_adapter(gate_mode: "progress-turn", probe: false)
-    assert {:ok, sid} = Adapter.new_session(adapter, Model.new("haiku"), "/tmp", [], "guidance")
-    owner = self()
-
-    caller =
-      Task.async(fn ->
-        Adapter.prompt(adapter, sid, "report progress",
-          progress: fn status, seq -> send(owner, {:progress, status, seq}) end
-        )
-      end)
-
-    assert {:ok, %{stop_reason: "end_turn", text: "progressed"}} = Task.await(caller)
-
-    assert_receive {:progress, "Thinking…", 1}
-    assert_receive {:progress, "Read config/runtime.exs", 2}
-  end
-
   test "close_session sends ACP session/close with the harness session id" do
     {adapter, capture_path} = start_adapter()
 
@@ -4324,9 +4301,6 @@ defmodule Tightbeam.Acp.AdapterTest do
       "sessionUpdate" => "session_info_update",
       "_meta" => %{"codex" => %{"contextCompaction" => %{}}}
     }
-
-    assert Adapter.progress_status(claude_boundary) == :skip
-    assert Adapter.progress_status(codex_boundary) == :skip
 
     for {harness, boundary} <- [
           {Tightbeam.Harness.Claude, claude_boundary},

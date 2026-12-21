@@ -1,7 +1,7 @@
 defmodule Tightbeam.LaneNudgeTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, DB, Gateway, LaneManager, Org, Projection}
+  alias Tightbeam.{DB, Gateway, LaneManager, Org, Projection}
 
   setup do
     nonce = System.unique_integer([:positive])
@@ -57,7 +57,6 @@ defmodule Tightbeam.LaneNudgeTest do
 
   test "a lane manager that has just crashed does not fail a committed delivery", ctx do
     registry = :"lane_nudge_registry_#{System.unique_integer([:positive])}"
-    start_supervised!({ConnRegistry, name: registry})
 
     dead = spawn(fn -> :ok end)
     ref = Process.monitor(dead)
@@ -75,7 +74,7 @@ defmodule Tightbeam.LaneNudgeTest do
       ExUnit.CaptureLog.with_log(fn ->
         Gateway.complete_delivery(
           ctx.db,
-          {:appended, "k1", message, [conn_registry: registry, lane_manager: dead]}
+          {:appended, "k1", message, [lane_manager: dead]}
         )
       end)
 
@@ -86,7 +85,6 @@ defmodule Tightbeam.LaneNudgeTest do
 
   test "a busy lane manager does not fail a committed delivery", ctx do
     registry = :"lane_nudge_registry_#{System.unique_integer([:positive])}"
-    start_supervised!({ConnRegistry, name: registry})
     test_pid = self()
 
     busy =
@@ -113,7 +111,7 @@ defmodule Tightbeam.LaneNudgeTest do
       ExUnit.CaptureLog.with_log(fn ->
         Gateway.complete_delivery(
           ctx.db,
-          {:appended, "k1", message, [conn_registry: registry, lane_manager: busy]}
+          {:appended, "k1", message, [lane_manager: busy]}
         )
       end)
 

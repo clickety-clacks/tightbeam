@@ -764,6 +764,7 @@ defmodule Tightbeam.DB do
             query_trace: term(),
             notice_occurrence: {String.t(), String.t() | nil, reference()} | nil,
             settled_notice_occurrence?: boolean(),
+            spare_side_records?: boolean(),
             fenced_archetypes: MapSet.t(),
             deadline: integer() | :infinity
           }
@@ -774,6 +775,7 @@ defmodule Tightbeam.DB do
       :query_trace,
       :notice_occurrence,
       settled_notice_occurrence?: false,
+      spare_side_records?: false,
       fenced_archetypes: MapSet.new(),
       deadline: :infinity
     ]
@@ -839,6 +841,37 @@ defmodule Tightbeam.DB do
       :ok
     end
 
+    @doc """
+    Run a step that accompanies a transaction's main result. Its failure rolls
+    the transaction back like any other, unless the transaction was told to
+    spare side records: then only this step is undone and logged.
+    """
+    def side_record(%__MODULE__{spare_side_records?: false}, _label, fun), do: fun.()
+
+    def side_record(%__MODULE__{} = txn, label, fun) do
+      handoffs = handoff_checkpoint(txn)
+      row_commits = Tightbeam.DB.row_commit_checkpoint(txn)
+      :ok = exec(txn, "SAVEPOINT side_record")
+
+      try do
+        result = fun.()
+        :ok = exec(txn, "RELEASE side_record")
+        result
+      rescue
+        error ->
+          :ok = exec(txn, "ROLLBACK TO side_record")
+          :ok = exec(txn, "RELEASE side_record")
+          restore_handoffs(txn, handoffs)
+          Tightbeam.DB.restore_row_commits(txn, row_commits)
+
+          Logger.error(
+            "#{label} was not recorded: #{Tightbeam.ErrorDiagnostic.safe_log_summary(error)}"
+          )
+
+          nil
+      end
+    end
+
     @doc "Run one SQL statement inside the transaction; returns rows (positional lists)."
     @spec q(t(), String.t(), [term()]) :: [Tightbeam.DB.row()]
     def q(%__MODULE__{conn: conn, query_trace: trace} = txn, sql, params \\ []) do
@@ -879,6 +912,15 @@ defmodule Tightbeam.DB do
   def record_row_commit(%Txn{conn: conn}, transition) when is_map(transition) do
     key = row_commit_key(conn)
     Process.put(key, [transition | Process.get(key, [])])
+    :ok
+  end
+
+  @doc false
+  def row_commit_checkpoint(%Txn{conn: conn}), do: Process.get(row_commit_key(conn), [])
+
+  @doc false
+  def restore_row_commits(%Txn{conn: conn}, checkpoint) do
+    Process.put(row_commit_key(conn), checkpoint)
     :ok
   end
 
@@ -1019,6 +1061,14 @@ defmodule Tightbeam.DB do
     # crashing the first caller that happens to need the DB.
     _ = validate_call_timeout!()
 
+    # An orderly stop reaches the owner as its supervisor's exit signal. A
+    # process that does not trap exits dies on that signal without running
+    # terminate/2, so its connections were only closed later by garbage
+    # collection, in no set order. When a read-only reader closed last, SQLite
+    # could not checkpoint, and the write-ahead log was left behind after every
+    # stop. Trapping exits makes the supervisor's stop run terminate/2.
+    Process.flag(:trap_exit, true)
+
     path = Keyword.fetch!(opts, :path)
     {path, admission} = prepare_persistent_admission!(path, opts)
 
@@ -1106,10 +1156,10 @@ defmodule Tightbeam.DB do
   end
 
   @impl true
-  def terminate(_reason, %{conn: conn, readers: readers, retry: retry, audits: audits}) do
+  def terminate(reason, %{conn: conn, readers: readers, retry: retry, audits: audits}) do
     for child <- [retry, audits], is_pid(child) do
       Process.unlink(child)
-      Process.exit(child, :shutdown)
+      Process.exit(child, worker_exit_reason(reason))
     end
 
     Enum.each(owner_adapter!(:owner_registrations), &:persistent_term.erase({&1, self()}))
@@ -1117,10 +1167,43 @@ defmodule Tightbeam.DB do
     Tightbeam.DBOwnerWatchdog.stop(self())
     Enum.each(readers, &GenServer.stop/1)
     :ok = clear_statement_cache(conn)
+    checkpoint_on_stop(conn)
     # close_v2 may defer destruction until remaining statements finalize.
     # Abnormal process death uses the same Exqlite resource destructor.
     close_connection(conn, "database owner close")
     :ok
+  end
+
+  # A failed owner stops its workers with its own reason, as their link did
+  # before the owner trapped exits; any other stop shuts them down.
+  defp worker_exit_reason(reason) when reason in [:normal, :shutdown], do: :shutdown
+  defp worker_exit_reason({:shutdown, _}), do: :shutdown
+  defp worker_exit_reason(reason), do: reason
+
+  # The readers are closed by now, so the checkpoint can fold the whole
+  # write-ahead log into the database file and empty it. A connection outside
+  # the gateway that is still reading the log keeps the checkpoint from
+  # finishing. The stop does not wait for it: the log is kept, and the next
+  # open replays it, so no committed data is lost.
+  defp checkpoint_on_stop(conn) do
+    with :ok <- Sqlite3.execute(conn, "PRAGMA busy_timeout=0"),
+         {:ok, [[0, _log_frames, _checkpointed]]} <-
+           read_query(conn, "PRAGMA wal_checkpoint(TRUNCATE)", []) do
+      :ok
+    else
+      {:ok, [[_busy, log_frames, checkpointed]]} ->
+        Logger.warning(
+          "database stop checkpoint incomplete: another connection is still reading the " <>
+            "write-ahead log (#{checkpointed} of #{log_frames} frames checkpointed); " <>
+            "the log is kept and replayed on the next start"
+        )
+
+      {:error, _reason} = failure ->
+        Logger.warning(
+          "database stop checkpoint failed: #{sqlite_failure_class(failure)}; " <>
+            "the write-ahead log is kept and replayed on the next start"
+        )
+    end
   end
 
   @impl true
@@ -1460,7 +1543,16 @@ defmodule Tightbeam.DB do
 
   def audit_failure_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
 
+  # The owner traps exits only so an orderly stop runs terminate/2. A linked
+  # reader or worker that fails still stops the owner with its reason, as the
+  # link did before; a normal exit is ignored, as it was before. A failed reader
+  # is dropped first so terminate/2 does not try to stop it again.
   @impl true
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+
+  def handle_info({:EXIT, pid, reason}, state),
+    do: {:stop, reason, %{state | readers: List.delete(state.readers, pid)}}
+
   def handle_info({:DOWN, monitor, :process, owner, _reason}, %{reference_fences: fences} = state) do
     fences =
       Enum.reduce(fences, fences, fn {token, fence}, acc ->

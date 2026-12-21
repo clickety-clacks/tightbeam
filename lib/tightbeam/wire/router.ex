@@ -1,13 +1,13 @@
 defmodule Tightbeam.Wire.Router do
   @moduledoc """
-  HTTP control plane + WS upgrade — a Plug router served by Bandit on the ONE
-  gateway port (TS reference: src/wire/http.ts; its test file is the
-  acceptance oracle). The client derives its HTTP base from the ws URL, so WS
-  and HTTP share the port: GET /ws upgrades to `Tightbeam.Wire.Socket` via
-  WebSockAdapter; everything else is JSON.
+  HTTP control plane + change-stream upgrade — a Plug router served by Bandit
+  on the ONE gateway port (TS reference: src/wire/http.ts; its test file is the
+  acceptance oracle). GET /ws/changes upgrades to `Tightbeam.Wire.ChangeSocket`
+  (the Firehose) via WebSockAdapter; everything else is JSON.
 
   Conventions (identical to TS — imitate, don't improve):
-  - Bearer auth on everything except /version. Two credential classes here:
+  - Bearer auth on everything except /version and POST /api/setup/device.
+    Two credential classes here:
     device tokens (Devices.by_token) for client routes; the gateway-owned
     cliToken for POST /agent/dispatch (the tightbeam CLI facade).
   - Errors: `{"error": {"code", "message"?}}` + matching HTTP status.
@@ -18,6 +18,8 @@ defmodule Tightbeam.Wire.Router do
     rather than being dressed as a failure the caller could have avoided.
   - Anything that CHANGES state goes through Dispatch as a verb — handlers
     here NEVER write to Org/Projection/Devices directly. Reads query directly.
+    The two setup routes are the exception: they enroll the first device and
+    seed Main before any session exists to dispatch through.
 
   Routes — the PATHS ARE THE WIRE CONTRACT, verbatim from http.ts as-built
   (the real client and the black-box drivers speak these; never rename):
@@ -30,6 +32,10 @@ defmodule Tightbeam.Wire.Router do
     substrate-reserved PreToolUse hook reporting that this session is about to
     run `tightbeam artifact-record`. Not a verb: it writes no domain state, only
     the in-memory observation window Artifacts reads for its evidence class.
+  - POST /api/setup/device     — no auth; `tightbeam setup` enrolls its local
+    Chat device (Devices.pair) and receives {token, userId}.
+  - POST /api/setup/main-session — device auth; seeds the device user's Main
+    session and retries the Tour Guide first run.
   - GET  /api/streams          — device auth; owner-only catalog (even admins).
   - POST /api/streams          — spawn verb (displayName + idempotencyKey).
   - GET  /api/session-message-sequences — roster visibility; all session keys and
@@ -40,7 +46,9 @@ defmodule Tightbeam.Wire.Router do
   - GET  /api/session-status?sessionKey= — sessionStatus projection
     (owner or admin; picker surface).
   - POST /api/session-control  — body {sessionKey, action}; actions map to
-    verbs (cancel_current_run → cancel, set_* → tune); unknown action → 400.
+    verbs (cancel_current_run → cancel, set_* → tune, including set_account
+    with {account} to pin a provider account or "none" to unpin); unknown
+    action → 400.
   - POST /upload, GET /download/:id — owner-scoped Assets; admins may download
     any asset.
 
@@ -54,8 +62,6 @@ defmodule Tightbeam.Wire.Router do
   use Tightbeam.Wire.OperationRegistry
   # Every item name passed to StateResources.encode_item must be declared.
   use Tightbeam.StateResourceContract.ItemNameCheck
-
-  @websocket_read_timeout :infinity
 
   require Logger
 
@@ -76,7 +82,7 @@ defmodule Tightbeam.Wire.Router do
     WorkState
   }
 
-  alias Tightbeam.Wire.{ChangeSocket, CommandContract, Payloads, Socket, UnknownParams}
+  alias Tightbeam.Wire.{ChangeSocket, CommandContract, Payloads, UnknownParams}
   alias Tightbeam.{ModelCatalog, StateResources}
 
   Module.register_attribute(__MODULE__, :agent_verbs, persist: true)
@@ -284,17 +290,6 @@ defmodule Tightbeam.Wire.Router do
 
   defp observe_match(conn, _opts), do: Tightbeam.Wire.RequestObservation.matched(conn)
 
-  # The TS reference upgrades WebSocket on ANY path (bare WebSocketServer);
-  # the client connects at "/". Upgrade wherever the upgrade header appears,
-  # at "/" and "/ws" alike — the path is not part of the WS contract.
-  get "/", operation: "http.root" do
-    upgrade_socket(conn)
-  end
-
-  get "/ws", operation: "http.ws" do
-    upgrade_socket(conn)
-  end
-
   get "/ws/changes", operation: "http.ws_changes" do
     conn = Plug.Conn.fetch_query_params(conn)
 
@@ -308,19 +303,6 @@ defmodule Tightbeam.Wire.Router do
       )
     else
       Plug.Conn.send_resp(conn, 426, "")
-    end
-  end
-
-  defp upgrade_socket(conn) do
-    if Plug.Conn.get_req_header(conn, "upgrade") == ["websocket"] do
-      conn = Tightbeam.Wire.ResponseObservationAdapter.unwrap(conn)
-
-      WebSockAdapter.upgrade(conn, Socket, deps(conn),
-        max_frame_size: 2 * 1024 * 1024,
-        timeout: @websocket_read_timeout
-      )
-    else
-      error(conn, 404, "not_found")
     end
   end
 
@@ -341,7 +323,8 @@ defmodule Tightbeam.Wire.Router do
         "stale-turn-settlement-v1",
         "transcript-filters-v1",
         "test-provider-base-urls-v1",
-        "userModelSwitch"
+        "userModelSwitch",
+        "wake-successor-v1"
       ],
       "adapters" => snapshot.adapters,
       "adaptersAsOf" => snapshot.as_of,
@@ -570,6 +553,48 @@ defmodule Tightbeam.Wire.Router do
       {:ok, _} -> error(conn, 403, "admin_required", nil)
       nil -> error(conn, 404, "not_found", nil)
       {:error, status, code, message} -> error(conn, status, code, message)
+    end
+  end
+
+  # `tightbeam setup` enrolls its local Chat device here. No bearer token: this
+  # mints the first token. Devices.pair decides the outcome: the first device
+  # of a fresh installation becomes the admin's, a known allowlisted device
+  # gets a fresh token, and any other device waits for approval.
+  post "/api/setup/device", operation: "http.api_setup.device" do
+    with_json(conn, fn body, conn ->
+      info = if is_map(body["deviceInfo"]), do: body["deviceInfo"], else: %{}
+
+      result =
+        Devices.pair(db(conn), %{
+          device_id: setup_string(body["deviceId"]),
+          claimed_name: setup_string(body["claimedName"] || "device"),
+          platform: info["platform"],
+          model: info["model"]
+        })
+
+      case result do
+        {:paired, device} ->
+          json(conn, 200, %{"token" => device.token, "userId" => device.user_id})
+
+        {:pending, _device} ->
+          error(conn, 403, "pair_pending", nil)
+
+        :denied ->
+          error(conn, 403, "pair_denied", nil)
+      end
+    end)
+  end
+
+  # `tightbeam setup` creates the device user's Main session here, and retries
+  # the Tour Guide first run.
+  post "/api/setup/main-session", operation: "http.api_setup.main_session" do
+    with {:ok, device} <- device_auth(conn),
+         :ok <- Tightbeam.MainSession.ensure(db(conn), device.user_id, deps(conn).defaults) do
+      json(conn, 200, %{"sessionKey" => Org.personal_session_key(device.user_id)})
+    else
+      {:error, status, code, message} -> error(conn, status, code, message)
+      {:error, "server_error", message} -> error(conn, 500, "server_error", message)
+      {:error, code, message} -> error(conn, 409, code, message)
     end
   end
 
@@ -896,7 +921,8 @@ defmodule Tightbeam.Wire.Router do
             for {k, atom} <- [
                   {"harness", :harness},
                   {"host", :host},
-                  {"archetype", :archetype}
+                  {"archetype", :archetype},
+                  {"account", :account}
                 ],
                 is_binary(body[k]) and body[k] != "",
                 into: %{},
@@ -3635,6 +3661,7 @@ defmodule Tightbeam.Wire.Router do
       case code do
         "UPSTREAM_RATE_LIMITED" -> 429
         "UPSTREAM_CONTRACT_CHANGED" -> 502
+        "CAPACITY_UNSUPPORTED" -> 501
         "HISTORY_PERSISTENCE_ERROR" -> 500
         "NO_ACCOUNTS_ONBOARDED" -> 409
         "TOKEN_SCOPE_INSUFFICIENT" -> 409
@@ -4071,6 +4098,12 @@ defmodule Tightbeam.Wire.Router do
       )
 
   defp deps(conn), do: conn.private.tightbeam_deps
+
+  # POST /api/setup/device reads its fields as text.
+  defp setup_string(nil), do: ""
+  defp setup_string(value) when is_binary(value), do: value
+  defp setup_string(value), do: to_string(value)
+
   defp db(conn), do: deps(conn)[:db] || Tightbeam.DB
   defp handlers(conn), do: Map.fetch!(deps(conn), :handlers)
 
@@ -5009,6 +5042,9 @@ defmodule Tightbeam.Wire.Router do
        |> Map.put(:setting, "set_harness")
        |> Map.put(:harness, harness)}
 
+  defp control_call(%{"action" => "set_account", "account" => account}) when is_binary(account),
+    do: {:ok, "tune", %{setting: "set_account", account: account}}
+
   defp control_call(%{"action" => action} = body)
        when action in ~w(set_thinking set_reasoning set_fast_mode set_mode set_verbosity) do
     key =
@@ -5284,7 +5320,7 @@ defmodule Tightbeam.Wire.Router do
 
   @param_keys %{
     "harklight-send" => ~w(
-        harklight_session sender_id title message_type message_kind importance stake by_when reply
+        harklight_session sender_id display_name title message_type message_kind importance ask stake by_when thread reply
         body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
         progress_plan_json blocked next_update_due account mementos
       )a,
@@ -5434,7 +5470,7 @@ defmodule Tightbeam.Wire.Router do
     "resume-claim" => ~w(session_key turn_seq)a,
     "settle-turn" => ~w(idempotency_key outcome reason session_key turn_seq)a,
     "spawn" =>
-      ~w(archetype context display_name effort handle harness host idempotency_key model overrides work_item_id owner_user_id)a,
+      ~w(account archetype context display_name effort handle harness host idempotency_key model overrides work_item_id owner_user_id)a,
     "subtree-guidance-set" => ~w(name archetypes text)a,
     "subtree-guidance-show" => ~w(session_key)a,
     "subtree-guidance-withdraw" => ~w(name)a,
@@ -5442,7 +5478,7 @@ defmodule Tightbeam.Wire.Router do
     "toplines" => ~w(origin owner quiet_over session spec spec_sha state)a,
     "transcript" => ~w(after before limit name session_key roles no_notices since)a,
     "tune" =>
-      ~w(adopted context display_name effort fast_mode harness host idempotency_key mode model reasoning_level session_key setting skill guidance thinking_level verbosity)a,
+      ~w(account adopted context display_name effort fast_mode harness host idempotency_key mode model reasoning_level session_key setting skill guidance thinking_level verbosity)a,
     "unlearn" => ~w(idempotency_key name)a,
     "wake" =>
       ~w(prompt after_ms after_turn assignment_id at cancel_wake_id class cron condition_kind condition_scope idempotency_key predicate prod_id replace_queued reresolve reresolve_rung reresolve_seed nudge wait_reason)a,

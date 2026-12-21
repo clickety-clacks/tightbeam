@@ -469,27 +469,15 @@ defmodule Tightbeam.E2E.Scripted do
   end
 
   @doc """
-  True when the gateway's latest boot summary in `log_path` is NOT READY and
+  True when `summary`, the gateway's readiness summary or a quote from it,
   names exactly one gap for `leg` ("claude on host"): model discovery failed
   because the sandbox blocked the network. The gateway itself says a named
   request can still reach the harness then. Any other gap is a real failure.
   """
-  def only_catalog_blocked?(log_path, leg) do
-    lines =
-      log_path
-      |> File.read!()
-      |> String.split("\n")
-      |> Enum.map(&String.replace(&1, ~r/^\d\d:\d\d:\d\d\.\d+ \[\w+\] ?/, ""))
-      |> Enum.reject(&(String.trim(&1) == ""))
-
-    summary =
-      lines
-      |> Enum.reverse()
-      |> Enum.take_while(&(not String.starts_with?(&1, "NOT READY: ")))
-      |> Enum.reverse()
-
+  def only_catalog_blocked?(summary, leg) do
     rows =
       summary
+      |> String.split("\n")
       |> Enum.drop_while(&(String.trim_trailing(&1) != "  " <> leg <> ":"))
       |> Enum.drop(1)
       |> Enum.take_while(&String.starts_with?(&1, "    "))

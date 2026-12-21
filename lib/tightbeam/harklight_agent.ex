@@ -255,6 +255,12 @@ defmodule Tightbeam.HarklightAgent do
     ]
 
     args = if is_nil(agent_type), do: args, else: args ++ ["--type", agent_type]
+
+    args =
+      if is_binary(input[:display_name]),
+        do: args ++ ["--display-name=#{input.display_name}"],
+        else: args
+
     args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
 
     args =
@@ -264,8 +270,10 @@ defmodule Tightbeam.HarklightAgent do
 
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
+    args = if is_nil(input[:ask]), do: args, else: args ++ ["--ask=#{input.ask}"]
     args = if input.stake, do: args ++ ["--stake", input.stake], else: args
     args = if input.by_when, do: args ++ ["--by-when", input.by_when], else: args
+    args = thread_args(args, input[:thread])
 
     args =
       if input.reply and not (agent_type == "request" and input.choices != []),
@@ -298,6 +306,10 @@ defmodule Tightbeam.HarklightAgent do
     Enum.reduce(supersedes, args, fn id, acc -> acc ++ ["--supersedes", id] end)
     |> memento_args(input[:mementos])
   end
+
+  # Passed through as given; `=` keeps a value that starts with a dash a value.
+  defp thread_args(args, nil), do: args
+  defp thread_args(args, value), do: args ++ ["--thread=#{value}"]
 
   defp memento_args(args, nil), do: args
 

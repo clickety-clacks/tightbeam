@@ -45,6 +45,7 @@ pub enum TuneControl {
     Effort(String),
     Fast(String),
     Host(String),
+    Account(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,12 +262,15 @@ pub enum Command {
         identity: Identity,
         session: String,
         sender_id: String,
+        display_name: Option<String>,
         title: String,
         message_type: String,
         message_kind: Option<String>,
         importance: Option<String>,
+        ask: Option<String>,
         stake: Option<String>,
         by_when: Option<String>,
+        thread: Option<String>,
         reply: bool,
         body: Option<String>,
         choices: Vec<String>,
@@ -408,6 +412,9 @@ pub enum Command {
         handle: Option<String>,
         host: Option<String>,
         work_item_id: Option<String>,
+        /// A provider account to pin the session to; it supplies the harness
+        /// and host when those are not named.
+        account: Option<String>,
     },
     List {
         identity: Identity,
@@ -1057,10 +1064,10 @@ TARGET (for commands that take one — pass exactly one):
   --user <id>          that human's Main
 
 COMMANDS:
-  wake (--session <key> | --role <name> | --user <id>) --prompt "<text>"
+  wake (--session <key> | --role <name> | --user <id>) (--prompt "<text>" | --prompt-stdin)
        [--after 30s|5m|2h] [--at <epochMs>] [--cron "<schedule>"] [--assignment <id>] [--replace-queued]
        [--class fyi|status-query|input-needed|blocker|algedonic]
-       [--prod-id <id>] [--wait-reason <reason>]
+       [--prod-id <id>] [--wait-reason <reason>] [--key <idempotencyKey>]
       Condition wake:
         tightbeam wake (--session <key> | --role <name> | --user <id>)
           --when-fact <kind> [--when-scope <scope>]
@@ -1083,6 +1090,23 @@ COMMANDS:
       --at = a scheduled wake that fires later. A wake ALWAYS carries a prompt —
       there is no content-free ping. This is how you DM or nudge another
       session (or yourself).
+      --prompt-stdin reads the prompt from stdin, for text too long for one
+      argument.
+      Exit 0 means the wake is saved. When the gateway refuses or cannot be
+      reached, the last line on stderr is one JSON object whose error.code says
+      why. session_retired means the session and everyone who could stand in
+      for it are gone, so sending again cannot help.
+      --key makes a retry safe: the same caller sending the same key again gets
+      the first wake's result, and the message arrives once. It applies to
+      immediate wakes without --assignment and to the condition, dependency and
+      after-turn forms below; other forms ignore it with a warning. Keys do
+      not expire. On an immediate wake, a gateway too old to send a retired
+      session's message on is refused with capability_missing; nothing is sent.
+      A wake to a --session that has already retired goes to its nearest live
+      parent, or its owner's Main, and opens by saying who it was first meant
+      for. The response names both in redirectedFrom and redirectedTo. With no
+      live successor the command fails with session_retired and sends nothing.
+      This does not apply to --cron, --when-fact or --assignment wakes.
       An assignment on an immediate wake is a message reference, not a wait.
       A matching fact or fallback delivers a new notification turn.
       It never resumes or replays prior work. The fact stamp reports why the prompt arrived.
@@ -1186,6 +1210,13 @@ COMMANDS:
       Pin a file's bytes. At capacity, --allow-unpinned explicitly records a pointer instead.
   artifacts [--work-item <workItemId>] [--session <key>]
       List artifact rows matching every supplied exact filter.
+  harklight-connect <name> [--server <https-origin>] [--ca-file <pem-file>]
+      Connect your Tightbeam user to Harklight. Open the displayed link to approve it.
+      With no --server, connects to Harklight Hosted. No gateway restart is needed.
+  harklight-default (<name> | --clear | --ambient)
+      Choose a named connection, use --ambient for the gateway’s original connection,
+      or use --clear to go back to the installation default.
+      Existing conversations and operations keep their connection.
   harklight-agent <args>...
       Run the Harklight Agent bundled with this Tightbeam, for example to connect
       an account. A source build runs the harklight-agent on PATH.
@@ -1290,7 +1321,8 @@ COMMANDS:
       Accept one Harklight Agent v1 capture object from stdin.
   harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
-      [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
+      [--importance low|normal|high|now] [--ask <text>] [--stake <text>] [--by-when <RFC3339>]
+      [--thread <value>] [--display-name <text>]
       [--reply] [--supersedes <id>]... [--memento <value>]...
       [--body <text>] [--choices-json <array>] [--choice-groups-json <array>]
       [--files-json <array>] [--answer-ui <path>]
@@ -1300,10 +1332,14 @@ COMMANDS:
       A new conversation without --account uses TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT
       when configured, or the gateway's own connection otherwise.
       An existing conversation uses its saved account.
+      The sending session's display name appears to recipients. Use --display-name
+      to override it for this message. The sender ID and account stay the same.
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
       --blocked marks Progress as blocked and shows the reason. It can be used
       with --next-update-due.
+      Use --ask for a short summary of what the user requested that led to this message.
+      Tightbeam passes the text to Harklight unchanged.
       For Progress, --next-update-due says when you will update it next: an RFC 3339
       time or a duration from now such as 45m, 6h or 2d. Harklight's default is one
       day. If it is below 100% and not updated by then, a reminder arrives as a wake.
@@ -1331,6 +1367,9 @@ COMMANDS:
       Later commands for the message or conversation use its connection without --account.
       {{HARKLIGHT_MEMENTOS}}
       Repeat --memento <value> to attach exact ordered strings; omission supplies none.
+      --thread marks the messages about one idea or piece of work. Make one UUID for it and pass that
+      value on every message about it, with the same sender ID; use a new value for a new idea. The
+      message keeps it when revised, updated or answered. It is passed to Harklight unchanged.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
@@ -1357,7 +1396,7 @@ COMMANDS:
   spawn --display "<name>" [--name <role>] [--archetype <a>] [--owner <userId>]
         [--harness {{HARNESSES_PIPE}}] [--model <model>] [--effort <level>]
         [--context <variant>] [--host <host>] [--work-item <workItemId>]
-        [--key <idempotencyKey>]
+        [--account <accountId>] [--key <idempotencyKey>]
       Hire a new session (a worker). --display is its human label; --name
       registers a role bound to the new session — do NOT confuse it with --as,
       which is YOUR identity. --key makes the spawn idempotent
@@ -1372,6 +1411,9 @@ COMMANDS:
       model itself, --effort its reasoning level, --context the vendor's
       context-window variant when it offers more than one. All must come from
       list's model catalog — never invent one.
+      --account pins the session to one provider account (see `accounts list`
+      and `capacity`); the account supplies the harness and host when they are
+      not named. Needs provider accounts enabled on the gateway.
 
   list
       Show the sessions you can address (with handles + provenance), the
@@ -1379,6 +1421,8 @@ COMMANDS:
       valid model catalog per harness — and, for admins, pending devices.
       Active cron schedules appear in recurringWakes with their schedule and
       root wakeId for cancel-wake. Ordinary pending prompts appear in wakes.
+      With provider accounts, each session's account shows the account its
+      turns run on: id, label, and pinned (true when a pin chose it).
         tightbeam list --as orchestrator:news
 
   session-reparent --session <key> --parent <key> [--assignment <id>] --key <key>
@@ -1443,7 +1487,8 @@ COMMANDS:
   tune --session <key>
        (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] |
         --model <model> [--effort <level>] [--context <variant>] |
-        --effort <level> | --fast on|off | --host <host>)
+        --effort <level> | --fast on|off | --host <host> |
+        --account <accountId>|none)
       Change one runtime control on an existing session. Model identity remains
       separate fields. Same-harness model, effort, and Fast changes preserve the
       engine conversation. A harness change keeps the Tightbeam session, role,
@@ -1457,6 +1502,11 @@ COMMANDS:
       unsupported sessions refuse it. Naming the resident harness again is a
       refusal: omit --harness for a same-harness model change. --host moves the
       session workdir to an allowed host and keeps the Tightbeam session.
+      --account pins the session to a provider account on its harness and host;
+      its next turn runs there with the same conversation. A pinned session is
+      never switched away automatically. --account none returns it to the
+      account serving its harness on its host. Read `capacity` to find an
+      account with room, then pin to rebalance.
 
   work-item-create --title "<title>" [--spec-ref <name> --spec-sha256 <hex>]
                    [--priority <0..8>] [--key <idempotencyKey>] [--owner <userId>]
@@ -1792,6 +1842,15 @@ COMMANDS:
       GH_CONFIG_DIR, because daemon-descended agent environments cannot read
       the OS login keychain. With --remote, also prove git can read that
       repository. This never asks an agent for a PAT.
+  onboard anthropic|openai|opencode-go|antigravity --account new --label LABEL
+  onboard anthropic|openai|opencode-go|antigravity --account <accountId>
+      Sign in one more account for a harness (Claude, Codex, Pi, Antigravity),
+      or sign an existing account in again. Requires provider accounts to be
+      enabled. Each account gets its own login home, and the harness's own
+      sign-in runs into it: the vendor's login program for Claude, Codex and
+      Antigravity. Pi reads its OpenCode Go API key from stdin:
+        printenv OPENCODE_API_KEY | tightbeam onboard opencode-go --account new --label Work
+      Cursor keeps one API key per machine and has no separate accounts.
 
   add-user <userId> [--admin]
       Add a user, optionally as an admin. An existing admin may run this over
@@ -1805,6 +1864,25 @@ COMMANDS:
       accounts rename <accountId> <label>
       accounts enable|disable|remove|verify <accountId>
       Enable and disable change one login’s eligibility.
+
+  user-accounts [--user <userId>]
+      List the accounts a user has on other services, such as github or jira,
+      and which one is the default for each. Without --user, this is the
+      calling session's own user; the result names the user. Use the list to
+      choose an account or to find where to reach someone. It guides agents and
+      restricts nothing. Tightbeam stores each service and account as given and
+      does not check them. `tightbeam accounts` is separate: it manages model
+      provider logins.
+  user-account-add <service> <account> [--default] [--user <userId>]
+      Add an account to a user's list. Use --default to make a new or already
+      listed account the user's default for that service:
+        tightbeam user-account-add github octocat --default
+        tightbeam user-account-add jira sam@example.com --user sam
+      <account> is the name the service or its own tool uses. Never put a
+      password, key, token or other secret here: anyone in the organization can
+      read the list.
+  user-account-remove <service> <account> [--user <userId>]
+      Remove an account from a user's list.
 
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
@@ -1872,6 +1950,14 @@ COMMANDS:
       learned sentinel's state and what remains to set it up. Sentinel status
       comes from the gateway under the given identity (this session's by
       default); setting values are never shown.
+
+  deploy --host <host> --service <service> --assignment <id> --approval <dr_|art_id>
+         [--release-tag <tag> --package <tgz> --sums SHA256SUMS --provenance <json> [--root <dir>]]
+         [--config <artifactId>:<path> ...] [--notice-wait 5m]
+  deploy --readback <attemptId> --work-item <workItemId> [--assignment <id>]
+      The install-and-restart step for a production systemd host. Records who
+      deployed what, where, when, under whose approval and with what result, and
+      tells the work item's owner. Run `tightbeam deploy --help` for details.
 
   update-clients
       As an admin, check registered satellite CLI versions and copy this CLI
@@ -2014,6 +2100,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "allow-unpinned",
     "after-turn",
     "replace-queued",
+    "prompt-stdin",
     "api-key",
     "clear-spec-ref",
     "clear-choices",
@@ -3079,8 +3166,19 @@ fn parse_flags(
             if parsed.positional.get(1).is_some() || targets.len() != 1 {
                 return Err("usage: tightbeam wake exactly one of --session <key>, --role <name>, --user <id> --prompt ...".to_owned());
             }
-            let prompt = nonempty(flags, "prompt")
-                .ok_or_else(|| "--prompt is required (a wake must carry a prompt)".to_owned())?;
+            let prompt = if flags.contains_key("prompt-stdin") {
+                if flags.contains_key("prompt") {
+                    return Err("--prompt and --prompt-stdin are mutually exclusive".to_owned());
+                }
+                let mut prompt = String::new();
+                input
+                    .read_to_string(&mut prompt)
+                    .map_err(|error| format!("could not read the prompt from stdin: {error}"))?;
+                Some(prompt).filter(|prompt| !prompt.is_empty())
+            } else {
+                nonempty(flags, "prompt")
+            }
+            .ok_or_else(|| "--prompt is required (a wake must carry a prompt)".to_owned())?;
             for (name, error) in [
                 ("at", "--at requires a time in epoch milliseconds"),
                 ("after", "--after requires a duration such as 30m"),
@@ -3199,7 +3297,11 @@ fn parse_flags(
                     "--predicate/--after-turn cannot be combined with --when-fact".to_owned(),
                 );
             }
-            let idempotency_key = if condition_kind.is_some() || wait {
+            let plain_immediate = after_ms.is_none()
+                && at.is_none()
+                && cron.is_none()
+                && assignment_id.is_none();
+            let idempotency_key = if condition_kind.is_some() || wait || plain_immediate {
                 nonempty(flags, "key")
             } else {
                 None
@@ -3702,12 +3804,15 @@ fn parse_flags(
                             | "as-process"
                             | "session"
                             | "sender-id"
+                            | "display-name"
                             | "title"
                             | "type"
                             | "kind"
                             | "importance"
+                            | "ask"
                             | "stake"
                             | "by-when"
+                            | "thread"
                             | "reply"
                             | "body"
                             | "decision-request-id"
@@ -3729,7 +3834,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--ask <text>] [--stake <text>] [--by-when <RFC3339>] [--thread <value>] [--display-name <text>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3820,17 +3925,29 @@ fn parse_flags(
                         .map_err(|_| format!("--{name} must be a JSON array of strings")),
                 }
             };
+            if parsed.missing_values.contains("ask") {
+                return Err("--ask requires a value".to_owned());
+            }
+            if parsed.missing_values.contains("thread") {
+                return Err("--thread requires a value".to_owned());
+            }
+            if parsed.missing_values.contains("display-name") {
+                return Err("--display-name requires a value".to_owned());
+            }
             let sender_identity = identity(flags)?;
             Ok(Command::HarklightSend {
                 identity: sender_identity,
                 session: nonempty(flags, "session").ok_or("--session is required")?,
                 sender_id: nonempty(flags, "sender-id").ok_or("--sender-id is required")?,
+                display_name: flags.get("display-name").cloned(),
                 title: nonempty(flags, "title").ok_or("--title is required")?,
                 message_type,
                 message_kind: flags.get("kind").cloned(),
                 importance: flags.get("importance").cloned(),
+                ask: flags.get("ask").cloned(),
                 stake: flags.get("stake").cloned(),
                 by_when: flags.get("by-when").cloned(),
+                thread: flags.get("thread").cloned(),
                 reply: flags.contains_key("reply"),
                 body: flags.get("body").cloned(),
                 choices: list("choices-json")?,
@@ -4234,6 +4351,7 @@ fn parse_flags(
                 handle: nonempty(flags, "name"),
                 host: nonempty(flags, "host"),
                 work_item_id: nonempty(flags, "work-item"),
+                account: nonempty(flags, "account"),
             })
         }
         "list" => Ok(Command::List {
@@ -6031,9 +6149,10 @@ fn parse_host_toolchain_set(parsed: &Flags, flags: &FlagValues) -> Result<Comman
 }
 
 fn parse_tune(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
-    const USAGE: &str = "usage: tightbeam tune --session <key> (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] | --model <model> [--effort <level>] [--context <variant>] | --effort <level> | --fast on|off | --host <host>)";
+    const USAGE: &str = "usage: tightbeam tune --session <key> (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] | --model <model> [--effort <level>] [--context <variant>] | --effort <level> | --fast on|off | --host <host> | --account <accountId>|none)";
     const ALLOWED: &[&str] = &[
         "session",
+        "account",
         "harness",
         "model",
         "effort",
@@ -6053,6 +6172,21 @@ fn parse_tune(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
         nonempty(flags, name).ok_or_else(|| format!("--{name} requires a non-empty value"))
     };
     let session_key = required("session")?;
+
+    if flags.contains_key("account") {
+        let account = required("account")?;
+        if flags
+            .keys()
+            .any(|name| !["session", "account", "as", "as-user", "as-process"].contains(&name.as_str()))
+        {
+            return Err("--account is mutually exclusive with the other tune settings".to_owned());
+        }
+        return Ok(Command::Tune {
+            identity: identity(flags)?,
+            session_key,
+            control: TuneControl::Account(account),
+        });
+    }
 
     for name in ["harness", "model", "effort", "context", "fast", "host"] {
         if flags.contains_key(name) && nonempty(flags, name).is_none() {
@@ -6216,10 +6350,9 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     if account_switching
         && (parsed.missing_values.contains("harness")
             || parsed.duplicates.contains("harness")
-            || flags.contains_key("harness")
-                && !matches!(harness.as_deref(), Some("claude" | "codex")))
+            || flags.contains_key("harness") && harness.is_none())
     {
-        return Err("--harness takes one of claude or codex".to_owned());
+        return Err("--harness takes one harness name".to_owned());
     }
 
     match (
@@ -6493,9 +6626,13 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
                 .to_owned(),
         );
     }
-    if opencode_key && !flags.contains_key("api-key") && !daemon_credential {
+    if opencode_key
+        && !flags.contains_key("api-key")
+        && !daemon_credential
+        && !flags.contains_key("account")
+    {
         return Err(
-            "tightbeam onboard opencode-go requires --api-key or --daemon-credential; OpenCode Go has no subscription onboarding path"
+            "tightbeam onboard opencode-go requires --api-key, --daemon-credential or --account; OpenCode Go has no subscription onboarding path"
                 .to_owned(),
         );
     }
@@ -6552,8 +6689,12 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
         return Err("--account and --label require nonempty values".to_owned());
     }
     if account.is_some() || label.is_some() {
-        if !matches!(provider.as_str(), "openai" | "anthropic") || flags.contains_key("api-key") {
-            return Err("account selection requires a Claude or Codex subscription".to_owned());
+        // Every harness signs accounts in through its own adapter; the gateway
+        // names the sign-in step, so --api-key has no meaning here.
+        if flags.contains_key("api-key") || daemon_credential {
+            return Err(
+                "--account signs in through the harness's own sign-in; omit --api-key".to_owned(),
+            );
         }
         match account.as_deref() {
             Some("new")
@@ -6636,7 +6777,7 @@ mod tests {
     }
 
     #[test]
-    fn onboard_account_options_require_a_subscription_and_an_explicit_selection() {
+    fn onboard_account_options_require_an_explicit_selection() {
         assert!(matches!(
             parse(strings(&["onboard", "openai", "--account", "new", "--label", "Second"])),
             Ok(Command::Onboard { account: Some(account), label: Some(label), .. })
@@ -6671,6 +6812,13 @@ mod tests {
             ],
         ] {
             assert!(parse(strings(command)).is_err(), "{command:?}");
+        }
+        for provider in ["opencode-go", "antigravity"] {
+            assert!(
+                parse(strings(&["onboard", provider, "--account", "new", "--label", "Second"]))
+                    .is_ok(),
+                "{provider}"
+            );
         }
     }
 
@@ -6992,12 +7140,15 @@ mod tests {
                 identity: Identity::Session,
                 session: "new".to_owned(),
                 sender_id: "sender".to_owned(),
+                display_name: None,
                 title: "Question".to_owned(),
                 message_type: "request".to_owned(),
                 message_kind: Some("blocker".to_owned()),
                 importance: Some("high".to_owned()),
+                ask: None,
                 stake: Some("the demo slips".to_owned()),
                 by_when: Some("2026-11-01T17:00:00Z".to_owned()),
+                thread: None,
                 reply: true,
                 body: None,
                 choices: vec!["Yes".to_owned(), "No".to_owned()],
@@ -8019,7 +8170,7 @@ mod tests {
         assert_eq!(
             parse(strings(&["onboard", "opencode-go"])),
             Err(
-                "tightbeam onboard opencode-go requires --api-key or --daemon-credential; OpenCode Go has no subscription onboarding path"
+                "tightbeam onboard opencode-go requires --api-key, --daemon-credential or --account; OpenCode Go has no subscription onboarding path"
                     .to_owned()
             )
         );

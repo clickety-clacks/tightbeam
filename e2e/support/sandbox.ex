@@ -23,7 +23,7 @@ defmodule Tightbeam.E2E.Sandbox do
   Evidence of a failed test is kept by `Tightbeam.E2E.Recorder`; a passed test's directory is removed.
   """
 
-  alias Tightbeam.ClientE2E.LegGateway
+  alias Tightbeam.ClientE2E.{LegGateway, SimClient}
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{Harnesses, ModelSource}
 
@@ -45,13 +45,16 @@ defmodule Tightbeam.E2E.Sandbox do
 
   @doc """
   Creates the sandbox for the running test, boots the packaged gateway in it,
-  and waits until the gateway's own boot summary says the harness can run
-  turns. Registers teardown with `on_exit`.
+  and waits until the gateway says the harness can run turns (`await_ready/3`).
+  Registers teardown with `on_exit`.
+
+  `prepare` runs just before that first boot, with everything else in place, and
+  returns gateway environment variables to add.
 
   Returns the sandbox map, with `:gateway` set when boot succeeded. A failed
   boot raises after the sandbox is registered, so its evidence is kept.
   """
-  def start!(context) do
+  def start!(context, prepare \\ fn _sandbox -> [] end) do
     config = E2E.config()
     harness = E2E.harness!(context.harness)
     source = context.source
@@ -76,6 +79,7 @@ defmodule Tightbeam.E2E.Sandbox do
       tmp: Path.join(dir, "tmp"),
       base: Path.join(dir, "base"),
       port: reserve_port(),
+      device_id: "e2e-#{System.unique_integer([:positive])}",
       harness: harness,
       source: source,
       package: config.package.dir,
@@ -92,11 +96,12 @@ defmodule Tightbeam.E2E.Sandbox do
 
     sandbox = place_model_source!(sandbox, config, context)
     place_cli!(sandbox)
+    env = prepare.(sandbox)
 
     boot_opts = [
       package_dir: sandbox.package,
       repo_root: dir,
-      env: gateway_env(sandbox, config),
+      env: gateway_env(sandbox, config) ++ env,
       wrap: sandbox.wrap,
       boot_timeout_ms: 180_000
     ]
@@ -105,10 +110,7 @@ defmodule Tightbeam.E2E.Sandbox do
       {:ok, gateway} ->
         sandbox = put_gateway(sandbox, gateway)
 
-        case LegGateway.await_runnable(gateway, harness.name, E2E.machine(),
-               timeout_ms: 900_000,
-               progress: fn _ -> :ok end
-             ) do
+        case await_ready(sandbox, harness.name, timeout_ms: 900_000) do
           :ok ->
             sandbox
 
@@ -117,7 +119,7 @@ defmodule Tightbeam.E2E.Sandbox do
             # so boot never confirms readiness from a catalog. That gap alone
             # is expected; any other gap still fails the test.
             if Tightbeam.E2E.Scripted.only_catalog_blocked?(
-                 gateway.log_path,
+                 detail,
                  "#{harness.name} on #{E2E.machine()}"
                ),
                do: sandbox,
@@ -132,6 +134,76 @@ defmodule Tightbeam.E2E.Sandbox do
         put_gateway(sandbox, gateway)
         raise "packaged gateway did not come up on port #{sandbox.port}: #{inspect(reason)}"
     end
+  end
+
+  @doc """
+  Waits until the sandbox's gateway says `harness` can run turns, and returns
+  what `LegGateway.await_runnable/4` returns.
+
+  The gateway prints its boot summary once, after waiting at most 10 seconds
+  for the harnesses' model lists. A harness whose list was still being read
+  then is reported as `:catalog_not_derived_yet`, which is not a verdict on it.
+  In that case only, the gateway's live readiness is read until the list has
+  been read or `:timeout_ms` is over; the gateway's last answer is returned.
+
+  The live read needs a device token. `:token` is one the test already holds.
+  Without it the sandbox's own device is enrolled, the one `journey_ctx/1`
+  enrolls again for the test's client.
+  """
+  def await_ready(sandbox, harness, opts) do
+    timeout_ms = Keyword.fetch!(opts, :timeout_ms)
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+
+    result =
+      LegGateway.await_runnable(sandbox.gateway, harness, E2E.machine(),
+        timeout_ms: timeout_ms,
+        progress: fn _ -> :ok end
+      )
+
+    if catalog_pending?(result, harness) do
+      token = opts[:token] || device_token!(sandbox)
+      await_catalog(sandbox, harness, token, deadline, result)
+    else
+      result
+    end
+  end
+
+  defp await_catalog(sandbox, harness, token, deadline, last) do
+    result =
+      case SimClient.get(
+             %{host: "127.0.0.1", port: sandbox.port, token: token},
+             "/api/setup-readiness"
+           ) do
+        {200, %{"lines" => lines}} -> LegGateway.leg_verdict(lines, harness, E2E.machine())
+        _unanswered -> last
+      end
+
+    cond do
+      not catalog_pending?(result, harness) ->
+        result
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        result
+
+      true ->
+        Process.sleep(1_000)
+        await_catalog(sandbox, harness, token, deadline, result)
+    end
+  end
+
+  defp catalog_pending?({:error, {:not_ready, detail}}, harness),
+    do: detail =~ "for #{harness} on #{E2E.machine()} (:catalog_not_derived_yet)"
+
+  defp catalog_pending?(_result, _harness), do: false
+
+  defp device_token!(sandbox) do
+    {:ok, %{token: token}} = pair(sandbox)
+    token
+  end
+
+  @doc "Enrolls the sandbox's device, or gives it a new token if it is enrolled."
+  def pair(sandbox) do
+    SimClient.pair("127.0.0.1", sandbox.port, device_id: sandbox.device_id, claimed_name: "e2e")
   end
 
   @doc "Records the gateway handle currently running in the sandbox."
@@ -262,6 +334,8 @@ defmodule Tightbeam.E2E.Sandbox do
     |> Enum.find(& &1)
   end
 
+  # Provider accounts are on, as a working installation runs them. A test that
+  # needs them off sets the variable to "0".
   defp gateway_env(sandbox, config) do
     h = sandbox.harness
 
@@ -272,7 +346,8 @@ defmodule Tightbeam.E2E.Sandbox do
       {"TIGHTBEAM_LOCAL_HOST_NAME", E2E.machine()},
       {"TIGHTBEAM_DEFAULT_HARNESS", h.name},
       {"TIGHTBEAM_DEFAULT_MODEL", h.model},
-      {"TIGHTBEAM_DEFAULT_EFFORT", h.effort}
+      {"TIGHTBEAM_DEFAULT_EFFORT", h.effort},
+      {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
     ] ++ sandbox.source_env ++ Enum.to_list(config.selection.flag_env)
   end
 

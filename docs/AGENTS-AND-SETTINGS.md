@@ -111,6 +111,30 @@ connection copied into Tightbeam's directories at its first start; see the
 release notes for what that means and the reconnect steps below to give it a
 separate connection.
 
+### Connect and choose an account as a Tightbeam user
+
+Run `tightbeam harklight-connect personal` and open the link the command
+prints. Approve the connection in Harklight and wait for the command to
+confirm it. To connect to a self-hosted Server, add
+`--server https://harklight.example` and, for its own certificate authority,
+`--ca-file /path/to/ca.pem`. Tightbeam's bundled Agent saves its enrollment
+and operation state for each connection. A connection name stays with the
+Server you picked. To connect to another Server, choose another name. An
+existing conversation on a user-owned connection remains available to that
+Tightbeam user.
+
+Run `tightbeam harklight-default personal` to choose that connection for new
+sends without `--account`. A named installation connection can also be your
+default. Your selection takes effect immediately. Run
+`tightbeam harklight-default --clear` to use the installation's default
+again. Run `tightbeam harklight-default --ambient` to choose the gateway's
+original connection even when the installation selects a named account.
+Existing conversations and pending operations keep their connection.
+
+Use `--account personal` to select an enrolled connection explicitly. If
+the installation has a shared account with that name, it keeps the plain
+name. Use `--account user:personal` for your own connection.
+
 ### Self-hosted browser setup
 
 Self-hosted browser setup requires published Harklight Server 0.2.58 or newer
@@ -304,6 +328,30 @@ with that device and are not followed afterwards, which is why they are
 finished first. For a named connection, complete the same setup in fresh
 directories and update only that entry, with the same owner-approved service
 boundary.
+
+## A user's accounts on other services
+
+Each Tightbeam user has a list of the accounts they have on other services.
+Agents read it to choose the right account or to find where to reach someone.
+Any person or agent can read and change any user's list:
+
+```sh
+tightbeam user-account-add github octocat --default
+tightbeam user-account-add github octocat-work
+tightbeam user-account-add github octocat-work --default
+tightbeam user-account-add jira sam@example.com --user sam
+tightbeam user-account-remove jira sam@example.com --user sam
+tightbeam user-accounts
+```
+
+Pass `--default` to `user-account-add` to select a new or already listed
+account as the default for its service. Without `--user`, the commands use
+the calling agent's own user. Every command prints the user and their list.
+A change shows on the next lookup. Tightbeam
+stores each service and account name as given. The list does not sign anyone
+in or restrict which account an agent uses. Never put a password, key, token
+or other secret in it. `tightbeam accounts` is separate: it manages model
+provider logins.
 
 ## Antigravity terminal commands
 

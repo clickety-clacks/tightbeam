@@ -375,10 +375,10 @@ defmodule Tightbeam.CredentialRecheckTest do
              )
 
     slot = Homes.home_path(base, host, :claude)
-    pointer = %{epoch: "checked-home", path: Homes.claude_epoch_home(slot, "checked-home")}
+    pointer = %{epoch: "checked-home", path: Homes.login_home(slot, "checked-home")}
 
     assert {:ok, :ok} =
-             ProviderAccounts.publish_claude_home(ctx.config.db, host, "shared", pointer, nil)
+             ProviderAccounts.publish_home(ctx.config.db, host, :claude, "shared", pointer, nil)
 
     {:ok, server} =
       Credentials.start_link(
@@ -407,11 +407,18 @@ defmodule Tightbeam.CredentialRecheckTest do
 
     replacement = %{
       epoch: "replacement-home",
-      path: Homes.claude_epoch_home(slot, "replacement-home")
+      path: Homes.login_home(slot, "replacement-home")
     }
 
     assert {:ok, :ok} =
-             ProviderAccounts.publish_claude_home(ctx.config.db, host, "shared", replacement, nil)
+             ProviderAccounts.publish_home(
+               ctx.config.db,
+               host,
+               :claude,
+               "shared",
+               replacement,
+               nil
+             )
 
     {:ok, replaced} =
       Credentials.start_link(
