@@ -27,22 +27,22 @@ const CURSOR_BUNDLE_SHA256_BY_PLATFORM: [(&str, &str, &str); 4] = [
     (
         "darwin",
         "arm64",
-        "3a45124a2ba61825089f0c1470dd04a908c2bb2221949f7834451a799aacbc4f",
+        "5b5744026409a68acf63e60ebd48080763f5f55bfb4ff5b979af596d6c36dc7c",
     ),
     (
         "darwin",
         "x64",
-        "e1b07f66f1c3eb06d14511cede2a5dc9e5cc19701d18d2d174e9a9235928715f",
+        "b7b22445272147b316104918ce6252b223f484bb9543ca9ecbe63d552fade2da",
     ),
     (
         "linux",
         "x64",
-        "df944b3078198d36480813907e6e5b1fb83ec10e83f1cff6f11891b6844ccccc",
+        "a599ec949ff86ab0cc1c3ea1ad9717acb56381a609baf78092666bbcbdc060e2",
     ),
     (
         "linux",
         "arm64",
-        "d3e62748242ce02fcb8a05fad915407c61e6bf505ba0f30381fd337061ba73b5",
+        "864fe2d6e900ab267b2f1fd5e7169ff41a766e25cb70a9eff013ff910b41cffd",
     ),
 ];
 

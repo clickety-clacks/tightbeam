@@ -21,3 +21,4 @@
 # 2026-12-18: Checked guidance for the setup enrollment routes; no agent guidance describes setup's local Chat enrollment.
 # 2026-12-15: Checked account and capacity read guidance for session access.
 # 2026-12-20: Documented harklight-send --ask in the operating manual and Tightbeam CLI skill.
+# 2026-12-21: Updated the Cursor installation pin in docs/ONBOARDING.md.
