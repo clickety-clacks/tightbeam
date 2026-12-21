@@ -97,6 +97,7 @@ pub enum Command {
     CommandHelp(String),
     /// Print only the nearest session marker's non-secret session key.
     IdentityCurrent,
+    GatewayVersion,
     Doctor {
         identity: Identity,
         json: bool,
@@ -1064,6 +1065,11 @@ TARGET (for commands that take one — pass exactly one):
   --user <id>          that human's Main
 
 COMMANDS:
+  gateway-version
+      Read the selected gateway's version, build, sha, protocolVersion, and
+      advertised features as JSON. Fields absent from the gateway reply are
+      omitted. A discovery or request failure exits nonzero.
+      Use --version for the local CLI version.
   wake (--session <key> | --role <name> | --user <id>) (--prompt "<text>" | --prompt-stdin)
        [--after 30s|5m|2h] [--at <epochMs>] [--cron "<schedule>"] [--assignment <id>] [--replace-queued]
        [--class fyi|status-query|input-needed|blocker|algedonic]
@@ -3105,6 +3111,12 @@ fn parse_flags(
         return Err("--succeeds requires a non-empty assignment id".to_owned());
     }
     match command.expect("checked above") {
+        "gateway-version" => {
+            if parsed.positional.len() != 1 || !flags.is_empty() {
+                return Err("usage: tightbeam gateway-version".to_owned());
+            }
+            Ok(Command::GatewayVersion)
+        }
         "doctor" => {
             let base_dir = nonempty(flags, "base-dir");
             if parsed.positional.len() != 1

@@ -51,6 +51,15 @@ pub struct RequestSpec {
 }
 
 impl RequestSpec {
+    fn gateway_version() -> Self {
+        Self {
+            path: "/version",
+            body_json: String::new(),
+            attempt_context: None,
+            receipt_base_override: None,
+        }
+    }
+
     fn with_attempt_context(mut self, context: Option<CommandContext>) -> Self {
         self.attempt_context = context;
         self
@@ -216,6 +225,7 @@ pub fn build_request(command: &Command) -> Result<RequestSpec, String> {
 
 fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
     match command {
+        Command::GatewayVersion => Ok(RequestSpec::gateway_version()),
         Command::Help
         | Command::CommandHelp(_)
         | Command::IdentityCurrent
@@ -4660,6 +4670,26 @@ where
         Command::Help | Command::CommandHelp(_) => {
             unreachable!("help is handled before dispatch")
         }
+        Command::GatewayVersion => {
+            let endpoint = discover_endpoint()?;
+            let request = build_request(&command)?;
+            let response = send_request(&endpoint, &request, None)?;
+            let mut metadata = match response {
+                Some(Value::Object(fields)) => fields,
+                _ => return Err("gateway /version did not return a JSON object".to_owned()),
+            };
+            metadata.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "version" | "build" | "sha" | "protocolVersion" | "features"
+                )
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&metadata).expect("JSON object serializes")
+            );
+            Ok(())
+        }
         Command::Accounts {
             action: action @ (AccountAction::List | AccountAction::Show(_)),
             identity,
@@ -4962,12 +4992,7 @@ where
                 ..
             } = &command
             {
-                let version = RequestSpec {
-                    attempt_context,
-                    receipt_base_override: None,
-                    path: "/version",
-                    body_json: String::new(),
-                };
+                let version = RequestSpec::gateway_version().with_attempt_context(attempt_context);
                 let advertised = send_request(&endpoint, &version, None)?;
                 if !advertised
                     .as_ref()
@@ -5291,6 +5316,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         Command::Help
         | Command::CommandHelp(_)
         | Command::IdentityCurrent
+        | Command::GatewayVersion
         | Command::Doctor { .. }
         | Command::ToolCallObserved
         | Command::GithubAuthCheck { .. }

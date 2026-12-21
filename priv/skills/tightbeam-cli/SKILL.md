@@ -22,6 +22,15 @@ Wakes deliver addressed prompts and decisions ask a named principal for judgment
 Use returned typed identifiers exactly; do not invent them. These records preserve
 custody across lost context; recover from them before acting.
 
+## Gateway version and features
+
+`tightbeam gateway-version` reads `GET /version` using normal gateway
+discovery. It can run outside a session when the gateway is configured.
+It writes a JSON object with the gateway's reported `version`, `build`,
+`sha`, `protocolVersion`, and `features`. An omitted `features` field
+means the gateway advertised no feature list. A discovery or request
+failure exits nonzero. Use `tightbeam --version` for the local CLI version.
+
 ## Harklight follows
 
 When the installed Tightbeam release includes `harklight-follow`, use `tightbeam
