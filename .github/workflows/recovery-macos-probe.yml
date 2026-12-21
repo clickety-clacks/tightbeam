@@ -1,0 +1,55 @@
+name: Focused macOS recovery probe
+on:
+  push:
+    branches: [probe/macos-claude-recovery-ci]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    name: Recovery (${{ matrix.case }})
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case: baseline
+            sha: 7a6c6b5f920376fab6cf9f9a7e220a1d7fcede19
+          - case: fixed
+            sha: eedc65c4e598852af359f4617f557b3d7730d688
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Verify source and architecture
+        env:
+          EXPECTED_SHA: ${{ matrix.sha }}
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(uname -sm)" = 'Darwin arm64'
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19.5"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run the three recovery cases
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/tightbeam-recovery.gitconfig"
+          git config --global user.name "tightbeam ci"
+          git config --global user.email "ci@tightbeam.invalid"
+          cargo build --locked --release --manifest-path cli/Cargo.toml
+          export PATH="$PWD/priv/harness_cli:$PWD/cli/target/release:$PATH"
+          MIX_ENV=test mix deps.get
+          scripts/verify_mix.sh test/coordinator_hold_decisions_test.exs:557 \
+            test/recovery_probe_stdin_test.exs:216 test/account_selection_test.exs:612 > "$RUNNER_TEMP/recovery.log" 2>&1 || {
+            rg -A 12 -B 2 'test .*(scheduled retry|SSH recovery resolves|owning slot lease)|\*\* \(' "$RUNNER_TEMP/recovery.log" | tail -150 || true
+            tail -60 "$RUNNER_TEMP/recovery.log"
+            exit 1
+          }
+          tail -20 "$RUNNER_TEMP/recovery.log"
