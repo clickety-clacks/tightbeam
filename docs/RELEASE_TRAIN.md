@@ -111,6 +111,12 @@ A failed check does not produce an eligible candidate. Fix the source through
 a reviewed change to `main`, then dispatch a new candidate for the new exact
 SHA. Never repair or reuse a failed candidate run.
 
+The harness freshness check is one of these checks. The candidate fails when a
+gated harness pin (Claude, Codex, Pi or Cursor) is behind its newest upstream
+release, or when the check cannot read an upstream feed to tell. Antigravity
+publishes no version feed, so its pin is hand-curated and not gated. Refresh a
+stale pin through a reviewed change to `main` and cut again.
+
 ## Run the full e2e suite on the candidate
 
 After `release-candidate.yml` succeeds, and before the install description for
