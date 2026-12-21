@@ -52,8 +52,7 @@ defmodule Tightbeam.Placement do
      exact session cwd and writes the reserved git exclusion only when that
      cwd is itself a repository checkout.
      Shell execution goes through an injectable runner (`:sh` opt, default
-     System.cmd) so tests capture command lines instead of running ssh —
-     same pattern as ConnRegistry's injected deliver.
+     System.cmd) so tests capture command lines instead of running ssh.
 
   4. `move_workdir/4` — carry a session's durable scratch when placement
      changes. Local copies use File.cp_r!; remote legs use gateway-originated
@@ -1395,7 +1394,7 @@ defmodule Tightbeam.Placement do
     projected_home = Credentials.resolved_home(config, target, module.id(), account_slot(identity_name))
 
     with :ok <- account_login_ready(config, host, module, account_slot(identity_name)),
-         {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
+         {:ok, _} <- locality_before_kind(module, target, projected_home),
          kind = launch_credential_kind(config, module, host, identity_name),
          {:ok, checked_opts} <-
            Harness.preflight_launch(module, target, projected_home, credential_kind: kind) do
@@ -1439,7 +1438,7 @@ defmodule Tightbeam.Placement do
       |> then(&if(config[:sh], do: Keyword.put(&1, :sh, config.sh), else: &1))
       |> then(&if(config[:sh_out], do: Keyword.put(&1, :sh_out, config.sh_out), else: &1))
 
-    {home, cursor_rails_sha256} = deliver_home_with_metadata(config, key, deliver_opts)
+    {home, projected_opts} = deliver_home_with_metadata(config, key, deliver_opts)
 
     stderr_path =
       Path.join(config.base_dir, "adapter-#{harness}:#{identity_name}@#{host}.stderr.log")
@@ -1494,24 +1493,14 @@ defmodule Tightbeam.Placement do
         ensure_workdir: &ensure_workdir/4,
         sh_out: Map.get(config, :sh_out)
       ]
-      |> then(fn opts ->
-        if harness == :cursor do
-          Keyword.put(
-            opts,
-            :cursor_rails_sha256,
-            cursor_rails_sha256
-          )
-        else
-          opts
-        end
-      end)
+      |> Keyword.merge(projected_opts)
       |> Kernel.++(checked_opts)
 
     launch_opts = Harness.runtime_launch_opts(module, launch_opts, host_config, identity_name)
 
     process_identity_dir =
-      if harness == :cursor and is_nil(host_config.ssh),
-        do: Path.join(home, ".tightbeam"),
+      if is_nil(host_config.ssh),
+        do: Harness.process_identity_dir(module, home, host_config.base_dir),
         else: host_config.base_dir
 
     base = [
@@ -1541,21 +1530,51 @@ defmodule Tightbeam.Placement do
       end
 
     base =
-      if Map.get(config, :provider_accounts_enabled, false) and
-           function_exported?(module, :conversation_directory, 0) and
+      if Tightbeam.FeatureFlags.account_writers?(config) and
            not (is_binary(host_config.ssh) and Tightbeam.SatelliteWriterLock.unsupported?(host)) do
         slot_home = Homes.home_path(host_config.base_dir, host, harness, slot)
 
-        base
-        |> Keyword.put(:account_writer_lock, Homes.account_writer_lock(slot_home))
-        |> Keyword.put(:account_writer_home, slot_home)
-        |> Keyword.put(:account_writer_target, target)
+        base =
+          base
+          |> Keyword.put(:account_writer_home, slot_home)
+          |> Keyword.put(:account_writer_target, target)
+
+        cond do
+          not locks_launches?(config, module) ->
+            base
+
+          holds_lock_file?(key) ->
+            Keyword.put(base, :account_writer_lock, Homes.account_writer_lock(slot_home))
+
+          true ->
+            Keyword.put(base, :account_writer_shared_home, true)
+        end
       else
         base
       end
 
     with {:ok, plan} <- Harness.prepare_launch(module, target, home, launch_opts) do
       {:ok, Keyword.merge(base, plan)}
+    end
+  end
+
+  # A launch holds its home's writer lock so a writer and a running harness
+  # never share the home. Provider accounts write and remove every harness's
+  # sign-ins; sign-in renewal writes only those its adapter says it does.
+  defp locks_launches?(config, module) do
+    Map.get(config, :provider_accounts_enabled, false) or
+      (Tightbeam.FeatureFlags.sign_in_renewal?() and module.renews_as_account_writer?())
+  end
+
+  # Whether a launch under `key` holds the home's lock file for as long as it
+  # runs. Only one process can, so a harness that runs several in one home, as
+  # its adapter's key scopes say, does not: its launches are refused during a
+  # write, and writers refused while any of them runs, by the durable records.
+  defp holds_lock_file?(key) do
+    case Harness.adapter_key_scope(key) do
+      :readiness -> false
+      {:session, _} -> false
+      _ -> true
     end
   end
 
@@ -1672,8 +1691,10 @@ defmodule Tightbeam.Placement do
   defp launch_credential_kind(config, module, host, "acct_" <> _ = id),
     do: adapter_slot_kind(config, module, host, id)
 
-  defp launch_credential_kind(config, module, host, _identity_name),
-    do: credential_kind(config, module.credential_provider(), host, module.wire_name())
+  defp launch_credential_kind(config, module, host, _identity_name) do
+    Harness.fixed_credential_kind(module) ||
+      credential_kind(config, module.credential_provider(), host, module.wire_name())
+  end
 
   defp adapter_slot_kind(%{provider_accounts_enabled: true} = config, module, host, "acct_" <> _ = id) do
     account = Tightbeam.ProviderAccountRows.get(Map.get(config, :db, DB), id)
@@ -1696,8 +1717,15 @@ defmodule Tightbeam.Placement do
 
   defp adapter_slot_kind(_config, _module, _host, "acct_" <> _), do: :none
 
-  defp adapter_slot_kind(config, module, host, _identity_name),
-    do: credential_kind(config, Harness.runtime_credential_providers(module), host, module.wire_name())
+  defp adapter_slot_kind(config, module, host, _identity_name) do
+    Harness.fixed_credential_kind(module) ||
+      credential_kind(
+        config,
+        Harness.runtime_credential_providers(module),
+        host,
+        module.wire_name()
+      )
+  end
 
   defp account_slot("acct_" <> _ = slot), do: slot
   defp account_slot(_identity_name), do: "shared"
@@ -1863,6 +1891,12 @@ defmodule Tightbeam.Placement do
       %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} ->
         {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
 
+      # A shared login found on its host that Tightbeam never signed in itself.
+      # It has not been read yet, so let the harness try it.
+      %{"slot" => "shared", "loginState" => "unknown", "signedInAt" => nil} ->
+        :ok
+
+      # A sign-in that started replacing this login and did not finish.
       %{"loginState" => "unknown", "loginReason" => "never_verified"} ->
         {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
 
@@ -1882,8 +1916,7 @@ defmodule Tightbeam.Placement do
   end
 
   defp managed_account(config, host, module, slot) do
-    if Map.get(config, :provider_accounts_enabled, false) and
-         function_exported?(module, :conversation_directory, 0) do
+    if Map.get(config, :provider_accounts_enabled, false) do
       Tightbeam.ProviderAccountRows.for_slot(Map.get(config, :db, DB), host, module.id(), slot)
     end
   end
@@ -1920,7 +1953,7 @@ defmodule Tightbeam.Placement do
 
   defp persist_terminal_auth_event(db, host, module, event) do
     # Preserve adapter-confirmed terminal evidence when parking cannot be
-    # attempted, except Claude's ambiguous `none` status which needs its probe.
+    # attempted, except evidence its adapter says needs confirming first.
     mark_result =
       try do
         Tightbeam.Credentials.mark_terminal(
@@ -1939,8 +1972,7 @@ defmodule Tightbeam.Placement do
             "credential owner unavailable for #{module.id()} on #{host}: #{inspect(reason)}"
           )
 
-          if module.credential_provider() == :anthropic and
-               match?(%{"authStatus" => %{"kind" => "none"}}, event) do
+          if Harness.auth_event_needs_confirmation?(module, event) do
             owner_exit
           else
             :confirmed_terminal_owner_exit
@@ -2061,7 +2093,7 @@ defmodule Tightbeam.Placement do
   """
   @spec deliver_home(map(), adapter_key(), keyword()) :: String.t()
   def deliver_home(config, {_harness, _identity_name, _host} = key, opts \\ []) do
-    {home, _cursor_rails_sha256} =
+    {home, _projected_opts} =
       deliver_home_with_metadata(config, key, opts)
 
     home
@@ -2071,8 +2103,9 @@ defmodule Tightbeam.Placement do
     host_config = Map.fetch!(hosts_for(config), host)
     module = Harness.module!(harness)
 
-    if harness == :cursor and not is_nil(host_config.ssh) do
-      raise ArgumentError, "Cursor execution identity is local-only; SSH hosts are unsupported"
+    if Harness.local_only?(module) and not is_nil(host_config.ssh) do
+      raise ArgumentError,
+            "#{module.wire_name()} execution identity is local-only; SSH hosts are unsupported"
     end
 
     sh = Keyword.get(opts, :sh, &system_cmd/1)
@@ -2084,14 +2117,11 @@ defmodule Tightbeam.Placement do
 
     rails = Rails.hook_settings(harness)
     # The GitHub statute check and artifact observation call the `tightbeam`
-    # helper (and `gh`) by bare name; Cursor's
-    # wrapper carries the same PATH common_env gives every harness (see
-    # CursorRails) because the dedicated identity's launcher pins PATH.
-    # Only Cursor carries it; other harnesses must not require `cli_bin` here
-    # (deliver_home also runs for home-only projections with minimal configs).
-    rails_path =
-      if harness == :cursor,
-        do: Tightbeam.Harness.Cursor.helper_path_dir() <> ":" <> adapter_path(config, host_config)
+    # helper (and `gh`) by bare name. A harness whose launcher pins PATH names
+    # the PATH its hooks need. Only then is the adapter PATH built; other
+    # harnesses must not require `cli_bin` here (deliver_home also runs for
+    # home-only projections with minimal configs).
+    rails_path = Harness.rails_path(module, fn -> adapter_path(config, host_config) end)
 
     desired = %{
       harness: harness,
@@ -2129,29 +2159,16 @@ defmodule Tightbeam.Placement do
         Homes.project_account(target, desired, slot, home)
       end
 
-    cursor_rails_sha256 =
-      if harness == :cursor do
-        Tightbeam.Harness.Cursor.prepare_projection_runtime!(Map.fetch!(result, :home_path))
+    projected_opts =
+      Harness.home_projected(module, Map.fetch!(result, :home_path), %{
+        base_dir: host_config.base_dir,
+        config: config,
+        rails: rails,
+        rails_path: rails_path,
+        publisher: fn -> Path.join(local_cli_bin(config), "tightbeam") end
+      })
 
-        Tightbeam.Harness.Cursor.grant_bank_access!(
-          host_config.base_dir,
-          Map.get(config, :cursor_execution_home)
-        )
-
-        Tightbeam.Harness.Cursor.project_execution_rails!(
-          Map.get(config, :cursor_execution_home),
-          rails,
-          path: rails_path,
-          publisher:
-            Map.get(
-              config,
-              :cursor_rails_publisher,
-              Path.join(local_cli_bin(config), "tightbeam")
-            )
-        )
-      end
-
-    {Map.fetch!(result, :home_path), cursor_rails_sha256}
+    {Map.fetch!(result, :home_path), projected_opts}
   end
 
   defp effective_identity_fingerprint(effective) do
@@ -2163,20 +2180,15 @@ defmodule Tightbeam.Placement do
 
   defp shell_quote(script), do: "'" <> String.replace(script, "'", "'\\''") <> "'"
 
-  # Remote Cursor is local-only; refuse through harness preflight before any
-  # credential-store kind read (Placement.adapter_opts product entry point).
-  defp cursor_locality_before_kind(Tightbeam.Harness.Cursor, target, projected_home) do
-    if get_in(target, [:host_config, :ssh]) != nil do
-      Tightbeam.Harness.Cursor.preflight_launch(target, projected_home, [])
+  # A local-only harness launched remotely is refused through its own preflight
+  # before any credential-store kind read (Placement.adapter_opts entry point).
+  defp locality_before_kind(module, target, projected_home) do
+    if Harness.local_only?(module) and get_in(target, [:host_config, :ssh]) != nil do
+      module.preflight_launch(target, projected_home, [])
     else
       {:ok, []}
     end
   end
-
-  defp cursor_locality_before_kind(_module, _target, _projected_home), do: {:ok, []}
-
-  defp credential_kind(_config, [:antigravity], _host, "antigravity"),
-    do: Tightbeam.Harness.Antigravity.native_account_kind()
 
   defp credential_kind(config, providers, host, harness) when is_list(providers) do
     result =

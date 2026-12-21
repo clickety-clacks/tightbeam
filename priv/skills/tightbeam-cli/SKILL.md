@@ -5,7 +5,7 @@ description: Work an assigned Tightbeam card through the tightbeam CLI. Use when
 
 # Work an assigned card through the Tightbeam CLI
 
-Written for Tightbeam 0.1.17. Check `tightbeam --version` and command help against this
+Written for Tightbeam 0.1.18. Check `tightbeam --version` and command help against this
 edition. If they differ, ask Main which edition applies before using the affected
 operation. `tightbeam skill install` copies the installed CLI's bundled edition; do not
 use it to overwrite a separately supplied reviewed skill without checking that choice.
@@ -31,6 +31,12 @@ messages and conversations sent through `tightbeam harklight-send` can be follow
 A follow ends when the conversation is finished, or when its message is retracted or
 superseded. Use the native commands below to act on entries delivered to this session.
 
+Item commands (`harklight-show`, `harklight-progress`, `harklight-revise`,
+`harklight-retract`, `harklight-settle`, `harklight-follow`, `harklight-retry`)
+use the default connection for bare item IDs. Add `--account <name>` for a
+named connection. Original operation IDs and explicit conversation handles
+keep their saved connection.
+
 ## Harklight entries
 
 Use the native Tightbeam commands for entries delivered to this session. The handle in the delivered entry belongs to its originating session:
@@ -44,7 +50,18 @@ tightbeam harklight-result --handle <handle> --request <request-id> \
   --in-reply-to <event-id> --status received|applied|refused [--op-id <uuid>]
 ```
 
-Reading an entry does not acknowledge it. With Harklight Agent 0.2, use `harklight-ack` to confirm handoff of a delivered person chat or answer. Read closed lifecycle notices without acknowledging them. Reply to the request and event from a delivered person chat, or report a result for a delivered answer. Use received when the answer arrived but its effect is not confirmed, applied after applying the authorized outcome, and refused when it cannot be applied. For reply and result, an operation ID is optional. If the outcome is uncertain, retry the same native command with unchanged inputs and the operation ID returned in the response. Do not repeat an effect under a different ID while the first operation is unresolved.
+Reading an entry does not acknowledge it. With Harklight Agent 0.2, use `harklight-ack` to confirm handoff of a delivered person chat or answer. `harklight_receipt_refused` means Harklight will never accept that receipt, for example because the answer was an automatic default or was given on the same connection that sent the message; the entry still reached you, so carry on without retrying. Read closed lifecycle notices without acknowledging them. Reply to the request and event from a delivered person chat, or report a result for a delivered answer. Use received when the answer arrived but its effect is not confirmed, applied after applying the authorized outcome, and refused when it cannot be applied. For reply and result, an operation ID is optional. If the outcome is uncertain, retry the same native command with unchanged inputs and the operation ID returned in the response. Do not repeat an effect under a different ID while the first operation is unresolved.
+
+## Harklight Agent capture
+
+The Harklight Agent service invokes `tightbeam harklight-capture --session <full-session-key>`
+in the receiving gateway's normal authenticated CLI context. It writes exactly one v1
+envelope as a UTF-8 JSON object to stdin and closes stdin.
+
+Exit 0 means Tightbeam durably recorded the event with a wake, a held wake obligation,
+or a proven closed disposition for that item with no eligible follower. An equivalent
+replay also exits 0. A nonzero exit leaves the event queued for the Agent to retry.
+Capture itself sends no Server acknowledgment and records no application result.
 
 ## Start from the assignment
 
@@ -151,6 +168,36 @@ Continue with the returned `newestId` when there are more pages. If you have no
 saved cursor for a session, read its transcript normally and page back as
 needed. Reconcile buffered notices by message ID.
 
+## Find a user's accounts on other services
+
+Each Tightbeam user has a list of accounts on other services. Read it before you act on
+a service where the account matters, or to find where to reach someone:
+
+```sh
+tightbeam user-accounts                # your own user; the result names that user
+tightbeam user-accounts --user sam     # another user
+```
+
+Each entry has a `service`, an `account` and a `default` mark. When a user has several
+accounts for one service, use the default unless the task names another. The list guides
+you; it does not sign you in or restrict which account you use. Look it up when you need
+it, because changes apply to the next lookup.
+
+Use `--user` to change another user's list. Without it, these commands change
+your own user's list. Pass `--default` to `user-account-add` to make a new or
+already listed account the default for its service.
+
+```sh
+tightbeam user-account-add github octocat --default
+tightbeam user-account-add jira sam@example.com --user sam
+tightbeam user-account-add github octocat-work --default
+tightbeam user-account-remove jira sam@example.com --user sam
+```
+
+Use the account name the service or its tool uses. Never put a password, key, token or
+other secret in the list. `tightbeam accounts` is separate: it manages model provider
+logins.
+
 ## Perform only the obligation
 
 Read the assignment subject, its attests, the work item, and the named artifacts before
@@ -232,6 +279,21 @@ the recipient run sooner. When your instruction to an assignment's holder change
 correction with `--assignment <assignment-id> --replace-queued`, or withdraw a pending wake
 with `tightbeam cancel-wake <wake-id>`.
 
+When you may have to send a wake again, for example after a lost response or from a script
+that retries, give it `--key <unique-key>`. The same caller sending the same key gets the
+first result back, and the message arrives once. Keys do not expire. The key works on an immediate wake without
+`--assignment` and on fact, predicate and after-turn waits; other wakes ignore it with a
+warning.
+
+A plain wake (no `--cron`, `--when-fact` or `--assignment`) to a session that has already
+retired goes to its nearest live parent, or the owner's Main, and opens by saying who it was
+first meant for. The response then has `redirectedFrom` and `redirectedTo`. When no live
+successor exists, the command fails with `session_retired` and sends nothing.
+
+Exit 0 means the wake is saved. When the gateway refuses or cannot be reached, the last line
+on stderr is one JSON object: `error.code` is `session_retired` when nobody is left to
+receive the message. Pipe a prompt too long for one argument in with `--prompt-stdin`.
+
 Use `tightbeam operator-ask --question "..." --note "..." --assignment <assignment-id>`
 when work needs an owner decision:
 the question contains everything needed to understand the choice; the note holds
@@ -283,3 +345,54 @@ not happen or the operation has a documented idempotency key.
 
 Never write directly to a Tightbeam database, identity tree, credential store, or generated
 projection. Never claim an effect that the returned result and durable rows do not show.
+
+
+## Harklight sender names
+
+`tightbeam harklight-send` sends the originating session's display name in
+`message.display_name`. An explicit `--display-name` takes precedence for
+that message. The sender ID and connection stay the same. Retries keep the
+name from the prepared send, including when the session has since been renamed.
+
+## Harklight threads
+
+Use `--thread` to mark the messages about one idea or piece of work. Make one
+UUID for it and pass that value on every message about it, whatever the message
+type or conversation, with the same sender ID:
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type fyi --title "Product update" --thread "$HARKLIGHT_THREAD"
+```
+
+Keep the value where you will find it again, such as your work record. Use a new
+value for a new idea. A message keeps its thread when it is revised, updated or
+answered, so only `harklight-send` takes `--thread`. Tightbeam passes the value
+on unchanged. A thread is not a memento, which is your own data, and not a Codex
+thread ID.
+
+
+## Harklight ask
+
+Use `tightbeam harklight-send --ask <text>` to give a short summary of what
+the user requested that led to the message. Tightbeam passes the text to
+Harklight unchanged. The message keeps the summary when it is revised, its
+Progress is updated, it is answered, or it closes.
+
+## Harklight mementos
+
+A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.
+
+Use repeated `--memento <value>` on `harklight-send`, `harklight-revise` and
+`harklight-progress`. Values keep their exact spelling, whitespace, order and
+duplicates. Send omission attaches no mementos. On revise and Progress updates,
+omission keeps the current array; repeated values replace it;
+`--clear-mementos` clears it. A memento-only revise may omit `--title` (keep
+`--base-revision`); a memento-only Progress update may omit `--percent` and
+`--stage`. These forms keep the current title or report without inventing visible
+fields. Supply mementos or clear explicitly. Ordinary visible edits retain their
+required inputs.
+The saved prepared send and uncertain updates retain their original operation
+IDs and values during settlement; do not restate flags for execution/retry.
+These flags require a bundled Agent and Server release that supports mementos.
+Tightbeam does not add a search command or bypass the Agent for readback.

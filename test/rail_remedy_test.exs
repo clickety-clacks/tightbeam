@@ -8,7 +8,6 @@ defmodule Tightbeam.RailRemedyTest do
   alias Tightbeam.{
     Archetypes,
     Assignments,
-    ConnRegistry,
     DB,
     Dispatch,
     EventLog,
@@ -63,6 +62,14 @@ defmodule Tightbeam.RailRemedyTest do
       File.chmod!(adapter, 0o755)
     end
 
+    for module <- [Tightbeam.Harness.Claude, Tightbeam.Harness.Codex] do
+      manifest =
+        Path.join([base_dir, "adapters", "node_modules", module.install_package(), "package.json"])
+
+      File.mkdir_p!(Path.dirname(manifest))
+      File.write!(manifest, JSON.encode!(%{"version" => module.adapter_version()}))
+    end
+
     handlers =
       Gateway.handlers(%{
         db: db,
@@ -77,9 +84,6 @@ defmodule Tightbeam.RailRemedyTest do
       :persistent_term.erase(Rules)
     end)
 
-    registry =
-      start_supervised!(Supervisor.child_spec({ConnRegistry, name: nil}, id: :scheduler_registry))
-
     lane = :"remedy_lane_#{System.unique_integer([:positive])}"
 
     start_supervised!(
@@ -92,7 +96,7 @@ defmodule Tightbeam.RailRemedyTest do
       handlers: handlers,
       holder: holder,
       reviewer: reviewer,
-      delivery_opts: [conn_registry: registry, lane_manager: lane]
+      delivery_opts: [lane_manager: lane]
     }
   end
 
@@ -1832,7 +1836,6 @@ defmodule Tightbeam.RailRemedyTest do
     File.write!(Path.join(auth_dir, "auth.json"), "{}")
     Archetypes.load!(ctx.base_dir)
     start_model_catalog(ctx)
-    start_conn_registry()
 
     Gateway.handlers(%{
       base_dir: ctx.base_dir,
@@ -1848,12 +1851,6 @@ defmodule Tightbeam.RailRemedyTest do
       credential_kind: fn _provider -> :subscription end,
       patch_adapter: fn _harness, _path -> :ok end
     })
-  end
-
-  defp start_conn_registry do
-    if is_nil(Process.whereis(ConnRegistry)) do
-      start_supervised!({ConnRegistry, name: ConnRegistry})
-    end
   end
 
   defp start_model_catalog(ctx) do

@@ -4,11 +4,6 @@ defmodule Tightbeam.RowReactions.WorkItemFollowthrough do
   alias Tightbeam.RowReactions.Store
   alias Tightbeam.{RowReactions, WorkItems}
 
-  def enabled?,
-    do:
-      Application.get_env(:tightbeam, :work_item_followthrough_enabled, false) and
-        Tightbeam.WorkItemWaits.enabled?()
-
   # Carry the episode through the existing delivery replacement. This is not a
   # second reminder: the only actionable notice remains work_items.slateWakeId.
   def delivery_context(txn, wake_id, item_id) do
@@ -30,9 +25,7 @@ defmodule Tightbeam.RowReactions.WorkItemFollowthrough do
   # An explicit policy can supply exact current session relations. Spawn
   # ancestry and addressed-PO associations are deliberately not consulted.
   def route(txn, item) do
-    if enabled?(),
-      do: elected_route(txn, item),
-      else: %{"recipient" => nil, "status" => "unavailable"}
+    elected_route(txn, item)
   end
 
   defp elected_route(txn, item) do
@@ -66,7 +59,7 @@ defmodule Tightbeam.RowReactions.WorkItemFollowthrough do
   end
 
   def terminal_in_txn(txn, seq, terminal, work_outcome) do
-    if enabled?() and terminal == "delivered" and work_outcome != :did_not_perform do
+    if terminal == "delivered" and work_outcome != :did_not_perform do
       # Includes source members of a delivered batch, not merely its carrier.
       for [wake_id, item_id, session_key] <-
             Txn.q(

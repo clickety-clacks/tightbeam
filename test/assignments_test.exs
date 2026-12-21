@@ -135,7 +135,6 @@ defmodule Tightbeam.AssignmentsTest do
 
   for count <- [1, 2] do
     test "parent inference uses unique frozen batch evidence: #{count} assignments", ctx do
-      start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
       start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
       parents =
@@ -769,7 +768,6 @@ defmodule Tightbeam.AssignmentsTest do
 
   describe "attest outcome condition facts" do
     setup do
-      start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
       start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
       :ok
     end
@@ -1823,7 +1821,6 @@ defmodule Tightbeam.AssignmentsTest do
 
   describe "terminal notice delivery composition" do
     setup do
-      start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
       start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
       :ok
     end
@@ -2229,7 +2226,6 @@ defmodule Tightbeam.AssignmentsTest do
 
   describe "terminal revocation notice admission" do
     setup do
-      start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
       start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
       :ok
     end
@@ -4061,7 +4057,6 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   defp release_wake_fixture(ctx, work_item_id \\ nil) do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =

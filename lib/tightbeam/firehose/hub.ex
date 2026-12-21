@@ -17,6 +17,7 @@ defmodule Tightbeam.Firehose.Hub do
               device_id: nil,
               principal_kind: nil,
               principal_id: nil,
+              session_key: nil,
               subscriptions: %{},
               pending_subscriptions: %{},
               pending_notices: :queue.new(),
@@ -133,6 +134,7 @@ defmodule Tightbeam.Firehose.Hub do
             :device_id,
             :principal_kind,
             :principal_id,
+            :session_key,
             :backlog_counter
           ])
         )
@@ -609,18 +611,23 @@ defmodule Tightbeam.Firehose.Hub do
   defp revoked?(%{"class" => "device.revoked", "refs" => refs}, socket),
     do: refs["deviceId"] == socket.device_id
 
+  # Retiring a session closes only the sockets bound to it: the session's own
+  # socket and an operator socket that selected it. A user-level socket stays
+  # open when one of the user's sessions retires.
   defp revoked?(%{"class" => "session.retired"} = notice, socket) do
     payload = notice["payload"] || %{}
     refs = notice["refs"] || %{}
 
-    if socket.principal_kind == :session do
-      refs["sessionKey"] == socket.principal_id or payload["sessionKey"] == socket.principal_id
-    else
-      payload["ownerUserId"] == socket.user_id or refs["ownerUserId"] == socket.user_id
+    case bound_session_key(socket) do
+      key when is_binary(key) -> refs["sessionKey"] == key or payload["sessionKey"] == key
+      _ -> false
     end
   end
 
   defp revoked?(_notice, _socket), do: false
+
+  defp bound_session_key(%{principal_kind: :session, principal_id: key}), do: key
+  defp bound_session_key(%{session_key: key}), do: key
 
   defp secret_payload?(payload) when is_map(payload) do
     Enum.any?(payload, fn {key, value} ->

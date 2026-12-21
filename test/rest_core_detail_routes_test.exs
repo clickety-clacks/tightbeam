@@ -1,19 +1,6 @@
 defmodule Tightbeam.RestCoreDetailRoutesTest do
   use Tightbeam.TestCase, async: false
 
-  setup do
-    previous = Application.get_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
-    end)
-
-    :ok
-  end
-
   import Plug.Conn
   import Plug.Test
 
@@ -1081,8 +1068,6 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         "classes" => ["message.created"],
         "sessionKey" => session.session_key
       })
-
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
 
     post = Gateway.handlers(%{db: ctx.db})["post"]
 
@@ -2916,11 +2901,9 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     :ok = WS.close(ws)
   end
 
-  for enabled <- [false, true] do
+  for enabled <- [true] do
     test "AC11 captures real committed raw frames and compares payload bytes to HTTP item bytes (wait links #{enabled})",
          ctx do
-      Application.put_env(:tightbeam, :wait_links_enabled, unquote(enabled))
-
       {:ok, queued_turn} =
         Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "raw-a6-fixture-drain")
 

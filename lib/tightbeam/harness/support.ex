@@ -46,6 +46,20 @@ defmodule Tightbeam.Harness.Support do
   # succeeds, and a warning spliced into a JSON body is a malformed catalog. The
   # SCRIPT's own stderr is merged inside the script (`exec 2>&1`), so a failure
   # still carries its reason; only ssh's is kept out.
+  # Match Conn's shell lookup/escaping and inherited process cwd, carrying
+  # local environment overlays in process options without dumping their values.
+  def system_cmd_out({:harness_launch_probe, command, env}) do
+    shell_cmd = Enum.map_join(command, " ", &shell_quote/1)
+
+    # Drop shell/Node/SSH diagnostics before exec. Capture even shell startup
+    # errors at the port boundary so they cannot reach gateway stderr; an
+    # unusable captured readback simply leaves the launch unattributed.
+    System.cmd(System.find_executable("sh"), ["-c", "exec 2>/dev/null\nexec " <> shell_cmd],
+      env: env,
+      stderr_to_stdout: true
+    )
+  end
+
   def system_cmd_out([command | args]), do: System.cmd(command, args)
 
   # Generous enough for a slow model-list response, bounded because a probe runs
@@ -55,6 +69,113 @@ defmodule Tightbeam.Harness.Support do
 
   @doc false
   def catalog_probe_timeout_s, do: @catalog_probe_timeout_s
+
+  @doc """
+  The home of the sign-in a sign-in context names, as launches resolve it: the
+  login home of a sign-in made through Tightbeam, else its slot's home.
+  """
+  @spec sign_in_home(map(), atom()) :: String.t()
+  def sign_in_home(%{sign_in: %{"slot" => slot}} = context, harness) do
+    config = Map.get(context.options, :account_writer_config) || %{}
+    Tightbeam.Credentials.resolved_home(config, sign_in_target(context), harness, slot)
+  end
+
+  @doc """
+  The credential file a model-list check reads: the added account's when the
+  check names one, else the shared login's.
+  """
+  @spec catalog_credential_path(map(), module()) :: String.t()
+  def catalog_credential_path(%{sign_in: %{}} = state, module) do
+    state
+    |> sign_in_home(module.id())
+    |> Tightbeam.Credentials.credential_path(module.credential_provider())
+  end
+
+  def catalog_credential_path(state, module) do
+    Tightbeam.Credentials.credential_path(
+      state.base_dir,
+      Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
+      module.credential_provider()
+    )
+  end
+
+  @doc "The harness target on the host a sign-in context names."
+  @spec sign_in_target(map()) :: map()
+  def sign_in_target(context) do
+    %{
+      host_name: context.host_name,
+      host_config: context.host_config,
+      base_dir: context.base_dir,
+      sh: Map.get(context.options, :sh, &system_cmd_out/1)
+    }
+  end
+
+  @doc """
+  The modification time, in wall-clock milliseconds, of the regular file at
+  `path` on the host a sign-in context names, or `:missing`. Reads metadata
+  only, never the file. Adapters use it to tell when their harness last
+  rewrote its sign-in file.
+  """
+  @spec file_modified_at(map(), String.t()) :: {:ok, integer()} | :missing
+  def file_modified_at(%{host_config: %{ssh: ssh}} = context, path) when is_binary(ssh) do
+    sh = Map.get(context.options, :sh, &system_cmd_out/1)
+    quoted = shell_quote(path)
+
+    script =
+      "test -f #{quoted} && test ! -L #{quoted} && " <>
+        "{ stat -c %Y #{quoted} 2>/dev/null || stat -f %m #{quoted}; }"
+
+    with {output, 0} <- sh.(catalog_probe_argv(ssh, script)),
+         {seconds, ""} <- Integer.parse(String.trim(output)) do
+      {:ok, seconds * 1000}
+    else
+      _ -> :missing
+    end
+  end
+
+  def file_modified_at(_context, path) do
+    case File.lstat(path, time: :posix) do
+      {:ok, %File.Stat{type: :regular, mtime: seconds}} -> {:ok, seconds * 1000}
+      _ -> :missing
+    end
+  end
+
+  @doc """
+  Renew through `renew` and report whether the sign-in file at `path` moved
+  forward: the harness rewrites it on every renewal it makes. `renew` answers
+  `{:refused, reason}` when the harness is known not to have renewed, whatever
+  it did to the file.
+  """
+  @spec renewal_by_file(
+          map(),
+          String.t(),
+          (-> :ok | {:error, term()} | {:refused, term()})
+        ) ::
+          :renewed | {:not_renewed, term()}
+  def renewal_by_file(context, path, renew) do
+    before = file_modified_at(context, path)
+    result = renew.()
+
+    case {result, before, file_modified_at(context, path)} do
+      {{:refused, reason}, _before, _after} -> {:not_renewed, {:error, reason}}
+      {_result, {:ok, was}, {:ok, now}} when now > was -> :renewed
+      {_result, :missing, {:ok, _now}} -> :renewed
+      _ -> {:not_renewed, result}
+    end
+  end
+
+  @doc """
+  When a sign-in file last rewritten at its modification time is next due for
+  renewal, `renew_after_ms` later; a missing file has nothing to renew.
+  """
+  @spec renewal_due_by_file(map(), String.t(), pos_integer()) ::
+          {:due_at, integer()} | {:no_renewal, String.t()}
+  def renewal_due_by_file(context, path, renew_after_ms) do
+    case file_modified_at(context, path) do
+      {:ok, modified_at} -> {:due_at, modified_at + renew_after_ms}
+      :missing -> {:no_renewal, "no sign-in file at #{path}"}
+    end
+  end
 
   @doc """
   The argv for a catalog probe on `dest` (nil = this machine).
@@ -71,6 +192,33 @@ defmodule Tightbeam.Harness.Support do
 
   def catalog_probe_argv(dest, script),
     do: ["ssh" | @ssh_opts] ++ [dest, "sh", "-c", shell_quote(script)]
+
+  @doc """
+  The PATH assignment that gives a command run on a host the toolchain its
+  adapters receive, or "" when the gateway configuration is unavailable.
+  """
+  def toolchain_path_prefix(%{base_dir: _} = config, host) do
+    path = Tightbeam.Placement.toolchain_path_preview(config, host)
+    prefix = String.trim_trailing(path, ":$PATH")
+    suffix = if prefix == path, do: "", else: ~s(:"$PATH")
+    "PATH=" <> shell_quote(prefix) <> suffix <> " "
+  end
+
+  def toolchain_path_prefix(_config, _host), do: ""
+
+  @doc """
+  Run one account command on a login's host, bounded, returning
+  `{:ok, {stdout, status}}` or `{:error, reason}`.
+  """
+  def run_account_command(target, script, opts \\ []) do
+    run = opts[:sh_out] || Map.get(target, :sh_out) || Map.get(target, :sh) || (&system_cmd_out/1)
+    bounded_run(run, catalog_probe_argv(target.host_config.ssh, script), 5_000)
+  end
+
+  @doc "The host's `tightbeam` executable for account helpers."
+  def account_helper(target) do
+    Path.join(target.host_config[:cli_bin] || target[:cli_bin] || "", "tightbeam")
+  end
 
   @doc false
   def catalog_probe_argv(nil, script, %{sh: sh}), do: [sh, "-c", script]
@@ -334,6 +482,10 @@ defmodule Tightbeam.Harness.Support do
 
   defp run_failure_text(reason), do: JSON.encode!(ErrorDiagnostic.encode_term(reason))
 
+  @account_contract "account_shared_entries/account_sign_in/account_complete_sign_in/account_credential_entries"
+  @credential_contract "credential_hollow_reason/banked_credential/onboarded_metadata/recheck_credential/confirm_terminal_auth/credential_auth_dir"
+  @renewal_contract "sign_in_renewal_due/renew_sign_in"
+
   @doc false
   def conformance_vectors(module, profile) do
     %{
@@ -350,8 +502,16 @@ defmodule Tightbeam.Harness.Support do
       "classify_auth_event" => classification_vectors(module, profile.auth_events, :auth),
       "classify_subagent_event" =>
         classification_vectors(module, profile.subagent_events, :subagent),
+      "failure_evidence" => failure_evidence_vectors(profile),
+      "conversation_missing?" => conversation_missing_vectors(profile),
       "fetch_catalog" => catalog_vectors(module, profile),
-      "wire_projection" => wire_projection_vectors(module, profile)
+      "capacity_usage" => capacity_vectors(profile),
+      "wire_projection" => wire_projection_vectors(module, profile),
+      @account_contract => account_vectors(profile),
+      @credential_contract => [
+        vector("banked_credential", :credential_lifecycle_holds, %{}, :supported)
+      ],
+      @renewal_contract => [vector("no_sign_in", :sign_in_renewal_holds, %{}, :supported)]
     }
   end
 
@@ -397,8 +557,37 @@ defmodule Tightbeam.Harness.Support do
   def observe_vector(module, "classify_subagent_event", %{input: input}),
     do: module.classify_subagent_event(input.envelope)
 
+  def observe_vector(module, "failure_evidence", %{input: input}) do
+    evidence =
+      module.failure_evidence(input.reason, %{
+        origin: :turn,
+        stage: "prompt",
+        model: nil,
+        observed_at: 0
+      })
+
+    if evidence[:class] == "rate-limit-dead" and
+         (evidence[:account_quota?] == true or evidence[:authoritative?] == true),
+       do: :account_out,
+       else: :not_account_out
+  end
+
+  def observe_vector(module, "conversation_missing?", %{input: input}),
+    do: module.conversation_missing?(input.reason)
+
   def observe_vector(module, "fetch_catalog", %{input: input}),
     do: observe_catalog(module, input.profile, input.case)
+
+  def observe_vector(module, "capacity_usage", %{input: input}),
+    do: observe_capacity(module, input.profile)
+
+  def observe_vector(module, @account_contract, %{input: %{}}), do: observe_account(module)
+
+  def observe_vector(module, @credential_contract, %{input: %{}}),
+    do: observe_credential_lifecycle(module)
+
+  def observe_vector(module, @renewal_contract, %{input: %{}}),
+    do: observe_sign_in_renewal(module)
 
   def observe_vector(module, "wire_projection", %{input: %{}}) do
     {:ok, decoded} = module.wire_projection() |> JSON.decode()
@@ -442,6 +631,7 @@ defmodule Tightbeam.Harness.Support do
       home = Path.join(base, "home")
       local? = locality == :local
       adapter = adapter_path(base, profile.adapter_bin, locality)
+      if profile.wire_name == "pi", do: install_fake_adapter!(adapter, profile)
       token_path = Path.join(home, profile.credential_file)
       File.mkdir_p!(Path.dirname(token_path))
       File.write!(token_path, "vector-token\n")
@@ -492,9 +682,20 @@ defmodule Tightbeam.Harness.Support do
     end)
   end
 
-  defp launch_probe_shell(%{launch_catalog: %{url: url, body: body}}) do
+  defp launch_probe_shell(%{launch_catalog: %{url: url, body: body}} = profile) do
     fn command ->
-      if String.contains?(Enum.join(command, " "), url), do: {body <> "\n200", 0}, else: {"", 0}
+      script = Enum.join(command, " ")
+
+      cond do
+        String.contains?(script, url) ->
+          {body <> "\n200", 0}
+
+        String.contains?(script, "cat ") ->
+          {JSON.encode!(%{"version" => profile.adapter_version}), 0}
+
+        true ->
+          {"", 0}
+      end
     end
   end
 
@@ -1199,6 +1400,103 @@ defmodule Tightbeam.Harness.Support do
     end)
   end
 
+  # Every adapter recognises its provider's "this account has run out" error,
+  # and does not read that into another failure.
+  defp failure_evidence_vectors(profile) do
+    account_out =
+      case profile.account_out do
+        {:unsupported, _divergence} = support ->
+          vector("account_out", :not_account_out, %{reason: %{}}, support)
+
+        reason ->
+          vector("account_out", :account_out, %{reason: reason})
+      end
+
+    [
+      account_out,
+      vector("other_failure", :not_account_out, %{
+        reason: %{"message" => "Connection reset", "data" => %{"unrelated" => true}}
+      })
+    ]
+  end
+
+  # Every adapter recognises its harness's "no such conversation" answer to a
+  # load, and takes no other failure for it.
+  defp conversation_missing_vectors(profile) do
+    [
+      vector("missing", true, %{reason: profile.conversation_missing}),
+      vector("other_failure", false, %{
+        reason: %{"code" => -32_603, "message" => "Internal error"}
+      })
+    ]
+  end
+
+  defp capacity_vectors(profile),
+    do: [vector("usage_report", profile.capacity.expected, %{profile: profile})]
+
+  # What the OAuth usage probe prints for a reading, and what a harness that
+  # reads it normalizes that to.
+  @doc false
+  def oauth_capacity_vector do
+    %{
+      output:
+        ~s({"sample":{"observedAt":1000,"plan":"max","windows":[{"id":"five_hour","name":"Five hour","scope":"account","usedPercent":25,"windowSeconds":18000}],"diagnostics":[]}}),
+      expected:
+        {:ok,
+         %{
+           observed_at: 0,
+           plan: "max",
+           windows: [
+             %{
+               id: "five_hour",
+               name: "Five hour",
+               used_percent: 25,
+               resets_at: nil,
+               reset_after_seconds: nil,
+               window_seconds: 18_000,
+               scope: "account",
+               model: nil
+             }
+           ],
+           diagnostics: [],
+           subscription: %{}
+         }}
+    }
+  end
+
+  # A harness with nothing to report answers the same way whatever the host says.
+  @doc false
+  def unsupported_capacity_vector(reason), do: %{output: nil, expected: {:unsupported, reason}}
+
+  defp observe_capacity(module, profile) do
+    {output, status} =
+      case profile.capacity.output do
+        nil -> {"", 1}
+        output -> {output, 0}
+      end
+
+    base = "/capacity-vector"
+
+    target = %{
+      base_dir: base,
+      cli_bin: Path.join(base, "bin"),
+      host_name: "vector-host",
+      host_config: %{base_dir: base, ssh: nil},
+      sh: fn _argv -> {output, status} end
+    }
+
+    request = %{
+      account: %{"id" => "acct_vector", "harness" => profile.wire_name},
+      home: Path.join(base, "home"),
+      probe_executable: Path.join(base, "bin/tightbeam")
+    }
+
+    case Tightbeam.Harness.capacity_usage(module, target, request) do
+      {:ok, sample} -> {:ok, %{sample | observed_at: 0}}
+      other -> other
+    end
+  end
+
   defp catalog_vectors(_module, profile) do
     for case_name <- ["valid", "valid_api_key", "malformed", "unavailable"] do
       vector(
@@ -1229,6 +1527,118 @@ defmodule Tightbeam.Harness.Support do
        message: "Antigravity cannot launch on this placement."
      }}
   end
+
+  defp account_vectors(profile) do
+    account = Map.get(profile, :account, %{expected: :targets_login_home, support: :supported})
+    [vector("login_home", account.expected, %{}, account.support)]
+  end
+
+  # The gateway banks and judges a harness credential only through these.
+  defp observe_credential_lifecycle(module) do
+    secret = "vector-secret-value"
+    file = if function_exported?(module, :credential_file, 0), do: module.credential_file()
+    format = module.credential_format()
+    banked = module.banked_credential(secret)
+    auth_dir = module.credential_auth_dir("/vector/base", "/vector/base/homes/vector/home")
+
+    recheck =
+      if module.rechecks_credential?(),
+        do: :rechecks,
+        else:
+          module.recheck_credential(%{}, "/vector/base/homes/vector/home", :subscription, [])
+
+    holds? =
+      (is_nil(file) or (is_binary(file) and Path.type(file) == :relative)) and
+        (is_nil(format) or is_binary(format)) and
+        is_binary(banked) and String.contains?(banked, secret) and
+        Enum.all?([secret, "{}"], &(module.credential_hollow_reason(&1) |> reason?())) and
+        is_map(module.onboarded_metadata(:subscription)) and
+        is_map(module.onboarded_metadata(:api_key)) and
+        recheck in [:rechecks, :unsupported] and
+        module.confirm_terminal_auth(%{}, "/vector/home", %{"vector" => "unknown"}, []) ==
+          :not_terminal and
+        (is_nil(auth_dir) or Path.type(auth_dir) == :absolute)
+
+    if holds?, do: :credential_lifecycle_holds, else: {:credential_lifecycle_violated, module}
+  end
+
+  # On a host with no sign-in file, and a vendor command that always fails,
+  # every adapter says plainly that nothing is due and never claims a renewal.
+  defp observe_sign_in_renewal(module) do
+    with_tmp("renewal", fn base ->
+      answers =
+        for kind <- [:subscription, :api_key] do
+          context = %{
+            base_dir: base,
+            host_name: "vector",
+            host_config: %{base_dir: base, cli_bin: Path.join(base, "bin"), ssh: nil},
+            credential_kind: kind,
+            sign_in: %{"host" => "vector", "harness" => module.wire_name(), "slot" => "shared"},
+            options: %{sh: fn _argv -> {"", 127} end}
+          }
+
+          {module.sign_in_renewal_due(context), module.renew_sign_in(context)}
+        end
+
+      holds? =
+        Enum.all?(answers, fn {due, renewal} ->
+          match?({:no_renewal, reason} when is_binary(reason) and reason != "", due) and
+            case renewal do
+              {:no_renewal, reason} -> is_binary(reason) and reason != ""
+              {:not_renewed, _result} -> true
+              _ -> false
+            end
+        end)
+
+      if holds?, do: :sign_in_renewal_holds, else: {:sign_in_renewal_violated, module, answers}
+    end)
+  end
+
+  defp reason?(reason), do: is_nil(reason) or (is_binary(reason) and reason != "")
+
+  # The sign-in step must write only the fresh login home it was given.
+  defp observe_account(module) do
+    with_tmp("account", fn base ->
+      target = %{
+        base_dir: base,
+        host_name: "vector",
+        host_config: %{base_dir: base, ssh: nil},
+        sh: &system_cmd/1,
+        sh_out: &system_cmd_out/1
+      }
+
+      slot_home = Tightbeam.Homes.home_path(base, "vector", module.id(), "acct_vector")
+      home = Tightbeam.Homes.login_home(slot_home, "vector-epoch")
+      File.mkdir_p!(home)
+      inside? = &(Path.type(&1) == :relative and ".." not in Path.split(&1))
+      shared = module.account_shared_entries(target, "vector")
+      entries = module.account_credential_entries()
+
+      cond do
+        not Enum.all?(shared, fn {entry, path} ->
+          inside?.(entry) and Path.type(path) == :absolute
+        end) ->
+          {:invalid_shared_entries, shared}
+
+        not Enum.all?(entries, inside?) ->
+          {:invalid_credential_entries, entries}
+
+        true ->
+          observe_sign_in(module.account_sign_in(target, home, []), home)
+      end
+    end)
+  end
+
+  defp observe_sign_in({:ok, %{"method" => "program", "argv" => [_ | _] = argv} = step}, home) do
+    named = argv ++ Map.values(Map.get(step, "env", %{}))
+    if Enum.any?(named, &String.contains?(&1, home)), do: :targets_login_home, else: :misses_home
+  end
+
+  defp observe_sign_in({:ok, %{"method" => "secret", "path" => path, "template" => _}}, home),
+    do: if(String.starts_with?(path, home <> "/"), do: :targets_login_home, else: :misses_home)
+
+  defp observe_sign_in({:error, %{code: code}}, _home), do: {:refused, code}
+  defp observe_sign_in(other, _home), do: {:invalid_sign_in, other}
 
   defp vector(case_name, expected, input, support \\ :supported),
     do: %{case: case_name, expected: expected, input: input, support: support}

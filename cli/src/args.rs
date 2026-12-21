@@ -45,6 +45,7 @@ pub enum TuneControl {
     Effort(String),
     Fast(String),
     Host(String),
+    Account(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,16 +254,23 @@ pub enum Command {
         verb: String,
         params: serde_json::Value,
     },
+    HarklightCapture {
+        session: String,
+        envelope: serde_json::Value,
+    },
     HarklightSend {
         identity: Identity,
         session: String,
         sender_id: String,
+        display_name: Option<String>,
         title: String,
         message_type: String,
         message_kind: Option<String>,
         importance: Option<String>,
+        ask: Option<String>,
         stake: Option<String>,
         by_when: Option<String>,
+        thread: Option<String>,
         reply: bool,
         body: Option<String>,
         choices: Vec<String>,
@@ -276,16 +284,24 @@ pub enum Command {
         progress: Option<u32>,
         progress_stage: Option<String>,
         progress_note: Option<String>,
+        progress_plan_json: Option<String>,
+        blocked: Option<String>,
         next_update_due: Option<String>,
         account: Option<String>,
+        mementos: Option<Vec<String>>,
     },
     HarklightProgress {
         identity: Identity,
         message: String,
-        percent: u32,
-        stage: String,
+        percent: Option<u32>,
+        stage: Option<String>,
         note: Option<String>,
+        progress_plan_json: Option<String>,
+        blocked: Option<String>,
         next_update_due: Option<String>,
+        account: Option<String>,
+        mementos: Option<Vec<String>>,
+        clear_mementos: bool,
     },
     HarklightBriefingsCatchup {
         identity: Identity,
@@ -296,23 +312,28 @@ pub enum Command {
         identity: Identity,
         message: String,
         base_revision: i64,
-        title: String,
+        title: Option<String>,
         body: Option<String>,
         choices: Vec<String>,
         clear_choices: bool,
         session: Option<String>,
         in_reply_to: Option<String>,
+        account: Option<String>,
+        mementos: Option<Vec<String>>,
+        clear_mementos: bool,
     },
     HarklightRetract {
         identity: Identity,
         message: String,
         session: Option<String>,
         in_reply_to: Option<String>,
+        account: Option<String>,
     },
     HarklightSettle {
         identity: Identity,
         message: Option<String>,
         op_id: Option<String>,
+        account: Option<String>,
     },
     HarklightListenerRestore {
         identity: Identity,
@@ -347,12 +368,14 @@ pub enum Command {
         identity: Identity,
         message: Option<String>,
         handle: Option<String>,
+        account: Option<String>,
     },
     HarklightRetry {
         identity: Identity,
         all: bool,
         message: Option<String>,
         handle: Option<String>,
+        account: Option<String>,
     },
     /// A command parsed from its wire description (`priv/wire_commands.json`)
     /// because no hand-written parser handles it. Parameters are in wire names.
@@ -389,6 +412,9 @@ pub enum Command {
         handle: Option<String>,
         host: Option<String>,
         work_item_id: Option<String>,
+        /// A provider account to pin the session to; it supplies the harness
+        /// and host when those are not named.
+        account: Option<String>,
     },
     List {
         identity: Identity,
@@ -774,8 +800,10 @@ pub enum Command {
     IdentityEdit {
         identity: Identity,
         idempotency_key: String,
-        archetype: String,
+        archetype: Option<String>,
         manifest: bool,
+        operating_manual: bool,
+        guidance: Option<String>,
         skill: Option<String>,
         remove: bool,
         content: Option<String>,
@@ -1002,6 +1030,8 @@ pub struct AssimilateArgs {
     pub dry_run: bool,
 }
 
+const HARKLIGHT_MEMENTO_DEFINITION: &str = "A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.";
+
 const HELP_TEMPLATE: &str = r#"tightbeam — coordinate with other agent sessions in this org.
 
 Gateway commands normally print JSON on stdout. Help, version, local
@@ -1034,10 +1064,10 @@ TARGET (for commands that take one — pass exactly one):
   --user <id>          that human's Main
 
 COMMANDS:
-  wake (--session <key> | --role <name> | --user <id>) --prompt "<text>"
+  wake (--session <key> | --role <name> | --user <id>) (--prompt "<text>" | --prompt-stdin)
        [--after 30s|5m|2h] [--at <epochMs>] [--cron "<schedule>"] [--assignment <id>] [--replace-queued]
        [--class fyi|status-query|input-needed|blocker|algedonic]
-       [--prod-id <id>] [--wait-reason <reason>]
+       [--prod-id <id>] [--wait-reason <reason>] [--key <idempotencyKey>]
       Condition wake:
         tightbeam wake (--session <key> | --role <name> | --user <id>)
           --when-fact <kind> [--when-scope <scope>]
@@ -1060,6 +1090,23 @@ COMMANDS:
       --at = a scheduled wake that fires later. A wake ALWAYS carries a prompt —
       there is no content-free ping. This is how you DM or nudge another
       session (or yourself).
+      --prompt-stdin reads the prompt from stdin, for text too long for one
+      argument.
+      Exit 0 means the wake is saved. When the gateway refuses or cannot be
+      reached, the last line on stderr is one JSON object whose error.code says
+      why. session_retired means the session and everyone who could stand in
+      for it are gone, so sending again cannot help.
+      --key makes a retry safe: the same caller sending the same key again gets
+      the first wake's result, and the message arrives once. It applies to
+      immediate wakes without --assignment and to the condition, dependency and
+      after-turn forms below; other forms ignore it with a warning. Keys do
+      not expire. On an immediate wake, a gateway too old to send a retired
+      session's message on is refused with capability_missing; nothing is sent.
+      A wake to a --session that has already retired goes to its nearest live
+      parent, or its owner's Main, and opens by saying who it was first meant
+      for. The response names both in redirectedFrom and redirectedTo. With no
+      live successor the command fails with session_retired and sends nothing.
+      This does not apply to --cron, --when-fact or --assignment wakes.
       An assignment on an immediate wake is a message reference, not a wait.
       A matching fact or fallback delivers a new notification turn.
       It never resumes or replays prior work. The fact stamp reports why the prompt arrived.
@@ -1072,7 +1119,7 @@ COMMANDS:
       The fallback timer detects silence only; it does not select an action.
       A dependency predicate names conditions, optional bindings, and resolverRef.
       New fact, predicate, after-turn, and holder continuation waits require
-      --wait-reason <reason> (one nonblank line, at most 140 characters).
+      --wait-reason <reason> (one nonblank line).
       A timed wake to yourself can explicitly record an unlinked wait with --wait-reason.
       No necessity or verifier assignment is required. --after-turn captures the caller's running turn.
       --prompt is the caller's explicit instruction override.
@@ -1163,27 +1210,53 @@ COMMANDS:
       Pin a file's bytes. At capacity, --allow-unpinned explicitly records a pointer instead.
   artifacts [--work-item <workItemId>] [--session <key>]
       List artifact rows matching every supplied exact filter.
+  harklight-connect <name> [--server <https-origin>] [--ca-file <pem-file>]
+      Connect your Tightbeam user to Harklight. Open the displayed link to approve it.
+      With no --server, connects to Harklight Hosted. No gateway restart is needed.
+  harklight-default (<name> | --clear | --ambient)
+      Choose a named connection, use --ambient for the gateway’s original connection,
+      or use --clear to go back to the installation default.
+      Existing conversations and operations keep their connection.
   harklight-agent <args>...
       Run the Harklight Agent bundled with this Tightbeam, for example to connect
       an account. A source build runs the harklight-agent on PATH.
       Without HARKLIGHT_IDENTITY_DIR or --identity-dir it uses the identity and state
       directories under <base-dir>/harklight, as the gateway does; HARKLIGHT_AGENT_STATE_DIR
       still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
-  harklight-revise --message <id> --base-revision <n> --title <text>
+  harklight-revise --message <id> [--memento <value>]... [--clear-mementos] [--account <name> | --ambient] --base-revision <n> [--title <text>]
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       For a message with no Tightbeam send record, --session <handle> names
       its Harklight session. Harklight decides whether the revision is allowed.
-  harklight-retract --message <id> [--session <handle>] [--in-reply-to <entry-id>]
+      {{HARKLIGHT_MEMENTOS}}
+      Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
+      A memento-only edit may omit --title; other visible edits still require it.
+  harklight-retract --message <id> [--account <name> | --ambient] [--session <handle>] [--in-reply-to <entry-id>]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
-  harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
-      [--next-update-due <when>]
+  harklight-progress --message <id> [--memento <value>]... [--clear-mementos] [--account <name> | --ambient] [--percent <0..100> --stage <label> [--note <text>]]
+      [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Update a Progress message in place, preserving its reply thread.
-      --next-update-due says when you will update it next: an RFC 3339 time or a
-      duration from now such as 45m, 6h or 2d. Harklight's default is one day.
+      Omit --percent and --stage to edit only the plan with --progress-plan-json.
+      Use null to clear steps or current_step, or omit a member to keep it.
+      --blocked marks Progress as blocked and shows the reason. It can be used
+      with --next-update-due.
+      --next-update-due accepts an RFC 3339 time or a duration such as 45m, 6h or
+      2d. A plan-only edit without a due time keeps its existing deadline.
+      An ordinary Progress report without a due time defaults to one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
-  harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
+      {{HARKLIGHT_MEMENTOS}}
+      Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
+      A memento-only edit may omit --percent and --stage and keeps the current report.
+  harklight-settle (--message <id> [--account <name> | --ambient] [--op-id <key>] | --op-id <key>)
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
       Use --op-id for a paused handoff receipt from your own dispatched turn.
@@ -1192,12 +1265,18 @@ COMMANDS:
       For a native reply or result, retry the original native command with its returned opId.
   harklight-listener-restore --handle <handle>
       Restore this session's Gateway-managed listener on its existing delivery route.
-  harklight-follow (--message <id> | --handle <handle>)
+  harklight-follow (--message <id> [--account <name> | --ambient] | --handle <handle>)
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Follow a message or conversation sent through Tightbeam.
-  harklight-retry (--all | --message <id> | --session <handle>)
+  harklight-retry (--all | --message <id> [--account <name> | --ambient] | --session <handle>)
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
-  harklight-show --message <id> [--chat]
+  harklight-show --message <id> [--account <name> | --ambient] [--chat]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Open a message you sent, or with --chat its chat, on the user's Harklight app.
       The result names the device and says whether it was sent or is held for it.
   harklight-focus
@@ -1238,17 +1317,29 @@ COMMANDS:
       Wait for eligible operations as the relay, up to timeout_ms (default 15000, max 20000).
   people-lookup --json '<object>'
       Read the neutral conversation and its delivered revision mappings as the relay.
+  harklight-capture --session <sessionKey>
+      Accept one Harklight Agent v1 capture object from stdin.
   harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
-      [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
-      [--reply] [--supersedes <id>]...
+      [--importance low|normal|high|now] [--ask <text>] [--stake <text>] [--by-when <RFC3339>]
+      [--thread <value>] [--display-name <text>]
+      [--reply] [--supersedes <id>]... [--memento <value>]...
       [--body <text>] [--choices-json <array>] [--choice-groups-json <array>]
       [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
-      [--next-update-due <when>]
+      [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
+      A new conversation without --account uses TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT
+      when configured, or the gateway's own connection otherwise.
+      An existing conversation uses its saved account.
+      The sending session's display name appears to recipients. Use --display-name
+      to override it for this message. The sender ID and account stay the same.
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
+      --blocked marks Progress as blocked and shows the reason. It can be used
+      with --next-update-due.
+      Use --ask for a short summary of what the user requested that led to this message.
+      Tightbeam passes the text to Harklight unchanged.
       For Progress, --next-update-due says when you will update it next: an RFC 3339
       time or a duration from now such as 45m, 6h or 2d. Harklight's default is one
       day. If it is below 100% and not updated by then, a reminder arrives as a wake.
@@ -1274,6 +1365,11 @@ COMMANDS:
       --account sends on a named Harklight connection configured for the gateway; without it,
       a new conversation uses the default connection and an existing one keeps its own.
       Later commands for the message or conversation use its connection without --account.
+      {{HARKLIGHT_MEMENTOS}}
+      Repeat --memento <value> to attach exact ordered strings; omission supplies none.
+      --thread marks the messages about one idea or piece of work. Make one UUID for it and pass that
+      value on every message about it, with the same sender ID; use a new value for a new idea. The
+      message keeps it when revised, updated or answered. It is passed to Harklight unchanged.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
@@ -1300,7 +1396,7 @@ COMMANDS:
   spawn --display "<name>" [--name <role>] [--archetype <a>] [--owner <userId>]
         [--harness {{HARNESSES_PIPE}}] [--model <model>] [--effort <level>]
         [--context <variant>] [--host <host>] [--work-item <workItemId>]
-        [--key <idempotencyKey>]
+        [--account <accountId>] [--key <idempotencyKey>]
       Hire a new session (a worker). --display is its human label; --name
       registers a role bound to the new session — do NOT confuse it with --as,
       which is YOUR identity. --key makes the spawn idempotent
@@ -1315,6 +1411,9 @@ COMMANDS:
       model itself, --effort its reasoning level, --context the vendor's
       context-window variant when it offers more than one. All must come from
       list's model catalog — never invent one.
+      --account pins the session to one provider account (see `accounts list`
+      and `capacity`); the account supplies the harness and host when they are
+      not named. Needs provider accounts enabled on the gateway.
 
   list
       Show the sessions you can address (with handles + provenance), the
@@ -1322,6 +1421,8 @@ COMMANDS:
       valid model catalog per harness — and, for admins, pending devices.
       Active cron schedules appear in recurringWakes with their schedule and
       root wakeId for cancel-wake. Ordinary pending prompts appear in wakes.
+      With provider accounts, each session's account shows the account its
+      turns run on: id, label, and pinned (true when a pin chose it).
         tightbeam list --as orchestrator:news
 
   session-reparent --session <key> --parent <key> [--assignment <id>] --key <key>
@@ -1344,7 +1445,7 @@ COMMANDS:
 
   capacity [show] [--account <accountId>] [--refresh] [--json]
       Show usage, reset times, reading freshness and subscription status.
-      Capacity reads require an administrator credential.
+      Authenticated sessions can read capacity from their worktree.
       --refresh waits for a fresh reading subject to provider availability.
       capacity history --account <accountId> [--json]
       capacity forecast [--account <accountId>] [--json]
@@ -1386,7 +1487,8 @@ COMMANDS:
   tune --session <key>
        (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] |
         --model <model> [--effort <level>] [--context <variant>] |
-        --effort <level> | --fast on|off | --host <host>)
+        --effort <level> | --fast on|off | --host <host> |
+        --account <accountId>|none)
       Change one runtime control on an existing session. Model identity remains
       separate fields. Same-harness model, effort, and Fast changes preserve the
       engine conversation. A harness change keeps the Tightbeam session, role,
@@ -1400,6 +1502,11 @@ COMMANDS:
       unsupported sessions refuse it. Naming the resident harness again is a
       refusal: omit --harness for a same-harness model change. --host moves the
       session workdir to an allowed host and keeps the Tightbeam session.
+      --account pins the session to a provider account on its harness and host;
+      its next turn runs there with the same conversation. A pinned session is
+      never switched away automatically. --account none returns it to the
+      account serving its harness on its host. Read `capacity` to find an
+      account with room, then pin to rebalance.
 
   work-item-create --title "<title>" [--spec-ref <name> --spec-sha256 <hex>]
                    [--priority <0..8>] [--key <idempotencyKey>] [--owner <userId>]
@@ -1422,7 +1529,7 @@ COMMANDS:
       update replaces the whole text; --clear-body removes it.
   work-item-wait <workItemId> (--assignment <id>|--decision <id>|--when-fact <kind> --when-scope <scope>)
       [--fallback-after <duration>] --wait-reason "<short reason>"
-      Fallback is required for events and refused for assignment or decision targets.
+      Fallback is required for events and optional for assignment or decision targets.
       Quiet only bare-item reminders until this recorded dependency ends.
       Inspect the wait with work-item-get; recording another target replaces it.
   work-item-wait-withdraw <workItemId>
@@ -1578,7 +1685,7 @@ COMMANDS:
       The verdict options apply only to --kind verdict.
       File against an assignment. Verdicts on review cards require the review
       holder; producer-card verdicts may be filed by any session or user.
-      cannot-proceed requires a one-line --note of up to 140 characters, keeps the assignment open,
+      cannot-proceed requires a one-line --note, keeps the assignment open,
       and accepts the three release-fact flags only as one complete tuple.
       The release-fact flags apply only to --kind cannot-proceed.
   attests <assignmentId>
@@ -1656,6 +1763,16 @@ COMMANDS:
   identity edit <archetype> [--manifest | --skill <name> [--rm]] [--key <idempotencyKey>]
                 [--file <path>]
       Edit the served identity. Without --file, content is read from stdin.
+  identity edit --guidance <name> [--file <path>] [--key <idempotencyKey>]
+      Replace the whole guidance/<name>.md file used by #include and publish
+      it through the same mechanism as --operating-manual. Without --file,
+      read stdin. Reverse an edit by publishing the previous text the same way.
+  identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]
+      Replace the org's shared guidance/operating-manual.md, which every
+      archetype includes, flat or kungfu-qualified, and publish it. The file
+      is the whole manual, not a fragment. To reverse an edit, publish the
+      previous text the same way. `identity status <archetype>` shows the
+      guidance each archetype is now served.
   identity relearn [--abort | --resolve] [--key <idempotencyKey>]
       Re-import and merge the neutral seed plus every learned kungfu bundle;
       resolve or abort a conflict.
@@ -1725,6 +1842,15 @@ COMMANDS:
       GH_CONFIG_DIR, because daemon-descended agent environments cannot read
       the OS login keychain. With --remote, also prove git can read that
       repository. This never asks an agent for a PAT.
+  onboard anthropic|openai|opencode-go|antigravity --account new --label LABEL
+  onboard anthropic|openai|opencode-go|antigravity --account <accountId>
+      Sign in one more account for a harness (Claude, Codex, Pi, Antigravity),
+      or sign an existing account in again. Requires provider accounts to be
+      enabled. Each account gets its own login home, and the harness's own
+      sign-in runs into it: the vendor's login program for Claude, Codex and
+      Antigravity. Pi reads its OpenCode Go API key from stdin:
+        printenv OPENCODE_API_KEY | tightbeam onboard opencode-go --account new --label Work
+      Cursor keeps one API key per machine and has no separate accounts.
 
   add-user <userId> [--admin]
       Add a user, optionally as an admin. An existing admin may run this over
@@ -1739,20 +1865,43 @@ COMMANDS:
       accounts enable|disable|remove|verify <accountId>
       Enable and disable change one login’s eligibility.
 
+  user-accounts [--user <userId>]
+      List the accounts a user has on other services, such as github or jira,
+      and which one is the default for each. Without --user, this is the
+      calling session's own user; the result names the user. Use the list to
+      choose an account or to find where to reach someone. It guides agents and
+      restricts nothing. Tightbeam stores each service and account as given and
+      does not check them. `tightbeam accounts` is separate: it manages model
+      provider logins.
+  user-account-add <service> <account> [--default] [--user <userId>]
+      Add an account to a user's list. Use --default to make a new or already
+      listed account the user's default for that service:
+        tightbeam user-account-add github octocat --default
+        tightbeam user-account-add jira sam@example.com --user sam
+      <account> is the name the service or its own tool uses. Never put a
+      password, key, token or other secret here: anyone in the organization can
+      read the list.
+  user-account-remove <service> <account> [--user <userId>]
+      Remove an account from a user's list.
+
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
-  config get holder-prod-hourly-cap|holder-prod-mode|holder-prod-quiet-minutes
-      Read the effective value and its source (persisted, environment, or default).
+  config get <holder-prod setting>
+      Read any holder-prod setting below and its source (persisted, environment, or default).
   config set holder-prod-hourly-cap <positive integer>
   config set holder-prod-mode sending|report-only|off
   config set holder-prod-quiet-minutes <1..525600>
+  config set holder-prod-scan-interval-seconds <positive integer>
+  config set holder-prod-per-scan-cap <positive integer>
       Apply a holder prod setting immediately and persist it across restarts.
       Report-only records what would be sent. Off stops holder prods.
       Stored values override boot defaults from TIGHTBEAM_HOLDER_PROD_HOURLY_CAP,
-      TIGHTBEAM_HOLDER_PROD_MODE, and TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES.
+      TIGHTBEAM_HOLDER_PROD_MODE, TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES,
+      TIGHTBEAM_HOLDER_PROD_SCAN_INTERVAL_SECONDS, and TIGHTBEAM_HOLDER_PROD_PER_SCAN_CAP.
       With MODE unset, legacy TIGHTBEAM_HOLDER_PROD_REPORT_ONLY=true selects
-      report-only. The built-in defaults are 16 per hour, off, and 30 minutes.
+      report-only. Built-in defaults are 16 per rolling hour, mode off,
+      30 quiet minutes, a scan every 60 seconds, and 16 admissions per scan.
       To enable sending without a restart, set holder-prod-mode to sending.
   holder-prod-report [--since <epochMs>] [--until <epochMs>]
       Admin read. Report delivered prods, the next recorded holder action,
@@ -1801,6 +1950,14 @@ COMMANDS:
       learned sentinel's state and what remains to set it up. Sentinel status
       comes from the gateway under the given identity (this session's by
       default); setting values are never shown.
+
+  deploy --host <host> --service <service> --assignment <id> --approval <dr_|art_id>
+         [--release-tag <tag> --package <tgz> --sums SHA256SUMS --provenance <json> [--root <dir>]]
+         [--config <artifactId>:<path> ...] [--notice-wait 5m]
+  deploy --readback <attemptId> --work-item <workItemId> [--assignment <id>]
+      The install-and-restart step for a production systemd host. Records who
+      deployed what, where, when, under whose approval and with what result, and
+      tells the work item's owner. Run `tightbeam deploy --help` for details.
 
   update-clients
       As an admin, check registered satellite CLI versions and copy this CLI
@@ -1871,6 +2028,7 @@ pub fn render_help(catalog: Option<&HarnessCatalog>) -> String {
         format!("      Registry provider IDs: {}.\n", providers.join(", "))
     };
     let help = HELP_TEMPLATE
+        .replace("{{HARKLIGHT_MEMENTOS}}", HARKLIGHT_MEMENTO_DEFINITION)
         .replace("{{HARNESSES_PIPE}}", &pipe)
         .replace("{{HARNESSES_CSV}}", &csv)
         .replace("{{REGISTERED_PROVIDERS}}\n", &provider_note)
@@ -1937,13 +2095,16 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "abort",
     "admin",
     "all",
+    "ambient",
     "acknowledge-loss",
     "allow-unpinned",
     "after-turn",
     "replace-queued",
+    "prompt-stdin",
     "api-key",
     "clear-spec-ref",
     "clear-choices",
+    "clear-mementos",
     "clear-delivery-owner",
     "clear",
     "daemon-credential",
@@ -1953,6 +2114,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "json",
     "keep-open-descendants",
     "manifest",
+    "operating-manual",
     "redaction-confirmed",
     "reply",
     "resolve",
@@ -2219,6 +2381,15 @@ fn split_work_item_update_args(args: Vec<String>) -> Flags {
     }
 }
 
+fn harklight_mementos(parsed: &Flags) -> Result<Option<Vec<String>>, String> {
+    if parsed.missing_values.contains("memento") {
+        return Err(
+            "--memento requires a value (use an explicit empty string for an empty memento)".into(),
+        );
+    }
+    Ok(parsed.repeated.get("memento").cloned())
+}
+
 fn inline_mementos(parsed: &Flags) -> Result<Vec<(String, String)>, String> {
     parsed
         .repeated
@@ -2239,6 +2410,18 @@ fn inline_mementos(parsed: &Flags) -> Result<Vec<(String, String)>, String> {
 
 fn nonempty(flags: &FlagValues, name: &str) -> Option<String> {
     flags.get(name).filter(|value| !value.is_empty()).cloned()
+}
+
+fn harklight_item_account(flags: &FlagValues) -> Result<Option<String>, String> {
+    if flags.contains_key("ambient") {
+        if flags.contains_key("account") {
+            return Err("use --account or --ambient, not both".to_owned());
+        }
+        // An empty account on the wire selects the gateway's original connection.
+        return Ok(Some(String::new()));
+    }
+
+    Ok(nonempty(flags, "account"))
 }
 
 fn complete_decision_request_id(value: &str) -> bool {
@@ -2365,6 +2548,9 @@ fn described_usage(command: &CommandSpec) -> String {
 fn parse_described(command: &CommandSpec, parsed: &Flags) -> Result<Command, String> {
     let flags = &parsed.flags;
     let usage = described_usage(command);
+    if command.verb == "harklight-show" {
+        harklight_item_account(flags)?;
+    }
     let callable: Vec<&ParamSpec> = command
         .params
         .values()
@@ -2404,7 +2590,10 @@ fn parse_described(command: &CommandSpec, parsed: &Flags) -> Result<Command, Str
                 flags.contains_key(flag).then(String::new),
             ),
             (Some(flag), None) => (format!("--{flag}"), flags.get(flag).cloned()),
-            (None, None) => unreachable!("a CLI command's caller parameters have a spelling"),
+            (None, None) => {
+                params.push((param.wire.clone(), stdin_object(&mut std::io::stdin())?));
+                continue;
+            }
         };
         let Some(raw) = raw else {
             if param.required {
@@ -2836,7 +3025,7 @@ fn parse_reporting_ignored(
     supplied_catalog: Option<&HarnessCatalog>,
 ) -> (Result<Command, String>, Vec<String>) {
     let parsed = split_args(args);
-    let result = parse_flags(&parsed, supplied_catalog);
+    let result = parse_flags(&parsed, supplied_catalog, &mut std::io::stdin());
     let ignored = match &result {
         Ok(Command::Help | Command::CommandHelp(_)) | Err(_) => Vec::new(),
         Ok(_) => parsed.ignored_flags(),
@@ -2865,9 +3054,29 @@ impl Flags {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn parse_with_input(
+    argv: Vec<String>,
+    catalog: &HarnessCatalog,
+    input: &mut dyn std::io::Read,
+) -> Result<Command, String> {
+    parse_flags(&split_args(argv), Some(catalog), input)
+}
+
+fn stdin_object(input: &mut dyn std::io::Read) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value = serde_json::from_reader(input)
+        .map_err(|_| "expected one JSON object on stdin")?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err("expected one JSON object on stdin".into())
+    }
+}
+
 fn parse_flags(
     parsed: &Flags,
     supplied_catalog: Option<&HarnessCatalog>,
+    input: &mut dyn std::io::Read,
 ) -> Result<Command, String> {
     let command = parsed.positional.first().map(String::as_str);
     // `-h` never becomes a flag: split_args only recognizes `--`-prefixed names, so it
@@ -2957,8 +3166,19 @@ fn parse_flags(
             if parsed.positional.get(1).is_some() || targets.len() != 1 {
                 return Err("usage: tightbeam wake exactly one of --session <key>, --role <name>, --user <id> --prompt ...".to_owned());
             }
-            let prompt = nonempty(flags, "prompt")
-                .ok_or_else(|| "--prompt is required (a wake must carry a prompt)".to_owned())?;
+            let prompt = if flags.contains_key("prompt-stdin") {
+                if flags.contains_key("prompt") {
+                    return Err("--prompt and --prompt-stdin are mutually exclusive".to_owned());
+                }
+                let mut prompt = String::new();
+                input
+                    .read_to_string(&mut prompt)
+                    .map_err(|error| format!("could not read the prompt from stdin: {error}"))?;
+                Some(prompt).filter(|prompt| !prompt.is_empty())
+            } else {
+                nonempty(flags, "prompt")
+            }
+            .ok_or_else(|| "--prompt is required (a wake must carry a prompt)".to_owned())?;
             for (name, error) in [
                 ("at", "--at requires a time in epoch milliseconds"),
                 ("after", "--after requires a duration such as 30m"),
@@ -3077,7 +3297,11 @@ fn parse_flags(
                     "--predicate/--after-turn cannot be combined with --when-fact".to_owned(),
                 );
             }
-            let idempotency_key = if condition_kind.is_some() || wait {
+            let plain_immediate = after_ms.is_none()
+                && at.is_none()
+                && cron.is_none()
+                && assignment_id.is_none();
+            let idempotency_key = if condition_kind.is_some() || wait || plain_immediate {
                 nonempty(flags, "key")
             } else {
                 None
@@ -3563,6 +3787,14 @@ fn parse_flags(
                 params,
             })
         }
+        "harklight-capture" => {
+            if parsed.positional.len() != 1 || flags.len() != 1 || !parsed.duplicates.is_empty() {
+                return Err("usage: tightbeam harklight-capture --session <sessionKey>".into());
+            }
+            let session = nonempty(flags, "session").ok_or("--session is required")?;
+            let envelope = stdin_object(input)?;
+            Ok(Command::HarklightCapture { session, envelope })
+        }
         "harklight-send" => {
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
@@ -3572,12 +3804,15 @@ fn parse_flags(
                             | "as-process"
                             | "session"
                             | "sender-id"
+                            | "display-name"
                             | "title"
                             | "type"
                             | "kind"
                             | "importance"
+                            | "ask"
                             | "stake"
                             | "by-when"
+                            | "thread"
                             | "reply"
                             | "body"
                             | "decision-request-id"
@@ -3588,15 +3823,18 @@ fn parse_flags(
                             | "answer-ui"
                             | "vendor-session-id"
                             | "supersedes"
+                            | "memento"
                             | "progress"
                             | "progress-stage"
                             | "progress-note"
+                            | "progress-plan-json"
+                            | "blocked"
                             | "next-update-due"
                             | "account"
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--ask <text>] [--stake <text>] [--by-when <RFC3339>] [--thread <value>] [--display-name <text>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3687,17 +3925,29 @@ fn parse_flags(
                         .map_err(|_| format!("--{name} must be a JSON array of strings")),
                 }
             };
+            if parsed.missing_values.contains("ask") {
+                return Err("--ask requires a value".to_owned());
+            }
+            if parsed.missing_values.contains("thread") {
+                return Err("--thread requires a value".to_owned());
+            }
+            if parsed.missing_values.contains("display-name") {
+                return Err("--display-name requires a value".to_owned());
+            }
             let sender_identity = identity(flags)?;
             Ok(Command::HarklightSend {
                 identity: sender_identity,
                 session: nonempty(flags, "session").ok_or("--session is required")?,
                 sender_id: nonempty(flags, "sender-id").ok_or("--sender-id is required")?,
+                display_name: flags.get("display-name").cloned(),
                 title: nonempty(flags, "title").ok_or("--title is required")?,
                 message_type,
                 message_kind: flags.get("kind").cloned(),
                 importance: flags.get("importance").cloned(),
+                ask: flags.get("ask").cloned(),
                 stake: flags.get("stake").cloned(),
                 by_when: flags.get("by-when").cloned(),
+                thread: flags.get("thread").cloned(),
                 reply: flags.contains_key("reply"),
                 body: flags.get("body").cloned(),
                 choices: list("choices-json")?,
@@ -3725,8 +3975,11 @@ fn parse_flags(
                 progress,
                 progress_stage,
                 progress_note,
+                progress_plan_json: flags.get("progress-plan-json").cloned(),
+                blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
+                mementos: harklight_mementos(parsed)?,
             })
         }
         "harklight-progress" => {
@@ -3736,33 +3989,65 @@ fn parse_flags(
                         flag.as_str(),
                         "as" | "as-user"
                             | "as-process"
+                            | "account"
+                            | "ambient"
                             | "message"
+                            | "memento"
+                            | "clear-mementos"
                             | "percent"
                             | "stage"
                             | "note"
+                            | "progress-plan-json"
+                            | "blocked"
                             | "next-update-due"
                     )
                 })
             {
                 return Err("invalid Harklight Progress command flags".to_owned());
             }
-            let percent = flags
-                .get("percent")
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|n| *n <= 100)
-                .ok_or("--percent must be an integer from 0 to 100")?;
-            let stage = flags
-                .get("stage")
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .ok_or("--stage requires a nonblank label")?;
+            let mementos = harklight_mementos(parsed)?;
+            let metadata_only = (mementos.is_some() || flags.contains_key("clear-mementos"))
+                && ![
+                    "percent",
+                    "stage",
+                    "note",
+                    "progress-plan-json",
+                    "blocked",
+                    "next-update-due",
+                ]
+                .iter()
+                .any(|key| flags.contains_key(*key));
+            let plan_only = flags.contains_key("progress-plan-json")
+                && !["percent", "stage", "note"]
+                    .iter()
+                    .any(|key| flags.contains_key(*key));
+            let (percent, stage) = if plan_only || metadata_only {
+                (None, None)
+            } else {
+                let percent = flags
+                    .get("percent")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|n| *n <= 100)
+                    .ok_or("--percent must be an integer from 0 to 100")?;
+                let stage = flags
+                    .get("stage")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .ok_or("--stage requires a nonblank label")?;
+                (Some(percent), Some(stage))
+            };
             Ok(Command::HarklightProgress {
                 identity: identity(flags)?,
                 message: nonempty(flags, "message").ok_or("--message is required")?,
                 percent,
                 stage,
                 note: flags.get("note").cloned(),
+                progress_plan_json: flags.get("progress-plan-json").cloned(),
+                blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
+                account: harklight_item_account(flags)?,
+                mementos,
+                clear_mementos: flags.contains_key("clear-mementos"),
             })
         }
         "harklight-revise" | "harklight-retract" | "harklight-settle" => {
@@ -3770,14 +4055,18 @@ fn parse_flags(
             let revise = command == "harklight-revise";
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
-                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "message")
-                        && !(command != "harklight-settle"
-                            && matches!(flag.as_str(), "session" | "in-reply-to"))
+                    !matches!(
+                        flag.as_str(),
+                        "as" | "as-user" | "as-process" | "message" | "account" | "ambient"
+                    ) && !(command != "harklight-settle"
+                        && matches!(flag.as_str(), "session" | "in-reply-to"))
                         && !(command == "harklight-settle" && flag == "op-id")
                         && !(revise
                             && matches!(
                                 flag.as_str(),
-                                "base-revision"
+                                "memento"
+                                    | "clear-mementos"
+                                    | "base-revision"
                                     | "title"
                                     | "body"
                                     | "choices-json"
@@ -3799,6 +4088,7 @@ fn parse_flags(
                     message: message.ok_or("--message is required")?,
                     session: nonempty(flags, "session"),
                     in_reply_to,
+                    account: harklight_item_account(flags)?,
                 }),
                 "harklight-settle" => {
                     let op_id = nonempty(flags, "op-id");
@@ -3809,6 +4099,7 @@ fn parse_flags(
                         identity,
                         message,
                         op_id,
+                        account: harklight_item_account(flags)?,
                     })
                 }
                 _ => {
@@ -3827,16 +4118,30 @@ fn parse_flags(
                     if clear_choices && !choices.is_empty() {
                         return Err("use choices or --clear-choices, not both".to_owned());
                     }
+                    let mementos = harklight_mementos(parsed)?;
+                    let metadata_only = (mementos.is_some()
+                        || flags.contains_key("clear-mementos"))
+                        && !["title", "body", "choices-json", "clear-choices"]
+                            .iter()
+                            .any(|key| flags.contains_key(*key));
+                    let title = if metadata_only {
+                        None
+                    } else {
+                        Some(nonempty(flags, "title").ok_or("--title is required")?)
+                    };
                     Ok(Command::HarklightRevise {
                         identity,
                         message,
                         base_revision,
-                        title: nonempty(flags, "title").ok_or("--title is required")?,
+                        title,
                         body: flags.get("body").cloned(),
                         choices,
                         clear_choices,
                         session: nonempty(flags, "session"),
                         in_reply_to,
+                        account: harklight_item_account(flags)?,
+                        mementos,
+                        clear_mementos: flags.contains_key("clear-mementos"),
                     })
                 }
             }
@@ -3952,7 +4257,12 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "message" | "handle"
+                        "as" | "as-user"
+                            | "as-process"
+                            | "account"
+                            | "ambient"
+                            | "message"
+                            | "handle"
                     )
                 })
             {
@@ -3976,6 +4286,7 @@ fn parse_flags(
                 identity: identity(flags)?,
                 message,
                 handle,
+                account: harklight_item_account(flags)?,
             })
         }
         "harklight-retry" => {
@@ -3983,7 +4294,13 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "all" | "message" | "session"
+                        "as" | "as-user"
+                            | "as-process"
+                            | "account"
+                            | "ambient"
+                            | "all"
+                            | "message"
+                            | "session"
                     )
                 })
             {
@@ -4014,6 +4331,7 @@ fn parse_flags(
                 all,
                 message,
                 handle,
+                account: harklight_item_account(flags)?,
             })
         }
         "spawn" => {
@@ -4033,6 +4351,7 @@ fn parse_flags(
                 handle: nonempty(flags, "name"),
                 host: nonempty(flags, "host"),
                 work_item_id: nonempty(flags, "work-item"),
+                account: nonempty(flags, "account"),
             })
         }
         "list" => Ok(Command::List {
@@ -4897,9 +5216,6 @@ fn parse_flags(
                 );
             }
             let wait_reason = nonempty(flags, "wait-reason").ok_or("--wait-reason is required")?;
-            if condition_kind.is_none() && flags.contains_key("fallback-after") {
-                return Err("--fallback-after is only supported for event waits".to_owned());
-            }
             let fallback = nonempty(flags, "fallback-after")
                 .map(|value| parse_duration("fallback-after", &value))
                 .transpose()?;
@@ -5833,9 +6149,10 @@ fn parse_host_toolchain_set(parsed: &Flags, flags: &FlagValues) -> Result<Comman
 }
 
 fn parse_tune(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
-    const USAGE: &str = "usage: tightbeam tune --session <key> (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] | --model <model> [--effort <level>] [--context <variant>] | --effort <level> | --fast on|off | --host <host>)";
+    const USAGE: &str = "usage: tightbeam tune --session <key> (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] | --model <model> [--effort <level>] [--context <variant>] | --effort <level> | --fast on|off | --host <host> | --account <accountId>|none)";
     const ALLOWED: &[&str] = &[
         "session",
+        "account",
         "harness",
         "model",
         "effort",
@@ -5855,6 +6172,21 @@ fn parse_tune(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
         nonempty(flags, name).ok_or_else(|| format!("--{name} requires a non-empty value"))
     };
     let session_key = required("session")?;
+
+    if flags.contains_key("account") {
+        let account = required("account")?;
+        if flags
+            .keys()
+            .any(|name| !["session", "account", "as", "as-user", "as-process"].contains(&name.as_str()))
+        {
+            return Err("--account is mutually exclusive with the other tune settings".to_owned());
+        }
+        return Ok(Command::Tune {
+            identity: identity(flags)?,
+            session_key,
+            control: TuneControl::Account(account),
+        });
+    }
 
     for name in ["harness", "model", "effort", "context", "fast", "host"] {
         if flags.contains_key(name) && nonempty(flags, name).is_none() {
@@ -6018,10 +6350,9 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     if account_switching
         && (parsed.missing_values.contains("harness")
             || parsed.duplicates.contains("harness")
-            || flags.contains_key("harness")
-                && !matches!(harness.as_deref(), Some("claude" | "codex")))
+            || flags.contains_key("harness") && harness.is_none())
     {
-        return Err("--harness takes one of claude or codex".to_owned());
+        return Err("--harness takes one harness name".to_owned());
     }
 
     match (
@@ -6030,7 +6361,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
         parsed.positional.get(3),
         parsed.positional.get(4),
     ) {
-        (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes")), None, None) => Ok(Command::ConfigGet {
+        (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes" | "holder-prod-scan-interval-seconds" | "holder-prod-per-scan-cap")), None, None) => Ok(Command::ConfigGet {
             identity: identity(flags)?,
             setting: setting.to_owned(),
             harness: None,
@@ -6064,7 +6395,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
                 harness: None,
             })
         }
-        (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes")), Some(value), None) => {
+        (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes" | "holder-prod-scan-interval-seconds" | "holder-prod-per-scan-cap")), Some(value), None) => {
             let number = value
                 .parse::<u64>()
                 .ok()
@@ -6073,7 +6404,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
                     if setting == "holder-prod-quiet-minutes" {
                         "holder-prod-quiet-minutes must be an integer from 1 through 525600".to_owned()
                     } else {
-                        "holder-prod-hourly-cap must be a positive integer".to_owned()
+                        format!("{setting} must be a positive integer")
                     }
                 })?;
             Ok(Command::ConfigSet {
@@ -6096,15 +6427,23 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
             Ok(Command::IdentityCurrent)
         }
         Some("edit") => {
-            let archetype = parsed.positional.get(2).cloned().ok_or_else(|| {
-                "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>]".to_owned()
-            })?;
-            if parsed.positional.len() != 3 {
-                return Err("usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>]".to_owned());
+            const USAGE: &str = "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --guidance <name> [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]";
+            let operating_manual = flags.contains_key("operating-manual");
+            let guidance = nonempty(flags, "guidance");
+            let shared_guidance = operating_manual || guidance.is_some();
+            let archetype = parsed.positional.get(2).cloned();
+            if parsed.positional.len() != if shared_guidance { 2 } else { 3 } {
+                return Err(USAGE.to_owned());
             }
             let manifest = flags.contains_key("manifest");
             let skill = nonempty(flags, "skill");
             let remove = flags.contains_key("rm");
+            if operating_manual && guidance.is_some() {
+                return Err("--operating-manual and --guidance are mutually exclusive".to_owned());
+            }
+            if shared_guidance && (manifest || skill.is_some() || remove) {
+                return Err("shared guidance edits take no --manifest, --skill or --rm".to_owned());
+            }
             if manifest && skill.is_some() {
                 return Err("--manifest and --skill are mutually exclusive".to_owned());
             }
@@ -6136,6 +6475,8 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
                 idempotency_key: nonempty(flags, "key").unwrap_or_else(generated_key),
                 archetype,
                 manifest,
+                operating_manual,
+                guidance,
                 skill,
                 remove,
                 content,
@@ -6285,9 +6626,13 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
                 .to_owned(),
         );
     }
-    if opencode_key && !flags.contains_key("api-key") && !daemon_credential {
+    if opencode_key
+        && !flags.contains_key("api-key")
+        && !daemon_credential
+        && !flags.contains_key("account")
+    {
         return Err(
-            "tightbeam onboard opencode-go requires --api-key or --daemon-credential; OpenCode Go has no subscription onboarding path"
+            "tightbeam onboard opencode-go requires --api-key, --daemon-credential or --account; OpenCode Go has no subscription onboarding path"
                 .to_owned(),
         );
     }
@@ -6344,8 +6689,12 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
         return Err("--account and --label require nonempty values".to_owned());
     }
     if account.is_some() || label.is_some() {
-        if !matches!(provider.as_str(), "openai" | "anthropic") || flags.contains_key("api-key") {
-            return Err("account selection requires a Claude or Codex subscription".to_owned());
+        // Every harness signs accounts in through its own adapter; the gateway
+        // names the sign-in step, so --api-key has no meaning here.
+        if flags.contains_key("api-key") || daemon_credential {
+            return Err(
+                "--account signs in through the harness's own sign-in; omit --api-key".to_owned(),
+            );
         }
         match account.as_deref() {
             Some("new")
@@ -6377,6 +6726,17 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn harklight_capture_requires_one_stdin_object() {
+        let catalog = crate::harnesses::catalog().unwrap();
+        let argv = strings(&["harklight-capture", "--session", "origin"]);
+        for input in ["", "null", "[]", "{} {}", "{} trailing"] {
+            assert!(parse_with_input(argv.clone(), &catalog, &mut input.as_bytes()).is_err());
+        }
+        let parsed = parse_with_input(argv, &catalog, &mut b" {}\n".as_slice()).unwrap();
+        assert!(matches!(parsed, Command::HarklightCapture { session, .. } if session == "origin"));
+    }
+
+    #[test]
     fn accounts_distinguishes_rest_reads_from_mutations() {
         assert!(matches!(
             parse(strings(&["accounts", "show", "acct_test", "--json", "--as-user", "operator"])),
@@ -6398,7 +6758,26 @@ mod tests {
     }
 
     #[test]
-    fn onboard_account_options_require_a_subscription_and_an_explicit_selection() {
+    fn item_wait_accepts_record_fallbacks() {
+        for target in ["--assignment", "--decision"] {
+            assert!(
+                parse(strings(&[
+                    "work-item-wait",
+                    "wi_1",
+                    target,
+                    "target_1",
+                    "--fallback-after",
+                    "3h",
+                    "--wait-reason",
+                    "Waiting for target"
+                ]))
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn onboard_account_options_require_an_explicit_selection() {
         assert!(matches!(
             parse(strings(&["onboard", "openai", "--account", "new", "--label", "Second"])),
             Ok(Command::Onboard { account: Some(account), label: Some(label), .. })
@@ -6434,6 +6813,13 @@ mod tests {
         ] {
             assert!(parse(strings(command)).is_err(), "{command:?}");
         }
+        for provider in ["opencode-go", "antigravity"] {
+            assert!(
+                parse(strings(&["onboard", provider, "--account", "new", "--label", "Second"]))
+                    .is_ok(),
+                "{provider}"
+            );
+        }
     }
 
     #[test]
@@ -6442,7 +6828,7 @@ mod tests {
             assert!(
                 matches!(parse(strings(&["harklight-progress", "--message", "m", "--percent", percent,
                 "--stage", " arbitrary stage ", "--note", " exact\n "])),
-                Ok(Command::HarklightProgress { stage, note: Some(note), .. })
+                Ok(Command::HarklightProgress { stage: Some(stage), note: Some(note), .. })
                 if stage == " arbitrary stage " && note == " exact\n ")
             );
             assert!(
@@ -6505,6 +6891,8 @@ mod tests {
                 "Index"
             ])),
             Ok(Command::HarklightProgress {
+                progress_plan_json: None,
+                blocked: None,
                 next_update_due: None,
                 ..
             })
@@ -6752,12 +7140,15 @@ mod tests {
                 identity: Identity::Session,
                 session: "new".to_owned(),
                 sender_id: "sender".to_owned(),
+                display_name: None,
                 title: "Question".to_owned(),
                 message_type: "request".to_owned(),
                 message_kind: Some("blocker".to_owned()),
                 importance: Some("high".to_owned()),
+                ask: None,
                 stake: Some("the demo slips".to_owned()),
                 by_when: Some("2026-11-01T17:00:00Z".to_owned()),
+                thread: None,
                 reply: true,
                 body: None,
                 choices: vec!["Yes".to_owned(), "No".to_owned()],
@@ -6771,8 +7162,11 @@ mod tests {
                 progress: None,
                 progress_stage: None,
                 progress_note: None,
+                progress_plan_json: None,
+                blocked: None,
                 next_update_due: None,
                 account: None,
+                mementos: None,
             })
         );
 
@@ -7079,6 +7473,7 @@ mod tests {
                 identity: Identity::Session,
                 message: Some("message-example".to_owned()),
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7087,6 +7482,7 @@ mod tests {
                 identity: Identity::Session,
                 message: None,
                 handle: Some("handle-example".to_owned()),
+                account: None,
             })
         );
         assert!(parse(strings(&["harklight-follow"])).is_err());
@@ -7111,6 +7507,7 @@ mod tests {
                 all: true,
                 message: None,
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7124,6 +7521,7 @@ mod tests {
                 all: false,
                 message: Some("message-example".to_owned()),
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7133,6 +7531,7 @@ mod tests {
                 all: false,
                 message: None,
                 handle: Some("handle-example".to_owned()),
+                account: None,
             })
         );
 
@@ -7771,7 +8170,7 @@ mod tests {
         assert_eq!(
             parse(strings(&["onboard", "opencode-go"])),
             Err(
-                "tightbeam onboard opencode-go requires --api-key or --daemon-credential; OpenCode Go has no subscription onboarding path"
+                "tightbeam onboard opencode-go requires --api-key, --daemon-credential or --account; OpenCode Go has no subscription onboarding path"
                     .to_owned()
             )
         );

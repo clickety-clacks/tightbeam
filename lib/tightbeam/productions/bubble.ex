@@ -32,7 +32,6 @@ defmodule Tightbeam.Productions.Bubble do
   alias Tightbeam.{
     Assignments,
     ConditionFacts,
-    ConnRegistry,
     DB,
     EventLog,
     Gateway,
@@ -45,8 +44,6 @@ defmodule Tightbeam.Productions.Bubble do
     TurnFailureNotice,
     Wakes
   }
-
-  alias Tightbeam.Wire.Payloads
 
   require Logger
 
@@ -688,15 +685,8 @@ defmodule Tightbeam.Productions.Bubble do
       ConditionFacts.complete_deliveries(db, deliveries)
 
       Enum.each(published, fn
-        {:ok, main_key, owner, marker} ->
-          ConnRegistry.publish_message(
-            Tightbeam.ConnRegistry,
-            main_key,
-            owner,
-            marker.seq,
-            Payloads.server_message(marker),
-            fn pid, payload -> send(pid, {:push_message, main_key, marker.seq, payload}) end
-          )
+        {:ok, _main_key, _owner, _marker} ->
+          :ok
 
         {:no_stream, owner} ->
           Logger.info(

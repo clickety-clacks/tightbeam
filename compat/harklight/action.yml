@@ -109,6 +109,32 @@ runs:
         PERSON_BINARY: ${{ steps.inputs.outputs.person_binary }}
       run: |
         set +e
+        # A decoy Tightbeam session workdir around the run: $WORK carries a .tightbeam-session naming a
+        # listener that only counts connections. A harness bound to its scratch org never reaches it.
+        decoy="$RUNNER_TEMP/harklight-compat-decoy-${{ inputs.label }}"
+        mkdir -p "$decoy"
+        python3 -I -c '
+        import socket, sys
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(64)
+        open(sys.argv[1] + ".tmp", "w").write(str(s.getsockname()[1]))
+        __import__("os").rename(sys.argv[1] + ".tmp", sys.argv[1])
+        while True:
+            c, _ = s.accept()
+            open(sys.argv[2], "a").write("connection\n")
+            c.close()
+        ' "$decoy/port" "$decoy/hits" > "$decoy/listener.log" 2>&1 &
+        decoy_pid=$!
+        for _ in $(seq 300); do [[ -s "$decoy/port" ]] && break; sleep 0.1; done
+        if [[ ! -s "$decoy/port" ]]; then
+          echo "the decoy listener did not start:" >&2
+          cat "$decoy/listener.log" >&2
+          kill "$decoy_pid" 2>/dev/null
+          echo "decoy_hits=unplanted" >> "$GITHUB_OUTPUT"
+          echo "exit=1" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        printf '{"url":"http://127.0.0.1:%s","token":"decoy-token","sessionKey":"decoy-session"}\n' \
+          "$(cat "$decoy/port")" > "$WORK/.tightbeam-session"
         person=()
         [[ -n "$PERSON_BINARY" ]] && person=(--person-binary "$PERSON_BINARY")
         echo "Tightbeam ${{ steps.inputs.outputs.tightbeam_version }} × Harklight Agent ${{ steps.inputs.outputs.agent_version }} × Harklight Server ${{ steps.inputs.outputs.server_version }}"
@@ -120,6 +146,9 @@ runs:
           "${person[@]}" \
           --out "$WORK/out"
         echo "exit=$?" >> "$GITHUB_OUTPUT"
+        kill "$decoy_pid"
+        rm -f "$WORK/.tightbeam-session"
+        echo "decoy_hits=$(cat "$decoy/hits" 2>/dev/null | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
 
     - name: Record the cell
       id: cell
@@ -129,6 +158,7 @@ runs:
         WORK: ${{ runner.temp }}/harklight-compat-${{ inputs.label }}
         FETCHED: ${{ steps.inputs.outcome }}
         HARNESS_EXIT: ${{ steps.harness.outputs.exit }}
+        DECOY_HITS: ${{ steps.harness.outputs.decoy_hits }}
         TIGHTBEAM_VERSION: ${{ steps.inputs.outputs.tightbeam_version }}
         TIGHTBEAM_TAG: ${{ steps.inputs.outputs.tightbeam_tag }}
         AGENT_VERSION: ${{ steps.inputs.outputs.agent_version }}
@@ -146,6 +176,19 @@ runs:
           cp "$result" "$cell/result.json"
         else
           jq -n '{operations: [{name: "setup", status: "fail", detail: "the harness wrote no result.json"}], passed: false}' > "$cell/result.json"
+        fi
+        if [[ "${DECOY_HITS:-}" == unplanted ]]; then
+          jq '.operations += [{name: "scratch_only", status: "fail", detail: "the decoy listener did not start, so the run was not checked; see the step log"}] | .passed = false' \
+            "$cell/result.json" > "$cell/result.json.new"
+          mv "$cell/result.json.new" "$cell/result.json"
+        elif [[ -n "${DECOY_HITS:-}" ]]; then
+          jq --argjson hits "$DECOY_HITS" '
+            .operations += [if $hits == 0
+              then {name: "scratch_only", status: "pass", detail: "run from inside a decoy session workdir; its gateway was never contacted"}
+              else {name: "scratch_only", status: "fail", detail: "\($hits) connection(s) reached the decoy session gateway above the run directory"} end]
+            | .passed = (.passed and $hits == 0)
+          ' "$cell/result.json" > "$cell/result.json.new"
+          mv "$cell/result.json.new" "$cell/result.json"
         fi
         jq -n --arg label "$LABEL" --arg tb "$TIGHTBEAM_VERSION" --arg tb_tag "$TIGHTBEAM_TAG" \
           --arg agent "$AGENT_VERSION" --arg server "$SERVER_VERSION" --arg run "$RUN_URL" \

@@ -12,7 +12,6 @@ defmodule GuardSplitMessages do
   import ExUnit.Assertions
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     Devices,
     Gateway,
@@ -59,16 +58,6 @@ defmodule GuardSplitMessages do
       {:ok, lane} = GenServer.start_link(GuardSplitDoorbell, self())
       {:ok, adapter} = AdapterStub.start_link({:unique_sessions, self()})
       {:ok, coordinator} = CoordinatorStub.start_link({adapter, self()})
-      exact_registry = Tightbeam.ConnRegistry
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(exact_registry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "boundaries",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       try do
         {Tightbeam.LaneManager, lane_opts} =
@@ -79,7 +68,6 @@ defmodule GuardSplitMessages do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "split assistant messages",
                    db: db,
-                   conn_registry: exact_registry,
                    lane_manager: lane,
                    device_id: "boundaries",
                    client_message_id: "c_boundaries"
@@ -125,27 +113,8 @@ defmodule GuardSplitMessages do
           assert Enum.map(notices, & &1["refs"]["messageId"]) == Enum.map(replies, & &1.id)
           Enum.each(notices, &assert_notice_matches_rest!(&1, db))
 
-          frames = collect_pushes(10, [])
-
-          assert Enum.map(frames, &frame_name/1) == [
-                   "message:user",
-                   "turn:accepted",
-                   "turn:running",
-                   "typing:true",
-                   "activity:true",
-                   "message:assistant",
-                   "message:assistant",
-                   "turn:delivered",
-                   "typing:false",
-                   "activity:false"
-                 ]
-
-          assert frames
-                 |> Enum.filter(&(&1["type"] == "message" and &1["role"] == "assistant"))
-                 |> Enum.map(& &1["content"]) == ["FIRST", "SECOND"]
-
           # Drive a second real Gateway result through a real lane AFTER its
-          # ledger row was recovered. Neither messages nor delivered frames
+          # ledger row was recovered. Neither messages nor Firehose notices
           # may escape the lane's losing terminal CAS.
           parent = self()
           {:ok, registry} = Registry.start_link(keys: :unique, name: Tightbeam.LaneRegistry)
@@ -163,7 +132,6 @@ defmodule GuardSplitMessages do
           assert :appended =
                    Gateway.deliver_prompt("k1", "user:carla", "late assistant result",
                      db: db,
-                     conn_registry: exact_registry,
                      lane_manager: lane,
                      client_message_id: "c_recovered_result"
                    )
@@ -210,10 +178,6 @@ defmodule GuardSplitMessages do
 
             refute_receive {:late_terminal, _}, 100
             refute_receive :duplicate_terminal, 100
-
-            refute_receive {:push_message, _, _,
-                            %{"role" => "assistant", "content" => "LATE ASSISTANT RESULT"}},
-                           100
 
             :sys.get_state(Hub)
 
@@ -284,7 +248,6 @@ defmodule GuardSplitMessages do
     assert :appended =
              Gateway.deliver_prompt(key, "user:#{@health_user}", prompt,
                db: db,
-               conn_registry: Tightbeam.ConnRegistry,
                lane_manager: door,
                device_id: "transcript-health-device",
                client_message_id: "source-#{mode}"
@@ -906,38 +869,6 @@ defmodule GuardSplitMessages do
         wait_until(fun, remaining - 1)
     end
   end
-
-  defp collect_pushes(0, acc), do: Enum.reverse(acc)
-
-  defp collect_pushes(n, acc) do
-    receive do
-      {:push, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:push_message, _key, _seq, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:ensure_lane, _key} -> collect_pushes(n, acc)
-    after
-      1_000 -> flunk("timed out collecting golden frames")
-    end
-  end
-
-  defp frame_name(%{"type" => "message", "role" => role}), do: "message:#{role}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "prompt_turn_state",
-         "payload" => %{"state" => state}
-       }),
-       do: "turn:#{state}"
-
-  defp frame_name(%{"type" => "typing", "active" => active}), do: "typing:#{active}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "activity",
-         "payload" => %{"isActive" => active}
-       }),
-       do: "activity:#{active}"
-
-  defp frame_name(%{"type" => "ack"}), do: "ack"
 
   defp receive_notice do
     assert_receive {:firehose_notice, notice}, 60_000

@@ -3,7 +3,9 @@
 ## Branch and release conventions
 
 `main` is the only long-lived development branch. Use short-lived branches and
-reviewed pull requests targeting `main`; tag releases from `main`. Carry open
+reviewed pull requests targeting `main`. Cut each release from a
+`release-candidate/*` branch created at a recent `main` commit; the
+[release train](docs/RELEASE_TRAIN.md) has the steps. Carry open
 version-branch work onto `main` without losing work or delaying the pending
 release. Preserve old branches and history; this transition does not authorize
 deleting branches or rewriting history.

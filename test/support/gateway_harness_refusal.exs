@@ -38,7 +38,6 @@ defmodule GatewayHarnessRefusal do
           db: db,
           base_dir: base,
           handlers: handlers,
-          conn_registry: Tightbeam.ConnRegistry,
           cli_token: token,
           adapter_coordinator: Tightbeam.AdapterCoordinator,
           session_status: fn _key -> nil end,
@@ -67,43 +66,48 @@ defmodule GatewayHarnessRefusal do
           claimed_name: "Fixture"
         )
 
-      {:ok, client} =
-        SimClient.connect("127.0.0.1", port, device.token, device_id: "context-refusal-device")
+      {:ok, session_key} = SimClient.seed_main("127.0.0.1", port, device.token)
+      assert session_key == Org.personal_session_key(device.user_id)
 
-      session_key = Org.personal_session_key(device.user_id)
+      {:ok, client} =
+        SimClient.connect("127.0.0.1", port, device.token,
+          device_id: "context-refusal-device",
+          cli_token: token
+        )
+
       content = String.duplicate("x", 65_537)
       watermark = SimClient.mark(client)
+      # The REST send answers 200 only once the post is accepted: the ack.
       {:ok, client, message_id} = SimClient.post(client, session_key, content)
 
-      {:ok, ack, client} =
+      {:ok, echo, client} =
         SimClient.await(
           client,
           watermark,
-          &(&1["type"] == "ack" and &1["id"] == message_id),
+          &(SimClient.message(&1)["clientMessageId"] == message_id),
           10_000
         )
 
-      assert ack["id"] == message_id
+      echo_id = SimClient.message(echo)["id"]
 
       {:ok, failure, client} =
         SimClient.await(
           client,
           watermark,
           fn frame ->
-            frame["type"] == "event" and frame["event"] == "prompt_turn_state" and
-              get_in(frame, ["payload", "messageId"]) == message_id and
-              get_in(frame, ["payload", "state"]) == "failed"
+            match?(
+              %{"class" => "turn.ended", "messageId" => ^echo_id, "status" => "failed"},
+              SimClient.turn(frame)
+            )
           end,
           30_000
         )
 
       payload = failure["payload"]
-      assert payload["messageId"] == message_id
-      assert payload["correlationId"] == message_id
-      assert payload["terminalState"] == true
-      assert payload["state"] == "failed"
+      assert payload["sessionKey"] == session_key
 
-      reason = payload["error"] |> JSON.encode!()
+      reason = payload["error"]
+      assert is_binary(reason)
       assert reason =~ "context_length_exceeded"
       assert File.regular?(Path.join(base, "harness-request.json"))
 

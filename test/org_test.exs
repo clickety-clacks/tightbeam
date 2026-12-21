@@ -337,7 +337,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     assert {:ok, _} =
@@ -438,7 +437,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     original =
@@ -806,7 +804,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     original =
@@ -868,7 +865,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     original =
@@ -1087,8 +1083,6 @@ defmodule Tightbeam.OrgTest do
   end
 
   test "a provider-only change commits even when the harness and model match", %{db: db} do
-    Application.put_env(:tightbeam, :registry_routes, true)
-
     original =
       Org.create(
         db,
@@ -1105,24 +1099,6 @@ defmodule Tightbeam.OrgTest do
 
     assert model == original.model
     assert %{provider: "local_openai"} = Org.get(db, original.session_key)
-  end
-
-  test "without registry routes a provider-only change is a duplicate", %{db: db} do
-    original =
-      Org.create(
-        db,
-        base(%{
-          session_key: "legacy-pi-route",
-          harness: "pi",
-          provider: "opencode_go",
-          model: Model.new("spark/model")
-        })
-      )
-
-    assert %{provider: "opencode_go"} =
-             Org.set_model(db, original.session_key, original.model, "local_openai")
-
-    assert %{provider: "opencode_go"} = Org.get(db, original.session_key)
   end
 
   test "display names are unique across retained sessions and rename preserves identity", %{
@@ -1325,7 +1301,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     running = running_retirement_turn!(db, "retiring")
     original = retirement_source(db, prompt)

@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[test]
@@ -118,57 +119,37 @@ fn assimilation_requires_live_satellite_capability_before_ssh() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// The gateway's begin reply names the vendor sign-in; the CLI runs it from this
+/// host's search path, checks the file the adapter expects, and finishes.
 #[test]
-fn onboarding_cancels_after_an_answered_catalog_refusal() {
-    check_onboarding_catalog(
-        Some("403 Forbidden"),
-        r#"{"error":{"code":"forbidden","message":"fixture refusal"}}"#,
-        Some("fixture refusal"),
-    );
+fn onboarding_runs_the_sign_in_the_gateway_names() {
+    check_onboarding_sign_in("cached-codex", None);
 }
 
+/// A sign-in program this host does not have is named, and the lease released.
 #[test]
-fn onboarding_cancels_when_live_descriptors_are_malformed() {
-    check_onboarding_catalog(
-        Some("200 OK"),
-        r#"[{"id":"codex","wire_name":"codex","cli_binary":"codex","install_package":"pkg","process_markers":[],"providers":false}]"#,
-        Some("harness providers must be an array"),
-    );
+fn onboarding_cancels_when_the_named_sign_in_program_is_missing() {
+    check_onboarding_sign_in("absent-codex", Some("absent-codex"));
 }
 
-#[test]
-fn onboarding_uses_cached_executable_on_transport_loss_after_begin() {
-    check_onboarding_catalog(None, "", None);
-}
-
-fn check_onboarding_catalog(
-    catalog_status: Option<&'static str>,
-    catalog_body: &'static str,
-    expected_error: Option<&str>,
-) {
+fn check_onboarding_sign_in(program: &'static str, expected_error: Option<&str>) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "tightbeam-onboard-registry-{}-{unique}",
-        std::process::id()
+        "tightbeam-onboard-registry-{}-{unique}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
+    fs::create_dir(&root).unwrap();
     let staging = root.join("staging");
-    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir(&staging).unwrap();
     let marker = root.join("vendor-started");
     let cached_binary = root.join("cached-codex");
     fs::write(&cached_binary, "#!/bin/sh\nprintf started > \"$TIGHTBEAM_TEST_VENDOR_MARKER\"\nprintf '{}' > \"$CODEX_HOME/auth.json\"\n").unwrap();
     fs::set_permissions(&cached_binary, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(
-        root.join("harnesses.json"),
-        serde_json::json!([{
-            "id": "codex", "wire_name": "codex", "cli_binary": "cached-codex",
-            "install_package": "pkg", "process_markers": []
-        }])
-        .to_string(),
-    )
-    .unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -177,17 +158,18 @@ fn check_onboarding_catalog(
         let body = read_request(&begin, "POST /agent/dispatch");
         assert_eq!(body["params"]["phase"], "begin");
         let reply = serde_json::json!({"result": {
-            "stagingPath": staging, "leaseId": "fixture-lease", "leaseTtlMs": 10_000
+            "stagingPath": staging, "leaseId": "fixture-lease", "leaseTtlMs": 10_000,
+            "signIn": {
+                "method": "program",
+                "argv": [program, "login", "--device-auth"],
+                "env": {"CODEX_HOME": staging},
+                "unset": [],
+                "label": "codex device-code login",
+                "expect": [staging.join("auth.json")]
+            }
         }});
         respond(&mut begin, "200 OK", &reply.to_string());
         drop(begin);
-
-        let (mut catalog, _) = listener.accept().unwrap();
-        read_request(&catalog, "GET /harnesses");
-        if let Some(status) = catalog_status {
-            respond(&mut catalog, status, catalog_body);
-        }
-        drop(catalog);
 
         let (mut terminal, _) = listener.accept().unwrap();
         let body = read_request(&terminal, "POST /agent/dispatch");
@@ -215,10 +197,7 @@ fn check_onboarding_catalog(
     let terminal = server.join().unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     if let Some(error) = expected_error {
-        assert!(
-            !output.status.success(),
-            "answered {catalog_status:?} started the vendor"
-        );
+        assert!(!output.status.success(), "a missing program reported success");
         assert!(stderr.contains(error), "{stderr}");
         assert_eq!(terminal, "cancel");
         assert!(!marker.exists());

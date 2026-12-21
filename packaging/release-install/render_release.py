@@ -167,11 +167,12 @@ def render_rehearsal_summary(data):
     )
 
 
-def render_purpose_summary(data):
+def render_purpose_summary(data, candidate_ref=None):
     if data["purpose"] == "candidate-soak":
         candidate = data["candidate"]
+        branch = candidate_ref.removeprefix("refs/heads/")
         return (
-            "This is an unpublished candidate built from main at the exact source commit above. "
+            f"This is an unpublished candidate built from {branch} at the exact source commit above. "
             f"Candidate workflow run {candidate['run_id']} produced the package and proof manifest "
             f"{candidate['proof_manifest_sha256']}. The release tag {data['release']['tag']} is "
             "planned metadata only; no tag or GitHub Release exists for this candidate. "
@@ -302,6 +303,9 @@ def main():
                 type(candidate.get("workflow_sha")) is str and
                 (assets / "release-candidate-manifest.json").is_file()):
             data["candidate"] = verify_candidate_proof(data, assets, provenance)
+    candidate_ref = None
+    if "candidate" in data:
+        candidate_ref = json.loads((assets / "release-candidate-manifest.json").read_bytes())["candidate_ref"]
     out.mkdir(parents=True)
     job = out / "maintenance-job.sh"
     job.write_text(render_job(data)); job.chmod(0o500)
@@ -321,7 +325,7 @@ def main():
         tag=new["tag"], source=new["source_commit"], package=new["package"],
         package_sha=new["package_sha256"], job_sha=data["job_sha256"], manifest_sha=digest(manifest),
         launcher_sha=digest(launcher),
-        purpose_summary=render_purpose_summary(data),
+        purpose_summary=render_purpose_summary(data, candidate_ref),
         old_version=data["predecessor"]["version"], old_build=data["predecessor"]["build"],
         old_schema=data["predecessor"]["schema"], new_schema=new["schema"],
         schema_effect=new["schema_effect"], startup_effects=new["startup_effects"],

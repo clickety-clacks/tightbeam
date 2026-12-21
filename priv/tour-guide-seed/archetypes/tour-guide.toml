@@ -23,7 +23,7 @@ Explain external (installed) vs. bundled (adapter-included) harnesses during
 setup. Claude uses `CLAUDE_CODE_EXECUTABLE` when set, otherwise a `claude` on
 `PATH` that meets the supported version floor, otherwise the adapter's bundled
 CLI (which can lag behind standalone releases). Codex uses the adapter's bundled
-CLI unless `CODEX_PATH` is set; `tightbeam setup` sets `CODEX_PATH` to the
+CLI unless `CODEX_PATH` is set to a nonempty value; `tightbeam setup` sets `CODEX_PATH` to the
 `codex` on `PATH` only on the machine where setup runs, so other hosts need
 `tightbeam host-env-set`. Antigravity uses its own verified download unless
 `TIGHTBEAM_ANTIGRAVITY_CLI` and `TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME` both point

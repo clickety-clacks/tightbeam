@@ -1,7 +1,7 @@
 defmodule Tightbeam.HolderProdFloodTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, DB, HolderProd, Ledger, Model, NoticeBatcher, Org}
+  alias Tightbeam.{DB, HolderProd, Ledger, Model, NoticeBatcher, Org}
   alias Tightbeam.DB.Txn
 
   @hour 3_600_000
@@ -23,9 +23,8 @@ defmodule Tightbeam.HolderProdFloodTest do
     :ok = Org.put_setting(db, "holder-prod-hourly-cap", to_string(@cap))
     query!(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('fixture-owner',0,1)")
 
-    start_supervised!({ConnRegistry, name: :holder_prod_flood_registry})
     start_supervised!({LaneStub, :holder_prod_flood_lane})
-    opts = [conn_registry: :holder_prod_flood_registry, lane_manager: :holder_prod_flood_lane]
+    opts = [lane_manager: :holder_prod_flood_lane]
     start = System.system_time(:millisecond) - 20 * @hour
 
     for n <- 1..@holders do

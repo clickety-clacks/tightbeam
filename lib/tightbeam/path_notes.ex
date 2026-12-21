@@ -218,15 +218,10 @@ defmodule Tightbeam.PathNotes do
 
     GenServer.cast(server, {:forget, plan.seq})
     notes
-  end
-
-  @doc "Add the plan's notes to prepared turn content."
-  def annotate(%{content: content} = prepared, plan, server \\ __MODULE__) do
-    %{prepared | content: append(content, notes(plan, server))}
   rescue
     error ->
       Logger.error("path notes could not be added: #{Exception.message(error)}")
-      prepared
+      []
   end
 
   defp result(key) do

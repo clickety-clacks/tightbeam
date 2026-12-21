@@ -43,6 +43,13 @@ paths = [
   "lib/tightbeam/wire/**",
   "lib/tightbeam/transcript.ex",
   "priv/harness_registry.json",
+  "lib/tightbeam/account_*.ex",
+  "lib/tightbeam/provider_account*.ex",
+  "lib/tightbeam/session_account_pins.ex",
+  "lib/tightbeam/harness_health.ex",
+  "lib/tightbeam/harness_health/**",
+  "lib/tightbeam/rate_limit_reset.ex",
+  "lib/tightbeam/capacity/**",
 ]
 
 [area.streams]
@@ -52,6 +59,19 @@ paths = [
   "lib/tightbeam/retirements.ex",
   "lib/tightbeam/projection.ex",
   "lib/tightbeam/devices.ex",
+]
+
+[area.account-recovery-model]
+paths = [
+  "lib/tightbeam/harness/recovery_probe.ex",
+  "e2e/account_recovery_model_test.exs",
+]
+
+[area.keychain-free-recovery]
+paths = [
+  "lib/tightbeam/harness/recovery_probe.ex",
+  "lib/tightbeam/harness_health/recovery_schedule.ex",
+  "e2e/keychain_free_recovery_test.exs",
 ]
 
 [area.cancel]
@@ -103,9 +123,14 @@ paths = [
   "lib/tightbeam/harness_process*.ex",
   "lib/tightbeam/schema.ex",
   "lib/tightbeam/schema/**",
+  "lib/tightbeam/db.ex",
   "lib/tightbeam/db/**",
+  "lib/tightbeam/db_reader.ex",
   "lib/tightbeam/live_base_*.ex",
   "packaging/tightbeam-gateway",
+  "lib/tightbeam/account_*.ex",
+  "lib/tightbeam/provider_account*.ex",
+  "lib/tightbeam/session_account_pins.ex",
 ]
 
 [area.wakes]
@@ -140,6 +165,16 @@ paths = [
   "cli/src/probe.rs",
 ]
 
+[area.identity]
+# Publishing the served identity through `tightbeam identity edit` and
+# reading back what each archetype is served.
+paths = [
+  "lib/tightbeam/identity.ex",
+  "lib/tightbeam/identity/**",
+  "lib/tightbeam/archetypes.ex",
+  "priv/guidance/operating-manual.md",
+]
+
 [area.guidance]
 # The guidance check (e2e/guidance_test.exs). Agent-facing behavior and the
 # guidance agents read about it change together. `paths` is the agent-facing
@@ -161,6 +196,37 @@ guidance = [
   "priv/guidance/**",
   "priv/seed/guidance/**",
   "priv/kungfu/**",
+]
+
+[area.pi-launch]
+# A Pi agent starts and answers a turn when the gateway's base directory is
+# under a package.json that says "type": "module" (e2e/pi_launch_test.exs).
+# It brings its own fake model on the local-model provider, so it runs
+# without a harness leg or credential. It also runs Pi on a satellite over ssh.
+paths = [
+  "lib/tightbeam/harness/pi.ex",
+  "lib/tightbeam/harness_process.ex",
+  "lib/tightbeam/account_writer.ex",
+  "priv/pi-launcher.cjs",
+  "e2e/pi_launch_test.exs",
+]
+
+[area.select-cjs]
+# The packaged selector runs when its install root is under a package.json
+# that says "type": "module" (e2e/select_cjs_test.exs). It needs no harness leg
+# or credential.
+paths = [
+  "packaging/tightbeam-select",
+  "packaging/assemble.sh",
+  "e2e/select_cjs_test.exs",
+]
+
+[area.user-accounts]
+# A user's list of accounts on other services, through the packaged CLI
+# (e2e/user_accounts_test.exs).
+paths = [
+  "lib/tightbeam/user_accounts.ex",
+  "e2e/user_accounts_test.exs",
 ]
 
 [area."manual:pi"]

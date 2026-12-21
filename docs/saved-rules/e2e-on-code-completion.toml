@@ -1,0 +1,15 @@
+# Saved subtree rule. Set it as the holder of the anchor role:
+#   tightbeam rule set --role <anchor-role> --file e2e-on-code-completion.toml
+# It covers assignments opened inside that role's subtree. Requires the
+# subtree_rules feature flag and the uncle-enzo bundle, which declares the
+# two attest mementos it reads.
+[[rule]]
+name = "e2e-on-code-completion"
+verb = "attest"
+text = "Say which end-to-end test this code change added or changed, or why it needs none: add --memento uncle-enzo/e2e-updated=<e2e tests you added or changed> or --memento uncle-enzo/no-e2e-needed=<reason> to the completion attest."
+deny_when = [
+  { fact = "attest.kind", op = "eq", value = "completion" },
+  { fact = "assignment.effect_kind", op = "eq", value = "code" },
+  { fact = "call.has_memento.uncle-enzo/e2e-updated", op = "eq", value = false },
+  { fact = "call.has_memento.uncle-enzo/no-e2e-needed", op = "eq", value = false },
+]

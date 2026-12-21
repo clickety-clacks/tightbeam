@@ -1,8 +1,8 @@
 defmodule Tightbeam.Harness.RecoveryProbe do
   @moduledoc false
 
-  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Placement, ProviderAccounts}
-  alias Tightbeam.Harness.{Claude, ClaudeCli, Support}
+  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Harness, Placement, ProviderAccounts}
+  alias Tightbeam.Harness.{Claude, ClaudeCli, Codex, Support}
 
   @supported_harnesses ~w(claude codex)
   @error_limit 512
@@ -25,9 +25,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   @codex_disable_args Enum.flat_map(@codex_features, &["--disable", &1])
 
   @doc "Recheck open usage-limit holds after the harness credential changes."
-  def credential_changed(db, provider, host)
-      when provider in [:anthropic, :openai] and is_binary(host) do
-    harness = if provider == :anthropic, do: "claude", else: "codex"
+  def credential_changed(db, provider, host) when is_atom(provider) and is_binary(host) do
+    harness = Tightbeam.Credentials.account_harness(provider)
 
     case DB.query(
            db,
@@ -59,22 +58,32 @@ defmodule Tightbeam.Harness.RecoveryProbe do
           {:ok, command} ->
             case preflight(harness, command, host_config, path, home, deadline) do
               {:ok, true} ->
-                case remaining(deadline) do
-                  timeout when timeout > 0 ->
-                    execute_route(
-                      harness,
-                      command,
-                      host_config,
-                      path,
-                      home,
-                      credential_kind,
-                      route["model"],
-                      timeout
-                    )
+                run = fn model ->
+                  case remaining(deadline) do
+                    timeout when timeout > 0 ->
+                      execute_route(
+                        harness,
+                        command,
+                        host_config,
+                        path,
+                        home,
+                        credential_kind,
+                        model,
+                        timeout
+                      )
 
-                  _ ->
-                    {:inconclusive, "recovery check timed out before the route request"}
+                    _ ->
+                      {:inconclusive, "recovery check timed out before the route request"}
+                  end
                 end
+
+                recover_with_model(
+                  Harness.parse!(harness),
+                  %{home: home, command: command, kind: credential_kind},
+                  &run_catalog(host_config, path, &1, deadline),
+                  route["model"],
+                  run
+                )
 
               {:uncheckable, reason} ->
                 {:uncheckable, reason}
@@ -100,6 +109,41 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     error -> {:inconclusive, diagnostic(error)}
   catch
     kind, reason -> {:inconclusive, diagnostic({kind, reason})}
+  end
+
+  @doc "Whether this harness has a recovery check at all."
+  def supported_harness?(harness), do: harness in @supported_harnesses
+
+  defp recover_with_model(module, context, catalog, model, run) do
+    case run.(model) do
+      {:model_unavailable, error} ->
+        case module.recovery_models(Map.put(context, :run, catalog), model) do
+          {:ok, replacements} ->
+            Enum.reduce_while(replacements, {:uncheckable, error}, fn replacement, _outcome ->
+              case run.(replacement) do
+                {:model_unavailable, error} -> {:cont, {:uncheckable, error}}
+                outcome -> {:halt, outcome}
+              end
+            end)
+
+          {:error, _reason} ->
+            {:uncheckable, error}
+        end
+
+      outcome ->
+        outcome
+    end
+  end
+
+  defp run_catalog(host, path, ["sh", "-c", script], deadline) do
+    script = "export PATH=#{shell_path_assignment(path)}\n" <> script
+
+    case port_command(host, script, remaining(deadline), :infinity, stderr_to_stdout: false) do
+      {:exit, status, output} -> {output, status}
+      {:timeout, output} -> {output, 124}
+      {:transport_error, output} -> {output, 255}
+      {:error, reason} -> {diagnostic(reason), 1}
+    end
   end
 
   @doc false
@@ -197,7 +241,9 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       {:inconclusive, "recovery check timed out during binary selection"}
     else
       root = Path.join(host_config.base_dir, "adapters")
-      command = selection_script(path, home, selection_command(harness, root, pin, host_config))
+      prelude = selection_prelude(harness, pin, host_config)
+      selector = selection_command(harness, root, pin, host_config)
+      command = selection_script(path, home, prelude, selector)
 
       case port_command(host_config, command, timeout_ms, @selection_output_limit,
              stderr_to_stdout: false
@@ -223,7 +269,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     end
   end
 
-  defp selection_script(path, home, selector) do
+  defp selection_script(path, home, prelude, selector) do
     env = ~s(env -i PATH="$probe_path" HOME=#{Support.shell_quote(home)})
 
     # Resolve through the host's configured PATH while HOME still belongs to
@@ -236,6 +282,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       *) exit #{@node_unavailable_exit} ;;
     esac
     [ -x "$probe_node" ] || exit #{@node_unavailable_exit}
+    #{prelude}
     exec #{env} #{selector}
     """
   end
@@ -256,9 +303,27 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     override <> node_selector(script, args)
   end
 
-  defp selection_command("codex", root, pin, _host_config) do
-    node_selector(binary_selection_program("codex"), [root, "codex", pin || ""])
+  # `selection_script/4` has put the engine this host's sessions launch in
+  # `codex_engine`. Run the bundled one with the Node already resolved.
+  defp selection_command("codex", _root, _pin, _host_config) do
+    script = """
+    const engine = process.argv[1];
+    const command = engine.endsWith('/@openai/codex/bin/codex.js')
+      ? [process.execPath, engine]
+      : [engine];
+    process.stdout.write(JSON.stringify({command}));
+    """
+
+    node_selector(script, []) <> ~s( "$codex_engine")
   end
+
+  defp selection_prelude("codex", pin, host_config) do
+    assignment = Codex.session_engine_assignment(pin, host_config.base_dir)
+
+    ~s|codex_engine=$(PATH="$probe_path"; export PATH; #{assignment}; printf %s "$codex_engine")|
+  end
+
+  defp selection_prelude("claude", _pin, _host_config), do: ""
 
   defp node_selector(script, args) do
     # This prefix distinguishes Node startup failures from selector failures
@@ -276,8 +341,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   defp decode_selected_binary("codex", output) do
     case JSON.decode(String.trim(output)) do
-      {:ok, %{"command" => command, "source" => source}}
-      when is_list(command) and source in ["pin", "path", "bundle"] ->
+      {:ok, %{"command" => command}} when is_list(command) ->
         if command != [] and Enum.all?(command, &(is_binary(&1) and &1 != "")) do
           {:ok, command}
         else
@@ -289,75 +353,12 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     end
   end
 
-  @doc false
-  def binary_selection_program("claude"), do: ClaudeCli.selection_program()
-
-  def binary_selection_program("codex") do
-    """
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const {createRequire} = require('node:module');
-    const {spawnSync} = require('node:child_process');
-    const [root, vendor, pin] = process.argv.slice(1);
-    function bundle() {
-      const adapter = createRequire(path.join(root, 'package.json'));
-      const entry = adapter.resolve('@agentclientprotocol/codex-acp');
-      return createRequire(entry).resolve('@openai/codex/bin/codex.js');
-    }
-    function lookup(name) {
-      if (name.includes(path.sep)) return path.resolve(name);
-      for (const directory of (process.env.PATH || '').split(path.delimiter)) {
-        const candidate = path.resolve(directory, name);
-        try {
-          fs.accessSync(candidate, fs.constants.X_OK);
-          if (!fs.statSync(candidate).isDirectory()) return candidate;
-        } catch {}
-      }
-      return null;
-    }
-    function answersVersion(file, bundled) {
-      const nodeBundle = bundled && vendor === 'codex';
-      const result = spawnSync(nodeBundle ? process.execPath : file,
-        nodeBundle ? [file, '--version'] : ['--version'],
-        {encoding: 'utf8', timeout: 1200, env: process.env});
-      return !result.error && result.status === 0;
-    }
-    let selected = pin || null;
-    let source = pin ? 'pin' : 'bundle';
-    let isBundle = false;
-    if (!pin) {
-      const candidate = lookup(vendor);
-      if (candidate && answersVersion(candidate, false)) {
-        selected = candidate;
-        source = 'path';
-      }
-    }
-    if (!selected) {
-      try {
-        selected = bundle();
-        isBundle = true;
-      } catch {}
-    }
-    if (!selected) {
-      process.stdout.write(JSON.stringify({error: 'selected CLI is unavailable'}));
-    } else {
-      const command = isBundle && vendor === 'codex'
-        ? [process.execPath, selected]
-        : [selected];
-      process.stdout.write(JSON.stringify({command, source}));
-    }
-    """
-  end
-
-  def binary_selection_program(_harness), do: raise(ArgumentError, "unsupported recovery harness")
-
   defp harness_atom("claude"), do: :claude
   defp harness_atom("codex"), do: :codex
 
-  defp selected_credential_kind("codex", _host), do: {:ok, :subscription}
-
-  defp selected_credential_kind("claude", host) do
-    server = Tightbeam.Credentials.server(host)
+  defp selected_credential_kind(harness, host) do
+    provider = Harness.parse!(harness).credential_provider()
+    server = Credentials.server(host)
 
     case GenServer.whereis(server) do
       nil ->
@@ -366,7 +367,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         {:ok, :subscription}
 
       _pid ->
-        case Tightbeam.Credentials.kind(:anthropic, server) do
+        case Credentials.kind(provider, server) do
           :api_key -> {:ok, :api_key}
           :subscription -> {:ok, :subscription}
           :none -> {:ok, :subscription}
@@ -508,27 +509,29 @@ defmodule Tightbeam.Harness.RecoveryProbe do
          model,
          timeout_ms
        ) do
-    args = [
-      "-p",
-      "--tools",
-      "",
-      "--model",
-      model,
-      "--safe-mode",
-      "--strict-mcp-config",
-      "--no-session-persistence",
-      "--output-format",
-      "json",
-      @prompt
-    ]
+    model_args = if model, do: ["--model", model], else: []
 
-    case run_cli(binary, args, "claude", host_config, path, home, @error_limit,
+    args =
+      ["-p", "--tools", ""] ++
+        model_args ++
+        [
+          "--safe-mode",
+          "--strict-mcp-config",
+          "--no-session-persistence",
+          "--output-format",
+          "json",
+          @prompt
+        ]
+
+    case run_cli(binary, args, "claude", host_config, path, home, @help_output_limit,
            timeout_ms: timeout_ms,
+           capture_stdout: true,
+           recovery_auth: true,
            credential_kind: credential_kind
          ) do
-      {:ok, _bounded_stderr} -> {:succeeded, nil}
-      {:exit, status, error} when status != 0 -> {:failed, error}
-      {:timeout, error} -> {:inconclusive, error}
+      {:ok, output} -> claude_outcome(0, output)
+      {:exit, status, output} -> claude_outcome(status, output)
+      {:timeout, output} -> {:inconclusive, output}
       {:transport_error, output} -> {:inconclusive, diagnostic(output)}
       {:error, reason} -> {:failed, diagnostic(reason)}
     end
@@ -569,16 +572,138 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       @prompt
     ]
 
-    case run_cli(binary, binary_args(args), "codex", host_config, path, home, @error_limit,
+    # `codex exec --json` reports a failed request as JSON events on stdout;
+    # stderr carries only progress notes. Capture both to find the error.
+    case run_cli(binary, binary_args(args), "codex", host_config, path, home, @help_output_limit,
            timeout_ms: timeout_ms,
-           schema: @schema_text
+           schema: @schema_text,
+           recovery_auth: true,
+           capture_stdout: true
          ) do
-      {:ok, _bounded_stderr} -> {:succeeded, nil}
-      {:exit, status, error} when status != 0 -> {:failed, error}
-      {:timeout, error} -> {:inconclusive, error}
-      {:transport_error, output} -> {:inconclusive, diagnostic(output)}
-      {:error, reason} -> {:failed, diagnostic(reason)}
+      {:ok, _output} ->
+        {:succeeded, nil}
+
+      {:exit, status, output} when status != 0 ->
+        error = codex_error(output)
+
+        if model_not_offered?(error),
+          do: {:model_unavailable, error},
+          else: {:failed, error}
+
+      {:timeout, output} ->
+        {:inconclusive, codex_error(output)}
+
+      {:transport_error, output} ->
+        {:inconclusive, diagnostic(output)}
+
+      {:error, reason} ->
+        {:failed, diagnostic(reason)}
     end
+  end
+
+  # Claude can print `subtype: "success"` with `is_error: true`. The
+  # provider's printable result is on stdout even when the CLI exits nonzero.
+  defp claude_outcome(status, output) do
+    result =
+      output
+      |> String.split("\n")
+      |> Enum.find_value(fn line ->
+        case JSON.decode(String.trim(line)) do
+          {:ok, %{"type" => "result", "is_error" => true, "result" => error}}
+          when is_binary(error) ->
+            error
+
+          _ ->
+            nil
+        end
+      end)
+
+    cond do
+      is_binary(result) ->
+        message = String.downcase(result)
+
+        cond do
+          Claude.recovery_by_reset?(result) ->
+            {:uncheckable, result}
+
+          String.contains?(message, "model") and
+              String.contains?(message, [
+               "model_not_found",
+               "not found",
+               "may not exist",
+               "do not have access"
+              ]) ->
+            {:model_unavailable, result}
+
+          true ->
+            {:failed, result}
+        end
+
+      status == 0 ->
+        {:succeeded, nil}
+
+      String.trim(output) == "" ->
+        {:failed, "Claude exited with status #{status} without an error message"}
+
+      true ->
+        {:failed, output}
+    end
+  end
+
+  # The last error event's message, else the last line that is not an event.
+  defp codex_error(output) do
+    lines = output |> String.split(["\r\n", "\n"]) |> Enum.map(&String.trim/1)
+
+    event_error =
+      lines
+      |> Enum.flat_map(fn line ->
+        case JSON.decode(line) do
+          {:ok, %{"type" => "turn.failed", "error" => %{"message" => message}}}
+          when is_binary(message) ->
+            [message]
+
+          {:ok, %{"type" => "error", "message" => message}} when is_binary(message) ->
+            [message]
+
+          _ ->
+            []
+        end
+      end)
+      |> List.last()
+
+    event_error ||
+      lines
+      |> Enum.reject(&(&1 == "" or match?({:ok, %{"type" => _}}, JSON.decode(&1))))
+      |> List.last() || output
+  end
+
+  @doc """
+  Whether a recorded Codex error says the account's model catalog does not
+  offer the route's model. Codex can emit the subscription error as structured
+  JSON or as the provider's plain message. Its platform HTTP 404 displays the
+  provider's message after the status.
+  """
+  def model_not_offered?("unexpected status 404 Not Found: " <> message) do
+    Regex.match?(
+      ~r/\AThe model `[^`\r\n]+` does not exist or you do not have access to it\.(?:, |\z)/,
+      message
+    )
+  end
+
+  def model_not_offered?(error) when is_binary(error) do
+    case JSON.decode(error) do
+      {:ok, %{"status" => 400, "error" => %{"code" => "model_not_found"}}} -> true
+      _ -> subscription_model_refusal?(error)
+    end
+  end
+
+  def model_not_offered?(_error), do: false
+
+  defp subscription_model_refusal?(error) do
+    Regex.match?(
+      ~r/\AThe (?:'[^'\r\n]+' model|model) is not supported when using Codex with a ChatGPT account\.\z/,
+      error
+    )
   end
 
   defp binary_args(args), do: List.flatten(args)
@@ -599,7 +724,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         capture_limit,
         schema,
         capture_stdout?,
-        credential_kind
+        credential_kind,
+        opts[:recovery_auth]
       )
 
     case run_command(host_config, script, timeout_ms, capture_limit) do
@@ -618,7 +744,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     case Credentials.with_idle_account_writer(
            config,
            account,
-           fn _context -> ["/bin/sh", "-c", script] end,
+           fn _context -> ["/bin/sh", "-c", without_stdin(script)] end,
            run_command: runner
          ) do
       {:ok, result} -> result
@@ -638,7 +764,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
          _capture_limit,
          schema,
          capture_stdout?,
-         credential_kind
+         credential_kind,
+         recovery_auth?
        ) do
     schema_setup =
       if schema do
@@ -681,6 +808,18 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       "env -i PATH=#{path_assignment} HOME=#{Support.shell_quote(home)}#{codex_env}#{claude_env}#{credential_env} " <>
         executable <> " " <> args
 
+    command =
+      if recovery_auth? do
+        Harness.parse!(harness).recovery_cli(
+          %{home: home, kind: credential_kind, path: path_assignment},
+          executable,
+          args,
+          command
+        )
+      else
+        command
+      end
+
     stdout_redirect = if capture_stdout?, do: "", else: " >/dev/null"
 
     "set -f\nscratch=$(mktemp -d \"${TMPDIR:-/tmp}/tightbeam-hhrc.XXXXXX\") || exit 70\n" <>
@@ -702,9 +841,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   defp port_command(host_config, script, timeout_ms, capture_limit, opts \\ []) do
     local? = is_nil(host_config.ssh)
-    # The child gets no stdin. `codex exec` otherwise waits for end of input on the
-    # open pipe. The redirect is inside the script, so ssh's remote shell gets it too.
-    script = "exec </dev/null\n" <> script
+    script = without_stdin(script)
 
     {executable, args} =
       if local? do
@@ -716,6 +853,10 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
     port_argv([executable | args], timeout_ms, capture_limit, not local?, opts)
   end
+
+  # The child gets no stdin. `codex exec` otherwise waits for end of input on the
+  # open pipe. The redirect is inside the script, so ssh's remote shell gets it too.
+  defp without_stdin(script), do: "exec </dev/null\n" <> script
 
   defp port_argv([command | args], timeout_ms, capture_limit, remote?, opts \\ []) do
     executable = System.find_executable(command) || command
@@ -755,6 +896,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         {:timeout, captured}
     end
   end
+
+  defp append_bounded(existing, data, :infinity), do: existing <> data
 
   defp append_bounded(existing, data, limit) do
     remaining = max(limit - byte_size(existing), 0)

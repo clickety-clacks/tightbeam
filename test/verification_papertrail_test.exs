@@ -47,7 +47,6 @@ defmodule Tightbeam.VerificationPapertrailTest do
 
     Roles.create!(db, "reviewer-code", "carla", reviewer.session_key)
 
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     start_supervised!({
@@ -56,7 +55,7 @@ defmodule Tightbeam.VerificationPapertrailTest do
       # dependencies, never this former per-source delivery callback.
       db: db,
       deliver: fn _wake -> flunk("normal remedy used legacy callback") end,
-      delivery_opts: [conn_registry: Tightbeam.ConnRegistry, lane_manager: Tightbeam.LaneManager],
+      delivery_opts: [lane_manager: Tightbeam.LaneManager],
       tick_ms: 60_000,
       name: Tightbeam.WakeScheduler
     })

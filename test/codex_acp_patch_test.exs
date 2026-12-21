@@ -175,18 +175,16 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
     assert patched =~ "developerInstructions: request._meta?.developerInstructions"
 
     instruction = "developerInstructions: request._meta?.developerInstructions"
-    assert Enum.count(String.split(patched, instruction)) - 1 == 2
+    assert Enum.count(String.split(patched, instruction)) - 1 == 1
 
-    [_, after_resume_session] =
-      String.split(patched, "async resumeSession(request) {", parts: 2)
+    # Resume and load both build their thread/resume params in restoreSession.
+    [_, after_restore_session] =
+      String.split(patched, "async restoreSession(request, onSubscribed, options) {", parts: 2)
 
-    [resume_session, _] =
-      String.split(after_resume_session, "async loadSession(request) {", parts: 2)
+    [restore_session, _] =
+      String.split(after_restore_session, "async resumeSession(", parts: 2)
 
-    [_, load_session] = String.split(patched, "async loadSession(request) {", parts: 2)
-
-    assert resume_session =~ instruction
-    assert load_session =~ instruction
+    assert restore_session =~ instruction
 
     refute patched =~
              "threadStart({\n      modelProvider: this.getModelProvider(),\n      cwd: request.cwd,\n      developerInstructions"
@@ -246,6 +244,15 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
         "test -x #{Support.shell_quote(binary)}"
       )
 
+    codex_manifest =
+      Path.join([base, "adapters", "node_modules", Codex.install_package(), "package.json"])
+
+    codex_version_read =
+      Support.catalog_probe_argv(
+        "fixture@remote",
+        "cat #{Support.shell_quote(codex_manifest)}"
+      )
+
     codex_target = %{
       base_dir: base,
       host_name: "remote",
@@ -267,8 +274,9 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
              Codex.ensure_adapter(codex_target)
 
     assert_receive {:remote_command, ^codex_check}
+    assert_receive {:remote_command, ^codex_version_read}
     assert_receive {:remote_command, patch_command}
-    assert patch_command != codex_check
+    assert patch_command not in [codex_check, codex_version_read]
     refute_receive {:remote_command, _}
     assert File.read!(bundle) == Codex.patch_adapter_source(source)
     assert File.read_link!(binary) == bundle
@@ -332,31 +340,57 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
     end
   end
 
-  test "Codex setup reports an unsupported installed version locally and remotely" do
-    base = scratch_dir()
-    {binary, bundle, source} = codex_adapter_fixture!(base)
-
-    manifest =
-      Path.join([base, "adapters", "node_modules", Codex.install_package(), "package.json"])
-
-    File.write!(manifest, JSON.encode!(%{"version" => "0.0.0"}))
-
+  test "Codex setup reinstalls a stale codex-acp 1.12.0 tree to the pinned version locally and remotely" do
     for ssh <- [nil, "fixture@remote"] do
+      base = scratch_dir()
+      {binary, bundle, _source} = codex_adapter_fixture!(base)
+
+      manifest =
+        Path.join([base, "adapters", "node_modules", Codex.install_package(), "package.json"])
+
+      # An existing host that installed the previous pin: the adapter binary is
+      # present, so only the installed version can tell it is stale.
+      File.write!(manifest, JSON.encode!(%{"version" => "1.12.0"}))
+      File.write!(bundle, "stale 1.12.0 bundle\n")
+      parent = self()
+
       target = %{
         base_dir: base,
         host_name: "fixture-host",
         host_config: %{base_dir: base, ssh: ssh},
         adapter_binary: binary,
         sh: fn argv ->
-          [^ssh | remote_args] = Enum.drop_while(argv, &(&1 != ssh))
-          System.cmd("sh", ["-c", Enum.join(remote_args, " ")], stderr_to_stdout: true)
+          command =
+            case ssh do
+              nil -> List.last(argv)
+              _ -> argv |> Enum.drop_while(&(&1 != ssh)) |> tl() |> Enum.join(" ")
+            end
+
+          if command =~ "npm install --prefix" do
+            send(parent, {:install, command})
+            # Stand in for npm by leaving the pinned package tree npm would leave.
+            File.rm_rf!(Path.join(base, "adapters"))
+            codex_adapter_fixture!(base)
+            {"", 0}
+          else
+            System.cmd("sh", ["-c", command], stderr_to_stdout: true)
+          end
         end
       }
 
-      assert {:ok, "adapters present; codex adapter patch skipped (unsupported version)"} =
-               Codex.ensure_adapter(target)
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, "deployed adapters; codex adapter patch applied"} =
+                   Codex.ensure_adapter(target)
+        end)
 
-      assert File.read!(bundle) == source
+      assert_received {:install, install}
+      assert install =~ "#{Codex.install_package()}@#{Codex.adapter_version()}"
+      refute log =~ "unsupported installed version"
+      assert JSON.decode!(File.read!(manifest)) == %{"version" => Codex.adapter_version()}
+      pinned_source = File.read!(bundle)
+      assert pinned_source =~ "developerInstructions: request._meta?.developerInstructions"
+      assert Codex.patch_adapter_source(pinned_source) == pinned_source
     end
   end
 
@@ -375,21 +409,23 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
         "      ...developerInstructions !== void 0 && { developerInstructions }\n" <>
         "    });\n" <>
         "  }\n" <>
-        "  async resumeSession(request) {\n" <>
-        "    await this.resumeThreadWithInstructions({\n" <>
+        "  async restoreSession(request, onSubscribed, options) {\n" <>
+        "    const params = {\n" <>
         "      excludeTurns: true,\n" <>
-        "      modelProvider: await this.getResumeModelProvider(),\n" <>
+        "      config: config2,\n" <>
+        "      cwd: request.cwd,\n" <>
+        "      runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],\n" <>
+        "      ...!restoreModel && { modelProvider },\n" <>
         "      threadId: request.sessionId,\n" <>
         "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
-        "    }, request, previousInstructions);\n" <>
+        "    };\n" <>
+        "    const response = await this.resumeThread(params);\n" <>
         "  }\n" <>
-        "  async loadSession(request) {\n" <>
-        "    await this.resumeThreadWithInstructions({\n" <>
-        "      excludeTurns: true,\n" <>
-        "      modelProvider: await this.getResumeModelProvider(),\n" <>
-        "      threadId: request.sessionId,\n" <>
-        "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
-        "    }, request, previousInstructions);\n" <>
+        "  async resumeSession(request, onSubscribed, options) {\n" <>
+        "    const { response, ...metadata } = await this.restoreSession(request, onSubscribed, options);\n" <>
+        "  }\n" <>
+        "  async loadSession(request, onSubscribed, options) {\n" <>
+        "    const { response, ...metadata } = await this.restoreSession(request, onSubscribed, options);\n" <>
         "  }\n"
 
     File.mkdir_p!(Path.dirname(binary))

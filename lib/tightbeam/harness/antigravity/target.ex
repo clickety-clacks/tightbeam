@@ -10,10 +10,14 @@ defmodule Tightbeam.Harness.Antigravity.Target do
     ["ssh" | Support.ssh_opts()] ++ [destination, "exec" | command("launch", request)]
   end
 
-  def run(destination, action, request, run \\ &Support.system_cmd_out/1) do
-    argv = ["ssh" | Support.ssh_opts()] ++ [destination, "exec" | command(action, request)]
-    checked_run(argv, run, 8_000)
+  def run(destination, action, request, run \\ &Support.system_cmd_out/1, timeout \\ 8_000) do
+    checked_run(run_argv(destination, action, request), run, timeout)
   end
+
+  defp run_argv(nil, action, request), do: argv(action, request)
+
+  defp run_argv(destination, action, request),
+    do: ["ssh" | Support.ssh_opts()] ++ [destination, "exec" | command(action, request)]
 
   def provision(nil, request) do
     checked_run(argv("provision", request), &Support.system_cmd_out/1, 120_000)

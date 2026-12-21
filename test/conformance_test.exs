@@ -17,7 +17,6 @@ defmodule Tightbeam.ConformanceSupport do
   alias Tightbeam.{
     Archetypes,
     Assignments,
-    ConnRegistry,
     DB,
     Dispatch,
     Escalation,
@@ -1555,7 +1554,6 @@ defmodule Tightbeam.ConformanceSupport do
 
     service_pids =
       [
-        start_named_service(ConnRegistry, fn -> ConnRegistry.start_link(name: ConnRegistry) end),
         start_named_service(ModelCatalog, fn ->
           ModelCatalog.start_link(
             base_dir: base,
@@ -2042,6 +2040,14 @@ defmodule Tightbeam.ConformanceSupport do
       File.mkdir_p!(Path.dirname(adapter))
       File.write!(adapter, "#!/bin/sh\nexit 0\n")
       File.chmod!(adapter, 0o755)
+    end
+
+    for module <- [Tightbeam.Harness.Claude, Tightbeam.Harness.Codex] do
+      manifest =
+        Path.join([base, "adapters", "node_modules", module.install_package(), "package.json"])
+
+      File.mkdir_p!(Path.dirname(manifest))
+      File.write!(manifest, JSON.encode!(%{"version" => module.adapter_version()}))
     end
 
     File.write!(Path.join(rules_dir, "fixture.toml"), serialize_rules(fixture["rule"]))

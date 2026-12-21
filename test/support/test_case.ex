@@ -47,8 +47,20 @@ defmodule Tightbeam.TestCase do
     {Tightbeam.Application, :draining}
   ]
 
+  # Every TestCase module runs in ExUnit's sync phase, even if it asks for
+  # `async: true`. The setup below changes global state: it snapshots the whole
+  # :tightbeam app env, the persistent terms above and the OS env, and reverts
+  # every difference on exit. It also loads global rules and registers globally
+  # named processes. ExUnit starts sync modules only after every async module
+  # has finished, and runs them one at a time, so every difference at teardown
+  # comes from that test. If the setup ran in an async test, its revert would
+  # also undo changes made by tests running at the same time. A repeated
+  # `use ExUnit.Case` merges its options over the earlier ones, so this
+  # `async: false` overrides whatever the module passed.
   using do
     quote do
+      use ExUnit.Case, async: false
+
       import Tightbeam.TestCase,
         only: [
           register_hosts: 2,

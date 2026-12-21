@@ -779,8 +779,12 @@ defmodule Tightbeam.Identity do
   @doc "Customize one guidance fragment, manifest, or shared skill and publish it."
   @spec edit!(
           String.t(),
-          String.t(),
-          {:guidance | :manifest | {:skill, String.t(), boolean()}},
+          String.t() | nil,
+          :guidance
+          | :manifest
+          | :operating_manual
+          | {:guidance, String.t()}
+          | {:skill, String.t(), boolean()},
           binary() | nil,
           String.t()
         ) :: map()
@@ -2863,6 +2867,14 @@ defmodule Tightbeam.Identity do
     Path.join([dir, "guidance", "#{short_name}.md"])
   end
 
+  # The shared operating manual every archetype includes. An org copy here
+  # overrides the shipped manual for every archetype, flat or kungfu-qualified.
+  defp edit_path(dir, _archetype, :operating_manual),
+    do: edit_path(dir, nil, {:guidance, "operating-manual"})
+
+  defp edit_path(dir, _archetype, {:guidance, name}),
+    do: Path.join([dir, "guidance", "#{name}.md"])
+
   defp edit_path(dir, archetype, :manifest) do
     {manifest_path, _qualified_name} = archetype_manifest_at!(dir, @live, archetype, true)
     Path.join(dir, manifest_path)
@@ -3157,6 +3169,8 @@ defmodule Tightbeam.Identity do
 
   defp edit_message(archetype, :guidance), do: "identity: edit #{archetype} guidance"
   defp edit_message(archetype, :manifest), do: "identity: edit #{archetype} manifest"
+  defp edit_message(_archetype, :operating_manual), do: "identity: edit shared operating manual"
+  defp edit_message(_archetype, {:guidance, name}), do: "identity: edit shared guidance #{name}"
 
   defp edit_message(_archetype, {:skill, name, true}),
     do: "identity: remove skill #{name}"

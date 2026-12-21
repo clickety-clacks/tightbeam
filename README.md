@@ -4,7 +4,7 @@ Tightbeam is like a machined part for running models in their own harness and ta
 
 Just want to try it? [Use the quick install](#quick-install).
 
-Both install paths support macOS on Apple silicon and Linux on x86-64. Have a supported harness CLI on your PATH. Use one install method. The npx command requires Node.js 24 or newer and `tar`, and runs setup for you. With Homebrew, run setup after installing the package.
+Both install paths support macOS on Apple silicon and Linux on x86-64. On Linux, the packaged CLI and gateway require glibc 2.36 or later. Harklight features that run the bundled Harklight Agent require glibc 2.39 or later. Have a supported harness CLI on your PATH. Use one install method. The npx command requires Node.js 24 or newer and `tar`, and runs setup for you. With Homebrew, run setup after installing the package.
 
 ## Quick install
 
@@ -62,7 +62,9 @@ After either install, we recommend learning [Uncle Enzo](docs/AGENTS-AND-SETTING
 
 - [Agents, archetypes, and settings](docs/AGENTS-AND-SETTINGS.md)
 - [Checking and removing an installation](docs/OPERATING.md)
-- [Existing installations and upgrades](docs/UPGRADE.md)
+- [Existing installations and upgrades](docs/UPGRADE.md); on a production
+  systemd host, install and restart with
+  [`tightbeam deploy`](docs/UPGRADE.md#production-hosts-install-and-restart-with-tightbeam-deploy)
 - [Architecture](docs/ARCHITECTURE.md) and [adding a machine](docs/SATELLITE.md)
 - [Developing Tightbeam](docs/DEVELOPMENT.md)
 - [Provider capacity and live updates](docs/accounts-capacity.md)

@@ -999,7 +999,7 @@ defmodule Tightbeam.Org do
 
     # With registry routes, a provider-only change is a real route change.
     same_provider? =
-      not Tightbeam.FeatureFlags.registry_routes?() or current.provider == provider
+      current.provider == provider
 
     if current.model == model and current.harness == harness and same_provider? and
          current.cleared_through_seq == cleared_through do
@@ -1296,6 +1296,22 @@ defmodule Tightbeam.Org do
     end
 
     session
+  end
+
+  @doc """
+  For a retired session, the session and the live one that now gets its direct
+  wakes (nil when there is none): the same one retirement sends its pending
+  direct wakes to. Nil when the session has not retired.
+  """
+  @spec retired_successor_in_txn(Txn.t(), String.t()) :: {session(), String.t() | nil} | nil
+  def retired_successor_in_txn(%Txn{} = txn, session_key) do
+    case get_in_txn(txn, session_key) do
+      %{state: "retired"} = session ->
+        {session, retirement_replacement_target(txn, session_key, nil, nil, nil, nil, "prompt")}
+
+      _ ->
+        nil
+    end
   end
 
   defp retire_conversations_in_txn(txn, session_key, opts) do
@@ -1860,7 +1876,13 @@ defmodule Tightbeam.Org do
 
   @doc false
   @spec append_pointer_in_txn(Txn.t(), String.t(), String.t(), String.t()) :: pointer()
-  def append_pointer_in_txn(txn, session_key, harness_session_id, reason, account_residency \\ nil) do
+  def append_pointer_in_txn(
+        txn,
+        session_key,
+        harness_session_id,
+        reason,
+        account_residency \\ nil
+      ) do
     session = must_get(txn, session_key)
     previous_pointer = current_pointer_snapshot_in_txn(txn, session_key)
     created_at = now()
@@ -1890,7 +1912,11 @@ defmodule Tightbeam.Org do
 
     if account_residency do
       :ok =
-        Tightbeam.AccountPointerResidency.bind_pointer_in_txn(txn, current_pointer.id, account_residency)
+        Tightbeam.AccountPointerResidency.bind_pointer_in_txn(
+          txn,
+          current_pointer.id,
+          account_residency
+        )
     end
 
     # Loading the same conversation on a different account is a different
@@ -1900,7 +1926,10 @@ defmodule Tightbeam.Org do
          (previous_pointer.harness_session_id != harness_session_id ||
             (not is_nil(session.running_model) &&
                Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(txn, previous_pointer) !=
-                 Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(txn, current_pointer))) do
+                 Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(
+                   txn,
+                   current_pointer
+                 ))) do
       mutate_session_in_txn(txn, session_key, fn ->
         SessionStore.clear_running_model_in_txn(txn, session_key)
       end)

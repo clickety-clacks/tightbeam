@@ -18,6 +18,7 @@ defmodule Tightbeam.HarklightWakes do
     HarklightHoldReason,
     HarklightItemIds,
     HarklightLifecycle,
+    HarklightUserAccounts,
     Org,
     Placement,
     Supervision,
@@ -69,7 +70,7 @@ defmodule Tightbeam.HarklightWakes do
         AND e.entryKind='terminal'),0),
     COALESCE((SELECT max(o.updatedAt) FROM harklight_subscription_ends s
       JOIN harklight_send_operations o ON o.opId=s.opId
-      WHERE s.senderId=r.senderId AND s.messageId=r.messageId AND s.state='ended'),0))
+      WHERE s.senderId=r.senderId AND s.messageId=r.messageId AND s.handle=r.handle AND s.state='ended'),0))
   """
 
   # When the last request of conversation `h` ended. NULL while one is open, a
@@ -137,6 +138,10 @@ defmodule Tightbeam.HarklightWakes do
      FROM harklight_wake_requests r WHERE r.handle=h.handle) c) END)
   """
 
+  # A conversation an agent started with its own harklight-agent. That Agent's
+  # reply service brings every entry, so Tightbeam does not listen to it.
+  @direct_sql "EXISTS(SELECT 1 FROM harklight_direct_conversations d WHERE d.handle=h.handle)"
+
   # A conversation the stream may finish: one it follows, or would follow if
   # its session were there, and that nothing stopped or paused by choice. One
   # in an outage has not been read since the stream stopped, and is finished
@@ -146,6 +151,7 @@ defmodule Tightbeam.HarklightWakes do
   AND NOT EXISTS(SELECT 1 FROM harklight_feed_stops s WHERE s.handle=h.handle)
   AND NOT EXISTS(SELECT 1 FROM harklight_feed_pauses p WHERE p.handle=h.handle)
   AND NOT EXISTS(SELECT 1 FROM harklight_listener_outages o WHERE o.handle=h.handle)
+  AND NOT #{@direct_sql}
   """
 
   @max_diagnostic_lines 3
@@ -177,8 +183,6 @@ defmodule Tightbeam.HarklightWakes do
     CHECK ((state='pending' AND result IS NULL AND handle IS NULL AND senderId IS NULL AND messageId IS NULL)
        OR (state='bound' AND result IS NOT NULL AND handle IS NOT NULL AND senderId IS NOT NULL AND messageId IS NOT NULL))
   );
-  CREATE UNIQUE INDEX IF NOT EXISTS harklight_send_bound_request
-    ON harklight_send_operations(senderId,messageId);
   CREATE TABLE IF NOT EXISTS harklight_pending_supersedes (
     opId TEXT NOT NULL REFERENCES harklight_send_operations(opId),
     senderId TEXT NOT NULL,
@@ -234,6 +238,18 @@ defmodule Tightbeam.HarklightWakes do
   );
   CREATE UNIQUE INDEX IF NOT EXISTS harklight_wake_follows_open
     ON harklight_wake_follows(sessionKey,kind,handle,messageId) WHERE state='open';
+  CREATE TABLE IF NOT EXISTS harklight_agent_captures (
+    connectionId TEXT NOT NULL,
+    eventId TEXT NOT NULL,
+    opId TEXT NOT NULL REFERENCES harklight_send_operations(opId),
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(connectionId,eventId)
+  );
+  CREATE TABLE IF NOT EXISTS harklight_direct_conversations (
+    handle TEXT PRIMARY KEY REFERENCES harklight_wake_handles(handle),
+    connectionId TEXT NOT NULL,
+    account TEXT
+  );
   CREATE TABLE IF NOT EXISTS harklight_wake_entries (
     handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
     eventId TEXT NOT NULL,
@@ -298,7 +314,8 @@ defmodule Tightbeam.HarklightWakes do
   # the rule.
   @pending_first_open_held_sql """
   (#{@earlier_unopened_sql}
-   AND NOT EXISTS(SELECT 1 FROM harklight_pending_opens o WHERE o.handle=h.handle))
+   AND NOT EXISTS(SELECT 1 FROM harklight_pending_opens o WHERE o.handle=h.handle)
+   AND NOT EXISTS(SELECT 1 FROM harklight_scoped_resumes p WHERE p.handle=h.handle))
   """
 
   @first_open_pending "harklight_first_open_pending"
@@ -314,6 +331,14 @@ defmodule Tightbeam.HarklightWakes do
   END
   """
 
+  @scoped_resume_choice_sql """
+  CASE
+    WHEN EXISTS(SELECT 1 FROM harklight_scoped_resumes p WHERE p.handle=h.handle)
+    THEN CASE WHEN h.lastError='pending_token_invalid' THEN '#{@pending_stopped}' END
+    WHEN #{@earlier_unopened_sql} THEN '#{@first_open_pending}'
+  END
+  """
+
   defp pending_open_enabled?,
     do: Tightbeam.FeatureFlags.read(:harklight_pending_open_enabled)
 
@@ -326,18 +351,19 @@ defmodule Tightbeam.HarklightWakes do
     AND NOT EXISTS(SELECT 1 FROM harklight_feed_stops s WHERE s.handle=h.handle)
     AND NOT EXISTS(SELECT 1 FROM harklight_feed_pauses p WHERE p.handle=h.handle)
     AND NOT EXISTS(SELECT 1 FROM harklight_listener_outages o WHERE o.handle=h.handle)
+    AND NOT #{@direct_sql}
     """
   end
 
   defp first_open_held_sql do
-    if pending_open_enabled?(), do: @pending_first_open_held_sql, else: @earlier_unopened_sql
+    "#{choice_sql()}='#{@first_open_pending}'"
   end
 
   defp choice_sql do
     if pending_open_enabled?() do
       @pending_choice_sql
     else
-      "CASE WHEN #{@earlier_unopened_sql} THEN '#{@first_open_pending}' END"
+      @scoped_resume_choice_sql
     end
   end
 
@@ -351,6 +377,8 @@ defmodule Tightbeam.HarklightWakes do
          :ok <- Tightbeam.HarklightFocus.ensure_schema(db),
          :ok <- HarklightFailures.ensure_schema(db),
          :ok <- HarklightLifecycle.ensure_schema(db),
+         :ok <- Tightbeam.HarklightIdentity.ensure_schema(db),
+         :ok <- Tightbeam.HarklightUserAccounts.ensure_schema(db),
          :ok <- Tightbeam.HarklightReceipts.ensure_schema(db),
          :ok <- Tightbeam.HarklightBriefings.ensure_schema(db),
          :ok <- Tightbeam.HarklightBounces.ensure_schema(db),
@@ -360,13 +388,65 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp ensure_pending_open_schema(db) do
-    if pending_open_enabled?(), do: DB.execute(db, @pending_open_ddl), else: :ok
+    pending? = pending_open_enabled?() or Tightbeam.HarklightHub.enabled?()
+
+    DB.transaction(db, fn txn ->
+      tables =
+        Txn.q(txn, """
+        SELECT name FROM sqlite_schema
+        WHERE name IN ('harklight_account_feeds','harklight_scoped_resumes')
+        """)
+
+      had_shared_feed? = ["harklight_account_feeds"] in tables
+
+      :ok =
+        Txn.exec(txn, """
+        CREATE TABLE IF NOT EXISTS harklight_scoped_resumes (
+          handle TEXT PRIMARY KEY REFERENCES harklight_wake_handles(handle)
+        )
+        """)
+
+      if pending? or had_shared_feed?, do: :ok = Txn.exec(txn, @pending_open_ddl)
+
+      if had_shared_feed? and ["harklight_scoped_resumes"] not in tables do
+        backfill_scoped_resumes(txn)
+      end
+
+      :ok
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      error -> error
+    end
+  end
+
+  defp backfill_scoped_resumes(txn) do
+    # Older shared-feed captures have a feed frame revision but no scoped
+    # checkpoint. A scoped capture writes its checkpoint with the event.
+    # Legacy entries and Agent-origin captures do not have that revision.
+    Txn.q(
+      txn,
+      """
+        INSERT OR IGNORE INTO harklight_scoped_resumes(handle)
+        SELECT h.handle FROM harklight_wake_handles h
+        WHERE h.state IN ('active','unavailable') AND h.lastCursor>0
+          AND NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
+          AND (
+            EXISTS(SELECT 1 FROM harklight_wake_entries e WHERE e.handle=h.handle
+              AND e.eventId GLOB 'v2_*' AND json_type(e.rawLine,'$.rev')='integer')
+            OR EXISTS(SELECT 1 FROM harklight_wake_suppressed_entries e WHERE e.handle=h.handle
+              AND e.eventId GLOB 'v2_*' AND json_type(e.rawLine,'$.rev')='integer')
+            OR EXISTS(SELECT 1 FROM harklight_held_terminals e WHERE e.handle=h.handle
+              AND e.eventId GLOB 'v2_*' AND json_type(e.rawLine,'$.rev')='integer')
+          )
+      """
+    )
   end
 
   # Opt-in focus commands and their watcher (Tightbeam.HarklightFocus).
   defdelegate focus_read(call, opts), to: Tightbeam.HarklightFocus, as: :read
   defdelegate focus_subscribe(db, call), to: Tightbeam.HarklightFocus, as: :subscribe
-  defdelegate focus_watcher(opts), to: Tightbeam.HarklightFocus, as: :child_spec_if_enabled
+  defdelegate focus_watcher(opts), to: Tightbeam.HarklightFocus, as: :watcher_child_spec
 
   # The decision-request relay (Tightbeam.DecisionRelay), off without a Harklight connection.
   defdelegate decision_relay(opts), to: Tightbeam.DecisionRelay, as: :child_spec
@@ -424,19 +504,7 @@ defmodule Tightbeam.HarklightWakes do
            (follows_conversation and
               match?(%{state: "retired"}, Org.get_in_txn(txn, receiver)) and
               not actual_receiver_eligible_in_txn?(txn, handle, origin, host)) do
-        case successor_in_txn(txn, session_key) do
-          %{session_key: successor} ->
-            Txn.q(
-              txn,
-              "INSERT OR IGNORE INTO harklight_wake_follows(followId,sessionKey,kind,handle,senderId,messageId,state,createdAt) VALUES(?1,?2,'conversation',?3,NULL,'','open',?4)",
-              [Tightbeam.Id.uuid4(), successor, handle, System.system_time(:millisecond)]
-            )
-
-            handoff_pending_in_txn(txn, handle, session_key, successor, origin)
-
-          _ ->
-            :ok
-        end
+        hand_to_successor_in_txn(txn, handle, session_key, origin)
       end
     end)
 
@@ -448,6 +516,22 @@ defmodule Tightbeam.HarklightWakes do
           do: handle
 
     {:origin_retired, session_key, handles, gone_handles}
+  end
+
+  defp hand_to_successor_in_txn(txn, handle, session_key, origin) do
+    case successor_in_txn(txn, session_key) do
+      %{session_key: successor} ->
+        Txn.q(
+          txn,
+          "INSERT OR IGNORE INTO harklight_wake_follows(followId,sessionKey,kind,handle,senderId,messageId,state,createdAt) VALUES(?1,?2,'conversation',?3,NULL,'','open',?4)",
+          [Tightbeam.Id.uuid4(), successor, handle, System.system_time(:millisecond)]
+        )
+
+        handoff_pending_in_txn(txn, handle, session_key, successor, origin)
+
+      _ ->
+        :ok
+    end
   end
 
   @doc false
@@ -710,10 +794,11 @@ defmodule Tightbeam.HarklightWakes do
                      LEFT JOIN harklight_command_results r ON r.opId=s.opId
                      WHERE json_extract(s.payload,'$.operation_kind')='change'
                        AND json_extract(s.payload,'$.message_id')=?1
+                       AND COALESCE(json_extract(s.payload,'$.account'),'')=?2
                        AND s.state='pending' AND r.opId IS NULL
                      LIMIT 1
                      """,
-                     [message_id]
+                     [message_id, context[:account] || ""]
                    )
 
                  if unresolved == [] do
@@ -1022,8 +1107,8 @@ defmodule Tightbeam.HarklightWakes do
     request =
       Txn.q(
         txn,
-        "SELECT handle FROM harklight_wake_requests WHERE senderId=?1 AND messageId=?2",
-        [sender_id, message_id]
+        "SELECT handle FROM harklight_wake_requests WHERE senderId=?1 AND messageId=?2 AND handle=?3",
+        [sender_id, message_id, handle]
       )
 
     provenance =
@@ -1097,8 +1182,25 @@ defmodule Tightbeam.HarklightWakes do
         end
 
         status = if completed and not new_request, do: "complete", else: "registered"
+
+        if status == "registered" and Tightbeam.HarklightHub.enabled?(),
+          do: remember_unopened_shared_registration(txn, handle)
+
         {:ok, %{handle: handle, session_key: session_key, state: status, rearm: rearm}}
     end
+  end
+
+  defp remember_unopened_shared_registration(txn, handle) do
+    Txn.q(
+      txn,
+      """
+      INSERT OR IGNORE INTO harklight_scoped_resumes(handle)
+      SELECT h.handle FROM harklight_wake_handles h WHERE h.handle=?1
+        AND NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
+        AND NOT #{@earlier_unopened_sql}
+      """,
+      [handle]
+    )
   end
 
   def activate(handle, force \\ false) do
@@ -1110,6 +1212,7 @@ defmodule Tightbeam.HarklightWakes do
     with true <- authenticated_origin?(call),
          true <- is_binary(handle) and Regex.match?(@uuid4, handle),
          %{state: "active"} <- Org.get(db, call.session_key),
+         :ok <- HarklightUserAccounts.authorize_handle(db, call, handle),
          pid when is_pid(pid) <- Process.whereis(__MODULE__) do
       case GenServer.call(pid, {:restore_listener, call.session_key, handle}, :infinity) do
         {:ok, listener_state} ->
@@ -1134,6 +1237,9 @@ defmodule Tightbeam.HarklightWakes do
           %{command: "listener-restore", code: reason, outcome: "refused", handle: handle}
       end
     else
+      {:error, code} ->
+        %{command: "listener-restore", code: code, outcome: "refused", handle: handle}
+
       _ ->
         %{
           command: "listener-restore",
@@ -1148,7 +1254,8 @@ defmodule Tightbeam.HarklightWakes do
     params = Map.get(call, :params, %{})
 
     with {:ok, selector} <- retry_selector(params),
-         {:ok, targets} <- retry_targets(db, selector),
+         {:ok, targets} <- retry_targets(db, selector, params),
+         {:ok, targets} <- authorize_retry_targets(db, call, targets, selector),
          {:ok, targets} <- retry_target_messages(db, targets, selector) do
       results =
         Enum.map(targets, fn target ->
@@ -1157,7 +1264,12 @@ defmodule Tightbeam.HarklightWakes do
               do: :retry_unlistened,
               else: :retry_handle
 
-          outcome = retry_handle(target.handle, request)
+          # A direct conversation has no listener to start.
+          outcome =
+            if direct_conversation?(db, target.handle),
+              do: {:not_failed, target.state},
+              else: retry_handle(target.handle, request)
+
           retry_result(target, outcome)
         end)
 
@@ -1208,13 +1320,14 @@ defmodule Tightbeam.HarklightWakes do
   # that ended before its state was recorded leaves its row looking healthy.
   # Conversations that wait for a choice are left out; that choice is made with a
   # handle or message.
-  defp retry_targets(db, :all) do
+  defp retry_targets(db, :all, _params) do
     case DB.query(
            db,
            """
            SELECT h.handle,h.sessionKey,h.state,COALESCE(p.diagnostic,h.lastError)
            FROM harklight_wake_handles h LEFT JOIN harklight_feed_pauses p ON p.handle=h.handle
            WHERE h.state IN ('active','unavailable') AND (#{choice_sql()}) IS NULL
+             AND NOT #{@direct_sql}
            ORDER BY h.createdAt,h.handle
            """
          ) do
@@ -1233,7 +1346,7 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp retry_targets(db, {:session, handle}) do
+  defp retry_targets(db, {:session, handle}, _params) do
     case retry_target_by_handle(db, handle) do
       {:ok, target} ->
         {:ok, [target]}
@@ -1247,8 +1360,8 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp retry_targets(db, {:message, message_id}) do
-    case HarklightLifecycle.lookup(db, message_id) do
+  defp retry_targets(db, {:message, message_id}, params) do
+    case HarklightLifecycle.lookup_selected(db, message_id, params) do
       nil ->
         {:error, "harklight_message_unknown",
          "no Tightbeam Harklight send record exists for message #{message_id}"}
@@ -1302,6 +1415,26 @@ defmodule Tightbeam.HarklightWakes do
 
       _ ->
         :error
+    end
+  end
+
+  defp authorize_retry_targets(db, call, targets, selector) do
+    targets
+    |> Enum.reduce_while({:ok, []}, fn target, {:ok, allowed} ->
+      case HarklightUserAccounts.authorize_handle(db, call, target.handle) do
+        :ok ->
+          {:cont, {:ok, [target | allowed]}}
+
+        {:error, "harklight_account_owner_mismatch"} when selector == :all ->
+          {:cont, {:ok, allowed}}
+
+        {:error, code} ->
+          {:halt, {:error, code, "Tightbeam could not use the selected Harklight connection."}}
+      end
+    end)
+    |> case do
+      {:ok, allowed} -> {:ok, Enum.reverse(allowed)}
+      error -> error
     end
   end
 
@@ -3446,6 +3579,11 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp send_origin_gone(db, handle) do
+    # The bundled Agent is not the one that holds a direct conversation.
+    if direct_conversation?(db, handle), do: :ok, else: run_session_end(db, handle)
+  end
+
+  defp run_session_end(db, handle) do
     with executable when is_binary(executable) <- HarklightAgent.find_executable(),
          {:ok, env} <- feed_account_env(db, handle) do
       try do
@@ -4280,8 +4418,22 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  defp direct_conversation?(db, handle) do
+    case DB.query(db, "SELECT 1 FROM harklight_direct_conversations WHERE handle=?1", [handle]) do
+      {:ok, rows} ->
+        rows != []
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("direct conversation lookup", reason)
+        false
+    end
+  end
+
   defp start_worker(state, handle, mode \\ :existing) do
     cond do
+      direct_conversation?(state.db, handle) ->
+        state
+
       # The conversation is followed on its account's one stream.
       Tightbeam.HarklightHub.enabled?() ->
         follow_shared(state, handle, mode)
@@ -5806,9 +5958,7 @@ defmodule Tightbeam.HarklightWakes do
          %{baseline: nil} = feed
        )
        when is_map(focus) do
-    if Tightbeam.HarklightFocus.enabled?(),
-      do: {:ok, feed},
-      else: {:ok, schedule_worker_outage_finish(feed)}
+    {:ok, feed}
   end
 
   defp apply_listener_frame(_manager, _handle, %{"kind" => "focus"}, feed), do: {:ok, feed}
@@ -6301,9 +6451,9 @@ defmodule Tightbeam.HarklightWakes do
           end
         end)
 
-        # A row of the account's stream is at the account's position, which is
-        # not this conversation's: its own is neither compared nor moved.
-        if mode != :account do
+        if mode == :account do
+          HarklightFeedPosition.want_scoped_resume_in_txn(txn, handle)
+        else
           Txn.q(
             txn,
             """
@@ -6314,14 +6464,18 @@ defmodule Tightbeam.HarklightWakes do
           )
         end
 
-        with {:pending, token} <- mode,
-             [] <-
-               Txn.q(
+        with {:pending, token} <- mode do
+          case Txn.q(
                  txn,
                  "DELETE FROM harklight_pending_opens WHERE handle=?1 AND token=?2 RETURNING handle",
                  [handle, token]
                ) do
-          raise "pending_open_changed"
+            [[^handle]] ->
+              Txn.q(txn, "DELETE FROM harklight_scoped_resumes WHERE handle=?1", [handle])
+
+            [] ->
+              raise "pending_open_changed"
+          end
         end
 
         if mode == :live and frames != [] and not crash_limit_held? do
@@ -6427,6 +6581,263 @@ defmodule Tightbeam.HarklightWakes do
   defp capture_change_in_txn(_txn, _handle, _frame, _held_catch_up?),
     do: {:error, "unexpected_feed_record"}
 
+  @doc false
+  def receive_agent_event(db, %{params: %{origin_session: session, envelope: envelope}} = call)
+      when is_binary(session) do
+    case {call.principal, call.transport_session_key} do
+      {{:session, ^session}, ^session} -> receive_bound(db, session, envelope)
+      {{:process, "harklight-capture"}, nil} -> receive_bound(db, session, envelope)
+      _ -> %{code: "forbidden"}
+    end
+  end
+
+  def receive_agent_event(_db, _call), do: %{code: "invalid_harklight_capture"}
+
+  defp receive_bound(db, session, envelope) do
+    case capture_agent_event(db, session, envelope) do
+      :ok ->
+        %{accepted: true, connection_id: envelope["connectionId"], event_id: envelope["eventId"]}
+
+      {:error, code} ->
+        %{code: code}
+    end
+  end
+
+  defp capture_agent_event(db, session, envelope) do
+    with {:ok, frame_kind, data, entry} <- Tightbeam.HarklightCapture.decode(envelope) do
+      case DB.transaction(db, fn txn ->
+             capture_agent_in_txn(txn, session, envelope, frame_kind, data, entry)
+           end) do
+        {:ok, outcome} -> outcome
+        {:error, _} -> {:error, "harklight_capture_unavailable"}
+      end
+    end
+  end
+
+  defp capture_agent_in_txn(txn, session, envelope, kind, data, entry) do
+    %{
+      "connectionId" => connection,
+      "account" => account,
+      "sessionHandle" => handle,
+      "opId" => op,
+      "senderId" => sender,
+      "itemId" => item,
+      "eventId" => event
+    } = envelope
+
+    register_direct_in_txn(txn, session, envelope)
+
+    # The committed Server message identifies its originating enrolled device.
+    # A friendly account name and a journal instance UUID cannot prove this.
+    bound =
+      Txn.q(
+        txn,
+        """
+        SELECT h.lastCursor,h.state,COALESCE(h.currentReceiverSessionKey,h.sessionKey)
+        FROM harklight_send_operations s
+        JOIN harklight_wake_handles h ON h.handle=s.handle AND h.sessionKey=s.sessionKey AND h.host=s.host
+        LEFT JOIN harklight_direct_conversations d ON d.handle=s.handle
+        WHERE s.opId=?1 AND s.state='bound' AND s.sessionKey=?2 AND s.handle=?3
+          AND s.senderId=?4 AND s.messageId=?5 AND s.host=?6
+          AND CASE WHEN d.handle IS NULL THEN json_extract(s.payload,'$.account') ELSE d.account END IS ?7
+          AND json_extract(s.result,'$.message.via.kind')='device'
+          AND json_extract(s.result,'$.message.via.id')=?8
+        """,
+        [op, session, handle, sender, item, Placement.local_host_name(), account, connection]
+      )
+
+    with [[last_cursor, state, receiver]] <- bound do
+      case Txn.q(
+             txn,
+             "SELECT envelope FROM harklight_agent_captures WHERE connectionId=?1 AND eventId=?2",
+             [connection, event]
+           ) do
+        [[saved]] ->
+          if JSON.decode!(saved) === envelope,
+            do: :ok,
+            else: {:error, "harklight_capture_conflict"}
+
+        [] ->
+          cursor = last_cursor + 1
+
+          line =
+            JSON.encode!(%{
+              "kind" => kind,
+              "data" => data,
+              "capture" => envelope,
+              "item_id" => item,
+              "session_handle" => handle,
+              "event_id" => event,
+              "feed_cursor" => cursor,
+              "request_revision" => envelope["requestRevision"],
+              "request" => %{"sender_id" => sender, "message_id" => item},
+              "entry" => entry
+            })
+
+          # A late observation can outlive this exact item's subscription. Use the
+          # existing recipient policy even on a completed handle when its closure
+          # is proven. An unavailable handle must retry.
+          closed_item? =
+            state in ["active", "complete"] and
+              closed_agent_item?(txn, handle, sender, item, receiver, entry)
+
+          outcome =
+            if closed_item? do
+              capture_for_active_origin(
+                txn,
+                handle,
+                session,
+                last_cursor,
+                line,
+                event,
+                cursor,
+                sender,
+                item,
+                envelope["requestRevision"],
+                entry["kind"],
+                entry["author"]
+              )
+            else
+              capture_event_in_txn(
+                txn,
+                handle,
+                line,
+                event,
+                cursor,
+                sender,
+                item,
+                envelope["requestRevision"],
+                entry["kind"],
+                entry["author"]
+              )
+            end
+
+          with :ok <- outcome do
+            case Txn.q(
+                   txn,
+                   """
+                   SELECT 1 FROM harklight_wake_deliveries WHERE handle=?1 AND eventId=?2
+                   UNION ALL SELECT 1 FROM harklight_held_terminals WHERE handle=?1 AND eventId=?2
+                   UNION ALL SELECT 1 FROM harklight_wake_suppressed_entries
+                     WHERE ?3=1 AND handle=?1 AND eventId=?2 AND rawLine=?4
+                   LIMIT 1
+                   """,
+                   [handle, event, if(closed_item?, do: 1, else: 0), line]
+                 ) do
+              [[1]] ->
+                Txn.q(
+                  txn,
+                  """
+                  INSERT INTO harklight_agent_captures(connectionId,eventId,opId,envelope)
+                  VALUES(?1,?2,?3,?4)
+                  """,
+                  [connection, event, op, JSON.encode!(envelope)]
+                )
+
+                :ok
+
+              [] ->
+                # Abort the transaction, including its cursor and suppression row.
+                raise "harklight capture has no wake recipient or pending obligation"
+            end
+          end
+      end
+    else
+      [] -> {:error, "harklight_capture_binding_mismatch"}
+    end
+  end
+
+  # The first reply to a message an agent sent with its own harklight-agent:
+  # Tightbeam has no record of the send, so the envelope supplies it. A handle
+  # Tightbeam already knows must be the same direct conversation.
+  defp register_direct_in_txn(txn, session, envelope) do
+    %{
+      "connectionId" => connection,
+      "account" => account,
+      "sessionHandle" => handle,
+      "opId" => op,
+      "senderId" => sender,
+      "itemId" => item
+    } = envelope
+
+    known =
+      Txn.q(
+        txn,
+        """
+        SELECT h.sessionKey,d.connectionId,d.account
+        FROM harklight_wake_handles h
+        LEFT JOIN harklight_direct_conversations d ON d.handle=h.handle
+        WHERE h.handle=?1
+        """,
+        [handle]
+      )
+
+    if Txn.q(txn, "SELECT 1 FROM harklight_send_operations WHERE opId=?1", [op]) == [] and
+         known in [[], [[session, connection, account]]] and
+         Org.get_in_txn(txn, session) != nil do
+      now = System.system_time(:millisecond)
+      host = Placement.local_host_name()
+
+      # The agent's connection is not one of Tightbeam's, even when the names
+      # match, so its sends are recorded under a name of their own.
+      payload = %{
+        "account" => "harklight-agent:" <> connection,
+        "request" => %{
+          "protocol" => 2,
+          "session_handle" => handle,
+          "message" => %{"sender_id" => sender}
+        }
+      }
+
+      result = %{"message" => %{"via" => %{"kind" => "device", "id" => connection}}}
+
+      Txn.q(
+        txn,
+        """
+        INSERT INTO harklight_send_operations(opId,sessionKey,host,payload,result,handle,senderId,
+          messageId,attemptedAt,state,createdAt,updatedAt)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'bound',?9,?9)
+        """,
+        [
+          op,
+          session,
+          host,
+          JSON.encode!(payload),
+          JSON.encode!(result),
+          handle,
+          sender,
+          item,
+          now
+        ]
+      )
+
+      {:ok, _} = register_in_txn(txn, handle, session, host, sender, item, nil, now)
+
+      Txn.q(
+        txn,
+        "INSERT OR IGNORE INTO harklight_direct_conversations(handle,connectionId,account) VALUES(?1,?2,?3)",
+        [handle, connection, account]
+      )
+
+      # A retirement that came first had no conversation to hand over.
+      unless actual_receiver_eligible_in_txn?(txn, handle, session, host),
+        do: hand_to_successor_in_txn(txn, handle, session, session)
+    end
+  end
+
+  defp closed_agent_item?(txn, handle, sender, item, receiver, entry) do
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM harklight_subscription_ends
+      WHERE handle=?1 AND senderId=?2 AND messageId=?3 AND state='ended'
+      """,
+      [handle, sender, item]
+    ) != [] or
+      (match?(%{"kind" => "terminal", "terminal_state" => "superseded"}, entry) and
+         HarklightLifecycle.supersede_caller_in_txn(txn, sender, item, handle) == receiver)
+  end
+
   defp capture_consumer_event(
          txn,
          handle,
@@ -6519,7 +6930,7 @@ defmodule Tightbeam.HarklightWakes do
 
       [] ->
         if HarklightItemIds.enabled?() do
-          case HarklightItemIds.migrated_in_txn(txn, item_id) do
+          case HarklightItemIds.migrated_in_txn(txn, item_id, handle) do
             {:ok, ^handle, sender, local_id} -> {:ok, sender, local_id}
             _ -> :unregistered
           end
@@ -6734,8 +7145,8 @@ defmodule Tightbeam.HarklightWakes do
         request =
           Txn.q(
             txn,
-            "SELECT handle FROM harklight_wake_requests WHERE senderId=?1 AND messageId=?2",
-            [sender_id, message_id]
+            "SELECT handle FROM harklight_wake_requests WHERE senderId=?1 AND messageId=?2 AND handle=?3",
+            [sender_id, message_id, handle]
           )
 
         if request == [[handle]] do
@@ -6910,16 +7321,17 @@ defmodule Tightbeam.HarklightWakes do
 
     superseding_session =
       if terminal,
-        do: HarklightLifecycle.supersede_caller_in_txn(txn, sender_id, message_id),
+        do: HarklightLifecycle.supersede_caller_in_txn(txn, sender_id, message_id, handle),
         else: nil
 
-    follow_end = HarklightLifecycle.message_follow_end_kind_in_txn(txn, sender_id, message_id)
+    follow_end =
+      HarklightLifecycle.message_follow_end_kind_in_txn(txn, sender_id, message_id, handle)
 
     owner_open =
       Txn.q(
         txn,
-        "SELECT 1 FROM harklight_subscription_ends WHERE senderId=?1 AND messageId=?2",
-        [sender_id, message_id]
+        "SELECT 1 FROM harklight_subscription_ends WHERE senderId=?1 AND messageId=?2 AND handle=?3",
+        [sender_id, message_id, handle]
       ) == []
 
     [[current_receiver]] =
@@ -6945,8 +7357,8 @@ defmodule Tightbeam.HarklightWakes do
       else
         Txn.q(
           txn,
-          "SELECT sessionKey FROM harklight_wake_follows WHERE senderId=?1 AND messageId=?2 AND kind='message' AND state='open'",
-          [sender_id, message_id]
+          "SELECT sessionKey FROM harklight_wake_follows WHERE senderId=?1 AND messageId=?2 AND kind='message' AND state='open' AND handle=?3",
+          [sender_id, message_id, handle]
         )
         |> List.flatten()
       end
@@ -6979,8 +7391,21 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp entry_prompt(txn, origin, line, handle, event, sender, message, _kind, _author) do
-    agent = HarklightAccounts.shell_env_prefix(HarklightAccounts.for_handle_in_txn(txn, handle))
-    instruction = handling_instruction(JSON.decode!(line), handle, event, message, agent)
+    instruction =
+      case Txn.q(
+             txn,
+             "SELECT account FROM harklight_direct_conversations WHERE handle=?1",
+             [handle]
+           ) do
+        [[account]] ->
+          direct_instruction(JSON.decode!(line), handle, event, message, account)
+
+        [] ->
+          agent =
+            HarklightAccounts.shell_env_prefix(HarklightAccounts.for_handle_in_txn(txn, handle))
+
+          handling_instruction(JSON.decode!(line), handle, event, message, agent)
+      end
 
     instruction =
       case Org.get_in_txn(txn, origin) do
@@ -7001,6 +7426,46 @@ defmodule Tightbeam.HarklightWakes do
       instruction <>
       Tightbeam.HarklightBriefings.chat_prompt_context_in_txn(txn, handle, sender, message)
   end
+
+  # A direct conversation is answered with the Agent that sent it.
+  defp direct_instruction(
+         %{"kind" => "entry", "item_id" => item, "data" => %{"entry_id" => entry}},
+         handle,
+         _event,
+         _message,
+         account
+       ) do
+    direct_action_instruction(handle) <>
+      "Reply with `#{direct_agent(account)} reply --item-id #{item} --in-reply-to #{entry} --body <reply>`."
+  end
+
+  defp direct_instruction(
+         %{
+           "kind" => "message",
+           "item_id" => item,
+           "data" => %{"terminal" => %{"state" => "answered"}}
+         },
+         handle,
+         _event,
+         _message,
+         account
+       ) do
+    direct_action_instruction(handle) <>
+      "Reconcile any earlier effect before applying the answer once. " <>
+      "Report its disposition with `#{direct_agent(account)} result --item-id #{item} --status applied|refused|received`."
+  end
+
+  defp direct_instruction(line, handle, event, message, _account),
+    do: handling_instruction(line, handle, event, message, "")
+
+  defp direct_action_instruction(handle) do
+    "Handle this Harklight entry from your originating session. " <>
+      "Read it with `tightbeam harklight-read --handle #{handle}`. " <>
+      "The Harklight reply service confirms its handoff; no ack is needed. "
+  end
+
+  defp direct_agent(nil), do: "harklight-agent"
+  defp direct_agent(account), do: "harklight-agent --account #{account}"
 
   # `agent` runs the Agent on the conversation's Harklight account.
   defp handling_instruction(
@@ -7025,6 +7490,17 @@ defmodule Tightbeam.HarklightWakes do
     action_instruction(handle, event) <>
       "Reconcile any earlier effect before applying the answer once. " <>
       "Report its disposition with `tightbeam harklight-result --handle #{handle} --request #{message} --in-reply-to #{event} --status applied|refused|received [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response."
+  end
+
+  defp handling_instruction(
+         %{"kind" => "acknowledged", "capture" => _},
+         handle,
+         _event,
+         _message,
+         _agent
+       ) do
+    "A person acknowledged this Harklight item. Read the conversation with " <>
+      "`tightbeam harklight-read --handle #{handle}`."
   end
 
   defp handling_instruction(_, _handle, _event, _message, _agent) do

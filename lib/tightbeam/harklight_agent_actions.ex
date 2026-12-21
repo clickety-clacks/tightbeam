@@ -5,16 +5,23 @@ defmodule Tightbeam.HarklightAgentActions do
     DB,
     HarklightAccounts,
     HarklightAgent,
+    HarklightEnrollment,
     HarklightFailures,
     HarklightLifecycle,
     HarklightMessageView,
     HarklightReceipts,
     HarklightSend,
+    HarklightUserAccounts,
     HarklightWakes,
     Id,
     Org,
     Placement
   }
+
+  defdelegate connect(db, owner, params, base_dir), to: HarklightEnrollment
+  defdelegate connection_status(db, owner, params), to: HarklightEnrollment, as: :status
+  defdelegate set_default_command(db, owner, params), to: HarklightUserAccounts
+  defdelegate route_request(db, owner, call, run), to: HarklightUserAccounts
 
   @statuses ~w(received applied refused)
 
@@ -43,6 +50,12 @@ defmodule Tightbeam.HarklightAgentActions do
       case HarklightReceipts.acknowledge(db, wake, turn, opts) do
         :ok ->
           %{command: "ack", outcome: "acknowledged", handle: handle, event_id: event}
+
+        {:refused, reason} ->
+          failure("ack", "harklight_receipt_refused", reason, "refused", %{
+            handle: handle,
+            event_id: event
+          })
 
         {:error, reason} ->
           failure("ack", "harklight_outcome_unknown", reason, "outcome_unknown", %{
@@ -121,7 +134,8 @@ defmodule Tightbeam.HarklightAgentActions do
          true <- call[:transport_session_key] == session,
          %{state: "active"} <- Org.get(db, session),
          :ok <- allowed_params(call.params, allowed),
-         {:ok, handle} <- required_text(call.params[:handle]) do
+         {:ok, handle} <- required_text(call.params[:handle]),
+         :ok <- HarklightUserAccounts.authorize_handle(db, call, handle) do
       case DB.query(
              db,
              """

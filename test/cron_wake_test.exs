@@ -3,24 +3,6 @@ defmodule Tightbeam.CronWakeTest do
 
   import ExUnit.CaptureLog
 
-  setup do
-    previous_wait_links = Application.get_env(:tightbeam, :wait_links_enabled)
-    previous_compact = Application.get_env(:tightbeam, :compact_wake_writes)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous_wait_links),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous_wait_links)
-
-      if is_nil(previous_compact),
-        do: Application.delete_env(:tightbeam, :compact_wake_writes),
-        else: Application.put_env(:tightbeam, :compact_wake_writes, previous_compact)
-    end)
-
-    :ok
-  end
-
   alias Tightbeam.{
     Breathing,
     CronWake,
@@ -74,10 +56,9 @@ defmodule Tightbeam.CronWakeTest do
         'anthropic','fable','testhost','active',1,1);
       """)
 
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
     lane = :"cron_lane_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
-    %{db: db, delivery_opts: [conn_registry: registry, lane_manager: lane]}
+    %{db: db, delivery_opts: [lane_manager: lane]}
   end
 
   defp schedule(db, extra \\ %{}) do
@@ -380,10 +361,6 @@ defmodule Tightbeam.CronWakeTest do
 
     assert second_row.wake_id == second.wake_id
     assert second_row.wait_reason == nil
-
-    Application.put_env(:tightbeam, :wait_links_enabled, false)
-    assert [without_reason, _] = CronWake.list_active(db)
-    assert without_reason == Map.delete(first_row, :wait_reason)
   end
 
   test "a fired cron occurrence publishes the ordinary wake payload", %{
@@ -921,16 +898,6 @@ defmodule Tightbeam.CronWakeTest do
       })
 
     assert result == %{canceled: true} or match?({:accepted_in_txn, _, %{canceled: true}}, result)
-  end
-
-  test "R1.1 additive migration follows a captured predecessor upgrade" do
-    db = start_supervised!({DB, path: ":memory:", name: nil}, id: :predecessor)
-    :ok = DB.execute(db, File.read!(Path.join(__DIR__, "fixtures/o2_admission_v1.sql")))
-    assert :ok = Schema.ensure_all(db)
-    assert {:ok, [[0, at]]} = DB.query(db, "SELECT * FROM cron_wake_migration")
-    assert is_integer(at)
-    assert :ok = Schema.ensure_all(db)
-    assert {:ok, [[0, ^at]]} = DB.query(db, "SELECT * FROM cron_wake_migration")
   end
 
   test "failed cron migration logs the error and lets boot finish without committing", %{db: db} do

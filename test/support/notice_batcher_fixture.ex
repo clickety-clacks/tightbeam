@@ -18,7 +18,6 @@ defmodule Tightbeam.NoticeBatcherFixture do
   import Tightbeam.TestCase, only: [ensure_all_schemas: 1, ensure_main_session: 2]
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     EventLog,
     Gateway,
@@ -61,7 +60,6 @@ defmodule Tightbeam.NoticeBatcherFixture do
       DB.start_link(path: Path.join(base, "state.db"), name: nil, guard_inputs: [])
 
     # The child owns these local delivery services; no adapter or live lane starts.
-    {:ok, registry} = ConnRegistry.start_link(name: Tightbeam.ConnRegistry)
     {:ok, lane} = Tightbeam.NoticeBatcherFixture.LaneStub.start_link(Tightbeam.LaneManager)
     Process.put({__MODULE__, :db}, db)
     Process.put({__MODULE__, :schedulers}, [])
@@ -81,7 +79,6 @@ defmodule Tightbeam.NoticeBatcherFixture do
       current_db = Process.get({__MODULE__, :db})
       if Process.alive?(current_db), do: GenServer.stop(current_db)
       if Process.alive?(lane), do: GenServer.stop(lane)
-      if Process.alive?(registry), do: GenServer.stop(registry)
     end
 
     IO.puts("notice-batcher-case: #{scenario}: ok")

@@ -136,6 +136,9 @@ defmodule Tightbeam.StateResources do
   LEFT JOIN work_items AS wi ON wi.id = a.workItemId
   """
 
+  # `Wakes.health_redelivery_key/2` is the prefix and JSON [sessionKey, turnSeq].
+  @health_first_source "json_extract(substr(health.idempotencyKey, 1 + length('health-redelivery:')), '$[1]')"
+
   defp message_select(source) do
     """
     SELECT m.seq, m.id, m.sessionKey, m.role, m.messageType, m.content,
@@ -255,12 +258,15 @@ defmodule Tightbeam.StateResources do
             WHERE health.sessionKey = m.sessionKey
               AND health.sourceMessageId = direct.messageId
               AND direct.sessionKey = health.sessionKey
-              AND direct.seq > health.sourceTurnSeq
+              -- The key keeps the turn this record was made for. An account
+              -- re-arm moves sourceTurnSeq on to each redelivery that failed.
+              AND direct.seq > #{@health_first_source}
               AND (
-                direct.seq IN (health.redeliveryTurnSeq, health.cycleReleaseTurnSeq)
+                direct.seq IN (health.redeliveryTurnSeq, health.cycleReleaseTurnSeq, health.sourceTurnSeq)
                 OR (
-                  -- Re-arming clears the direct pointer after an adapter refusal.
-                  -- Require the copied enqueue fields and that turn's refusal.
+                  -- Re-arming clears the pointer to the failed redelivery. Require
+                  -- the copied enqueue fields and, unless the source has moved
+                  -- past that turn, its adapter refusal.
                   direct.status = 'failed'
                   AND direct.createdAt >= health.createdAt
                   AND (
@@ -275,12 +281,12 @@ defmodule Tightbeam.StateResources do
                   AND direct.assignmentId IS health.assignmentId
                   AND direct.jobRef IS health.jobRef
                   AND direct.requestRef IS health.requestRef
-                  AND EXISTS (
+                  AND (direct.seq < health.sourceTurnSeq OR EXISTS (
                     SELECT 1 FROM harness_health_observations AS refusal
                     WHERE refusal.correlationId = 'harness-turn:' || direct.seq || ':adapter_unavailable'
                       AND refusal.sessionKey = direct.sessionKey
                       AND refusal.evidenceKind = 'terminal-failure'
-                  )
+                  ))
                 )
               )
           )
@@ -300,7 +306,6 @@ defmodule Tightbeam.StateResources do
     LEFT JOIN sessions AS session_owner ON session_owner.sessionKey=m.sessionKey
     """
   end
-
 
   @read_marker_select """
   SELECT userId, scopeKey, marker, updatedAt
@@ -433,6 +438,7 @@ defmodule Tightbeam.StateResources do
     {"artifacts", "kind"} => ~w(spec report doc data other),
     {"artifacts", "recordedTurnEvidence"} => ~w(tool-call-observed session-concurrent none),
     {"artifacts", "state"} => ~w(in-workspace archived released),
+    {"artifacts", "custody"} => ~w(pinned unpinned external_pointer),
     {"transcript messages", "role"} => ~w(user assistant),
     {"transcript messages", "attentionTier"} => [-1, 0, 1],
     {"tool calls", "status"} => ~w(pending in_progress completed failed),
@@ -1517,6 +1523,18 @@ defmodule Tightbeam.StateResources do
     end)
   end
 
+  @doc """
+  The row a message's change notice carries. A notice is sent in the transaction
+  that saves the message, so unclear ownership must not refuse it: the first
+  turn is used, the one `query_message/2` names when there is only one.
+  """
+  def query_message_for_notice(txn, id) do
+    case query(txn, message_select(txn) <> " WHERE m.id = ?1 ORDER BY t.seq LIMIT 1", [id]) do
+      [row] -> [message_row(row)] |> with_replaced_wake_record_events(txn) |> hd()
+      [] -> nil
+    end
+  end
+
   @doc false
   def message_query_plan(source, id) do
     query(source, "EXPLAIN QUERY PLAN " <> message_select(source) <> " WHERE m.id = ?1", [id])
@@ -1551,7 +1569,9 @@ defmodule Tightbeam.StateResources do
         %{
           key: row_key,
           value:
-            if(row_key in ~w(default-archetype account-switching:claude account-switching:codex),
+            if(
+              row_key == "default-archetype" or
+                String.starts_with?(row_key, "account-switching:"),
               do: value,
               else: nil
             ),
@@ -2201,10 +2221,7 @@ defmodule Tightbeam.StateResources do
     row
     |> public()
     |> then(fn item ->
-      if Tightbeam.WaitLinks.enabled?(),
-        do:
-          Map.put(item, "waitOn", Map.get(row, "waitOn") || Tightbeam.WaitLinks.wake_targets(row)),
-        else: item
+      Map.put(item, "waitOn", Map.get(row, "waitOn") || Tightbeam.WaitLinks.wake_targets(row))
     end)
     |> closed_projection("wakes")
   end
@@ -2350,15 +2367,13 @@ defmodule Tightbeam.StateResources do
   def role(row), do: row |> public() |> closed_projection("roles")
 
   def artifact(row) do
-    {custody, row} = Map.pop(row, :custody)
     reject_public_shape_drift!(row, "artifacts")
     version = value(row, :row_version)
 
     unless is_integer(version) and version > 0,
       do: raise(ArgumentError, "artifact rowVersion is projection_invalid")
 
-    projection = row |> public() |> closed_projection("artifacts")
-    if custody, do: Map.put(projection, "custody", custody), else: projection
+    row |> public() |> closed_projection("artifacts")
   end
 
   def message(row) do
@@ -2750,9 +2765,7 @@ defmodule Tightbeam.StateResources do
   defp item_fields(resource) do
     fields = Map.fetch!(@item_field_order, resource)
 
-    if resource == "work items" and not Tightbeam.WaitLinks.enabled?(),
-      do: fields -- ["waiting", "running"],
-      else: fields
+    fields
   end
 
   defp conditional_fields!("decision requests", fields, %{"kind" => "agent"}) do
@@ -2832,13 +2845,16 @@ defmodule Tightbeam.StateResources do
   end
 
   defp conditional_fields!("wakes", fields, %{"waitReason" => reason}) when is_binary(reason),
-    do: fields ++ ["waitReason"] ++ if(Tightbeam.WaitLinks.enabled?(), do: ["waitOn"], else: [])
+    do: fields ++ ["waitReason"] ++ ["waitOn"]
 
   defp conditional_fields!("wakes", fields, _item),
-    do: fields ++ if(Tightbeam.WaitLinks.enabled?(), do: ["waitOn"], else: [])
+    do: fields ++ ["waitOn"]
 
   defp conditional_fields!("work items", fields, %{"activeTurnSeqs" => _}),
     do: fields ++ ["activeTurnSeqs"]
+
+  defp conditional_fields!("artifacts", fields, %{"custody" => _}),
+    do: fields ++ ["custody"]
 
   defp conditional_fields!(_resource, fields, _item), do: fields
 
@@ -3967,7 +3983,9 @@ defmodule Tightbeam.StateResources do
       expected = item_fields(resource)
 
       expected =
-        if resource in ["wakes", "sessions"], do: conditional_fields!(resource, expected, row), else: expected
+        if resource in ["wakes", "sessions", "artifacts"],
+          do: conditional_fields!(resource, expected, row),
+          else: expected
 
       unless Enum.sort(keys) == Enum.sort(expected) do
         raise ArgumentError, "#{resource} public item has an extra or missing field"
@@ -4148,7 +4166,11 @@ defmodule Tightbeam.StateResources do
   end
 
   defp account_projection_storage?(source) do
-    query(source, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'", []) ==
+    query(
+      source,
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'",
+      []
+    ) ==
       [[1]]
   end
 

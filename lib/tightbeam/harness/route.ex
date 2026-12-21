@@ -48,15 +48,7 @@ defmodule Tightbeam.Harness.Route do
   # Main and Tour Guide seeding. Without registry routes the seed records the
   # configured harness and its derived provider without a route check.
   def seed(defaults, host) do
-    if Tightbeam.FeatureFlags.registry_routes?() do
-      from_defaults(defaults, host)
-    else
-      provider = Map.fetch!(defaults, :provider)
-      provider = if is_function(provider, 0), do: provider.(), else: provider
-
-      {:ok,
-       %{harness: defaults |> Map.fetch!(:harness) |> to_string(), provider: to_string(provider)}}
-    end
+    from_defaults(defaults, host)
   end
 
   def from_defaults(%{harness: harness, model: model} = defaults, host) do

@@ -558,14 +558,19 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
   def local_credential_state(base_dir, provider) do
     host = Placement.local_host_name()
     host_config = %{ssh: nil, base_dir: base_dir, cli_bin: nil}
-    target = %{base_dir: base_dir, host_name: host, host_config: host_config}
+    target = %{
+      base_dir: base_dir,
+      host_name: host,
+      host_config: host_config,
+      sh: fn [command | args] -> System.cmd(command, args, stderr_to_stdout: true) end
+    }
 
     present? =
       Tightbeam.Credentials.kind_at(base_dir, provider) != :none and
         Tightbeam.Harness.all()
         |> Enum.filter(&(&1.credential_provider() == provider))
         |> Enum.any?(fn module ->
-          home = Tightbeam.Homes.home_path(base_dir, host, module.id())
+          home = Tightbeam.Credentials.resolved_home(%{}, target, module.id(), "shared")
           module.credential_ready?(target, home)
         end)
 

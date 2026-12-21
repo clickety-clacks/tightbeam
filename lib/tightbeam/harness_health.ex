@@ -28,7 +28,6 @@ defmodule Tightbeam.HarnessHealth do
     Id,
     Ledger,
     Org,
-    Wire.Payloads,
     Projection,
     RecordFyis,
     Wakes
@@ -49,14 +48,16 @@ defmodule Tightbeam.HarnessHealth do
   @prod_shape_consumers ["assignment_prodder"]
   @failure_evidence ~w(authoritative-provider terminal-failure)
   @evidence_window_ms 120_000
-  @harness_health_schema_stamp "harness-health-other-v1-019"
+  @harness_health_schema_stamp "harness-health-other-v2-019"
+  @previous_schema_stamp "harness-health-other-v1-019"
+  @previous_object_set_sha256 "c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150"
   # Schema.ensure_all invokes module bootstraps before the repository's final
   # stamp is installed. HarnessHealth must not migrate at any intermediate
   # stamp: this one exact stamp is the reviewed execution-time predecessor.
   @harness_health_predecessor_stamp "cannot-proceed-v1-019"
   @legacy_object_set_sha256 "97ec5ee389c4f1b8d1b932dcfbc9fc59472a9c721a82968b013f63f54b52ebaf"
   @legacy_two_class_object_set_sha256 "be16933e4a429970358325fe941e258e6838e0e0b789a5d0b470bdb1269dcc3e"
-  @target_object_set_sha256 "c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150"
+  @target_object_set_sha256 "94d6782d13c02369cfa3ad0c519b1596ccb04294768693e54023a76b583bb2e5"
   @target_object_names ~w(
     harness_health_observations harness_health_observation_window
     harness_health_observation_incident harness_health_incidents
@@ -449,7 +450,7 @@ defmodule Tightbeam.HarnessHealth do
      NEW.state = 'resolved' AND NEW.resolvedAt IS NOT NULL AND
        NEW.resolutionObservationId IS NOT NULL AND
        (NEW.resolvedFactId IS NOT NULL OR
-        (OLD.failureClass = 'other' AND NOT EXISTS (
+        (OLD.failureClass = 'other' AND EXISTS (
           SELECT 1 FROM harness_health_incidents remaining
           WHERE remaining.id != OLD.id AND remaining.harness = OLD.harness AND
                 remaining.host = OLD.host AND remaining.failureClass = 'other' AND
@@ -464,7 +465,7 @@ defmodule Tightbeam.HarnessHealth do
     OR
     (OLD.state = 'open' AND NEW.state = 'expired' AND NEW.expiredAt IS NOT NULL AND
      (NEW.expiryFactId IS NOT NULL OR
-      (OLD.failureClass = 'other' AND NOT EXISTS (
+      (OLD.failureClass = 'other' AND EXISTS (
         SELECT 1 FROM harness_health_incidents remaining
         WHERE remaining.id != OLD.id AND remaining.harness = OLD.harness AND
               remaining.host = OLD.host AND remaining.failureClass = 'other' AND
@@ -516,11 +517,20 @@ defmodule Tightbeam.HarnessHealth do
   END;
   """
 
+  @resolution_trigger Regex.run(
+                        ~r/CREATE TRIGGER IF NOT EXISTS harness_health_incident_resolution_once.*?END;/s,
+                        @ddl
+                      )
+                      |> hd()
+
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
   def ensure_schema(db \\ DB) do
     case DB.query(db, "SELECT shape FROM schema_stamp") do
       {:ok, [[@harness_health_predecessor_stamp]]} ->
-        ensure_current_schema(db)
+        case DB.query(db, "SELECT shape FROM harness_health_schema_stamp") do
+          {:ok, [[@previous_schema_stamp]]} -> :ok
+          _ -> ensure_current_schema(db)
+        end
 
       {:ok, [[@harness_health_schema_stamp]]} ->
         ensure_current_schema(db)
@@ -548,6 +558,9 @@ defmodule Tightbeam.HarnessHealth do
       {:ok, [[@harness_health_schema_stamp, _predecessor, _object_set]]} ->
         validate_target_schema!(db)
         :ok
+
+      {:ok, [[@previous_schema_stamp, _predecessor, _object_set]]} ->
+        replace_resolution_trigger!(db)
 
       {:ok, rows} when rows != [] ->
         raise_schema_conflict!("unknown target stamp #{inspect(rows)}")
@@ -577,6 +590,29 @@ defmodule Tightbeam.HarnessHealth do
             raise_schema_conflict!("cannot inspect predecessor objects: #{inspect(error)}")
         end
     end
+  end
+
+  @doc false
+  def ensure_resolution_schema(db), do: ensure_current_schema(db)
+
+  defp replace_resolution_trigger!(db) do
+    validate_target_schema!(db, @previous_schema_stamp, @previous_object_set_sha256)
+
+    {:ok, :ok} =
+      DB.transaction(db, fn txn ->
+        :ok = Txn.exec(txn, "DROP TRIGGER harness_health_incident_resolution_once")
+        :ok = Txn.exec(txn, @resolution_trigger)
+
+        Txn.q(
+          txn,
+          "UPDATE harness_health_schema_stamp SET shape=?1 WHERE shape=?2",
+          [@harness_health_schema_stamp, @previous_schema_stamp]
+        )
+
+        :ok
+      end)
+
+    validate_target_schema!(db)
   end
 
   defp create_fresh_schema!(db) do
@@ -857,11 +893,29 @@ defmodule Tightbeam.HarnessHealth do
     end
   end
 
-  defp validate_target_schema!(db) do
+  defp validate_target_schema!(
+         db,
+         shape \\ @harness_health_schema_stamp,
+         expected_digest \\ @target_object_set_sha256
+       ) do
     {:ok, object_rows} =
       DB.query(
         db,
-        "SELECT type,name,COALESCE(sql,'') FROM sqlite_schema WHERE name GLOB 'harness_health_*' ORDER BY type,name"
+        """
+        SELECT type,name,COALESCE(sql,'') FROM sqlite_schema
+        WHERE (
+          name GLOB 'harness_health_*' AND (type,name,tbl_name) NOT IN (
+            ('table','harness_health_recovery_schedules','harness_health_recovery_schedules'),
+            ('index','harness_health_recovery_schedule_due','harness_health_recovery_schedules'),
+            ('table','harness_health_recovery_checks','harness_health_recovery_checks'),
+            ('index','harness_health_recovery_check_cycle','harness_health_recovery_checks'),
+            ('table','harness_health_recovery_warnings','harness_health_recovery_warnings')
+          )
+        ) OR (
+          type IN ('trigger','index') AND sql IS NOT NULL AND tbl_name IN ('#{Enum.join(@target_object_names, "','")}')
+        )
+        ORDER BY type,name
+        """
       )
 
     actual_objects = object_rows |> Enum.map(&Enum.at(&1, 1)) |> Enum.sort()
@@ -871,10 +925,10 @@ defmodule Tightbeam.HarnessHealth do
 
     actual_digest = object_set_digest(object_rows)
 
-    unless actual_digest == @target_object_set_sha256,
+    unless actual_digest == expected_digest,
       do: raise_schema_conflict!("target object-set digest is not exact: #{actual_digest}")
 
-    with {:ok, [[@harness_health_schema_stamp, predecessor, digest]]} <-
+    with {:ok, [[^shape, predecessor, digest]]} <-
            DB.query(
              db,
              "SELECT shape,predecessorStamp,predecessorObjectSetSha256 FROM harness_health_schema_stamp"
@@ -888,8 +942,10 @@ defmodule Tightbeam.HarnessHealth do
            Enum.map(incidents, &Enum.at(&1, 1)) ==
              ~w(id harness host failureClass state openedAt openObservationId openedFactId resolvedAt resolutionObservationId resolvedFactId descriptionDigest expiresAt expiredAt expiryFactId),
          true <-
-           (predecessor == "fresh" and digest == @target_object_set_sha256) or
-             (is_binary(digest) and byte_size(digest) == 64 and
+           (predecessor == "fresh" and
+              (digest == expected_digest or
+                 (shape == @harness_health_schema_stamp and digest == @previous_object_set_sha256))) or
+             (predecessor != "fresh" and is_binary(digest) and byte_size(digest) == 64 and
                 digest in [@legacy_object_set_sha256, @legacy_two_class_object_set_sha256]) do
       :ok
     else
@@ -1046,7 +1102,8 @@ defmodule Tightbeam.HarnessHealth do
   @doc false
   def record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts \\ []) do
     if Keyword.get(opts, :provider_accounts_enabled, false) and
-         Keyword.get(opts, :confirmed_account_auth, false) and failed_stage in [:checkout, :session] do
+         Keyword.get(opts, :confirmed_account_auth, false) and
+         failed_stage in [:checkout, :session] do
       observe_confirmed_account_auth_in_txn(txn, session, turn)
     else
       record_unconfirmed_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts)
@@ -1056,9 +1113,23 @@ defmodule Tightbeam.HarnessHealth do
   defp record_unconfirmed_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts) do
     replay_class =
       unless Keyword.get(opts, :provider_accounts_enabled, false) and
-               is_binary(Map.get(turn, :account_id)) and Map.get(assessment, :typed_account_auth?, false) do
+               is_binary(Map.get(turn, :account_id)) and
+               Map.get(assessment, :typed_account_auth?, false) do
         assessment.replay_class
       end
+
+    # A provider login whose plan does not offer the session's model refuses
+    # the model before any request. Keep the message, held against that login,
+    # until a different login serves this harness on this host. A refusal with
+    # no evidence that another login served this model keeps the wrong-model
+    # behavior: no replay.
+    account_model_hold? =
+      Keyword.get(opts, :provider_accounts_enabled, false) and
+        is_binary(Map.get(turn, :account_id)) and
+        Map.get(assessment, :model_selection_refusal?, false) and
+        model_last_served_by_other_account_in_txn?(txn, session.host, turn.seq)
+
+    replay_class = if account_model_hold?, do: "model_unavailable", else: replay_class
 
     case assessment.class do
       nil ->
@@ -1068,6 +1139,9 @@ defmodule Tightbeam.HarnessHealth do
         if replay_class do
           Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, replay_class)
         end
+
+        if account_model_hold?,
+          do: Wakes.rearm_account_redelivery_in_txn(txn, turn.seq, replay_class)
 
         nil
 
@@ -1110,8 +1184,11 @@ defmodule Tightbeam.HarnessHealth do
 
         decision =
           case harness_scope_in_txn(txn, session, turn, observation, assessment.scope) do
-            :harness -> account_exhaustion_decision(txn, session, turn, observation, assessment, opts)
-            :model -> :model_scoped
+            :harness ->
+              account_exhaustion_decision(txn, session, turn, observation, assessment, opts)
+
+            :model ->
+              :model_scoped
           end
 
         result =
@@ -1122,19 +1199,45 @@ defmodule Tightbeam.HarnessHealth do
             :legacy ->
               observe_in_txn(txn, observation)
 
+            :unproven ->
+              observe_in_txn(txn, Map.put(observation, :account_unproven?, true))
+
             :all_exhausted ->
-              opened = observe_in_txn(txn, %{observation | evidence_kind: "authoritative-provider"})
-              HarnessProcess.begin_route_park_in_txn(txn, adapter_key(observation.harness, session.host))
+              opened =
+                observe_in_txn(txn, %{observation | evidence_kind: "authoritative-provider"})
+
+              HarnessProcess.begin_route_park_in_txn(
+                txn,
+                adapter_key(observation.harness, session.host)
+              )
+
+              Tightbeam.RateLimitReset.schedule_read_accounts_in_txn(
+                txn,
+                session,
+                observation.harness,
+                observation.observed_at,
+                turn.seq
+              )
+
               opened
 
             effect ->
               {:account_switch, effect}
           end
 
+        # A harness that retried by itself spent those attempts on the account
+        # that ran out. The message still goes to the next account.
+        replay_class =
+          if assessment.adapter_retry? and
+               decision in [:switched, :late_failure, :no_replay, :all_exhausted, :pinned_held],
+             do: failure_class,
+             else: replay_class
+
         if replay_class do
           Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, replay_class)
 
-          if decision in [:switched, :late_failure, :no_replay, :all_exhausted] do
+          if account_model_hold? or
+               decision in [:switched, :late_failure, :no_replay, :all_exhausted, :pinned_held] do
             Wakes.rearm_account_redelivery_in_txn(txn, turn.seq, replay_class)
           end
 
@@ -1143,13 +1246,46 @@ defmodule Tightbeam.HarnessHealth do
           end
         end
 
-        if decision in [:switched, :late_failure, :no_replay, :all_exhausted] do
-          Tightbeam.RateLimitReset.schedule_account_in_txn(txn, session, turn.account_id, turn.seq)
+        if decision in [:switched, :late_failure, :no_replay, :all_exhausted, :pinned_held] do
+          Tightbeam.RateLimitReset.schedule_account_in_txn(
+            txn,
+            session,
+            turn.account_id,
+            turn.seq
+          )
         else
           Tightbeam.RateLimitReset.schedule_in_txn(txn, session, result, assessment.reset_at)
         end
 
         after_harness_health_commit(result)
+    end
+  end
+
+  # The latest turn that delivered this model (family and context variant)
+  # through this harness on this host ran on a different login than the one
+  # that refused it.
+  defp model_last_served_by_other_account_in_txn?(txn, host, refused_seq) do
+    Txn.q(
+      txn,
+      """
+      SELECT served.accountId FROM turns refused
+      JOIN turns served
+        ON served.model=refused.model AND served.modelContext IS refused.modelContext
+          AND served.harness=refused.harness
+          AND served.status='delivered' AND served.seq<refused.seq
+      JOIN sessions server ON server.sessionKey=served.sessionKey AND server.host=?2
+      WHERE refused.seq=?1
+      ORDER BY served.seq DESC LIMIT 1
+      """,
+      [refused_seq, host]
+    )
+    |> case do
+      [[served]] when is_binary(served) ->
+        Txn.q(txn, "SELECT 1 FROM turns WHERE seq=?1 AND accountId!=?2", [refused_seq, served]) ==
+          [[1]]
+
+      _ ->
+        false
     end
   end
 
@@ -1162,25 +1298,82 @@ defmodule Tightbeam.HarnessHealth do
          opts
        )
        when is_binary(account_id) do
-    if Keyword.get(opts, :provider_accounts_enabled, false) and
-         (assessment.authoritative? or Map.get(assessment, :account_quota?, false)) do
-      Tightbeam.AccountSelection.exhausted_in_txn(
+    exhausted = fn session_key, seq ->
+      # A pinned account running out holds its own sessions, not the route.
+      exhaust =
+        if Tightbeam.SessionAccountPins.pinned_account_in_txn(txn, session_key) == account_id,
+          do: &Tightbeam.AccountSelection.pinned_exhausted_in_txn/8,
+          else: &Tightbeam.AccountSelection.exhausted_in_txn/8
+
+      exhaust.(
         txn,
         observation.harness,
         session.host,
         account_id,
         observation.observed_at,
         "authoritative-provider",
-        turn.seq,
+        seq,
         assessment.reset_at
       )
-    else
-      :legacy
+    end
+
+    cond do
+      not Keyword.get(opts, :provider_accounts_enabled, false) ->
+        :legacy
+
+      assessment.authoritative? or Map.get(assessment, :account_quota?, false) ->
+        exhausted.(turn.session_key, turn.seq)
+
+      not Tightbeam.AccountSelectionReads.switches_from_in_txn?(txn, observation.harness, account_id) ->
+        :legacy
+
+      true ->
+        # The adapter did not recognise this limit. The evidence that would
+        # fence the route, failures in two sessions, shows that the account
+        # they ran on is out.
+        earlier = unsettled_account_failures_in_txn(txn, observation, account_id)
+
+        if Tightbeam.AccountSelectionReads.limited_in_txn?(txn, account_id) or
+             Enum.any?(earlier, fn [_seq, session_key] -> session_key != turn.session_key end) do
+          for [seq, session_key] <- earlier do
+            decision = exhausted.(session_key, seq)
+            Wakes.record_health_redelivery_source_in_txn(txn, seq, "rate-limit-dead")
+            Wakes.rearm_account_redelivery_in_txn(txn, seq, "rate-limit-dead")
+
+            if decision in [:switched, :late_failure],
+              do: Wakes.redeliver_account_switch_in_txn(txn, seq)
+          end
+
+          exhausted.(turn.session_key, turn.seq)
+        else
+          :unproven
+        end
     end
   end
 
   defp account_exhaustion_decision(_txn, _session, _turn, _observation, _assessment, _opts),
     do: :legacy
+
+  # Recent limit failures on this account that no account limit accounts for yet.
+  defp unsettled_account_failures_in_txn(txn, observation, account_id) do
+    Txn.q(
+      txn,
+      """
+      SELECT failed.seq,failed.sessionKey
+      FROM harness_health_observations o
+      JOIN turns failed ON failed.seq=CAST(substr(o.correlationId,length('harness-turn:')+1) AS INTEGER)
+      WHERE o.harness=?1 AND o.host=?2 AND o.failureClass=?3
+        AND o.evidenceKind='terminal-failure' AND o.incidentId IS NULL
+        AND o.observedAt BETWEEN ?4 AND ?5
+        AND o.correlationId LIKE 'harness-turn:%' AND failed.accountId=?6
+        AND NOT EXISTS (
+          SELECT 1 FROM account_turn_limit_attempts WHERE failedTurnSeq=failed.seq
+        )
+      ORDER BY failed.seq
+      """,
+      inference_window_params(observation) ++ [account_id]
+    )
+  end
 
   # Model observations never feed harness-wide evidence, even when several
   # separate models are limited. Account and authoritative signals still do.
@@ -1353,8 +1546,7 @@ defmodule Tightbeam.HarnessHealth do
       assignment_id: nil,
       observed_at: System.system_time(:millisecond),
       cause: Tightbeam.Harness.FailureEvidence.evidence_text(event),
-      principal: Keyword.get(opts, :principal, "process:tightbeam/provider"),
-      conn_registry: Keyword.get(opts, :conn_registry, Tightbeam.ConnRegistry)
+      principal: Keyword.get(opts, :principal, "process:tightbeam/provider")
     })
   end
 
@@ -1369,7 +1561,12 @@ defmodule Tightbeam.HarnessHealth do
   def account_login_unusable_in_txn(txn, account_id, signed_in_at) do
     now = System.system_time(:millisecond)
 
-    case Tightbeam.HarnessHealth.AccountLogin.mark_login_unusable_in_txn(txn, account_id, signed_in_at, now) do
+    case Tightbeam.HarnessHealth.AccountLogin.mark_login_unusable_in_txn(
+           txn,
+           account_id,
+           signed_in_at,
+           now
+         ) do
       {:confirmed, account} ->
         harness_id = Harness.parse!(account.harness).id()
         slot_key = {harness_id, account.slot, account.host}
@@ -1452,7 +1649,7 @@ defmodule Tightbeam.HarnessHealth do
     result = transaction!(db, &observe_in_txn(&1, input))
     Tightbeam.HarnessHealth.RecoveryScheduler.refresh()
 
-    case post_commit(result, Map.get(input, :conn_registry, Tightbeam.ConnRegistry)) do
+    case post_commit(result) do
       nil -> :ok
       publish -> publish.()
     end
@@ -1629,7 +1826,7 @@ defmodule Tightbeam.HarnessHealth do
               :legacy ->
                 {input, "shared"}
 
-              {:account, account_id, slot} ->
+              {:account, account_id, slot, true} ->
                 :ok =
                   Tightbeam.AccountSelection.accept_recovery_in_txn(
                     txn,
@@ -1640,11 +1837,22 @@ defmodule Tightbeam.HarnessHealth do
                   )
 
                 {%{input | cause: "account probe succeeded in recovery cycle #{cycle_id}"}, slot}
+
+              {:account, account_id, "shared", false} ->
+                :ok =
+                  Tightbeam.AccountSelection.accept_account_recovery_in_txn(
+                    txn,
+                    account_id,
+                    observed_at
+                  )
+
+                {%{input | cause: "shared account probe succeeded in recovery cycle #{cycle_id}"},
+                 "shared"}
             end
 
           case resolve_open(txn, input) do
             {:resolved, incident} ->
-              if match?({:account, _, _}, witness) do
+              if match?({:account, _, _, _}, witness) do
                 :ok = HarnessProcess.complete_proven_park_in_txn(txn, adapter_key(harness, host))
               end
 
@@ -1671,7 +1879,7 @@ defmodule Tightbeam.HarnessHealth do
       result = transaction!(db, &observe_other_in_txn(&1, input))
       Tightbeam.HarnessHealth.RecoveryScheduler.refresh()
 
-      case post_commit(result, Map.get(input, :conn_registry, Tightbeam.ConnRegistry), db) do
+      case post_commit(result, db) do
         nil -> :ok
         publish -> publish.()
       end
@@ -2705,7 +2913,10 @@ defmodule Tightbeam.HarnessHealth do
 
     case open_incident(txn, input) do
       nil ->
-        if input.evidence_kind == "authoritative-provider" or distinct_sessions(txn, input) >= 2 do
+        # With automatic switching on, failures count against the account they
+        # ran on, so those of an account already left never fence the next one.
+        if input.evidence_kind == "authoritative-provider" or
+             (not Map.get(input, :account_unproven?, false) and distinct_sessions(txn, input) >= 2) do
           open_new_incident(txn, observation_id, input)
         else
           {:pending, pending(txn, input, observation_id)}
@@ -2854,7 +3065,11 @@ defmodule Tightbeam.HarnessHealth do
     if HarnessProcess.route_parked_in_txn?(txn, key) and
          (Tightbeam.HarnessRouteCustody.route_unresolved_in_txn?(txn, input.harness, input.host) or
             (input[:cycle_release] != true and
-               Tightbeam.AccountSelectionReads.probe_pending_in_txn?(txn, input.harness, input.host))) do
+               Tightbeam.AccountSelectionReads.probe_pending_in_txn?(
+                 txn,
+                 input.harness,
+                 input.host
+               ))) do
       :already_healthy
     else
       do_resolve_open(txn, input)
@@ -3388,8 +3603,7 @@ defmodule Tightbeam.HarnessHealth do
       valid_until: valid_until,
       world_status: world_status,
       redaction_confirmed: true,
-      idempotency_key: idempotency_key,
-      conn_registry: Map.get(input, :conn_registry, Tightbeam.ConnRegistry)
+      idempotency_key: idempotency_key
     }
   end
 
@@ -4192,11 +4406,7 @@ defmodule Tightbeam.HarnessHealth do
                 [target_ref, delivered_message.id, wake_id]
               )
 
-            {wake_id, delivery_turn_seq,
-             [
-               {target_ref, owner, delivered_message.seq,
-                Payloads.server_message(delivered_message)}
-             ], false}
+            {wake_id, delivery_turn_seq, [{target_ref, owner, delivered_message.seq}], false}
 
           {:staged, %{wake_id: source_wake_id}} ->
             {source_wake_id, nil, [], true}
@@ -4733,7 +4943,7 @@ defmodule Tightbeam.HarnessHealth do
   @doc false
   @spec resume_other_routes(DB.server()) :: :ok
   def resume_other_routes(db \\ DB) do
-    publications =
+    _publications =
       transaction_with_row_commits!(db, fn txn ->
         # Recover a source-owned turn link after a crash between prompt delivery
         # and the harness-route consumer's post-commit read. Delivery itself
@@ -4801,10 +5011,6 @@ defmodule Tightbeam.HarnessHealth do
         marked ++ fresh
       end)
 
-    Enum.each(publications, fn publication ->
-      EventLog.publish(publication.plan)
-    end)
-
     :ok
   end
 
@@ -4813,7 +5019,7 @@ defmodule Tightbeam.HarnessHealth do
   def reconcile_delivered_turn(db \\ DB, turn_seq)
 
   def reconcile_delivered_turn(db, turn_seq) when is_integer(turn_seq) and turn_seq > 0 do
-    publications =
+    _publications =
       transaction_with_row_commits!(db, fn txn ->
         Txn.q(
           txn,
@@ -4854,10 +5060,6 @@ defmodule Tightbeam.HarnessHealth do
         end)
       end)
 
-    Enum.each(publications, fn publication ->
-      EventLog.publish(publication.plan)
-    end)
-
     :ok
   end
 
@@ -4885,49 +5087,36 @@ defmodule Tightbeam.HarnessHealth do
        ),
        do: nil
 
-  defp post_commit(result, registry \\ Tightbeam.ConnRegistry, db \\ DB)
+  defp post_commit(result, db \\ DB)
 
-  defp post_commit({_status, %{notice_publication: nil}}, _registry, _db), do: nil
+  defp post_commit({_status, %{notice_publication: nil}}, _db), do: nil
 
   defp post_commit(
          {_status, %{notice_publication: %{kind: :other_route} = publication}},
-         registry,
          db
        ) do
     fn ->
-      EventLog.publish(publication.plan, conn_registry: registry)
-
-      # A non-empty publication is only an enqueue into the connection
-      # registry. Keep the route pending until the delivery/terminal callback
-      # settles it; treating publication as delivery loses the retry rung.
+      # A non-empty plan is a delivered prompt. Keep the route pending until the
+      # delivery/terminal callback settles it; treating delivery as settlement
+      # loses the retry rung.
       if publication.plan == [] and not Map.get(publication, :tokenless, false) and
            not Map.get(publication, :staged?, false) do
-        case DB.transaction(db, fn txn ->
-               settle_other_route_notice_in_txn(
-                 txn,
-                 publication.incident_id,
-                 publication.ordinal,
-                 publication.plan,
-                 publication.settled_at
-               )
-             end) do
-          {:ok, %{kind: :other_route, plan: next_plan}} when is_list(next_plan) ->
-            EventLog.publish(next_plan, conn_registry: registry)
-
-          _ ->
-            :ok
-        end
+        DB.transaction(db, fn txn ->
+          settle_other_route_notice_in_txn(
+            txn,
+            publication.incident_id,
+            publication.ordinal,
+            publication.plan,
+            publication.settled_at
+          )
+        end)
       end
 
       :ok
     end
   end
 
-  defp post_commit({_status, %{notice_publication: publication}}, registry, _db) do
-    fn -> EventLog.publish(publication, conn_registry: registry) end
-  end
-
-  defp post_commit(_result, _registry, _db), do: nil
+  defp post_commit(_result, _db), do: nil
 
   defp after_harness_health_commit({status, _detail} = result)
        when status in [:opened, :attached] do

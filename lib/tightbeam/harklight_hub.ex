@@ -52,6 +52,7 @@ defmodule Tightbeam.HarklightHub do
     HarklightChild,
     HarklightCompatibility,
     HarklightFailures,
+    HarklightFeedPosition,
     HarklightHoldReason,
     HarklightListenerOutage,
     HarklightWakes
@@ -389,9 +390,18 @@ defmodule Tightbeam.HarklightHub do
         # The stream continues. With a sender added, what the Server served of
         # its conversations before it was declared is read once first, and the
         # position stays.
-        if JSON.decode!(declared) == owners,
-          do: {:ok, rev, owners},
-          else: with({:ok, rev} <- recover(state, owners), do: {:ok, rev, owners})
+        if JSON.decode!(declared) == owners do
+          account = key(state.account)
+
+          case DB.transaction(state.db, fn txn ->
+                 HarklightFeedPosition.adopt_shared_owners_in_txn(txn, account, owners)
+               end) do
+            {:ok, _} -> {:ok, rev, owners}
+            {:error, reason} -> db_error("shared feed owner adoption", reason)
+          end
+        else
+          with {:ok, rev} <- recover(state, owners), do: {:ok, rev, owners}
+        end
 
       # Its saved position expired.
       {:ok, [[nil, nil, nil, _]]} ->
@@ -486,16 +496,24 @@ defmodule Tightbeam.HarklightHub do
              :ok <- apply_rows(state, rows) do
           # A position the stream still has is kept: the read was for a sender
           # that was added, and nothing after the position may be skipped.
-          case DB.query(
-                 state.db,
-                 """
-                 UPDATE harklight_account_feeds
-                 SET rev=COALESCE(rev,?2),recoveryRev=NULL,recoveryToken=NULL
-                 WHERE account=?1 RETURNING rev
-                 """,
-                 [key(state.account), rev]
-               ) do
-            {:ok, [[rev]]} -> {:ok, rev}
+          account = key(state.account)
+
+          case DB.transaction(state.db, fn txn ->
+                 [[position]] =
+                   Txn.q(
+                     txn,
+                     """
+                     UPDATE harklight_account_feeds
+                     SET rev=COALESCE(rev,?2),recoveryRev=NULL,recoveryToken=NULL
+                     WHERE account=?1 RETURNING rev
+                     """,
+                     [account, rev]
+                   )
+
+                 HarklightFeedPosition.adopt_shared_owners_in_txn(txn, account, owners)
+                 position
+               end) do
+            {:ok, position} -> {:ok, position}
             {:error, reason} -> db_error("shared feed position write", reason)
           end
         end
@@ -521,30 +539,30 @@ defmodule Tightbeam.HarklightHub do
   # to the shared stream is finished first: the Server does not offer rows it
   # served to one attempt to another.
   defp finish_conversation_opens(state) do
-    if FeatureFlags.read(:harklight_pending_open_enabled) do
-      case DB.query(
-             state.db,
-             """
-             SELECT o.handle,o.rev,o.token FROM harklight_pending_opens o
-             JOIN harklight_wake_handles h ON h.handle=o.handle
-             WHERE o.token IS NOT NULL AND o.stopped=0 AND #{@account_sql}=?1
-             ORDER BY o.handle
-             """,
-             [key(state.account)]
-           ) do
-        {:ok, opens} ->
-          Enum.reduce_while(opens, :ok, fn [handle, rev, token], :ok ->
-            case finish_conversation_open(state, handle, rev, token) do
-              :ok -> {:cont, :ok}
-              error -> {:halt, error}
-            end
-          end)
+    pending = if FeatureFlags.read(:harklight_pending_open_enabled), do: 1, else: 0
 
-        {:error, reason} ->
-          db_error("shared feed pending-open read", reason)
-      end
-    else
-      :ok
+    case DB.query(
+           state.db,
+           """
+           SELECT o.handle,o.rev,o.token FROM harklight_pending_opens o
+           JOIN harklight_wake_handles h ON h.handle=o.handle
+           WHERE o.token IS NOT NULL AND o.stopped=0 AND #{@account_sql}=?1
+             AND (?2=1 OR EXISTS(
+               SELECT 1 FROM harklight_scoped_resumes r WHERE r.handle=o.handle))
+           ORDER BY o.handle
+           """,
+           [key(state.account), pending]
+         ) do
+      {:ok, opens} ->
+        Enum.reduce_while(opens, :ok, fn [handle, rev, token], :ok ->
+          case finish_conversation_open(state, handle, rev, token) do
+            :ok -> {:cont, :ok}
+            error -> {:halt, error}
+          end
+        end)
+
+      {:error, reason} ->
+        db_error("shared feed pending-open read", reason)
     end
   end
 
@@ -915,8 +933,8 @@ defmodule Tightbeam.HarklightHub do
   defp route(state, %{"data" => %{"item_id" => item}} = row) when is_binary(item) do
     case DB.query(
            state.db,
-           "SELECT DISTINCT handle FROM harklight_wake_requests WHERE messageId=?1",
-           [item]
+           "SELECT DISTINCT h.handle FROM harklight_wake_requests r JOIN harklight_wake_handles h ON h.handle=r.handle WHERE r.messageId=?1 AND #{@account_sql}=?2",
+           [item, key(state.account)]
          ) do
       {:ok, [[handle]]} ->
         followed(state, handle, row)
@@ -946,6 +964,8 @@ defmodule Tightbeam.HarklightHub do
   defp route(_state, _row), do: :pass
 
   # A conversation whose send has not settled is not known yet; its row is kept.
+  # The stream also carries direct conversations; the Agent that sent them
+  # brings their rows.
   defp followed(state, handle, row) do
     case DB.query(
            state.db,
@@ -955,13 +975,15 @@ defmodule Tightbeam.HarklightHub do
                LEFT JOIN harklight_command_results c ON c.opId=s.opId
                WHERE s.state='pending' AND s.attemptedAt IS NOT NULL AND c.opId IS NULL
                  AND json_extract(s.payload,'$.request.session_handle')=?1
-                 AND json_extract(s.payload,'$.request.protocol')=2)
+                 AND json_extract(s.payload,'$.request.protocol')=2),
+             EXISTS(SELECT 1 FROM harklight_direct_conversations WHERE handle=?1)
            """,
            [handle]
          ) do
-      {:ok, [[known, _]]} when known in ["active", "unavailable"] -> {:ok, handle, row}
-      {:ok, [["complete", _]]} -> reopened(state, handle, row)
-      {:ok, [[nil, 1]]} -> {:keep, handle, row}
+      {:ok, [[_, _, 1]]} -> :pass
+      {:ok, [[known, _, _]]} when known in ["active", "unavailable"] -> {:ok, handle, row}
+      {:ok, [["complete", _, _]]} -> reopened(state, handle, row)
+      {:ok, [[nil, 1, _]]} -> {:keep, handle, row}
       {:ok, _} -> :pass
       {:error, reason} -> db_error("shared feed route", reason)
     end

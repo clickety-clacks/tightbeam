@@ -245,17 +245,6 @@ defmodule Tightbeam.HarklightWakesTest do
       end)
     end
 
-    flag = :harklight_focus_optin
-    previous = Application.fetch_env(:tightbeam, flag)
-    Application.put_env(:tightbeam, flag, tags[:focus_optin] == true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-        :error -> Application.delete_env(:tightbeam, flag)
-      end
-    end)
-
     db = :"harklight_wakes_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = ensure_all_schemas(db)
@@ -436,8 +425,8 @@ defmodule Tightbeam.HarklightWakesTest do
     refused = "SELECT argv,opId,journalId FROM harklight_handoff_receipts"
     assert :ok = GenServer.call(proxy, {:refuse, refused})
     start_supervised!({Tightbeam.HarklightReceipts, opts})
-    assert_receive {:refused_sql, ^refused}
-    assert_receive {:receipt_attempted, op}, 1_000
+    assert_receive {:refused_sql, ^refused}, @manager_event_bound_ms
+    assert_receive {:receipt_attempted, op}, @manager_event_bound_ms
 
     assert {:ok, [[^op, "receipt-journal", nil]]} =
              DB.query(db, "SELECT opId,journalId,completedAt FROM harklight_handoff_receipts")
@@ -447,9 +436,9 @@ defmodule Tightbeam.HarklightWakesTest do
     refused = "UPDATE harklight_handoff_receipts SET completedAt"
     assert :ok = GenServer.call(proxy, {:refuse, refused})
     start_supervised!({Tightbeam.HarklightReceipts, opts})
-    assert_receive {:receipt_replayed, ^op}, 1_000
-    assert_receive {:refused_sql, ^refused}
-    assert_receive {:receipt_replayed, ^op}, 1_000
+    assert_receive {:receipt_replayed, ^op}, @manager_event_bound_ms
+    assert_receive {:refused_sql, ^refused}, @manager_event_bound_ms
+    assert_receive {:receipt_replayed, ^op}, @manager_event_bound_ms
 
     assert eventually(fn ->
              DB.query(
@@ -510,9 +499,9 @@ defmodule Tightbeam.HarklightWakesTest do
     assert :ok = GenServer.call(proxy, {:refuse, refuse, error})
     opts = [db: proxy, runner: runner, retry_delay: 10]
     start_supervised!({HarklightReceipts, opts})
-    assert_receive {:receipt_dispatched, op}
+    assert_receive {:receipt_dispatched, op}, @manager_event_bound_ms
     assert_received {:receipt_retry, ^op}
-    assert_receive {:refused_sql, ^refuse}
+    assert_receive {:refused_sql, ^refuse}, @manager_event_bound_ms
 
     assert eventually(fn -> :sys.get_state(HarklightReceipts).task == nil end)
     assert {:ok, [[count]]} = DB.query(db, "SELECT count(*) FROM harklight_operation_pauses")
@@ -587,12 +576,12 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     manager = start_supervised!({HarklightReceipts, db: db, runner: interrupted_runner})
-    assert_receive {:before_agent_journal, worker, op}
+    assert_receive {:before_agent_journal, worker, op}, @manager_event_bound_ms
     assert {:ok, [[^op]]} = DB.query(db, "SELECT opId FROM harklight_operation_guards")
 
     monitor = Process.monitor(worker)
     Process.exit(worker, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, @manager_event_bound_ms
 
     assert eventually(fn ->
              case Process.whereis(HarklightReceipts) do
@@ -756,7 +745,7 @@ defmodule Tightbeam.HarklightWakesTest do
                         "--op-id",
                         op
                       ]},
-                     1_000
+                     @manager_event_bound_ms
 
       assert {:ok, [[^wake, ^replacement, ^op, "fixture-journal", nil]]} =
                DB.query(
@@ -766,7 +755,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
       if @receipt_lineage == :cycle_release, do: assert(:ok = stop_supervised(HarklightReceipts))
       start_supervised!({HarklightReceipts, opts})
-      assert_receive {:health_receipt_replayed, ^op}, 1_000
+      assert_receive {:health_receipt_replayed, ^op}, @manager_event_bound_ms
 
       assert eventually(fn ->
                DB.query(
@@ -981,8 +970,8 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({Tightbeam.HarklightReceipts, db: db, runner: runner, retry_delay: 10})
-    assert_receive {:receipt_attempt, first}, 1_000
-    assert_receive {:receipt_attempt, second}, 1_000
+    assert_receive {:receipt_attempt, first}, @manager_event_bound_ms
+    assert_receive {:receipt_attempt, second}, @manager_event_bound_ms
     assert first != second
 
     assert eventually(fn ->
@@ -1031,9 +1020,9 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: proxy, listener: listener})
-    assert_receive {:refused_sql, ^prepare}, 1_000
-    assert_receive {:refused_sql, ^eligibility}, 1_000
-    assert_receive :follower_feed_started, 1_000
+    assert_receive {:refused_sql, ^prepare}, @manager_event_bound_ms
+    assert_receive {:refused_sql, ^eligibility}, @manager_event_bound_ms
+    assert_receive :follower_feed_started, @manager_event_bound_ms
     refute File.exists?(commands)
 
     assert {:ok, [["active", nil]]} =
@@ -1051,12 +1040,12 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: proxy, listener: listener, retry_delays: [10]})
-    assert_receive {:feed_started, original}, 1_000
+    assert_receive {:feed_started, original}, @manager_event_bound_ms
     refused = "SELECT sessionKey,host,state FROM harklight_wake_handles WHERE handle"
     assert :ok = GenServer.call(proxy, {:refuse, refused})
     send(original, :exit_feed)
-    assert_receive {:refused_sql, ^refused}, 1_000
-    assert_receive {:feed_started, restarted}, 1_000
+    assert_receive {:refused_sql, ^refused}, @manager_event_bound_ms
+    assert_receive {:feed_started, restarted}, @manager_event_bound_ms
     assert original != restarted
   end
 
@@ -1205,6 +1194,163 @@ defmodule Tightbeam.HarklightWakesTest do
     agent = fake_legacy_open_agent!()
     start_supervised!({HarklightWakes, db: db})
     assert_snapshot_open!(db, agent)
+  end
+
+  @tag :shared_feed
+  @tag :pending_open_disabled
+  test "flag-off opens an untouched shared conversation with pending delivery", %{db: db} do
+    assert {:ok, [[0]]} =
+             DB.query(db, "SELECT lastCursor FROM harklight_wake_handles WHERE handle=?1", [
+               @handle
+             ])
+
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    assert {:ok, {:pending, {nil, nil}, nil}} =
+             Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+  end
+
+  for declaration <- [:missing, :other_sender] do
+    @previous_declaration declaration
+    @tag :shared_feed
+    @tag :pending_open_disabled
+    test "an empty shared read adopts an older named conversation with #{declaration} declaration",
+         %{db: db} do
+      with_hosted_account!()
+
+      assert {:ok, _} =
+               DB.query(db, "DELETE FROM harklight_scoped_resumes WHERE handle=?1", [@handle])
+
+      assert {:ok, _} =
+               DB.query(
+                 db,
+                 "UPDATE harklight_send_operations SET payload=json_set(payload,'$.account','hosted') WHERE handle=?1",
+                 [@handle]
+               )
+
+      if @previous_declaration == :other_sender do
+        assert {:ok, _} =
+                 DB.query(
+                   db,
+                   "INSERT INTO harklight_account_feeds(account,rev,owners) VALUES('hosted',8,?1)",
+                   [JSON.encode!(["other"])]
+                 )
+      end
+
+      assert :ok = HarklightWakes.ensure_schema(db)
+      assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_scoped_resumes")
+
+      fake_harklight_agent!(
+        """
+        case "$*" in
+          'read --all-sessions --pending --prepare --owner sender')
+            printf '%s\\n' '{"kind":"baseline_prepared","answers":"all","rev":8,"token":"page"}'
+            exit 0 ;;
+          'read --all-sessions --pending --resume page --owner sender')
+            printf '%s\\n' '{"kind":"baseline","rev":8}' '{"kind":"baseline_complete","rev":8}'
+            exit 0 ;;
+          'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+            printf '%s\\n' '{"kind":"caught_up","rev":8}' ;;
+          *) exit 2 ;;
+        esac
+        exec sleep 30
+        """,
+        "0.2.34"
+      )
+
+      start_supervised!({HarklightWakes, db: db})
+
+      assert eventually(fn ->
+               DB.query(db, "SELECT account,owners,recoveryToken FROM harklight_account_feeds") ==
+                 {:ok, [["hosted", JSON.encode!(["sender"]), nil]]} and
+                 DB.query(db, "SELECT handle FROM harklight_scoped_resumes") == {:ok, [[@handle]]}
+             end)
+
+      assert {:ok, []} = DB.query(db, "SELECT eventId FROM harklight_wake_entries")
+      :ok = stop_supervised(HarklightWakes)
+      Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+      assert {:ok, {:pending, {nil, nil}, nil}} =
+               Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+    end
+  end
+
+  @tag :shared_feed
+  test "a shared declaration and re-registration preserve a mixed legacy first-open hold", %{
+    db: db,
+    call: call
+  } do
+    restore_older_shared_state!(db)
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO harklight_wake_requests(senderId,messageId,handle) VALUES('sender','older',?1)",
+               [@handle]
+             )
+
+    assert {:ok, _} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightFeedPosition.adopt_shared_owners_in_txn(txn, "", ["sender"])
+             end)
+
+    assert %{state: "registered"} = HarklightWakes.register(db, call)
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    for pending_open? <- [false, true] do
+      Application.put_env(:tightbeam, :harklight_pending_open_enabled, pending_open?)
+
+      assert {:error, "harklight_first_open_pending", _} =
+               HarklightWakes.first_open_pending(db, @handle)
+    end
+  end
+
+  @tag :shared_feed
+  @tag :pending_open_disabled
+  test "a stale shared declaration does not change a later scoped first open", %{
+    db: db,
+    call: call
+  } do
+    restore_older_shared_state!(db)
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    handle = "2ee5963c-a355-4ec8-9478-38a329684a69"
+    op = "7b376fa4-ecba-41ad-8336-0dc62028f160"
+
+    payload =
+      @payload
+      |> JSON.decode!()
+      |> put_in(["request", "session_handle"], handle)
+      |> put_in(["request", "message", "message_id"], "other")
+      |> JSON.encode!()
+
+    result =
+      @result
+      |> JSON.decode!()
+      |> Map.merge(%{"session" => handle, "request" => "other"})
+      |> JSON.encode!()
+
+    assert %{state: "pending"} = HarklightWakes.prepare_send(db, call, op, payload)
+
+    assert %{state: "registered"} =
+             HarklightWakes.bind_send(db, call, op, payload, result, handle, "sender", "other")
+
+    assert :ok = HarklightWakes.ensure_schema(db)
+    assert {:ok, :snapshot} = Tightbeam.HarklightFeedPosition.start(db, handle, false)
+  end
+
+  defp restore_older_shared_state!(db) do
+    assert {:ok, _} =
+             DB.query(db, "DELETE FROM harklight_scoped_resumes WHERE handle=?1", [@handle])
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO harklight_account_feeds(account,rev,owners) VALUES('',1,?1)",
+               [
+                 JSON.encode!(["sender"])
+               ]
+             )
   end
 
   @tag :pending_open_disabled
@@ -1493,6 +1639,11 @@ defmodule Tightbeam.HarklightWakesTest do
           {JSON.encode!(%{"kind" => "journal", "journal_id" => "journal-1"}), 0}
 
         ["send", "--prepare", "--op-id", key | args] ->
+          {display_name_args, args} =
+            Enum.split_with(args, &String.starts_with?(&1, "--display-name="))
+
+          assert display_name_args == ["--display-name=Origin"]
+
           assert args ==
                    ["--session", "new", "--sender-id", "sender", "--title", "Question"] ++
                      message_args ++
@@ -1576,6 +1727,7 @@ defmodule Tightbeam.HarklightWakesTest do
       "message" => %{
         "message_type" => "fyi",
         "title" => "A new send",
+        "display_name" => "Origin",
         "progress" => %{"percent" => 4, "stage" => "Start"}
       },
       "files" => [],
@@ -1603,6 +1755,7 @@ defmodule Tightbeam.HarklightWakesTest do
         "A new send",
         "--type",
         ^agent_type,
+        "--display-name=Origin",
         "--progress",
         "4",
         "--progress-stage",
@@ -2146,19 +2299,6 @@ defmodule Tightbeam.HarklightWakesTest do
     }
   end
 
-  defp with_postclose_chat_clause(value) do
-    flag = :harklight_postclose_chat_clause
-    previous = Application.fetch_env(:tightbeam, flag)
-    Application.put_env(:tightbeam, flag, value)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-        :error -> Application.delete_env(:tightbeam, flag)
-      end
-    end)
-  end
-
   defp claimed_prompt(db, wake_id, prompt) do
     {:ok, decorated} =
       DB.transaction(db, &HarklightLifecycle.decorate_turn_in_txn(&1, wake_id, prompt))
@@ -2186,7 +2326,6 @@ defmodule Tightbeam.HarklightWakesTest do
   test "a chat after the message closes carries the minutes left when the agent receives it", %{
     db: db
   } do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
     prompt = claimed_prompt(db, entry_wake(db, "discussion"), "base")
 
@@ -2200,7 +2339,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a chat received after its window reports no minutes left", %{db: db} do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) - 5 * 60_000)
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
@@ -2208,7 +2346,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "one minute left reads in the singular", %{db: db} do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 30_000)
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
@@ -2220,9 +2357,7 @@ defmodule Tightbeam.HarklightWakesTest do
     session: session
   } do
     alias Tightbeam.NoticeBatcher
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
     root = entry_wake(db, "discussion")
 
@@ -2258,7 +2393,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a reused prompt's earlier clause is replaced with a fresh one", %{db: db} do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 60_000)
 
     stale =
@@ -2274,7 +2408,6 @@ defmodule Tightbeam.HarklightWakesTest do
     db: db,
     main: main
   } do
-    with_postclose_chat_clause(true)
     follower = follower_session(db, main, "agent:postclose-follower")
 
     {:ok, _} =
@@ -2299,17 +2432,8 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a chat without a chat window carries no post-close clause", %{db: db} do
-    with_postclose_chat_clause(true)
-
     assert :ok =
              HarklightWakes.capture_feed(db, @handle, 1, [feed_chat(1, "request", "open")], :live)
-
-    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
-  end
-
-  test "the post-close clause stays off while its flag is off", %{db: db} do
-    with_postclose_chat_clause(false)
-    capture_late_chat(db, System.system_time(:millisecond) + 60_000)
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
   end
@@ -2643,7 +2767,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive :successor_listener_restored
+    assert_receive :successor_listener_restored, @manager_event_bound_ms
 
     assert {:ok, [["active", nil]]} =
              DB.query(db, "SELECT state,lastError FROM harklight_wake_handles")
@@ -3971,7 +4095,6 @@ defmodule Tightbeam.HarklightWakesTest do
   test "a failed mixed carrier retries only its discussion without losing other health custody",
        %{db: db, session: session} do
     alias Tightbeam.{Gateway, Ledger, NoticeBatcher, Wakes}
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     assert :ok =
@@ -4157,8 +4280,8 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive :listener_started
-    assert_receive :listener_completed
+    assert_receive :listener_started, @manager_event_bound_ms
+    assert_receive :listener_completed, @manager_event_bound_ms
     assert %{state: "complete"} = HarklightWakes.register(db, call)
     refute_receive :listener_started, 100
     :ok = stop_supervised(HarklightWakes)
@@ -4231,7 +4354,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive :listener_completed
+    assert_receive :listener_completed, @manager_event_bound_ms
     assert %{state: "complete"} = HarklightWakes.register(db, call)
 
     assert {:ok, [["complete"]]} =
@@ -4373,6 +4496,12 @@ defmodule Tightbeam.HarklightWakesTest do
     calls = fn -> File.read!(agent <> ".calls") |> String.split("\n", trim: true) |> length() end
     handle_state = fn -> DB.query(db, "SELECT state FROM harklight_wake_handles") end
 
+    # The manager's clock stands still until the outage has begun, so the quiet
+    # delay cannot elapse while the first listener is caught up and before its
+    # failure arrives, however slowly the runner gets there.
+    clock = :atomics.new(1, [])
+    :atomics.put(clock, 1, System.system_time(:millisecond))
+
     start_supervised!(
       {HarklightWakes,
        db: db,
@@ -4381,13 +4510,15 @@ defmodule Tightbeam.HarklightWakesTest do
        retry_jitter: false,
        feed_cooldown_base_ms: 50,
        feed_cooldown_max_ms: 100,
-       feed_steady_delay_ms: 50}
+       feed_steady_delay_ms: 50,
+       wall_now: fn -> :atomics.get(clock, 1) end}
     )
 
     # The listener caught up, then failed, and its retries fail too.
     assert eventually(fn -> File.exists?(agent <> ".calls") and calls.() >= 3 end)
 
     # Past the quiet delay, with the listener still down, the conversation is open.
+    :atomics.add(clock, 1, 1_000)
     Process.sleep(1_000)
     assert {:ok, [[state]]} = handle_state.()
     assert state != "complete"
@@ -5917,7 +6048,7 @@ defmodule Tightbeam.HarklightWakesTest do
            recovery_gather_ms: 60_000}
         )
 
-        assert_receive :listener_failed, 1_000
+        assert_receive :listener_failed, @manager_event_bound_ms
         Process.sleep(2_000)
         :ok = GenServer.call(proxy, {:refusing, false})
 
@@ -5973,7 +6104,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener, outage_notice_delay_ms: 0})
-    assert_receive :listener_failed
+    assert_receive :listener_failed, @manager_event_bound_ms
     origin_key = session.session_key
 
     assert eventually(fn ->
@@ -6064,8 +6195,8 @@ defmodule Tightbeam.HarklightWakesTest do
            } = HarklightWakes.restore_listener(db, call, @handle)
 
     assert origin_key == session.session_key
-    assert_receive {:listener_started, @handle, _vendor_id}
-    assert_receive :reply_captured
+    assert_receive {:listener_started, @handle, _vendor_id}, @manager_event_bound_ms
+    assert_receive :reply_captured, @manager_event_bound_ms
 
     assert {:ok, [[^origin_key, prompt]]} =
              DB.query(
@@ -6151,7 +6282,7 @@ defmodule Tightbeam.HarklightWakesTest do
            } = HarklightWakes.restore_listener(db, receiver_call, @handle)
 
     assert receiver_key == main.session_key
-    assert_receive {:listener_started, @handle, _vendor_id}
+    assert_receive {:listener_started, @handle, _vendor_id}, @manager_event_bound_ms
   end
 
   for saved_error <- ["listener_stopped", "attachment_refused"] do
@@ -6191,12 +6322,12 @@ defmodule Tightbeam.HarklightWakesTest do
       end
 
       start_supervised!({HarklightWakes, db: db, listener: listener})
-      assert_receive {:restored, worker, @handle, nil}
+      assert_receive {:restored, worker, @handle, nil}, @manager_event_bound_ms
       ref = Process.monitor(worker)
       :ok = stop_supervised(HarklightWakes)
-      assert_receive {:DOWN, ^ref, :process, ^worker, :shutdown}
+      assert_receive {:DOWN, ^ref, :process, ^worker, :shutdown}, @manager_event_bound_ms
       start_supervised!({HarklightWakes, db: db, listener: listener})
-      assert_receive {:restored, next, @handle, nil}
+      assert_receive {:restored, next, @handle, nil}, @manager_event_bound_ms
       refute next == worker
       assert {:ok, ^before_entries} = DB.query(db, "SELECT * FROM harklight_wake_entries")
       assert {:ok, ^before_requests} = DB.query(db, "SELECT * FROM harklight_wake_requests")
@@ -6244,7 +6375,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive :refused
+    assert_receive :refused, @manager_event_bound_ms
     :ok = stop_supervised(HarklightWakes)
     start_supervised!({HarklightWakes, db: db, listener: listener})
     refute_receive :refused, 100
@@ -6546,12 +6677,15 @@ defmodule Tightbeam.HarklightWakesTest do
     1 = :erlang.trace(worker, true, [:receive])
 
     File.touch!(agent <> ".fail")
-    assert_receive {:trace, ^worker, :receive, {^port, {:data, read}}}, 1_000
+    assert_receive {:trace, ^worker, :receive, {^port, {:data, read}}}, @manager_event_bound_ms
     assert read =~ diagnostic
     File.touch!(agent <> ".resume")
 
     HarklightWakes.activate(@handle, true)
-    assert_receive {:trace, ^worker, :receive, {^port, {:exit_status, 0}}}, 2_000
+
+    assert_receive {:trace, ^worker, :receive, {^port, {:exit_status, 0}}},
+                   @manager_event_bound_ms
+
     {agent, token}
   end
 
@@ -6792,8 +6926,8 @@ defmodule Tightbeam.HarklightWakesTest do
         {HarklightWakes, db: db, listener: listener, retry_delays: [5], feed_start_spacing_ms: 1}
       )
 
-      assert_receive :tried, 1_000
-      assert_receive :tried, 1_000
+      assert_receive :tried, @manager_event_bound_ms
+      assert_receive :tried, @manager_event_bound_ms
       assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
     end
   end
@@ -7202,7 +7336,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
       assert eventually(fn -> Map.has_key?(:sys.get_state(manager).retry_timers, @handle) end)
       refute eventually(fn -> length(calls.()) > 1 end, 30)
-      assert eventually(fn -> length(calls.()) > 1 end, 1_000)
+      assert eventually(fn -> length(calls.()) > 1 end)
       assert {:ok, [[8]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
       assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
     end
@@ -7446,24 +7580,40 @@ defmodule Tightbeam.HarklightWakesTest do
       end
     end
 
-    start_supervised!(
-      {HarklightWakes,
-       db: db,
-       listener: listener,
-       retry_delays: [1],
-       feed_start_spacing_ms: 1,
-       outage_notice_delay_ms: 500,
-       recovery_gather_ms: 300}
-    )
+    # Outages that start within a tenth of the notice delay of each other are
+    # told together. The manager's clock stands still until both have started,
+    # so a slow runner cannot spread the two failures apart.
+    clock = :atomics.new(1, [])
+    :atomics.put(clock, 1, System.system_time(:millisecond))
 
-    assert_receive {:grouped_worker, @handle, w1}, 2_000
-    assert_receive {:grouped_worker, ^other, w2}, 2_000
+    # Recoveries are gathered until the gather timer fires; the test fires it
+    # once both have been recorded.
+    manager =
+      start_supervised!(
+        {HarklightWakes,
+         db: db,
+         listener: listener,
+         retry_delays: [1],
+         feed_start_spacing_ms: 1,
+         outage_notice_delay_ms: 500,
+         recovery_gather_ms: @manager_event_bound_ms,
+         wall_now: fn -> :atomics.get(clock, 1) end}
+      )
+
+    assert_receive {:grouped_worker, @handle, w1}, @manager_event_bound_ms
+    assert_receive {:grouped_worker, ^other, w2}, @manager_event_bound_ms
 
     send(w1, :fail)
     send(w2, :fail)
 
-    assert_receive {:grouped_worker, @handle, r1}, 2_000
-    assert_receive {:grouped_worker, ^other, r2}, 2_000
+    assert_receive {:grouped_worker, @handle, r1}, @manager_event_bound_ms
+    assert_receive {:grouped_worker, ^other, r2}, @manager_event_bound_ms
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT count(*) FROM harklight_listener_outages") == {:ok, [[2]]}
+           end)
+
+    :atomics.add(clock, 1, 500)
 
     assert eventually(fn ->
              match?(
@@ -7494,8 +7644,15 @@ defmodule Tightbeam.HarklightWakesTest do
 
     send(r1, :recover)
     send(r2, :recover)
-    assert_receive {:grouped_recovered, @handle}, 2_000
-    assert_receive {:grouped_recovered, ^other}, 2_000
+    assert_receive {:grouped_recovered, @handle}, @manager_event_bound_ms
+    assert_receive {:grouped_recovered, ^other}, @manager_event_bound_ms
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT count(*) FROM harklight_outage_recoveries") == {:ok, [[2]]}
+           end)
+
+    assert is_reference(:sys.get_state(manager).recovery_timer)
+    send(manager, :announce_recoveries)
 
     assert eventually(fn ->
              match?(
@@ -7535,7 +7692,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     manager = start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:listening, worker}, 1_000
+    assert_receive {:listening, worker}, @manager_event_bound_ms
     set_origin_state!(db, session.session_key, "retired")
     GenServer.cast(manager, {:origin_changed, session.session_key})
     assert MapSet.member?(:sys.get_state(manager).stopping, @handle)
@@ -7547,7 +7704,7 @@ defmodule Tightbeam.HarklightWakesTest do
     GenServer.cast(manager, {:origin_changed, session.session_key})
     :sys.get_state(manager)
     send(worker, :close)
-    assert_receive {:listening, replacement}, 2_000
+    assert_receive {:listening, replacement}, @manager_event_bound_ms
     refute replacement == worker
 
     assert eventually(fn ->
@@ -9181,7 +9338,7 @@ defmodule Tightbeam.HarklightWakesTest do
       {HarklightWakes, db: db, listener: initial_listener, outage_notice_delay_ms: 0}
     )
 
-    assert_receive :initial_failure_recorded
+    assert_receive :initial_failure_recorded, @manager_event_bound_ms
 
     assert eventually(fn ->
              DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
@@ -9210,7 +9367,7 @@ defmodule Tightbeam.HarklightWakesTest do
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         start_supervised!({HarklightWakes, db: db, listener: retry_listener})
-        assert_receive :restored_failure_recorded, 2_000
+        assert_receive :restored_failure_recorded, @manager_event_bound_ms
         Process.sleep(20)
       end)
 
@@ -9428,7 +9585,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:listener_running, worker}
+    assert_receive {:listener_running, worker}, @manager_event_bound_ms
 
     {:ok, _} =
       DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
@@ -9485,7 +9642,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:listener_running, worker}
+    assert_receive {:listener_running, worker}, @manager_event_bound_ms
 
     {:ok, _} =
       DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
@@ -9564,7 +9721,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:listener_running, worker}
+    assert_receive {:listener_running, worker}, @manager_event_bound_ms
 
     :sys.suspend(HarklightWakes)
 
@@ -9630,7 +9787,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:listener_running, worker}
+    assert_receive {:listener_running, worker}, @manager_event_bound_ms
 
     {:ok, _} =
       DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
@@ -9673,7 +9830,7 @@ defmodule Tightbeam.HarklightWakesTest do
   # HarklightLifecycle bounds with a 5s read deadline, and starts the listener
   # on whatever that read yields. The start can therefore legitimately take as
   # long as that deadline plus the read task's shutdown grace; ExUnit's default
-  # 1s assert_receive window is below the product's own bound. Wait for the
+  # 1s assert_receive window is below the product's own bound. Wait for the, @manager_event_bound_ms
   # event itself and bound only a hang, using twice the product deadline.
   @listener_start_bound_ms 10_000
 
@@ -9900,7 +10057,7 @@ defmodule Tightbeam.HarklightWakesTest do
       {HarklightWakes, db: db, listener: listener, retry_delays: [20], sustain_retries: false}
     )
 
-    assert_receive {:retryable_failure, 1, first_worker}, 1_000
+    assert_receive {:retryable_failure, 1, first_worker}, @manager_event_bound_ms
 
     assert {:ok, [[0]]} =
              DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
@@ -9908,7 +10065,7 @@ defmodule Tightbeam.HarklightWakesTest do
              ])
 
     send(first_worker, :exit_worker)
-    assert_receive {:retryable_failure, 2, final_worker}, 1_000
+    assert_receive {:retryable_failure, 2, final_worker}, @manager_event_bound_ms
 
     assert {:ok, [[0]]} =
              DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
@@ -9976,11 +10133,11 @@ defmodule Tightbeam.HarklightWakesTest do
 
     opts = [db: db, listener: listener, retry_delays: [1], outage_notice_delay_ms: 0]
     start_supervised!({HarklightWakes, opts})
-    assert_receive {:outage_worker, original}
+    assert_receive {:outage_worker, original}, @manager_event_bound_ms
     send(original, :fail)
-    assert_receive {:outage_worker, second}, 1_000
+    assert_receive {:outage_worker, second}, @manager_event_bound_ms
     send(second, :catch_up)
-    assert_receive :caught_up
+    assert_receive :caught_up, @manager_event_bound_ms
 
     assert eventually(fn ->
              match?(
@@ -9993,15 +10150,15 @@ defmodule Tightbeam.HarklightWakesTest do
              Tightbeam.HarklightListenerOutage.pending(db)
 
     send(second, :sse_failed)
-    assert_receive {:outage_worker, _}, 1_000
+    assert_receive {:outage_worker, _}, @manager_event_bound_ms
     assert :ok = stop_supervised(HarklightWakes)
     start_supervised!({HarklightWakes, opts})
-    assert_receive {:outage_worker, resumed}
+    assert_receive {:outage_worker, resumed}, @manager_event_bound_ms
 
     send(resumed, :catch_up)
-    assert_receive :caught_up
+    assert_receive :caught_up, @manager_event_bound_ms
     send(resumed, :fresh)
-    assert_receive :replayed
+    assert_receive :replayed, @manager_event_bound_ms
 
     assert {:ok, [[@handle, ^episode, ^started, ^notice]]} =
              Tightbeam.HarklightListenerOutage.pending(db)
@@ -10020,7 +10177,7 @@ defmodule Tightbeam.HarklightWakesTest do
              ])
 
     send(resumed, :new_change)
-    assert_receive :captured
+    assert_receive :captured, @manager_event_bound_ms
     assert {:ok, []} = Tightbeam.HarklightListenerOutage.pending(db)
 
     assert eventually(fn ->
@@ -10072,7 +10229,7 @@ defmodule Tightbeam.HarklightWakesTest do
     ]
 
     manager = start_supervised!({HarklightWakes, opts})
-    assert_receive {:feed, original}
+    assert_receive {:feed, original}, @manager_event_bound_ms
     send(original, :drop)
 
     assert eventually(fn ->
@@ -10101,7 +10258,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
     :atomics.put(clock, 1, issued + 600_000)
     :ok = DB.execute(db, "DROP TRIGGER reject_outage")
-    assert_receive {:feed, retry}, 1_000
+    assert_receive {:feed, retry}, @manager_event_bound_ms
     send(retry, :fail)
 
     assert eventually(fn ->
@@ -10119,9 +10276,9 @@ defmodule Tightbeam.HarklightWakesTest do
 
     :ok = stop_supervised(HarklightWakes)
     start_supervised!({HarklightWakes, opts})
-    assert_receive {:feed, replacement}, 1_000
+    assert_receive {:feed, replacement}, @manager_event_bound_ms
     send(replacement, :fail)
-    assert_receive {:feed, _}, 1_000
+    assert_receive {:feed, _}, @manager_event_bound_ms
 
     assert {:ok, [[@handle, ^episode, ^issued, ^notice]]} =
              Tightbeam.HarklightListenerOutage.pending(db)
@@ -10491,7 +10648,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert :in_progress = GenServer.call(manager, {:retry_handle, @handle})
     assert File.read!(calls) |> String.split("\n", trim: true) == [@handle, second]
 
-    assert {:listening, %{}} = Task.await(retry, 3_000)
+    assert {:listening, %{}} = Task.await(retry, @manager_event_bound_ms)
 
     assert eventually(fn ->
              File.read!(calls) |> String.split("\n", trim: true) == [
@@ -10537,7 +10694,7 @@ defmodule Tightbeam.HarklightWakesTest do
     prepare = "SELECT sessionKey,host,vendorSessionId,state"
     assert :ok = GenServer.call(proxy, {:refuse, prepare})
     first = Task.async(fn -> GenServer.call(manager, {:retry_handle, @handle}, :infinity) end)
-    assert_receive {:refused_sql, ^prepare}
+    assert_receive {:refused_sql, ^prepare}, @manager_event_bound_ms
 
     assert eventually(fn ->
              state = :sys.get_state(manager)
@@ -10547,8 +10704,8 @@ defmodule Tightbeam.HarklightWakesTest do
            end)
 
     assert :in_progress = GenServer.call(manager, {:retry_handle, @handle})
-    assert {:listening, %{}} = Task.await(first, 2_000)
-    assert_receive :ready_after_deferral
+    assert {:listening, %{}} = Task.await(first, @manager_event_bound_ms)
+    assert_receive :ready_after_deferral, @manager_event_bound_ms
     assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
   end
 
@@ -10603,7 +10760,9 @@ defmodule Tightbeam.HarklightWakesTest do
              end)
 
       set_origin_state!(db, session.session_key, "retired")
-      assert {:failed, "listener receiver is no longer eligible", _} = Task.await(retry, 2_000)
+
+      assert {:failed, "listener receiver is no longer eligible", _} =
+               Task.await(retry, @manager_event_bound_ms)
 
       state = :sys.get_state(manager)
       assert state.admission_queue == []
@@ -10618,11 +10777,22 @@ defmodule Tightbeam.HarklightWakesTest do
 
       set_origin_state!(db, session.session_key, "active")
       HarklightWakes.activate(@handle, true)
-      refute_receive :feed_open, 350
+
+      # Activation's own start attempt is checked asynchronously, and a retry is
+      # answered as in progress until it ends. Wait for it to end, then show it
+      # did not open the feed.
+      await_manager_state(
+        manager,
+        &(&1.workers == %{} and &1.admission_queue == [] and is_nil(&1.admission_timer) and
+            &1.gone_tasks == %{} and MapSet.size(&1.starts_in_flight) == 0 and
+            not MapSet.member?(&1.deferred, @handle))
+      )
+
+      refute_received :feed_open
       assert {:ok, [[@handle]]} = DB.query(db, "SELECT handle FROM #{table}")
 
       assert {:listening, %{}} = GenServer.call(manager, {:retry_handle, @handle}, :infinity)
-      assert_receive :feed_open
+      assert_receive :feed_open, @manager_event_bound_ms
       assert {:ok, []} = DB.query(db, "SELECT handle FROM #{table}")
     end
   end
@@ -10630,7 +10800,7 @@ defmodule Tightbeam.HarklightWakesTest do
   defp replace_feed_manager(manager) do
     monitor = Process.monitor(manager)
     Process.exit(manager, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^manager, :killed}, 1_000
+    assert_receive {:DOWN, ^monitor, :process, ^manager, :killed}, @manager_event_bound_ms
 
     assert eventually(fn ->
              current = Process.whereis(HarklightWakes)
@@ -10640,54 +10810,6 @@ defmodule Tightbeam.HarklightWakesTest do
     Process.whereis(HarklightWakes)
   end
 
-  test "a live focus frame proves recovery after an empty catch-up", %{db: db} do
-    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
-    now = System.system_time(:millisecond)
-
-    assert {:ok, [@handle, episode, ^now, nil]} =
-             DB.transaction(db, fn txn ->
-               Tightbeam.HarklightListenerOutage.start_in_txn(
-                 txn,
-                 @handle,
-                 {"listener_terminated", nil, nil},
-                 now
-               )
-             end)
-
-    assert {:ok, :notified} =
-             Tightbeam.HarklightListenerOutage.notify(db, @handle, episode, now, 0)
-
-    gate = Path.join(System.tmp_dir!(), "live-focus-#{System.unique_integer([:positive])}")
-    on_exit(fn -> File.rm(gate) end)
-
-    fake_harklight_agent!("""
-    printf '%s\n' '{"kind":"caught_up","rev":5}' '{"kind":"focus","data":{}}'
-    while [ ! -f '#{gate}' ]; do sleep 0.05; done
-    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}'
-    while :; do sleep 1; done
-    """)
-
-    manager = start_supervised!({HarklightWakes, db: db})
-
-    assert eventually(fn ->
-             state = :sys.get_state(manager)
-             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
-           end)
-
-    assert {:ok, [[@handle, ^episode, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
-    File.write!(gate, "")
-    assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
-
-    assert eventually(fn ->
-             DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
-               "w_harklight_listening_" <> episode
-             ]) == {:ok, [[1]]}
-           end)
-
-    assert {:ok, [[5]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
-  end
-
-  @tag :focus_optin
   test "with opt-in focus a live focus frame is ignored without a database write", %{db: db} do
     :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
     now = System.system_time(:millisecond)
@@ -10749,7 +10871,6 @@ defmodule Tightbeam.HarklightWakesTest do
              ])
   end
 
-  @tag :focus_optin
   test "with opt-in focus the steady timer still finishes a recovered outage", %{db: db} do
     :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
     now = System.system_time(:millisecond)
@@ -10783,63 +10904,6 @@ defmodule Tightbeam.HarklightWakesTest do
            end)
   end
 
-  test "an overloaded focus outage completion keeps the live feed and completes later", %{
-    db: db
-  } do
-    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
-    now = System.system_time(:millisecond)
-
-    assert {:ok, [@handle, _episode, ^now, nil]} =
-             DB.transaction(db, fn txn ->
-               Tightbeam.HarklightListenerOutage.start_in_txn(
-                 txn,
-                 @handle,
-                 {"listener_terminated", nil, nil},
-                 now
-               )
-             end)
-
-    gate = Path.join(System.tmp_dir!(), "focus-overload-#{System.unique_integer([:positive])}")
-    on_exit(fn -> File.rm(gate) end)
-
-    fake_harklight_agent!("""
-    printf '%s\n' '{"kind":"caught_up","rev":5}'
-    while [ ! -f '#{gate}' ]; do sleep 0.05; done
-    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}'
-    while :; do sleep 1; done
-    """)
-
-    proxy = start_supervised!({OverloadedWritesDB, {db, self()}})
-    manager = start_supervised!({HarklightWakes, db: proxy})
-
-    assert eventually(fn ->
-             state = :sys.get_state(manager)
-             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
-           end)
-
-    [worker] = Map.values(:sys.get_state(manager).workers)
-
-    log =
-      capture_log(fn ->
-        :ok = GenServer.call(proxy, {:refusing, true})
-        File.write!(gate, "")
-        assert_receive {:write_refused, _}, 5_000
-        assert_receive {:write_refused, _}, 5_000
-
-        # The refusals neither end the feed nor stop its retries.
-        assert Process.alive?(worker)
-        assert {:ok, [[@handle, _, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
-
-        :ok = GenServer.call(proxy, {:refusing, false})
-        assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
-      end)
-
-    assert Process.alive?(worker)
-    assert :sys.get_state(manager).workers |> Map.values() == [worker]
-    refute log =~ "capture_unavailable"
-    refute log =~ "feed outage completion failed"
-  end
-
   test "empty catch-up keeps counting consecutive failures", %{db: db} do
     test_pid = self()
 
@@ -10855,7 +10919,7 @@ defmodule Tightbeam.HarklightWakesTest do
       )
 
     for _ <- 1..3 do
-      assert_receive {:listener_started, worker}, 1_000
+      assert_receive {:listener_started, worker}, @manager_event_bound_ms
       send(worker, :drop)
     end
 
@@ -10893,7 +10957,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
     refute_receive :reattached, 30
     set_origin_state!(db, session.session_key, "active")
-    assert_receive :reattached
+    assert_receive :reattached, @manager_event_bound_ms
 
     assert {:ok, [["active", nil]]} =
              DB.query(db, "SELECT state,lastError FROM harklight_wake_handles")
@@ -10941,7 +11005,7 @@ defmodule Tightbeam.HarklightWakesTest do
              )
 
     result = HarklightWakes.retry_command(db, %{params: %{message_id: "request"}})
-    assert_receive {:retry_listener_started, listener_pid}
+    assert_receive {:retry_listener_started, listener_pid}, @manager_event_bound_ms
 
     assert %{selector: "message", counts: %{listening: 1}, results: [handle_result]} = result
     assert handle_result.outcome == "listening"
@@ -11014,13 +11078,15 @@ defmodule Tightbeam.HarklightWakesTest do
     ]
 
     start_supervised!({HarklightWakes, opts})
-    assert_receive {:listener_started, 1, first_listener}
+    assert_receive {:listener_started, 1, first_listener}, @manager_event_bound_ms
     first_ref = Process.monitor(first_listener)
     :ok = stop_supervised(HarklightWakes)
-    assert_receive {:DOWN, ^first_ref, :process, ^first_listener, :shutdown}
+
+    assert_receive {:DOWN, ^first_ref, :process, ^first_listener, :shutdown},
+                   @manager_event_bound_ms
 
     start_supervised!({HarklightWakes, opts})
-    assert_receive :restart_feed_failed
+    assert_receive :restart_feed_failed, @manager_event_bound_ms
 
     assert {:ok, [["unavailable"]]} =
              DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle])
@@ -11028,7 +11094,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{counts: %{listening: 1}, results: [%{outcome: "listening"}]} =
              HarklightWakes.retry_command(db, %{params: %{message_id: "request"}})
 
-    assert_receive {:listener_started, 3, _retry_listener}
+    assert_receive {:listener_started, 3, _retry_listener}, @manager_event_bound_ms
     reply = event(1, "discussion", "same-origin reply after retry")
     assert :ok = HarklightWakes.capture_line(db, @handle, reply)
     assert :ok = HarklightWakes.capture_line(db, @handle, reply)
@@ -11083,15 +11149,15 @@ defmodule Tightbeam.HarklightWakesTest do
     manager =
       start_supervised!({HarklightWakes, db: db, listener: listener, retry_delays: [5_000]})
 
-    assert_receive {:recovery_listener_started, 0}
+    assert_receive {:recovery_listener_started, 0}, @manager_event_bound_ms
     assert eventually(fn -> Map.has_key?(:sys.get_state(manager).retry_timers, @handle) end)
 
     assert %{counts: %{listening: 1}, results: [%{outcome: "listening"}]} =
              HarklightWakes.retry_command(db, %{params: %{handle: @handle}})
 
     assert :sys.get_state(manager).retry_timers == %{}
-    assert_receive {:recovery_listener_started, 1}
-    assert_receive :recovery_feed_ready, 1_000
+    assert_receive {:recovery_listener_started, 1}, @manager_event_bound_ms
+    assert_receive :recovery_feed_ready, @manager_event_bound_ms
 
     assert %{counts: %{not_failed: 1}, results: [%{outcome: "not_failed", state: "active"}]} =
              HarklightWakes.retry_command(db, %{params: %{handle: @handle}})
@@ -11147,7 +11213,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     manager = start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:listening, listener_pid}
+    assert_receive {:listening, listener_pid}, @manager_event_bound_ms
 
     await_manager_state(manager, &is_nil(&1.restore_task))
 
@@ -11199,7 +11265,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{selector: "all", counts: %{listening: 1}, results: [%{outcome: "listening"}]} =
              HarklightWakes.retry_command(db, %{params: %{all: true}})
 
-    assert_receive {:listening, listener_pid}
+    assert_receive {:listening, listener_pid}, @manager_event_bound_ms
     assert :sys.get_state(manager).workers == %{@handle => listener_pid}
 
     assert %{counts: %{not_failed: 1}, results: [%{outcome: "not_failed", state: "active"}]} =
@@ -11405,7 +11471,7 @@ defmodule Tightbeam.HarklightWakesTest do
     manager =
       start_supervised!({HarklightWakes, db: proxy, feed_state_retry_delays: [10, 20]})
 
-    for _ <- 1..3, do: assert_receive(:feed_state_refused, 2_000)
+    for _ <- 1..3, do: assert_receive(:feed_state_refused, @manager_event_bound_ms)
 
     assert eventually(fn ->
              DB.query(db, "SELECT COUNT(*) FROM harklight_wake_deliveries") == {:ok, [[1]]}
@@ -11447,7 +11513,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:startup_listener_started, listener_pid}
+    assert_receive {:startup_listener_started, listener_pid}, @manager_event_bound_ms
 
     assert %{counts: %{in_progress: 1}, results: [%{outcome: "in_progress"}]} =
              HarklightWakes.retry_command(db, %{params: %{handle: @handle}})
@@ -11553,11 +11619,11 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener, retry_delays: [1]})
-    assert_receive {:started, old, @handle, vendor}
+    assert_receive {:started, old, @handle, vendor}, @manager_event_bound_ms
     ref = Process.monitor(old)
     send(old, :fail)
-    assert_receive {:DOWN, ^ref, :process, ^old, :normal}
-    assert_receive {:started, new, @handle, ^vendor}
+    assert_receive {:DOWN, ^ref, :process, ^old, :normal}, @manager_event_bound_ms
+    assert_receive {:started, new, @handle, ^vendor}, @manager_event_bound_ms
     refute new == old
 
     assert {:ok, [["active", nil]]} =
@@ -11579,15 +11645,15 @@ defmodule Tightbeam.HarklightWakesTest do
       {HarklightWakes, db: db, listener: listener, retry_delays: [1], sustain_retries: false}
     )
 
-    assert_receive :attempt
-    assert_receive :attempt
+    assert_receive :attempt, @manager_event_bound_ms
+    assert_receive :attempt, @manager_event_bound_ms
     refute_receive :attempt, 30
     refute File.exists?(calls)
 
     # An activation while the last worker is winding down is not a later one.
     assert eventually(fn -> :sys.get_state(HarklightWakes).workers == %{} end)
     HarklightWakes.activate(@handle)
-    assert_receive :attempt
+    assert_receive :attempt, @manager_event_bound_ms
   end
 
   test "an irrecoverable feed refusal is recorded without ending the session", %{db: db} do
@@ -11605,7 +11671,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener, retry_delays: [1]})
-    assert_receive :attempt
+    assert_receive :attempt, @manager_event_bound_ms
 
     assert eventually(fn ->
              case DB.query(db, "SELECT lastError FROM harklight_wake_handles WHERE handle=?1", [
@@ -11634,7 +11700,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:listener_running, _worker}
+    assert_receive {:listener_running, _worker}, @manager_event_bound_ms
 
     {:ok, _} =
       DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
@@ -11675,11 +11741,11 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:listener_running, worker}
+    assert_receive {:listener_running, worker}, @manager_event_bound_ms
     ref = Process.monitor(worker)
 
     set_origin_state!(db, session.session_key, "retired")
-    assert_receive {:DOWN, ^ref, :process, ^worker, :shutdown}
+    assert_receive {:DOWN, ^ref, :process, ^worker, :shutdown}, @manager_event_bound_ms
 
     assert {:ok, [["unavailable", "origin_unavailable"]]} =
              DB.query(db, "SELECT state,lastError FROM harklight_wake_handles WHERE handle=?1", [
@@ -11705,12 +11771,12 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive {:listener_running, old_worker, nil}
+    assert_receive {:listener_running, old_worker, nil}, @manager_event_bound_ms
     ref = Process.monitor(old_worker)
 
     Org.append_pointer(db, session.session_key, "vendor-next", "loaded")
-    assert_receive {:DOWN, ^ref, :process, ^old_worker, :shutdown}
-    assert_receive {:listener_running, new_worker, "vendor-next"}
+    assert_receive {:DOWN, ^ref, :process, ^old_worker, :shutdown}, @manager_event_bound_ms
+    assert_receive {:listener_running, new_worker, "vendor-next"}, @manager_event_bound_ms
     refute old_worker == new_worker
   end
 
@@ -11731,7 +11797,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive :listener_completed
+    assert_receive :listener_completed, @manager_event_bound_ms
     Org.retire(db, session.session_key, "user:owner", 60_000)
     :sys.get_state(HarklightWakes)
     session_key = session.session_key
@@ -12597,7 +12663,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{outcome: "outcome_unknown", wake_effect: "none", op_id: first} =
              HarklightSend.change_request(db, caller, "retract", runner: uncertain)
 
-    assert_receive {:operation, ^first, saved_request}
+    assert_receive {:operation, ^first, saved_request}, @manager_event_bound_ms
 
     assert %{op_id: ^first, request: ^saved_request, state: "pending"} =
              HarklightLifecycle.lookup_change(db, "request")
@@ -13209,7 +13275,6 @@ defmodule Tightbeam.HarklightWakesTest do
     call: call
   } do
     migrated_from_01!(db)
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     assert :ok = HarklightWakes.capture_line(db, @handle, event(1, "discussion", "sealed reply"))
     [carrier] = Tightbeam.NoticeBatcher.recover(db, System.system_time(:millisecond) + 1000)
@@ -13245,7 +13310,6 @@ defmodule Tightbeam.HarklightWakesTest do
     db: db,
     call: call
   } do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     bind_extra(db, call, "second")
 
@@ -14293,7 +14357,7 @@ defmodule Tightbeam.HarklightWakesTest do
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
 
-    assert_receive {:listener_started, @handle, "saved-vendor"}
+    assert_receive {:listener_started, @handle, "saved-vendor"}, @manager_event_bound_ms
     assert :ok = HarklightWakes.capture_line(db, @handle, event(1, "discussion", "After restart"))
 
     assert {:ok, [[1]]} =
@@ -14391,9 +14455,11 @@ defmodule Tightbeam.HarklightWakesTest do
              )
 
     assert_receive {:receipt,
-                    ["receipt", "--item-id", "request", "--entry-id", "101", "--agent", "Origin"]}
+                    ["receipt", "--item-id", "request", "--entry-id", "101", "--agent", "Origin"]},
+                   @manager_event_bound_ms
 
-    assert_receive {:receipt, ["receipt", "--item-id", "request", "--agent", "Origin"]}
+    assert_receive {:receipt, ["receipt", "--item-id", "request", "--agent", "Origin"]},
+                   @manager_event_bound_ms
 
     refute_receive {:receipt, _args}
 
@@ -14418,7 +14484,8 @@ defmodule Tightbeam.HarklightWakesTest do
                       "--agent",
                       agent_name,
                       "--rerouted"
-                    ]}
+                    ]},
+                   @manager_event_bound_ms
 
     assert agent_name == follower.display_name
 
@@ -14494,7 +14561,8 @@ defmodule Tightbeam.HarklightWakesTest do
                           "1",
                           "--agent",
                           "Origin"
-                        ]}
+                        ]},
+                       @manager_event_bound_ms
       end
 
       refute_receive {:retry_receipt, _}
@@ -14557,7 +14625,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   defp health_receipt_redelivery!(db, receiver, lineage, original_dispatched \\ false) do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     assert :ok =
@@ -14843,7 +14910,7 @@ defmodule Tightbeam.HarklightWakesTest do
            } = HarklightSend.change_request(db, request_call, command, runner: uncertain_runner)
 
     assert reason =~ "harklight-settle"
-    assert_receive {:external_change_request, ^command, saved_request}
+    assert_receive {:external_change_request, ^command, saved_request}, @manager_event_bound_ms
 
     assert %{op_id: ^op_id, request: ^saved_request, state: "pending"} =
              HarklightLifecycle.lookup_change(db, "request")
@@ -15182,7 +15249,7 @@ defmodule Tightbeam.HarklightWakesTest do
                runner: runner
              )
 
-    assert_receive {:write_receipt, op}
+    assert_receive {:write_receipt, op}, @manager_event_bound_ms
 
     assert %{outcome: "acknowledged"} =
              HarklightAgentActions.acknowledge(
@@ -15232,7 +15299,7 @@ defmodule Tightbeam.HarklightWakesTest do
                  [runner: runner]
                ])
 
-      assert_receive {:native_write, ^op}
+      assert_receive {:native_write, ^op}, @manager_event_bound_ms
 
       for settlement <- [
             %{op_id: op},
@@ -15352,12 +15419,13 @@ defmodule Tightbeam.HarklightWakesTest do
 
     assert agent_accounts() == []
 
+    # A named connection uses its qualified original operation selector.
     hosted_op = send_on_account!(db, call, runner, Map.put(params, :account, "hosted"))
 
     assert %{outcome: "committed", wake_effect: "kept"} =
              HarklightSend.change_request(
                db,
-               %{call | params: %{message_id: "hosted-item", base_revision: 1, title: "Revised"}},
+               %{call | params: %{message_id: hosted_op, base_revision: 1, title: "Revised"}},
                "revise",
                runner: runner
              )
@@ -15413,7 +15481,11 @@ defmodule Tightbeam.HarklightWakesTest do
     refute Map.has_key?(JSON.decode!(default_payload), "account")
 
     assert %{account: "hosted", command: "revise"} =
-             HarklightLifecycle.lookup_change(db, "hosted-item")
+             HarklightLifecycle.lookup_change(
+               db,
+               hosted_op,
+               HarklightLifecycle.lookup(db, hosted_op)
+             )
 
     assert {:ok, "hosted"} = Tightbeam.HarklightAccounts.for_handle(db, @hosted_handle)
     assert {:ok, nil} = Tightbeam.HarklightAccounts.for_handle(db, @default_handle)
@@ -15577,7 +15649,7 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     start_supervised!({HarklightWakes, db: db, listener: listener})
-    assert_receive :listener_running
+    assert_receive :listener_running, @manager_event_bound_ms
 
     {:ok, _} =
       DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [

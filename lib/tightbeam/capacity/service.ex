@@ -1,11 +1,10 @@
 defmodule Tightbeam.Capacity.Service do
   @moduledoc false
 
-  alias Tightbeam.{Credentials, ProviderAccounts}
-  alias Tightbeam.Capacity.{Collector, ReadPolicy, Refresh, Store, View}
-  alias Tightbeam.Harness.{CapacityProbe, Support}
-
-  @claude_provider to_string(Tightbeam.Harness.Claude.credential_provider())
+  alias Tightbeam.{Credentials, Harness, ProviderAccounts}
+  alias Tightbeam.Capacity.{Collector, Discovery, ReadPolicy, Refresh, Store, View}
+  alias Tightbeam.Harness.{CapacityProbe, SignInRenewal, Support}
+  alias Tightbeam.HarnessHealth.AccountLogin
 
   def start_link(config) do
     db = config.db
@@ -15,10 +14,12 @@ defmodule Tightbeam.Capacity.Service do
            task_supervisor: Tightbeam.TurnTaskSupervisor,
            entry: &Store.entry(db, &1),
            eligible?: &eligible?(ProviderAccounts.get(db, &1)),
-           collect: &collect(config, &1, &2)
+           collect: &collect(config, &1, &2),
+           on_cycle: fn -> discover(config) end
          ) do
       {:ok, server} ->
         track(db, server)
+        discover(config, server)
         {:ok, server}
 
       error ->
@@ -32,6 +33,19 @@ defmodule Tightbeam.Capacity.Service do
 
   def track(db, server \\ __MODULE__) do
     Refresh.track(server, Enum.map(accounts(db), & &1["id"]))
+  end
+
+  @doc """
+  Register the shared logins registered harnesses already hold on each host,
+  then track whatever that added. Runs when capacity starts and on each refresh
+  cycle, so a host registered or provisioned later appears without a restart.
+  Runs off the caller's process because a harness may reach a remote host to
+  find its login.
+  """
+  def discover(config, server \\ __MODULE__) do
+    Task.Supervisor.start_child(Tightbeam.TurnTaskSupervisor, fn ->
+      if Discovery.run(config) > 0, do: track(config.db, server)
+    end)
   end
 
   def accounts(db) do
@@ -109,11 +123,18 @@ defmodule Tightbeam.Capacity.Service do
 
   def health(db) do
     inputs = Enum.map(accounts(db), &{&1, Store.entry(db, &1["id"])})
-    View.health(inputs, CapacityProbe.local_cli_availability())
+    View.health(inputs, cli_availability())
+  end
+
+  defp cli_availability do
+    Map.new(Harness.capacity_modules(), fn module ->
+      {to_string(module.credential_provider()), Harness.capacity_cli_available?(module)}
+    end)
   end
 
   def error_message(code) do
     case code do
+      "CAPACITY_UNSUPPORTED" -> "This harness does not report quota usage."
       "NO_ACCOUNTS_ONBOARDED" -> "There are no subscription accounts to read."
       "CREDENTIAL_EXPIRED" -> "The credential is expired and could not safely be refreshed."
       "UPSTREAM_TIMEOUT" -> "The capacity request timed out."
@@ -133,7 +154,9 @@ defmodule Tightbeam.Capacity.Service do
                hub: Tightbeam.Firehose.Hub
              ) do
           {:ok, _, current} ->
-            maybe_renew_claude(config, account, outcome)
+            maybe_renew_credential(config, account, outcome)
+            maybe_mark_found_login(config, account, outcome)
+            maybe_report_working_sign_in(config, account, outcome)
             {:ok, current}
 
           :superseded ->
@@ -148,46 +171,102 @@ defmodule Tightbeam.Capacity.Service do
     end
   end
 
-  defp maybe_renew_claude(
+  defp maybe_renew_credential(
          %{provider_accounts_enabled: true} = config,
-         %{"provider" => @claude_provider, "loginState" => "signed_in"} = account,
+         %{"loginState" => "signed_in"} = account,
          {:error, %{code: "CREDENTIAL_EXPIRED"}}
        ) do
+    module = Harness.enabled_module(account["harness"])
+
+    with true <- module != nil and Harness.capacity_credential_renewal?(module),
+         {:ok, %{target: target, home: home}} <- Credentials.account_target(config, account) do
+      path = Credentials.credential_path(home, module.credential_provider())
+
+      metadata_context = Map.put(target, :options, %{sh: stdout_runner(config)})
+
+      renewal =
+        Support.renewal_by_file(metadata_context, path, fn ->
+          renew_capacity_login(config, account, module)
+        end)
+
+      if renewal == :renewed,
+        do: Tightbeam.HarnessHealth.RecoverySchedule.sign_in_renewed(config.db, account)
+    end
+
+    :ok
+  end
+
+  defp maybe_renew_credential(_, _, _), do: :ok
+
+  defp renew_capacity_login(config, account, module) do
     result =
       Credentials.with_idle_account_writer(config, account, fn %{target: target, home: home} ->
         case ProviderAccounts.get(config.db, account["id"]) do
           %{"loginState" => "signed_in"} ->
-            executable = Path.join(probe_bin_dir(target), "tightbeam")
-            CapacityProbe.claude_renewal_argv(executable, home)
+            Harness.capacity_credential_renewal(module, CapacityProbe.executable(target), home)
 
           _ ->
             {:error, :account_writer_target_changed}
         end
       end)
 
-    CapacityProbe.log_claude_renewal_warnings(result)
-    result
-  end
+    CapacityProbe.log_renewal_diagnostics(result, Harness.capacity_renewal_diagnostics(module))
 
-  defp maybe_renew_claude(_, _, _), do: :ok
-
-  defp read_only(config, %{"provider" => provider} = account) do
-    case Credentials.account_target(config, account) do
-      {:ok, %{target: target, home: home}} ->
-        target = Map.put(target, :sh, config[:sh_out] || (&Support.system_cmd_out/1))
-        executable = Path.join(probe_bin_dir(target), "tightbeam")
-        path = Credentials.credential_path(home, CapacityProbe.provider_atom(provider))
-        CapacityProbe.read(target, executable, provider, path)
-
-      {:error, :unknown_host} ->
-        {:error, %{code: "HOST_UNREACHABLE"}}
+    case result do
+      {:ok, {_output, 0}} -> :ok
+      _ -> {:refused, :capacity_renewal_failed}
     end
   end
 
-  defp probe_bin_dir(%{host_config: %{ssh: nil}, cli_bin: cli_bin}), do: cli_bin
+  # A shared login discovery found is unverified until its provider answers.
+  defp maybe_mark_found_login(config, %{"loginState" => state} = account, {:ok, _sample})
+       when state in ["unknown", "needs_sign_in"],
+    do: AccountLogin.mark_found_login_working(config.db, account)
 
-  defp probe_bin_dir(%{host_config: host}),
-    do: host[:cli_bin] || Path.join(host.base_dir, "bin")
+  defp maybe_mark_found_login(_config, _account, _outcome), do: :ok
+
+  # A usage read the provider answered means the sign-in works
+  # (`TIGHTBEAM_SIGN_IN_RENEWAL`), so marks that recorded it as rejected are
+  # cleared.
+  defp maybe_report_working_sign_in(config, account, {:ok, _sample}) do
+    module = Harness.enabled_module(account["harness"])
+
+    if module && SignInRenewal.enabled?(),
+      do: SignInRenewal.sign_in_works(config.db, account, module)
+
+    :ok
+  end
+
+  defp maybe_report_working_sign_in(_config, _account, _outcome), do: :ok
+
+  defp read_only(config, %{"harness" => harness} = account) do
+    case Harness.enabled_module(harness) do
+      nil ->
+        {:error, %{code: "CAPACITY_UNSUPPORTED"}}
+
+      module ->
+        case Credentials.account_target(config, account) do
+          {:ok, %{target: target, home: home}} ->
+            target = Map.put(target, :sh, stdout_runner(config))
+
+            request = %{
+              account: account,
+              home: home,
+              probe_executable: CapacityProbe.executable(target)
+            }
+
+            case Harness.capacity_usage(module, target, request) do
+              {:unsupported, _reason} -> {:error, %{code: "CAPACITY_UNSUPPORTED"}}
+              result -> result
+            end
+
+          {:error, :unknown_host} ->
+            {:error, %{code: "HOST_UNREACHABLE"}}
+        end
+    end
+  end
+
+  defp stdout_runner(config), do: config[:sh_out] || (&Support.system_cmd_out/1)
 
   defp now, do: System.system_time(:millisecond)
 end

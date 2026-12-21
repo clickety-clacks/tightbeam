@@ -16,6 +16,24 @@ Endpoints:
   GET  /v1/models            Model list (see "models" below), in a shape
                              both the Anthropic and OpenAI clients accept.
   GET  /v1/models/<id>       One model from that list.
+  GET  /backend-api/codex/models
+                             The ChatGPT account's model list, which Tightbeam
+                             reads for a Codex subscription login. Answers 200
+                             only to the access token /oauth/token issues; any
+                             other token gets the 401 an aged-out or rejected
+                             login gets.
+  GET  /backend-api/wham/accounts/check
+  GET  /backend-api/wham/usage
+                             The ChatGPT account's sign-in check and its usage,
+                             answered like the model list, and only when the
+                             script has "codex_login" (see below).
+  GET  /api/oauth/usage
+  GET  /api/oauth/profile    A Claude account's usage and profile, only when
+                             the script has "used_up" (see below).
+  POST /oauth/token          Codex's login renewal (codex is pointed here with
+                             CODEX_REFRESH_TOKEN_URL_OVERRIDE). Issues new
+                             tokens, or refuses the refresh token
+                             "e2e-rejected-refresh" as expired.
 
 Usage: fake_model.py --port PORT --script RULES.json --log REQUESTS.jsonl
 
@@ -38,6 +56,23 @@ Script format (JSON):
 different models to Anthropic clients (requests carrying anthropic-version)
 and OpenAI clients. Without it, FAKE_MODEL_MODELS (the same JSON) applies.
 
+"codex_login" is whether OpenAI accepts the Codex subscription login at this
+moment: "working", "rejected" or "unavailable". While "rejected", every account
+endpoint answers 401, whatever the login holds and even just after a renewal.
+While "unavailable", the sign-in check answers 503 and the rest works. A test
+flips it to have one login rejected, work again and be rejected again.
+
+The real Codex adapter reports such a login as signed out only on a path the
+two states are shaped for. A running Codex keeps a sign-in check that worked,
+so it asks again only if the check was "unavailable" when it started. And the
+adapter reports what a session load found, rather than failing that load, only
+when the check takes over a second, so a "rejected" check takes longer.
+
+"used_up" lists the accounts that are out of usage at this moment: a ChatGPT
+account by its account id, a Claude one by its access token, which starts with
+"e2e-". Their model requests are refused as the provider refuses them, and
+their usage reads 100 percent.
+
 A rule matches when its "when.text" occurs in the latest user-authored text of
 the request. The first matching rule wins; otherwise "default" applies.
 
@@ -45,11 +80,22 @@ the request. The first matching rule wins; otherwise "default" applies.
   reply.slow   with reply.text: take that many seconds, streaming the text a
                line at a time (a turn long enough to cancel, interrupt or
                overlap). A plain JSON reply waits, then answers.
+  reply.usage_limit
+               with true, refuse a Messages or Responses request as an account
+               that has used up its Claude or Codex plan is refused (429).
+  reply.refuse
+               {"status", "body"}: refuse a Responses or Chat Completions request
+               with that status and JSON body.
+  reply.fail   {"code", "message"}: start a Responses stream, send reply.text
+               if given, then end it as failed with that error.
   reply.shell  answer with one shell tool call running that command, in the
                form the request's tools call for (Anthropic Bash; Responses
                exec_command function, code-mode exec, or shell function; Chat
                Completions bash function; Gemini run_command or
                run_shell_command function).
+  reply.background
+               with reply.shell and true, have Claude run it as a background
+               task. Codex leaves any long command running by itself.
   then         used once the request carries the tool's result: answer with
                "then.text", followed by the tool output when "then.echo" is true.
 
@@ -60,15 +106,44 @@ A shell reply for a request with no shell tool (a side request such as a title)
 falls back to "default".
 
 Each request is logged as one JSON line: method, path, API, header names (never
-values), model, stream flag, tool names, the rule applied and the reply kind.
+values), the account and the conversation it names, model, stream flag, tool
+names, the rule applied and the reply kind.
 """
 import argparse
+import base64
 import json
 import os
 import sys
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+
+def unsigned_jwt(claims):
+    part = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+    return "%s.%s.e2e" % (part({"alg": "none", "typ": "JWT"}), part(claims))
+
+
+# What /oauth/token issues. Codex reads the plan and account out of the id
+# token and the expiry out of the access token; neither is checked by anyone.
+RENEWED_ACCESS_TOKEN = unsigned_jwt({"exp": 4102444800, "sub": "e2e-renewed"})
+
+
+def id_token(account, user="e2e-user"):
+    return unsigned_jwt({
+        "email": "%s@example.invalid" % user,
+        "https://api.openai.com/auth": {
+            "chatgpt_plan_type": "pro",
+            "chatgpt_account_id": account,
+            "chatgpt_user_id": user,
+        },
+    })
+
+
+RENEWED_ID_TOKEN = id_token("e2e-account")
+REJECTED_REFRESH_TOKEN = "e2e-rejected-refresh"
 
 GATE_RULE = {
     "id": "builtin:gate-probe",
@@ -223,7 +298,10 @@ def choose(script, req):
     """Return (rule id, reply dict) for a request."""
     rules = list(script["rules"]) + [GATE_RULE]
     for rule in rules:
-        needle = (rule.get("when") or {}).get("text")
+        match = rule.get("when") or {}
+        if "model" in match and match["model"] != req.model:
+            continue
+        needle = match.get("text")
         if needle and needle in req.user_text:
             if req.tool_results and "then" in rule:
                 then = rule["then"]
@@ -257,8 +335,15 @@ class Handler(BaseHTTPRequestHandler):
             "api": api,
             "headers": sorted(k.lower() for k in self.headers.keys()),
         }
+        if self._account():
+            rec.update(account=self._account())
+        thread = self.headers.get("thread-id") or self.headers.get("x-claude-code-session-id")
+        if thread:
+            rec.update(thread=thread)
         if req is not None:
             rec.update(model=req.model, stream=bool(req.body.get("stream")), tools=req.logged_tools())
+            if "service_tier" in req.body:
+                rec.update(service_tier=req.body["service_tier"])
         if rule is not None:
             rec.update(rule=rule, reply=reply_kind)
         self.log_file.write(json.dumps(rec) + "\n")
@@ -269,9 +354,11 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         return json.loads(raw) if raw else {}
 
-    def _json(self, code, obj):
+    def _json(self, code, obj, headers={}):
         data = json.dumps(obj).encode()
         self.send_response(code)
+        for name, value in headers.items():
+            self.send_header(name, value)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data)))
         self.end_headers()
@@ -298,6 +385,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/backend-api/codex/models":
+            return self._account_models()
+        if path.startswith("/backend-api/wham/") and "codex_login" in self.script:
+            return self._account_read(path)
+        if path in ("/api/oauth/usage", "/api/oauth/profile") and "used_up" in self.script:
+            return self._claude_account_read(path)
         self._record("models")
         # One entry shape that both Anthropic and OpenAI clients accept. Tightbeam
         # keeps an Anthropic entry only with max_input_tokens and
@@ -325,6 +418,67 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, m)
         return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
 
+    def _account(self):
+        token = (self.headers.get("authorization") or "").removeprefix("Bearer ")
+        return self.headers.get("chatgpt-account-id") or (token if token.startswith("e2e-") else None)
+
+    def _used_up(self):
+        return self._account() in self.script.get("used_up", [])
+
+    def _claude_account_read(self, path):
+        self._record("account-read", reply_kind="200")
+        if path.endswith("/profile"):
+            return self._json(200, {"subscription_status": "active"})
+        resets = datetime.now(timezone.utc) + timedelta(hours=1)
+        return self._json(200, {"five_hour": {
+            "utilization": 100 if self._used_up() else 1, "resets_at": resets.isoformat()}})
+
+    def _login_accepted(self):
+        return (self.script.get("codex_login") != "rejected"
+                and self.headers.get("authorization") == "Bearer " + RENEWED_ACCESS_TOKEN)
+
+    def _account_read(self, path):
+        if path.endswith("/accounts/check") and self.script["codex_login"] == "unavailable":
+            self._record("account-read", rule="unavailable", reply_kind="503")
+            return self._json(503, {"detail": "Try again later."})
+        accepted = self._login_accepted()
+        if path.endswith("/accounts/check") and self.script["codex_login"] == "rejected":
+            time.sleep(1.5)
+        self._record("account-read", rule="renewed" if accepted else "stale", reply_kind="200" if accepted else "401")
+        if not accepted:
+            return self._json(401, {"detail": "Could not parse your authentication token. Please try signing in again."})
+        if path == "/backend-api/wham/usage":
+            window = {"used_percent": 100 if self._used_up() else 1, "limit_window_seconds": 18000, "reset_after_seconds": 3600}
+            return self._json(200, {"plan_type": "pro", "rate_limit": {"primary_window": window}})
+        account = self.headers.get("chatgpt-account-id") or "e2e-account"
+        return self._json(200, {"accounts": [{
+            "id": account, "account_id": account, "workspace_backend_origin": "https://backend.invalid",
+            "account_routing_override": "us"}]})
+
+    def _account_models(self):
+        renewed = self._login_accepted()
+        self._record("account-models", rule="renewed" if renewed else "stale", reply_kind="models" if renewed else "401")
+        if not renewed:
+            return self._json(401, {"detail": "Could not parse your authentication token. Please try signing in again."})
+        levels = [{"effort": e, "description": e} for e in ("low", "medium", "high")]
+        account = self.headers.get("chatgpt-account-id")
+        models = self.script.get("account_models", {}).get(account, self.models_for_client())
+        return self._json(200, {"models": [
+            {"slug": m, "display_name": m, "supported_reasoning_levels": levels, "max_input_tokens": 200000}
+            for m in models
+        ]})
+
+    def _oauth_token(self):
+        rejected = self._body().get("refresh_token") == REJECTED_REFRESH_TOKEN
+        self._record("oauth-token", rule="rejected" if rejected else "renewed", reply_kind="401" if rejected else "tokens")
+        if rejected:
+            return self._json(401, {"error": {"code": "refresh_token_expired", "message": "Refresh token expired."}})
+        return self._json(200, {
+            "id_token": RENEWED_ID_TOKEN,
+            "access_token": RENEWED_ACCESS_TOKEN,
+            "refresh_token": "e2e-renewed-refresh",
+        })
+
     def do_POST(self):
         try:
             self._post()
@@ -334,6 +488,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self):
         path = self.path.split("?")[0]
+        if path == "/oauth/token":
+            return self._oauth_token()
         if path == "/v1/messages":
             return self._anthropic(Request("anthropic", self._body()))
         if path == "/v1/responses":
@@ -355,11 +511,26 @@ class Handler(BaseHTTPRequestHandler):
         rule, reply = choose(self.script, req)
         if "shell" in reply and "Bash" not in req.tool_names:
             rule, reply = "default", self.script["default"]
+        if reply.get("usage_limit") or self._used_up():
+            self._record("anthropic", req, rule, "usage_limit")
+            reset_after = self.script.get("claude_account_reset_after_seconds", {}).get(
+                self._account(), self.script.get("claude_reset_after_seconds", 3600))
+            resets = str(int(time.time()) + reset_after)
+            return self._json(429, {"type": "error", "error": {
+                "type": "rate_limit_error", "message": "This request would exceed your account's rate limit."}}, {
+                "anthropic-ratelimit-unified-status": "rejected",
+                "anthropic-ratelimit-unified-representative-claim": "five_hour",
+                "anthropic-ratelimit-unified-reset": resets,
+                "anthropic-ratelimit-unified-5h-status": "rejected",
+                "anthropic-ratelimit-unified-5h-utilization": "1.0",
+                "anthropic-ratelimit-unified-5h-reset": resets,
+                "x-should-retry": "false"})
         kind = "shell" if "shell" in reply else "text"
         self._record("anthropic", req, rule, kind)
         if kind == "shell":
             blocks = [{"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:20], "name": "Bash",
-                       "input": {"command": reply["shell"], "description": "Run the scripted command"}}]
+                       "input": {"command": reply["shell"], "description": "Run the scripted command",
+                                 **({"run_in_background": True} if reply.get("background") else {})}}]
             stop = "tool_use"
         else:
             blocks = [{"type": "text", "text": reply.get("text", "")}]
@@ -416,7 +587,14 @@ class Handler(BaseHTTPRequestHandler):
         if "shell" in reply and item is None:
             rule, reply = "default", self.script["default"]
         kind = "shell" if item is not None else "text"
-        self._record("responses", req, rule, kind)
+        if reply.get("usage_limit") or self._used_up():
+            self._record("responses", req, rule, "usage_limit")
+            return self._json(429, {"error": {"type": "usage_limit_reached", "plan_type": "pro",
+                                              "message": "The usage limit has been reached"}})
+        if reply.get("refuse"):
+            self._record("responses", req, rule, "refuse")
+            return self._json(reply["refuse"]["status"], reply["refuse"]["body"])
+        self._record("responses", req, rule, "fail" if reply.get("fail") else kind)
         if item is None:
             item = {"type": "message", "id": "msg_" + uuid.uuid4().hex[:24], "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "annotations": [], "text": reply.get("text", "")}]}
@@ -441,6 +619,9 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(wait)
         self._event("response.output_item.done", {"type": "response.output_item.done", "sequence_number": next(seq),
                                                   "output_index": 0, "item": item})
+        if reply.get("fail"):
+            return self._event("response.failed", {"type": "response.failed", "sequence_number": next(seq),
+                                                   "response": dict(response, status="failed", error=reply["fail"])})
         self._event("response.completed", {"type": "response.completed", "sequence_number": next(seq),
                                            "response": dict(response, status="completed", output=[item], usage=usage)})
 
@@ -453,6 +634,9 @@ class Handler(BaseHTTPRequestHandler):
         rule, reply = choose(self.script, req)
         if "shell" in reply and "bash" not in req.tool_names:
             rule, reply = "default", self.script["default"]
+        if reply.get("refuse"):
+            self._record("chat", req, rule, "refuse")
+            return self._json(reply["refuse"]["status"], reply["refuse"]["body"])
         kind = "shell" if "shell" in reply else "text"
         self._record("chat", req, rule, kind)
         chat_id = "chatcmpl-" + uuid.uuid4().hex[:24]

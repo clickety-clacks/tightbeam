@@ -64,6 +64,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
       ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='wake_cancellations'\z/
     ],
     {:marker, "harness_health_schema_stamp"} => [
+      ~r/\ADROP TRIGGER harness_health_incident_resolution_once\z/,
       ~r/\ADROP TRIGGER IF EXISTS harness_health_(observation_(assignment_holder|identity_immutable|attachment_once|no_delete)|incident_(identity_immutable|resolution_once|no_delete)|member_immutable_(update|delete)|assignment_(holder|immutable_update|immutable_delete))\z/,
       ~r/\AALTER TABLE harness_health_(observations|incidents|members|assignments) RENAME TO harness_health_\1__pre_other\z/,
       ~r/\ADROP TABLE harness_health_(observations|incidents|members|assignments)__pre_other\z/
@@ -564,7 +565,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert [
              %{
                selected_by: {:marker, "harness_health_schema_stamp"},
-               target: "harness-health-other-v1-019"
+               target: "harness-health-other-v2-019"
              },
              %{
                selected_by: {:stored_shape, :toplines_bootstrap},
@@ -783,7 +784,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     before = briefing_rows(db)
 
     assert {:ok, steps} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
-    assert [:harklight_briefing_multi_binding] = Enum.map(steps, & &1.name)
+
+    assert [:harklight_account_identity, :harness_health, :harklight_briefing_multi_binding] =
+             Enum.map(steps, & &1.name)
+
     assert :ok = Schema.ensure_all(db)
 
     assert briefing_rows(db) == before
@@ -1203,6 +1207,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     {stamp, [step | earlier]}
   end
 
+  defp observe_query("UPDATE harness_health_schema_stamp" <> _, [shape, previous], stamp, steps) do
+    {stamp, [observed_step({:marker, "harness_health_schema_stamp"}, previous, shape) | steps]}
+  end
+
   defp observe_query("INSERT INTO harness_health_schema_stamp" <> sql, [shape | _], stamp, steps) do
     predecessor = if String.contains?(sql, "'fresh'"), do: :absent, else: :unstamped_objects
     {stamp, [observed_step({:marker, "harness_health_schema_stamp"}, predecessor, shape) | steps]}
@@ -1389,7 +1397,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     cond do
       match =
           Regex.run(
-            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|harklight_pending_supersedes_migration|tool_call_transition_migration|tool_call_full_output_migration|turn_event_migration|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
+            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|harklight_pending_supersedes_migration|harklight_account_keys_v2|harklight_item_keys_v2|tool_call_transition_migration|tool_call_full_output_migration|turn_event_migration|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
             sql
           ) ->
         [_, marker] = match

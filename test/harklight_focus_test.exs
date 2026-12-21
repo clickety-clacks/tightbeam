@@ -10,17 +10,6 @@ defmodule Tightbeam.HarklightFocusTest do
   @wait_ms 30_000
 
   setup tags do
-    flag = :harklight_focus_optin
-    previous = Application.fetch_env(:tightbeam, flag)
-    Application.put_env(:tightbeam, flag, not Map.get(tags, :focus_off, false))
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-        :error -> Application.delete_env(:tightbeam, flag)
-      end
-    end)
-
     db = :"harklight_focus_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = ensure_all_schemas(db)
@@ -161,25 +150,11 @@ defmodule Tightbeam.HarklightFocusTest do
     end
   end
 
-  @tag :focus_off
-  test "with the flag off the commands refuse, no table or watcher exists", ctx do
-    refute table?(ctx.db)
-    refute HarklightFocus.child_spec_if_enabled(db: ctx.db)
-
-    for verb <- ["harklight-focus", "harklight-focus-subscribe"] do
-      assert %{code: "harklight_focus_disabled"} =
-               ctx.handlers[verb].(call(ctx.subscriber.session_key, verb))
-    end
-
-    refute table?(ctx.db)
-    assert wakes(ctx.db, ctx.subscriber.session_key) == []
-  end
-
   test "with the flag on the subscription table and watcher exist", ctx do
     assert table?(ctx.db)
 
     assert {Tightbeam.HarklightFocus, [db: :example]} =
-             HarklightFocus.child_spec_if_enabled(db: :example)
+             HarklightFocus.watcher_child_spec(db: :example)
   end
 
   test "before the follower reports, harklight-focus reads the agent once and writes nothing",

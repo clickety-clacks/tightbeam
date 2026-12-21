@@ -43,10 +43,11 @@ let nextSession = 0;
 // Optional fixture selection exercises OUR registered Codex text guard only.
 const selectedModel = process.env.RECOVERY_FIXTURE_MODEL || "fixture-model";
 const accountHarness = process.env.RECOVERY_FIXTURE_ACCOUNT_HARNESS;
-const effortId = process.env.RECOVERY_FIXTURE_MODEL && accountHarness !== "claude"
-  ? "reasoning_effort" : "effort";
-const modeId = accountHarness === "claude" ? "bypassPermissions" :
-  process.env.RECOVERY_FIXTURE_MODEL ? "agent-full-access" : "full";
+const effortId = process.env.RECOVERY_FIXTURE_EFFORT_ID ||
+  (process.env.RECOVERY_FIXTURE_MODEL && accountHarness !== "claude"
+    ? "reasoning_effort" : "effort");
+const modeId = process.env.RECOVERY_FIXTURE_MODE_ID || (accountHarness === "claude" ? "bypassPermissions" :
+  process.env.RECOVERY_FIXTURE_MODEL ? "agent-full-access" : "full");
 const options = () => ({ configOptions: [
   { id: "model", name: "Model", type: "select", currentValue: selectedModel,
     options: [{ value: selectedModel, name: "Fixture Model" }] },

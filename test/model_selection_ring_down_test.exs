@@ -4,7 +4,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
   alias Tightbeam.{
     Acp.Adapter,
     Archetypes,
-    ConnRegistry,
     DB,
     Devices,
     ErrorDiagnostic,
@@ -263,7 +262,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                Gateway.deliver_prompt("ring-success", "user:synthetic-owner", "select",
                  db: db,
                  lane_manager: lane,
-                 conn_registry: ConnRegistry,
                  client_message_id: "ring-success-client"
                )
 
@@ -345,7 +343,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                Gateway.deliver_prompt("ring-unlisted", "user:synthetic-owner", "select",
                  db: db,
                  lane_manager: lane,
-                 conn_registry: ConnRegistry,
                  client_message_id: "ring-unlisted-client"
                )
 
@@ -403,7 +400,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                Gateway.deliver_prompt("ring-exhausted", "user:synthetic-owner", "exhaust",
                  db: db,
                  lane_manager: lane,
-                 conn_registry: ConnRegistry,
                  client_message_id: "ring-exhausted-client"
                )
 
@@ -463,15 +459,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
           )
 
         {:ok, _coordinator} = CoordinatorStub.start_link({adapter, self()})
-
-        {:ok, _ref, nil} =
-          ConnRegistry.register(ConnRegistry, %{
-            pid: self(),
-            user_id: "synthetic-owner",
-            device_id: "role-choice",
-            is_admin: false,
-            subscriptions: MapSet.new(["chat"])
-          })
 
         router =
           Router.init(
@@ -603,23 +590,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
 
         publish.("failed")
 
-        assert_receive {:push,
-                        %{
-                          "event" => "prompt_turn_state",
-                          "payload" => %{
-                            "state" => "failed",
-                            "error" => ^reason,
-                            "roleModelChoices" => [
-                              %{
-                                "model" => "synthetic-second",
-                                "harness" => "codex",
-                                "context" => "wide",
-                                "effort" => "high"
-                              }
-                            ]
-                          }
-                        }}
-
         status = session_status.("chat-participant")
         assert status.status == 200
 
@@ -731,7 +701,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                  Gateway.deliver_prompt("no-cross-harness", "user:synthetic-owner", "select",
                    db: db,
                    lane_manager: lane,
-                   conn_registry: ConnRegistry,
                    client_message_id: "no-cross-harness-client"
                  )
 
@@ -788,7 +757,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                  "prompt",
                  db: db,
                  lane_manager: lane,
-                 conn_registry: ConnRegistry,
                  client_message_id: "same-harness-prompt-failure-client"
                )
 
@@ -805,8 +773,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
   end
 
   test "a Pi typed prompt failure fails the turn without resolving or replaying anything" do
-    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
-
     with_gateway(fn %{db: db, config: config, lane: lane} ->
       config = Map.put(config, :model_catalog, route_catalog("pi"))
       first = Model.new("synthetic-first", effort: "low")
@@ -854,7 +820,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                  Gateway.deliver_prompt(session_key, "user:synthetic-owner", prompt,
                    db: db,
                    lane_manager: lane,
-                   conn_registry: ConnRegistry,
                    client_message_id: message_id
                  )
 
@@ -954,16 +919,13 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
     end)
   end
 
-  for {label, harness, typed?, enabled?} <- [
-        {"a Pi typed", "pi", true, true},
-        {"a non-Pi typed", "fixture", true, true},
-        {"an untyped Pi", "pi", false, true},
-        {"a Pi typed with the flag off", "pi", true, false}
+  for {label, harness, typed?} <- [
+        {"a Pi typed", "pi", true},
+        {"a non-Pi typed", "fixture", true},
+        {"an untyped Pi", "pi", false}
       ] do
-    @tag harness: harness, typed: typed?, enabled: enabled?
+    @tag harness: harness, typed: typed?
     test "#{label} rate-limit failure of a wake-delivered prompt and its wake retry", ctx do
-      Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, ctx.enabled)
-
       with_gateway(fn %{db: db, config: config} ->
         config = Map.put(config, :model_catalog, route_catalog(ctx.harness))
         first = Model.new("synthetic-first", effort: "low")
@@ -1075,7 +1037,7 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
             session_key
           ])
 
-        if ctx.enabled and ctx.typed and ctx.harness == "pi" do
+        if ctx.typed and ctx.harness == "pi" do
           assert {wake_retries, health_redeliveries, successors, queued} == {0, 0, 0, 0}
         else
           # Controls: another harness's typed failure, or a Pi failure without the
@@ -1144,7 +1106,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                  Gateway.deliver_prompt(session_key, "user:synthetic-owner", "select",
                    db: db,
                    lane_manager: lane,
-                   conn_registry: ConnRegistry,
                    client_message_id: "ring-typed-client"
                  )
 
@@ -1234,7 +1195,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                Gateway.deliver_prompt(session_key, "user:synthetic-owner", "readback",
                  db: db,
                  lane_manager: lane,
-                 conn_registry: ConnRegistry,
                  client_message_id: "ring-no-readback-client"
                )
 
@@ -1301,7 +1261,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                  Gateway.deliver_prompt(session_key, "user:synthetic-owner", "select",
                    db: db,
                    lane_manager: lane,
-                   conn_registry: ConnRegistry,
                    client_message_id: "ring-recorded-effort-client"
                  )
 
@@ -1371,7 +1330,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                Gateway.deliver_prompt(session_key, "user:synthetic-owner", "mismatch",
                  db: db,
                  lane_manager: lane,
-                 conn_registry: ConnRegistry,
                  client_message_id: "ring-mismatch-client"
                )
 
@@ -1451,7 +1409,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                  Gateway.deliver_prompt(session_key, "user:synthetic-owner", "terminal",
                    db: db,
                    lane_manager: lane,
-                   conn_registry: ConnRegistry,
                    client_message_id: session_key <> "-client"
                  )
 
@@ -1626,8 +1583,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
     Application.put_env(:tightbeam, :base_dir, base)
     Application.put_env(:tightbeam, :autostart, false)
     Application.put_env(:tightbeam, :local_host_name, "testhost")
-
-    _registry = start_supervised!({ConnRegistry, name: ConnRegistry}, id: :model_ring_registry)
 
     _lane_registry =
       start_supervised!(

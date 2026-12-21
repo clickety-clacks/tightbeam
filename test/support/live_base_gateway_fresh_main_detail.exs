@@ -77,11 +77,12 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, db: db, config: config} ->
 
     assert Enum.all?(ModelCatalog.get(), fn {_key, entries} -> entries == [] end)
 
-    {:ok, socket} = Tightbeam.Wire.Socket.init(router_opts)
-    auth = %{"type" => "auth", "token" => device.token, "deviceId" => device.device_id}
+    seeded =
+      conn(:post, "/api/setup/main-session", "{}")
+      |> put_req_header("authorization", "Bearer " <> device.token)
+      |> Tightbeam.Wire.Router.call(router_opts)
 
-    assert {:push, _frames, _state} =
-             Tightbeam.Wire.Socket.handle_in({JSON.encode!(auth), opcode: :text}, socket)
+    assert seeded.status == 200, seeded.resp_body
 
     key = Org.personal_session_key("detail-reader")
 

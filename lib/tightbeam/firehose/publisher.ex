@@ -5,7 +5,7 @@ defmodule Tightbeam.Firehose.Publisher do
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.{Hub, Registry}
-  alias Tightbeam.StateResources
+  alias Tightbeam.{StateResources, Wakes}
 
   # Each publishing verb's class and serializer, derived from the state
   # resource declaration (priv/state_resources.json).
@@ -93,10 +93,9 @@ defmodule Tightbeam.Firehose.Publisher do
   @doc "Queue accepted notices on the transaction that committed their state."
   @spec accepted_in_txn(Txn.t(), map(), term()) :: :ok
   def accepted_in_txn(%Txn{} = txn, call, result) do
+    signal_current_state_from_acceptance(txn, call, result)
     call =
-      if Tightbeam.WaitLinks.enabled?(),
-        do: with_source_work_item_ref(txn, call, result),
-        else: call
+      with_source_work_item_ref(txn, call, result)
 
     Txn.handoff(
       txn,
@@ -186,7 +185,22 @@ defmodule Tightbeam.Firehose.Publisher do
   def maybe_accepted_in_txn(%Txn{} = txn, %{firehose_in_txn: true} = call, result),
     do: accepted_in_txn(txn, call, result)
 
-  def maybe_accepted_in_txn(%Txn{}, _call, _result), do: :ok
+  def maybe_accepted_in_txn(%Txn{} = txn, call, result),
+    do: signal_current_state_from_acceptance(txn, call, result)
+
+  defp signal_current_state_from_acceptance(txn, %{verb: verb, params: params}, result)
+       when verb in ~w(work-item-create work-item-handoff work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail) and
+              is_map(result) do
+    Wakes.rails_work_item_changed_in_txn(txn, result[:id] || params[:work_item_id])
+  end
+
+  defp signal_current_state_from_acceptance(txn, %{verb: verb, params: params}, result)
+       when verb in ~w(assign dispatch attest revoke-assignment reopen-assignment) and is_map(result) do
+    row = result[:assignment] || result
+    Wakes.rails_assignment_changed_in_txn(txn, row[:id] || params[:assignment_id], row[:workItemId])
+  end
+
+  defp signal_current_state_from_acceptance(_txn, _call, _result), do: :ok
 
   @spec observed_accepted_in_txn(Txn.t(), map()) :: :ok
   def observed_accepted_in_txn(%Txn{} = txn, call) do
@@ -279,11 +293,25 @@ defmodule Tightbeam.Firehose.Publisher do
 
   @doc false
   def committed_in_txn(%Txn{} = txn, class, payload, refs, hub) do
+    case class do
+      "work_item.updated" ->
+        Wakes.rails_work_item_changed_in_txn(txn, refs["workItemId"])
+
+      assignment_class when assignment_class in ["assignment.opened", "assignment.reopened"] ->
+        Wakes.rails_assignment_changed_in_txn(
+          txn,
+          payload[:id] || payload["id"],
+          refs["workItemId"] || payload[:workItemId] || payload["workItemId"]
+        )
+
+      _ ->
+        :ok
+    end
+
     refs =
-      if Tightbeam.WaitLinks.enabled?() and
-           String.starts_with?(class, ["wake.", "decision_request."]),
-         do: Map.merge(refs, source_work_item_ref(txn, payload)),
-         else: refs
+      if String.starts_with?(class, ["wake.", "decision_request."]),
+        do: Map.merge(refs, source_work_item_ref(txn, payload)),
+        else: refs
 
     if class == "kungfu.updated" do
       Txn.handoff(txn, Hub.destination(hub), {:publish, committed_notice(class, payload, refs)})
@@ -391,7 +419,7 @@ defmodule Tightbeam.Firehose.Publisher do
       message_id = message[:id] || message["id"]
 
       canonical =
-        StateResources.query_message(txn, message_id) ||
+        StateResources.query_message_for_notice(txn, message_id) ||
           raise ArgumentError, "committed transcript message is missing from its transaction"
 
       class =
@@ -451,15 +479,10 @@ defmodule Tightbeam.Firehose.Publisher do
     )
   end
 
-  def assignment_changed_in_txn(txn, assignment_id, work_item_id, session_key),
-    do:
-      assignment_observation_in_txn(
-        txn,
-        "assignment.changed",
-        assignment_id,
-        work_item_id,
-        session_key
-      )
+  def assignment_changed_in_txn(txn, assignment_id, work_item_id, session_key) do
+    Wakes.rails_assignment_changed_in_txn(txn, assignment_id, work_item_id)
+    assignment_observation_in_txn(txn, "assignment.changed", assignment_id, work_item_id, session_key)
+  end
 
   @doc "Invalidate an assignment's derived breathing state after the source transaction commits."
   def breathing_changed_in_txn(txn, assignment_id, work_item_id, session_key),
@@ -689,10 +712,7 @@ defmodule Tightbeam.Firehose.Publisher do
 
         build(
           class,
-          if(Tightbeam.WaitLinks.enabled?(),
-            do: with_source_work_item_ref(db, call, result),
-            else: call
-          ),
+          with_source_work_item_ref(db, call, result),
           result,
           serializer
         )

@@ -530,7 +530,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       :ok = GenServer.stop(second)
 
       {:ok, third} = boot.()
-      on_exit(fn -> if Process.alive?(third), do: GenServer.stop(third) end)
+      on_exit(fn -> await_owner_stop(third) end)
       :ok = Tightbeam.Schema.ensure_all(third)
       assert marker_count(third) == 1
       assert failure_definition(third) == definition
@@ -596,7 +596,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       :ok = GenServer.stop(first)
 
       {:ok, second} = boot.()
-      on_exit(fn -> if Process.alive?(second), do: GenServer.stop(second) end)
+      on_exit(fn -> await_owner_stop(second) end)
 
       # The read-only plan refuses the same shape boot refuses.
       assert_raise Tightbeam.Schema.ShapeError,
@@ -620,7 +620,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       :ok = GenServer.stop(first)
 
       {:ok, second} = boot.()
-      on_exit(fn -> if Process.alive?(second), do: GenServer.stop(second) end)
+      on_exit(fn -> await_owner_stop(second) end)
 
       assert_raise Tightbeam.Schema.ShapeError,
                    ~r/incompatible pending_recognition_failures/,
@@ -802,5 +802,13 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       )
 
     sql
+  end
+
+  # The owner is linked to the test process, so the test's exit stops it in
+  # order (checkpoint and close). Wait for that stop instead of starting a
+  # second one that would race it.
+  defp await_owner_stop(owner) do
+    ref = Process.monitor(owner)
+    assert_receive {:DOWN, ^ref, :process, ^owner, _reason}, 30_000
   end
 end

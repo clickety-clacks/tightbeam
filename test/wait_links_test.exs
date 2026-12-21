@@ -1,19 +1,6 @@
 defmodule Tightbeam.WaitLinksTest do
   use Tightbeam.TestCase, async: false
 
-  setup do
-    previous = Application.get_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
-    end)
-
-    :ok
-  end
-
   import Plug.Conn
   import Plug.Test
 
@@ -241,21 +228,6 @@ defmodule Tightbeam.WaitLinksTest do
         session_key: target,
         params: Map.put(params, :prompt, "Continue work")
       })
-
-  test "disabled wait links refuse reads and do not publish or query summaries",
-       %{db: db} = ctx do
-    Application.delete_env(:tightbeam, :wait_links_enabled)
-    refute WaitLinks.enabled?()
-    item = item(ctx)
-    refute Map.has_key?(item, "waiting")
-    refute Map.has_key?(item, "running")
-    assert {:error, 409, "feature_disabled", _} = WaitLinks.request(%{}, "work-item", "missing")
-    assert {:error, :feature_disabled} = WaitLinks.page(db, "work-item", "missing", %{}, %{})
-    assert %{"missing" => %{}} = WaitLinks.summaries(:unused_database, ["missing"])
-    assert :ok = WaitLinks.publish_source_change_in_txn(:unused_transaction, "missing", "missing")
-    row = %{wake_id: "fixture", due_at: 100, created_at: 1}
-    assert ^row = WaitLinks.project_wake(:unused_transaction, row, %{})
-  end
 
   test "pending after-turn is active; recognized fact awaiting delivery is not", ctx do
     {:ok, _} = Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "test")
@@ -602,9 +574,8 @@ defmodule Tightbeam.WaitLinksTest do
     end
 
     assert gw(ctx, other, %{after_ms: 60_000, wait_reason: "a\nb"}).code == "invalid_wait_reason"
-    long = gw(ctx, other, %{after_ms: 60_000, wait_reason: String.duplicate("x", 141)})
-    assert long.code == "wait_reason_too_long"
-    assert long.message =~ "140"
+    long = gw(ctx, other, %{after_ms: 60_000, wait_reason: String.duplicate("x", 400)})
+    assert long.wake_id
   end
 
   test "disposer transfers publish a new work-item summary", ctx do

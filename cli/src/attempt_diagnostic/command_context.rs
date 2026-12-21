@@ -82,6 +82,7 @@ impl CommandContext {
             HarnessHealthRetry { .. } => ("cli.harness_health_retry", DispatchPath),
             ArtifactRecord { .. } => ("cli.artifact_record", DispatchPath),
             PeopleMessage { .. } => ("cli.people_message", DispatchPath),
+            HarklightCapture { .. } => ("cli.harklight_capture", DispatchPath),
             HarklightSend { .. } => ("cli.harklight_send", DispatchPath),
             HarklightProgress { .. } => ("cli.harklight_progress", DispatchPath),
             HarklightRevise { .. } => ("cli.harklight_revise", DispatchPath),
@@ -530,6 +531,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | ArtifactContentPromote { .. }
         | HarnessHealthRetry { .. }
         | FactProducerClaim { .. }
+        | HarklightCapture { .. }
         | HarklightSend { .. }
         | HarklightProgress { .. }
         | HarklightRevise { .. }

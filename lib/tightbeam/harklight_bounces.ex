@@ -59,7 +59,7 @@ defmodule Tightbeam.HarklightBounces do
   FROM harklight_wake_requests r
   JOIN harklight_wake_handles h ON h.handle=r.handle
   LEFT JOIN harklight_send_operations o
-    ON o.senderId=r.senderId AND o.messageId=r.messageId AND o.state='bound'
+    ON o.senderId=r.senderId AND o.messageId=r.messageId AND o.handle=r.handle AND o.state='bound'
   """
 
   def ensure_schema(db) do
@@ -265,13 +265,29 @@ defmodule Tightbeam.HarklightBounces do
   defp registration(txn, candidate) do
     item = candidate.item || %{}
 
+    {scope_kind, account} =
+      case Map.fetch(candidate, :account) do
+        {:ok, account} -> {"account", account || ""}
+        :error -> {"any", ""}
+      end
+
     direct =
-      Txn.q(txn, @registration_sql <> " WHERE r.messageId=?1", [candidate.item_id])
+      Txn.q(
+        txn,
+        @registration_sql <>
+          " WHERE r.messageId=?1 AND (?2 IS NULL OR r.handle=?2) AND (?3='any' OR COALESCE(json_extract(o.payload,'$.account'),'')=?4)",
+        [candidate.item_id, candidate.handle || item["session"], scope_kind, account]
+      )
       |> Enum.filter(fn [_, sender | _] -> is_nil(item["sender"]) or sender == item["sender"] end)
 
     rows =
       if HarklightItemIds.enabled?() do
-        case {direct, HarklightItemIds.migrated_in_txn(txn, candidate.item_id)} do
+        case {direct,
+              HarklightItemIds.migrated_in_txn(
+                txn,
+                candidate.item_id,
+                candidate.handle || item["session"]
+              )} do
           {[], {:ok, handle, sender, message_id}} ->
             Txn.q(
               txn,
@@ -290,7 +306,7 @@ defmodule Tightbeam.HarklightBounces do
             rows
         end
       else
-        legacy_registration(txn, direct, item)
+        legacy_registration(txn, direct, item, candidate.handle || item["session"])
       end
 
     case rows do
@@ -318,13 +334,19 @@ defmodule Tightbeam.HarklightBounces do
     end
   end
 
-  defp legacy_registration(txn, direct, item) do
+  defp legacy_registration(txn, direct, item, handle) do
     case {direct, item["legacy_message_id"], item["sender"]} do
       {[], legacy, sender} when is_binary(legacy) and is_binary(sender) ->
-        Txn.q(txn, @registration_sql <> " WHERE r.senderId=?1 AND r.messageId=?2", [
-          sender,
-          legacy
-        ])
+        Txn.q(
+          txn,
+          @registration_sql <>
+            " WHERE r.senderId=?1 AND r.messageId=?2 AND (?3 IS NULL OR r.handle=?3)",
+          [
+            sender,
+            legacy,
+            handle
+          ]
+        )
 
       {rows, _, _} ->
         rows
@@ -572,7 +594,8 @@ defmodule Tightbeam.HarklightBounces do
   """
   def read_pass(db, opts \\ []) do
     with {:ok, remaining} <- HarklightItemIds.capture_status(db),
-         {:ok, result} <- read_registered(db, opts, remaining),
+         {:ok, registered} <- Tightbeam.HarklightUserAccounts.connected_references(db),
+         {:ok, result} <- read_registered(db, opts, remaining, registered),
          {:ok, after_read} <- HarklightItemIds.capture_status(db) do
       if HarklightItemIds.capture_enabled?() do
         Logger.info("Harklight item ID capture remaining=#{after_read}")
@@ -585,11 +608,11 @@ defmodule Tightbeam.HarklightBounces do
   # Each Harklight account lists its own sent messages. One account's failed
   # read does not hold back the others: their summary is returned with the
   # failures listed under `failed`. Only when every read fails is it an error.
-  defp read_registered(db, opts, remaining) do
+  defp read_registered(db, opts, remaining, registered) do
     if registered_requests?(db) do
       results =
         Enum.map(
-          [nil | HarklightAccounts.names()],
+          [nil | HarklightAccounts.names() ++ registered],
           &read_account(db, HarklightAccounts.put(opts, &1), remaining)
         )
 
@@ -616,6 +639,10 @@ defmodule Tightbeam.HarklightBounces do
            end) do
       DB.transaction(db, fn txn ->
         :ok = HarklightItemIds.import_in_txn(txn, legacy)
+
+        candidates =
+          Enum.map(candidates, &Map.put(&1, :account, Keyword.get(opts, :harklight_account)))
+
         process_in_txn(txn, candidates, :read)
       end)
     end

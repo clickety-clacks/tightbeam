@@ -4,7 +4,6 @@ defmodule Tightbeam.EscalationTest do
 
   alias Tightbeam.{
     ConditionFacts,
-    ConnRegistry,
     DB,
     Devices,
     Escalation,
@@ -54,7 +53,6 @@ defmodule Tightbeam.EscalationTest do
         model: nil
       })
 
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     start_supervised!(
@@ -206,16 +204,6 @@ defmodule Tightbeam.EscalationTest do
 
   test "a statute with an unavailable source publishes only its known refs", ctx do
     alias Tightbeam.Firehose.Hub
-
-    previous = Application.fetch_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :wait_links_enabled, value)
-        :error -> Application.delete_env(:tightbeam, :wait_links_enabled)
-      end
-    end)
 
     assignment_id = "a-unavailable-source"
     insert_assignment!(ctx.db, assignment_id, ctx.raiser.session_key, "open")

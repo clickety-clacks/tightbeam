@@ -9,15 +9,6 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
   alias Tightbeam.Wire.Router
 
   setup do
-    previous = Application.get_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
-    end)
-
     db = :"indicators_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     start_supervised!({Hub, name: Hub})
@@ -148,17 +139,9 @@ defmodule Tightbeam.WorkItemIndicatorsTest do
     |> then(&JSON.decode!(&1.resp_body)["item"])
   end
 
-  test "wait-link fields follow the wait-links flag", ctx do
+  test "wait-link fields are always available", ctx do
     question(ctx, "dr_flag", ctx.card.id)
-    Application.put_env(:tightbeam, :wait_links_enabled, false)
-    item = one(ctx)
 
-    for field <- ~w(waiting running waits waitsTruncated questions),
-        do: refute(Map.has_key?(item, field), field)
-
-    assert %{"state" => "open", "held" => true, "runningCards" => []} = item
-    assert Map.keys(item) -- Map.keys(detail(ctx)) == ["held", "runningCards"]
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
     assert %{"questions" => %{"count" => 1}, "waiting" => %{}} = one(ctx)
   end
 

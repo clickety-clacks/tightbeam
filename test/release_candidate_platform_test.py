@@ -325,6 +325,7 @@ else: raise SystemExit('unexpected API request: '+path)
         # The soak install of the unpublished branch candidate.
         output, _ = self.render_install('candidate-soak')
         self.launcher_proof_check(output, verify_hash=True)
+        self.assertIn(f'unpublished candidate built from {branch} at', (output / 'install-sheet.md').read_text())
 
         # Publication derives the ref from the candidate run; nothing supplies it.
         del env['CANDIDATE_REF']
@@ -340,6 +341,8 @@ else: raise SystemExit('unexpected API request: '+path)
         for path in self.stage.glob('*.tgz'):
             shutil.copyfile(path, release_dir / path.name)
         shutil.copyfile(self.proof, release_dir / self.proof.name)
+        # The step before the one under test copies the bundled known-model list here.
+        (release_dir / 'known-models-v1.json').write_text('{"version": 1}\n')
         env.update(release_dir=str(release_dir), INSTALL_APPROVED_SHA=self.sha, SOAK_OUTCOME='healthy',
                    SOAKED_SHA=self.sha, darwin=next(release_dir.glob('*darwin*')).name,
                    linux=next(release_dir.glob('*linux*')).name)
@@ -432,6 +435,7 @@ else: raise SystemExit('unexpected API request: '+path)
         package = next(self.stage.glob('*.tgz'))
         self.assertEqual((output / package.name).read_bytes(), package.read_bytes())
         self.assertIn('Candidate workflow run 12345', (output / 'install-sheet.md').read_text())
+        self.assertIn('unpublished candidate built from main at', (output / 'install-sheet.md').read_text())
         self.launcher_proof_check(output)
 
     def test_launcher_rejects_wrong_linux_proof_scope_and_identity(self):
@@ -531,9 +535,12 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
             deps[job] = [] if not value else value[1].strip('[]').replace(' ', '').split(',')
         def ancestors(job):
             return {parent for direct in deps[job] for parent in {direct, *ancestors(direct)}}
-        for job in ('test', 'package', 'proof-linux', 'installer-setup'):
+        for job in ('test', 'linux-package-bookworm', 'package', 'proof-linux', 'installer-setup'):
             self.assertFalse(ancestors(job) & {'test-darwin', 'package-darwin', 'proof-darwin', 'proof'}, job)
-        self.assertEqual(deps['package'], ['metadata', 'test'])
+        self.assertEqual(deps['linux-package-bookworm'], ['metadata'])
+        self.assertEqual(deps['package'], ['metadata', 'test', 'linux-package-bookworm'])
+        self.assertIn('linux-package-bookworm', ancestors('installer-setup'))
+        self.assertNotIn('linux-package-bookworm', ancestors('proof-darwin'))
         self.assertEqual(deps['package-darwin'], ['metadata', 'test-darwin'])
         self.assertEqual(deps['proof-linux'], ['metadata', 'package'])
         self.assertEqual(deps['proof-darwin'], ['metadata', 'package-darwin'])
@@ -746,13 +753,22 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
             body = re.split(r'^  [a-z][\w-]*:\n', workflow.split('\n  ' + job + ':\n', 1)[1],
                             maxsplit=1, flags=re.M)[0]
             expression = re.search(r'if: \$\{\{ (.*) \}\}', body)[1].replace('!cancelled()', 'true')
+            results = ('success', 'failure', 'skipped')
+            builder_results = results if job == 'package' else (None,)
             for mode in ('ci', 'full'):
-                for result in ('success', 'failure', 'skipped'):
-                    self.assertEqual(evaluate(expression, {
-                        'true': True, 'needs.metadata.result': 'success',
-                        'needs.metadata.outputs.candidate_branch': 'main',
-                        'needs.metadata.outputs.test_mode': mode,
-                        f'needs.{dependency}.result': result}), mode == 'ci' or result == 'success')
+                for result in results:
+                    for builder_result in builder_results:
+                        with self.subTest(job=job, mode=mode, test=result, builder=builder_result):
+                            context = {
+                                'true': True, 'needs.metadata.result': 'success',
+                                'needs.metadata.outputs.candidate_branch': 'main',
+                                'needs.metadata.outputs.test_mode': mode,
+                                f'needs.{dependency}.result': result,
+                            }
+                            if builder_result is not None:
+                                context['needs.linux-package-bookworm.result'] = builder_result
+                            expected = (mode == 'ci' or result == 'success') and builder_result in (None, 'success')
+                            self.assertEqual(evaluate(expression, context), expected)
 
     def test_distinct_workflow_and_source_checkouts_through_soak_and_publication_staging(self):
         # Source S has actual, unmodified tools from before CI reuse. W adds
@@ -924,6 +940,7 @@ else:
         for path in self.stage.glob('*.tgz'):
             shutil.copyfile(path, release_dir / path.name)
         shutil.copyfile(self.proof, release_dir / self.proof.name)
+        (release_dir / 'known-models-v1.json').write_text('{"version": 1}\n')
         env.update(release_dir=str(release_dir), INSTALL_APPROVED_SHA=self.sha,
                    SOAK_OUTCOME='healthy', SOAKED_SHA=self.sha,
                    darwin=next(release_dir.glob('*darwin*')).name,

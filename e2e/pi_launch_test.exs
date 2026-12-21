@@ -1,0 +1,954 @@
+# The pi-launch area: a Pi agent starts and answers a turn when the gateway's
+# base directory sits under a package.json that says "type": "module".
+#
+# The gateway writes Pi's launcher into the base directory and Node runs it.
+# Node reads the nearest package.json above a script to decide how to load it,
+# so an enclosing package (a checkout of a JavaScript project, for example)
+# can change how the launcher loads. This test puts the packaged gateway's base
+# under such a package.json and drives one turn through a real Pi agent.
+#
+# The language model is the e2e fake model (e2e/fake_model) on Tightbeam's
+# local-model provider, so no credential or harness leg is needed. The pi CLI
+# is the package the Harklight compatibility harness pins.
+
+defmodule Tightbeam.E2E.PiLaunchTest do
+  use Tightbeam.E2E.Case, area: "pi-launch", legs: :none
+
+  alias Tightbeam.ClientE2E.{LegGateway, Substrate}
+  alias Tightbeam.E2E
+  alias Tightbeam.E2E.Sandbox
+
+  @moduletag stands_in: "language model: e2e/fake_model on Tightbeam's local-model provider"
+  @moduletag timeout: 30 * 60_000
+
+  @user "e2e"
+  @model "e2e-echo"
+  @reply "Pi launched and answered."
+  @turn_wait_ms 600_000
+
+  test "a pi agent answers a turn from a base under a type:module package.json", context do
+    answers_a_turn!(context, [])
+  end
+
+  # A Pi session runs beside Pi's readiness process, and both use Pi's one
+  # sign-in home. Sign-in renewal takes a lock on the homes it writes in, for
+  # as long as a harness runs there, so it must not take one on Pi's.
+  test "a pi agent answers a turn with sign-in renewal on", context do
+    answers_a_turn!(context, [{"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}])
+  end
+
+  # With provider accounts on, the gateway keeps account sign-in, removal and key
+  # replacement apart from running harnesses. Pi runs a readiness process and a
+  # process for each session in its shared login's home, and one process for an
+  # added account, so this runs them together and then changes keys under them.
+  test "with provider accounts on, pi sessions run together and keep their keys while live",
+       context do
+    keys = Path.join([E2E.config().run_root, "tests", "pi-keys"])
+    File.mkdir_p!(keys)
+    File.chmod!(keys, 0o700)
+
+    write_key = fn key ->
+      path = Path.join(keys, "opencode-go-api-key")
+      File.write!(path, key)
+      File.chmod!(path, 0o600)
+    end
+
+    {sandbox, cli} =
+      boot_pi_gateway(context, [
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+        {"TIGHTBEAM_CREDENTIALS_DIRECTORY", keys}
+      ])
+
+    # A shared login's new key goes in before its processes are stopped, so it is
+    # the one in place when stopping them is refused.
+    bank = fn key ->
+      write_key.(key)
+
+      sign_in!(sandbox, key, fn ->
+        cli.(["onboard", "opencode-go", "--daemon-credential", "--as-user", @user])
+      end)
+    end
+
+    bank.("synthetic-first-key")
+
+    # The shared login: readiness and two sessions at once.
+    shared = [spawn_pi!(cli), spawn_pi!(cli)]
+    Enum.each(shared, &answers!(sandbox, cli, &1))
+    assert "pi:shared@#{E2E.machine()}" in running(sandbox.base)
+
+    for key <- shared,
+        do: assert("pi:pi-session:#{key}@#{E2E.machine()}" in running(sandbox.base))
+
+    %{"id" => shared_account} = account!(cli, "shared")
+
+    # Deleting the key under live sessions is refused and leaves it in place.
+    assert_removal_refused!(sandbox, shared_account, "synthetic-first-key")
+
+    # Replacing it stops them, and they answer again with the new key.
+    bank.("synthetic-second-key")
+    assert banked?(sandbox.base, "synthetic-second-key")
+    Enum.each(shared, &answers!(sandbox, cli, &1))
+
+    # An added account: two sessions at once beside the shared login's.
+    onboard_account!(sandbox, "new", "synthetic-added-key")
+    %{"id" => added} = account!(cli, &String.starts_with?(&1, "acct_"))
+    on_added = for _ <- 1..2, do: spawn_pi!(cli, ["--account", added])
+    Enum.each(on_added, &answers!(sandbox, cli, &1))
+    Enum.each(shared, &answers!(sandbox, cli, &1))
+    assert "pi:#{added}@#{E2E.machine()}" in running(sandbox.base)
+
+    for key <- shared,
+        do: assert("pi:pi-session:#{key}@#{E2E.machine()}" in running(sandbox.base))
+
+    onboard_account!(sandbox, added, "synthetic-added-second-key", "synthetic-added-key")
+    assert banked?(sandbox.base, "synthetic-added-second-key")
+    Enum.each(on_added, &answers!(sandbox, cli, &1))
+    # Preparing a login's home again leaves its key in place.
+    Enum.each(shared, &answers!(sandbox, cli, &1))
+    assert banked?(sandbox.base, "synthetic-second-key")
+    assert_removal_refused!(sandbox, added, "synthetic-added-second-key")
+  end
+
+  # A first sign-in that did not finish leaves the shared login's account needing
+  # one, and messages on it are held. The next sign-in must release them. The mark
+  # is written as a gateway start records it; everything after it is real.
+  test "signing in again on the shared login runs messages held for a sign-in", context do
+    keys = Path.join([E2E.config().run_root, "tests", "pi-keys-again"])
+    File.mkdir_p!(keys)
+    File.chmod!(keys, 0o700)
+    key = Path.join(keys, "opencode-go-api-key")
+    File.write!(key, "synthetic-again-key")
+    File.chmod!(key, 0o600)
+
+    {sandbox, cli} =
+      boot_pi_gateway(context, [
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+        {"TIGHTBEAM_CREDENTIALS_DIRECTORY", keys}
+      ])
+
+    onboard = ["onboard", "opencode-go", "--daemon-credential", "--as-user", @user]
+    sign_in!(sandbox, "synthetic-again-key", fn -> cli.(onboard) end)
+    session = spawn_pi!(cli)
+    answers!(sandbox, cli, session)
+
+    needs_sign_in = fn ->
+      {out, code} =
+        System.cmd(
+          "sqlite3",
+          [
+            Path.join(sandbox.base, "state.db"),
+            "UPDATE provider_accounts SET loginState='needs_sign_in', " <>
+              "loginReason='never_verified', signedInAt=NULL WHERE harness='pi' AND slot='shared'"
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert code == 0, "sqlite3 exited #{code}: #{out}"
+      :ok
+    end
+
+    {:ok, sandbox} = Sandbox.restart(sandbox, needs_sign_in)
+    assert account!(cli, "shared")["loginState"] == "needs_sign_in"
+    answered = answers(sandbox.base, session)
+    wake = ["wake", "--session", session, "--prompt", "Say PI-LAUNCH-CHECK"]
+    cli!(cli, wake ++ ["--as-user", @user])
+    Process.sleep(5_000)
+    assert answers(sandbox.base, session) == answered
+
+    sign_in!(sandbox, "synthetic-again-key", fn -> cli.(onboard) end)
+    assert %{"loginState" => "signed_in", "loginReason" => "ok"} = account!(cli, "shared")
+    assert await_reply(sandbox.base, session, answered) == :ok
+  end
+
+  # A satellite's agents are launched through ssh. This one is a second base
+  # directory on this machine behind its own sshd, so the ssh is real.
+  for accounts <- ["0", "1"] do
+    @accounts accounts
+    @state if(accounts == "1", do: "on", else: "off")
+    test "with provider accounts #{@state}, pi runs on a satellite", context do
+      satellite = start_satellite!()
+      env = [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", @accounts}]
+      {sandbox, cli} = boot_pi_gateway(context, env, satellite)
+
+      cli!(cli, [
+        "assimilate",
+        "satellite",
+        "--name",
+        "satellite",
+        "--base-dir",
+        satellite.base,
+        "--harness",
+        "pi",
+        "--as-user",
+        @user
+      ])
+
+      allow_satellite!(sandbox, cli)
+
+      on_satellite!(satellite, [
+        "onboard",
+        "local-openai",
+        "--name",
+        "fake",
+        "--endpoint",
+        "http://127.0.0.1:#{sandbox.model_port}/v1",
+        "--owner",
+        @user
+      ])
+
+      shared = spawn_pi!(cli, ["--host", "satellite"])
+
+      sessions =
+        if @accounts == "1" do
+          on_satellite!(
+            satellite,
+            ["onboard", "opencode-go", "--account", "new", "--label", "Added"],
+            "synthetic-added-key"
+          )
+
+          %{"id" => added} = account!(cli, &String.starts_with?(&1, "acct_"))
+          [shared, spawn_pi!(cli, ["--host", "satellite", "--account", added])]
+        else
+          [shared]
+        end
+
+      Enum.each(sessions, &answers!(sandbox, cli, &1))
+      assert "pi:pi-session:#{shared}@satellite" in running(sandbox.base)
+      assert satellite_processes(satellite) != []
+
+      # A gateway restart stops the satellite's processes and starts them again.
+      assert {:ok, sandbox} =
+               Sandbox.restart(sandbox, fn ->
+                 assert await_satellite_stopped(satellite) == []
+                 :ok
+               end)
+
+      Enum.each(sessions, &answers!(sandbox, cli, &1))
+      # Preparing the satellite's homes again leaves the sign-in in place.
+      if @accounts == "1", do: assert(banked?(satellite.base, "synthetic-added-key"))
+
+      # Retiring a session stops its own process.
+      cli!(cli, ["retire", "--session", shared, "--as-user", @user])
+
+      assert await_until(fn -> "pi:pi-session:#{shared}@satellite" not in running(sandbox.base) end),
+             "the retired session's process is still running: #{inspect(launches(sandbox.base))}"
+    end
+  end
+
+  defp start_satellite! do
+    dir =
+      Path.join([
+        E2E.config().run_root,
+        "tests",
+        "s#{System.unique_integer([:positive, :monotonic])}"
+      ])
+
+    for sub <- ~w(home tmp base bin), do: File.mkdir_p!(Path.join(dir, sub))
+    File.chmod!(dir, 0o700)
+    port = free_port()
+
+    for key <- ~w(host_key user_key) do
+      {out, code} =
+        System.cmd(
+          "ssh-keygen",
+          ["-q", "-t", "ed25519", "-N", "", "-f", Path.join(dir, key)],
+          stderr_to_stdout: true
+        )
+
+      assert code == 0, "ssh-keygen failed: #{out}"
+    end
+
+    File.write!(
+      Path.join(dir, "known_hosts"),
+      "[127.0.0.1]:#{port} " <> File.read!(Path.join(dir, "host_key.pub"))
+    )
+
+    {user, 0} = System.cmd("id", ["-un"])
+    ssh_config = Path.join(dir, "ssh_config")
+
+    File.write!(ssh_config, """
+    Host satellite
+      HostName 127.0.0.1
+      Port #{port}
+      User #{String.trim(user)}
+      IdentityFile #{dir}/user_key
+      IdentitiesOnly yes
+      UserKnownHostsFile #{dir}/known_hosts
+    """)
+
+    # ssh reads its configuration from the account's home, not from HOME, so the
+    # gateway's PATH gets an ssh and scp that name this one.
+    for name <- ~w(ssh scp) do
+      file = Path.join([dir, "bin", name])
+
+      File.write!(
+        file,
+        "#!/bin/sh\nexec #{System.find_executable(name)} -F #{ssh_config} \"$@\"\n"
+      )
+
+      File.chmod!(file, 0o755)
+    end
+
+    pi_bin = install_pi!(E2E.config().run_root, Path.expand("..", __DIR__))
+    sshd_config = Path.join(dir, "sshd_config")
+
+    File.write!(sshd_config, """
+    Port #{port}
+    ListenAddress 127.0.0.1
+    HostKey #{dir}/host_key
+    AuthorizedKeysFile #{dir}/user_key.pub
+    StrictModes no
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    UsePAM no
+    PidFile none
+    SetEnv HOME=#{dir}/home TMPDIR=#{dir}/tmp TIGHTBEAM_SESSION_DISCOVERY_ROOT=#{dir} "PATH=#{pi_bin}:#{System.get_env("PATH")}"
+    Subsystem sftp internal-sftp
+    """)
+
+    sshd =
+      Port.open({:spawn_executable, System.find_executable("sshd") || "/usr/sbin/sshd"}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        args: ["-D", "-f", sshd_config, "-E", Path.join(dir, "sshd.log")]
+      ])
+
+    {:os_pid, os_pid} = Port.info(sshd, :os_pid)
+    on_exit(fn -> System.cmd("kill", [Integer.to_string(os_pid)], stderr_to_stdout: true) end)
+    await_listening!(port, 30_000)
+
+    %{dir: dir, base: Path.join(dir, "base"), bin: Path.join(dir, "bin")}
+  end
+
+  # Runs the satellite's own CLI there, as its operator would.
+  defp on_satellite!(satellite, args, stdin \\ "") do
+    command =
+      Enum.map_join(
+        ["env", "TIGHTBEAM_BASE_DIR=#{satellite.base}", "#{satellite.base}/bin/tightbeam"] ++
+          args ++ ["--as-user", @user],
+        " ",
+        &"'#{&1}'"
+      )
+
+    {out, code} =
+      System.cmd(
+        "sh",
+        [
+          "-c",
+          "printf %s \"$1\" | \"$2\" satellite \"cd && $3\"",
+          "sh",
+          stdin,
+          Path.join(satellite.bin, "ssh"),
+          command
+        ],
+        stderr_to_stdout: true
+      )
+
+    assert code == 0, "#{Enum.join(args, " ")} on the satellite failed (exit #{code}): #{out}"
+  end
+
+  defp allow_satellite!(sandbox, cli) do
+    manifest =
+      [sandbox.base, "identity/archetypes/default.toml"]
+      |> Path.join()
+      |> File.read!()
+      |> String.replace(~r/^where.*\n/m, "")
+
+    file = Path.join(sandbox.dir, "default.toml")
+    File.write!(file, ~s(where = ["#{E2E.machine()}", "satellite"]\n) <> manifest)
+    cli!(cli, ["identity", "edit", "default", "--manifest", "--file", file, "--as-user", @user])
+  end
+
+  # Pi's adapter and CLI processes running from the satellite's base directory.
+  defp satellite_processes(satellite) do
+    {out, 0} = System.cmd("ps", ["-A", "-ww", "-o", "command="])
+
+    out
+    |> String.split("\n", trim: true)
+    |> Enum.filter(&(&1 =~ Path.join(satellite.base, "adapters")))
+  end
+
+  defp await_satellite_stopped(satellite) do
+    await_until(fn -> satellite_processes(satellite) == [] end)
+    satellite_processes(satellite)
+  end
+
+  defp await_until(done?, deadline \\ System.monotonic_time(:millisecond) + 60_000) do
+    cond do
+      done?.() ->
+        true
+
+      System.monotonic_time(:millisecond) > deadline ->
+        false
+
+      true ->
+        Process.sleep(500)
+        await_until(done?, deadline)
+    end
+  end
+
+  defp cli!(cli, args) do
+    {out, code} = cli.(args)
+    assert code == 0, "#{Enum.join(args, " ")} failed (exit #{code}): #{out}"
+    out
+  end
+
+  # Signs in an added Pi account, whose key is read from stdin. Its processes are
+  # stopped before its key is replaced, so a refusal leaves the old key.
+  defp onboard_account!(sandbox, account, key, old_key \\ nil) do
+    args = ["onboard", "opencode-go", "--account", account, "--as-user", @user]
+    args = if account == "new", do: args ++ ["--label", "Added"], else: args
+
+    sign_in!(sandbox, old_key, fn ->
+      System.cmd(
+        "sh",
+        ["-c", "printf %s \"$1\" | { shift; exec \"$@\"; }", "sh", key] ++
+          [Path.join(sandbox.package, "bin/tightbeam") | args],
+        env: cli_env(sandbox, System.get_env("PATH")),
+        cd: sandbox.dir,
+        stderr_to_stdout: true
+      )
+    end)
+  end
+
+  # On any harness, a running process whose parent exits a moment before its
+  # child is not confirmed stopped: replacing the key is refused, and the
+  # operator runs it again. `kept` is the key a refusal leaves in place.
+  defp sign_in!(sandbox, kept, run, tries \\ 3) do
+    {out, code} = run.()
+
+    if (code != 0 and tries > 1 and kept) && out =~ "disappeared while process group" do
+      IO.puts(
+        "pi-launch: replacing a key was refused while stopping a process, leaving #{kept}; " <>
+          "running it again"
+      )
+
+      assert banked?(sandbox.base, kept)
+      sign_in!(sandbox, kept, run, tries - 1)
+    else
+      assert code == 0, "sign-in failed (exit #{code}): #{out}"
+    end
+  end
+
+  defp account!(cli, slot) when is_binary(slot), do: account!(cli, &(&1 == slot))
+
+  defp account!(cli, slot?) do
+    accounts = cli |> cli!(["accounts", "list", "--json", "--as-user", @user]) |> json!()
+    rows = accounts["accounts"] || get_in(accounts, ["result", "accounts"])
+    account = Enum.find(rows, &(&1["harness"] == "pi" and slot?.(&1["slot"])))
+    assert account, "no such Pi account in #{inspect(rows)}"
+    account
+  end
+
+  # Only the API deletes an account's key; a live process on it refuses that.
+  defp assert_removal_refused!(sandbox, account, key) do
+    {:ok, token} = Substrate.cli_token(sandbox.base)
+
+    body = %{
+      verb: "accounts",
+      params: %{action: "remove", accountId: account, deleteCredential: true},
+      asUser: @user
+    }
+
+    {:ok, {{_, _status, _}, _headers, response}} =
+      :httpc.request(
+        :post,
+        {~c"http://127.0.0.1:#{sandbox.port}/agent/dispatch",
+         [
+           {~c"authorization", ~c"Bearer #{token}"},
+           {~c"x-tightbeam-cli-version",
+            String.to_charlist(Tightbeam.CliCompatibility.required_version())}
+         ], ~c"application/json", JSON.encode!(body)},
+        [],
+        body_format: :binary
+      )
+
+    assert response =~ "account_in_use", "unexpected answer to the removal: #{response}"
+    assert banked?(sandbox.base, key)
+  end
+
+  defp banked?(base, key) do
+    base
+    |> Path.join("**/auth.json")
+    |> Path.wildcard(match_dot: true)
+    |> Enum.any?(&(File.read!(&1) =~ key))
+  end
+
+  defp running(base) do
+    base
+    |> Substrate.query(
+      "SELECT adapterKey FROM harness_processes WHERE state='running' AND resolvedAt IS NULL"
+    )
+    |> Enum.map(& &1["adapterKey"])
+  end
+
+  defp answers_a_turn!(context, env) do
+    {sandbox, cli} = boot_pi_gateway(context, env)
+    answers!(sandbox, cli, spawn_pi!(cli))
+  end
+
+  defp answers!(sandbox, cli, session) do
+    answered = answers(sandbox.base, session)
+
+    {out, code} =
+      cli.([
+        "wake",
+        "--session",
+        session,
+        "--prompt",
+        "Say PI-LAUNCH-CHECK",
+        "--as-user",
+        @user
+      ])
+
+    assert code == 0, "wake failed (exit #{code}): #{out}"
+
+    case await_reply(sandbox.base, session, answered) do
+      :ok ->
+        :ok
+
+      {:timeout, messages} ->
+        flunk("""
+        the Pi agent did not answer (turn failed, or no answer within #{div(@turn_wait_ms, 1000)}s)
+        turns: #{inspect(Substrate.turns_for_session(sandbox.base, session) |> Enum.map(&Map.take(&1, ["seq", "status"])))}
+        messages: #{inspect(Enum.map(messages, &Map.take(&1, ["role", "content"])))}
+        launches: #{inspect(launches(sandbox.base))}
+        """)
+    end
+  end
+
+  # Boots the packaged gateway with a real Pi CLI and the e2e fake model
+  # onboarded as Pi's local-model provider. Returns the sandbox and a CLI runner.
+  defp boot_pi_gateway(context, extra_env, satellite \\ nil) do
+    config = E2E.config()
+    repo = Path.expand("..", __DIR__)
+
+    dir =
+      Path.join([config.run_root, "tests", "t#{System.unique_integer([:positive, :monotonic])}"])
+
+    for sub <- ~w(home tmp base), do: File.mkdir_p!(Path.join(dir, sub))
+    File.chmod!(dir, 0o700)
+    # The one condition under test: the base directory is inside a package
+    # whose package.json makes Node treat extensionless and .js files as ES
+    # modules.
+    File.write!(Path.join(dir, "package.json"), ~s({"type": "module"}\n))
+
+    key = Sandbox.key(context.module, context.test, nil, nil)
+    model_log = Path.join(dir, "model-requests.jsonl")
+
+    sandbox = %{
+      key: key,
+      slug: Sandbox.slug(context.module, context.test, "pi", "fake"),
+      dir: dir,
+      home: Path.join(dir, "home"),
+      tmp: Path.join(dir, "tmp"),
+      base: Path.join(dir, "base"),
+      port: free_port(),
+      package: config.package.dir,
+      gateway: nil,
+      scripted: nil,
+      credential_holder: nil,
+      logs: [model_log]
+    }
+
+    # Registered so the recorder keeps the gateway log and state.db on failure.
+    :ets.insert(:tightbeam_e2e_sandboxes, {key, sandbox})
+    on_exit({:sandbox, key}, fn -> Sandbox.stop(key) end)
+
+    pi_bin = install_pi!(config.run_root, repo)
+    model_port = start_fake_model!(repo, dir, model_log)
+
+    bin = Path.join(sandbox.base, "bin")
+    File.mkdir_p!(bin)
+    File.cp!(Path.join(sandbox.package, "bin/tightbeam"), Path.join(bin, "tightbeam"))
+    File.chmod!(Path.join(bin, "tightbeam"), 0o755)
+
+    path =
+      Enum.join(
+        if(satellite, do: [satellite.bin], else: []) ++ [pi_bin, System.get_env("PATH")],
+        ":"
+      )
+
+    env =
+      [
+        {"HOME", sandbox.home},
+        {"TMPDIR", sandbox.tmp},
+        {"PATH", path},
+        {"npm_config_cache", Path.join(config.run_root, "npm-cache")},
+        {"TIGHTBEAM_LOCAL_HOST_NAME", E2E.machine()}
+      ] ++
+        if(satellite,
+          do: [{"TIGHTBEAM_ADVERTISED_URL", "http://127.0.0.1:#{sandbox.port}"}],
+          else: []
+        ) ++ extra_env
+
+    gateway =
+      case LegGateway.boot(sandbox.base, sandbox.port,
+             package_dir: sandbox.package,
+             repo_root: dir,
+             env: env,
+             boot_timeout_ms: 180_000
+           ) do
+        {:ok, gateway} ->
+          gateway
+
+        {:error, reason, gateway} ->
+          Sandbox.put_gateway(sandbox, gateway)
+          flunk("packaged gateway did not come up: #{inspect(reason)}")
+      end
+
+    sandbox = Sandbox.put_gateway(sandbox, gateway)
+
+    cli = fn args -> cli(sandbox, path, args) end
+
+    {out, code} = cli.(["add-user", @user, "--admin"])
+    assert code == 0, "add-user failed (exit #{code}): #{out}"
+
+    {out, code} =
+      cli.([
+        "onboard",
+        "local-openai",
+        "--name",
+        "fake",
+        "--endpoint",
+        "http://127.0.0.1:#{model_port}/v1",
+        "--owner",
+        @user,
+        "--as-user",
+        @user
+      ])
+
+    assert code == 0, "onboard local-openai failed (exit #{code}): #{out}"
+
+    {Map.put(sandbox, :model_port, model_port), cli}
+  end
+
+  # Pi has no recovery check, so a hold on it can lift only at a reset. The
+  # account that resets first here is not the one the waiting messages were on.
+  @tag stands_in: "OpenCode Go's answer for a used-up plan, by the scripted model server"
+  test "with every pi account out, the hold lifts at the earliest reset", context do
+    keys = Path.join([E2E.config().run_root, "tests", "pi-keys-out"])
+    File.mkdir_p!(keys)
+    File.chmod!(keys, 0o700)
+    key = Path.join(keys, "opencode-go-api-key")
+    File.write!(key, "synthetic-out-key")
+    File.chmod!(key, 0o600)
+
+    {sandbox, cli} =
+      boot_pi_gateway(context, [
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+        {"TIGHTBEAM_CREDENTIALS_DIRECTORY", keys}
+      ])
+
+    onboard = ["onboard", "opencode-go", "--daemon-credential", "--as-user", @user]
+    sign_in!(sandbox, "synthetic-out-key", fn -> cli.(onboard) end)
+    onboard_account!(sandbox, "new", "synthetic-out-added-key")
+    %{"id" => added} = account!(cli, &String.starts_with?(&1, "acct_"))
+    switching = ["config", "set", "account-switching", "on", "--harness", "pi"]
+    cli!(cli, switching ++ ["--as-user", @user])
+
+    pinned = spawn_pi!(cli, ["--account", added])
+    [one, two] = [spawn_pi!(cli), spawn_pi!(cli)]
+    Enum.each([pinned, one, two], &answers!(sandbox, cli, &1))
+    before = Map.new([one, two], &{&1, answers(sandbox.base, &1)})
+
+    out = fn text, reset ->
+      message = "Weekly usage limit reached. Resets in #{reset}."
+
+      body = %{
+        "type" => "error",
+        "error" => %{"type" => "GoUsageLimitError", "message" => message}
+      }
+
+      %{
+        "id" => text,
+        "when" => %{"text" => text},
+        "reply" => %{"refuse" => %{"status" => 429, "body" => body}}
+      }
+    end
+
+    script = Path.join(sandbox.dir, "model-script.json")
+    working = File.read!(script)
+    rules = [out.("ADDED-OUT", "2min"), out.("PI-LAUNCH-CHECK", "3 days")]
+    File.write!(script, working |> JSON.decode!() |> Map.put("rules", rules) |> JSON.encode!())
+
+    wake = fn session, text ->
+      cli!(cli, ["wake", "--session", session, "--prompt", text, "--as-user", @user])
+    end
+
+    limit = fn account ->
+      Substrate.query(
+        sandbox.base,
+        "SELECT resetAt FROM account_limits WHERE accountId='#{account}' AND clearedAt IS NULL"
+      )
+    end
+
+    held? = fn ->
+      Substrate.query(
+        sandbox.base,
+        "SELECT adapterKey FROM harness_park_fences WHERE adapterKey='pi:shared@#{E2E.machine()}'"
+      ) != []
+    end
+
+    wake.(pinned, "ADDED-OUT")
+    assert await(fn -> limit.(added) != [] end, 120_000), "the added account did not run out"
+    [%{"resetAt" => reset_at}] = limit.(added)
+    wake.(one, "Say PI-LAUNCH-CHECK")
+    assert await(held?, 100_000), "no hold with every account out"
+    wake.(two, "Say PI-LAUNCH-CHECK")
+    File.write!(script, working)
+
+    assert await(fn -> not held?.() end, 300_000),
+           "the hold did not lift at the earliest reset:\n" <>
+             File.read!(sandbox.gateway.log_path)
+
+    assert System.system_time(:millisecond) >= reset_at
+
+    for session <- [one, two] do
+      assert await(fn -> answers(sandbox.base, session) > before[session] end, 120_000),
+             "a waiting message did not run: " <>
+               inspect(Substrate.turns_for_session(sandbox.base, session))
+    end
+  end
+
+  # Sign-in renewal is part of every harness adapter. Pi signs in with API
+  # keys, which do not expire, so its adapter answers that it has nothing to
+  # renew, and the gateway records that answer. No real Pi account is used.
+  test "pi's adapter reports that its sign-in has nothing to renew", context do
+    {sandbox, _cli} = boot_pi_gateway(context, [{"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}])
+
+    expected =
+      "sign-in renewal for pi on #{E2E.machine()}: nothing to renew: " <>
+        "Pi signs in with API keys"
+
+    assert await_log(sandbox.gateway.log_path, expected),
+           "the gateway did not record Pi's answer:\n" <> File.read!(sandbox.gateway.log_path)
+  end
+
+  defp await_log(path, text, deadline \\ System.monotonic_time(:millisecond) + 300_000) do
+    cond do
+      File.read!(path) =~ text ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        false
+
+      true ->
+        Process.sleep(1_000)
+        await_log(path, text, deadline)
+    end
+  end
+
+  # The gateway's pi preflight and adapter install can still be settling right
+  # after boot; spawn retries while the gateway refuses it.
+  defp spawn_pi!(cli, extra \\ []) do
+    unique = System.unique_integer([:positive])
+
+    args = [
+      "spawn",
+      "--display",
+      "Pi launch check #{unique}",
+      "--name",
+      "check:pi-launch-#{unique}",
+      "--harness",
+      "pi",
+      "--model",
+      "fake/#{@model}",
+      "--as-user",
+      @user
+      | extra
+    ]
+
+    Enum.reduce_while(1..48, nil, fn attempt, _ ->
+      case cli.(args) do
+        {out, 0} ->
+          {:halt, out |> json!() |> Map.fetch!("sessionKey")}
+
+        {out, code} ->
+          if attempt == 48, do: flunk("spawn --harness pi failed (exit #{code}): #{out}")
+          Process.sleep(5_000)
+          {:cont, nil}
+      end
+    end)
+  end
+
+  defp answers(base, session) do
+    Enum.count(
+      Substrate.messages(base, session),
+      &(&1["role"] == "assistant" and contains?(&1["content"], @reply))
+    )
+  end
+
+  defp await(ready?, left_ms) do
+    cond do
+      ready?.() ->
+        true
+
+      left_ms <= 0 ->
+        false
+
+      true ->
+        Process.sleep(500)
+        await(ready?, left_ms - 500)
+    end
+  end
+
+  defp await_reply(base, session, answered) do
+    deadline = System.monotonic_time(:millisecond) + @turn_wait_ms
+
+    Stream.repeatedly(fn ->
+      messages = Substrate.messages(base, session)
+
+      cond do
+        answers(base, session) > answered ->
+          :ok
+
+        System.monotonic_time(:millisecond) > deadline or
+            Enum.any?(Substrate.turns_for_session(base, session), &(&1["status"] == "failed")) ->
+          {:timeout, messages}
+
+        true ->
+          Process.sleep(2_000)
+          nil
+      end
+    end)
+    |> Enum.find(& &1)
+  end
+
+  # Each Pi process the gateway launched, and why a refused one did not start.
+  defp launches(base),
+    do: Substrate.query(base, "SELECT adapterKey, state, lastError FROM harness_processes")
+
+  defp contains?(content, text) when is_binary(content), do: String.contains?(content, text)
+  defp contains?(_, _), do: false
+
+  defp cli(sandbox, path, args) do
+    System.cmd(Path.join(sandbox.package, "bin/tightbeam"), args,
+      env: cli_env(sandbox, path),
+      cd: sandbox.dir,
+      stderr_to_stdout: true
+    )
+  end
+
+  defp cli_env(sandbox, path) do
+    [
+      {"HOME", sandbox.home},
+      {"TMPDIR", sandbox.tmp},
+      {"PATH", path},
+      {"TIGHTBEAM_BASE_DIR", sandbox.base}
+    ]
+  end
+
+  defp json!(out) do
+    out
+    |> String.split("\n")
+    |> Enum.drop_while(&(not String.starts_with?(&1, "{")))
+    |> Enum.join("\n")
+    |> JSON.decode!()
+  end
+
+  # The pi CLI, installed once per run from the compatibility harness's pin
+  # and run once so its first start is warm.
+  defp install_pi!(run_root, repo) do
+    dir = Path.join(run_root, "pi-launch-cli")
+    pi = Path.join(dir, "node_modules/.bin/pi")
+
+    :global.trans({__MODULE__, :install_pi}, fn ->
+      unless File.exists?(pi) do
+        [_, package] =
+          Regex.run(
+            ~r/^PI_PACKAGE = "([^"]+)"/m,
+            File.read!(Path.join(repo, "compat/harklight/harness.py"))
+          )
+
+        home = Path.join(dir, "home")
+        File.mkdir_p!(home)
+
+        {out, code} =
+          System.cmd("npm", ["install", "--prefix", dir, package],
+            env: [{"HOME", home}],
+            stderr_to_stdout: true
+          )
+
+        if code != 0,
+          do:
+            raise("could not install #{package} (exit #{code}): #{String.slice(out, -800, 800)}")
+
+        {out, code} = System.cmd(pi, ["--version"], env: [{"HOME", home}], stderr_to_stdout: true)
+        if code != 0, do: raise("the installed pi CLI did not run (exit #{code}): #{out}")
+      end
+    end)
+
+    Path.dirname(pi)
+  end
+
+  defp start_fake_model!(repo, dir, log) do
+    port = free_port()
+    script = Path.join(dir, "model-script.json")
+
+    File.write!(
+      script,
+      JSON.encode!(%{
+        "models" => [@model],
+        "rules" => [
+          %{
+            "id" => "pi-launch",
+            "when" => %{"text" => "PI-LAUNCH-CHECK"},
+            "reply" => %{"text" => @reply}
+          }
+        ],
+        "default" => %{"text" => "OK"}
+      })
+    )
+
+    model =
+      Port.open({:spawn_executable, System.find_executable("python3")}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        args: [
+          "-I",
+          Path.join(repo, "e2e/fake_model/fake_model.py"),
+          "--port",
+          Integer.to_string(port),
+          "--script",
+          script,
+          "--log",
+          log
+        ]
+      ])
+
+    {:os_pid, os_pid} = Port.info(model, :os_pid)
+    on_exit(fn -> System.cmd("kill", [Integer.to_string(os_pid)], stderr_to_stdout: true) end)
+    await_listening!(port, 30_000)
+    port
+  end
+
+  defp await_listening!(port, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+
+    Stream.repeatedly(fn ->
+      case :gen_tcp.connect(~c"127.0.0.1", port, [], 500) do
+        {:ok, socket} ->
+          :gen_tcp.close(socket)
+          :ok
+
+        _ ->
+          if System.monotonic_time(:millisecond) > deadline,
+            do: raise("the fake model did not listen on #{port}")
+
+          Process.sleep(200)
+          nil
+      end
+    end)
+    |> Enum.find(& &1)
+  end
+
+  defp free_port do
+    {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, reuseaddr: true)
+    {:ok, port} = :inet.port(socket)
+    :gen_tcp.close(socket)
+    port
+  end
+end

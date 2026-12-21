@@ -114,10 +114,7 @@ defmodule EphemeralRuntime do
                    "SELECT COUNT(*) FROM work_items WHERE deliveryOwnerSessionKey='helper'"
                  )
 
-        NoticeBatcher.recover(db, System.system_time(:millisecond) + 1000,
-          conn_registry: Tightbeam.ConnRegistry,
-          lane_manager: lane
-        )
+        NoticeBatcher.recover(db, System.system_time(:millisecond) + 1000, lane_manager: lane)
 
         assert {:ok, returned} = Ledger.claim_next(db, "caller", "test")
         assert returned.prompt =~ "SECOND"

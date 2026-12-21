@@ -3,7 +3,6 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
 
   alias Tightbeam.{
     Assignments,
-    ConnRegistry,
     DB,
     Escalation,
     Gateway,
@@ -210,7 +209,6 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     session(db, "notice-parent", "carla")
     session(db, "other-parent", "carla")
     session(db, "holder", "carla")
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
     handlers = Gateway.handlers(%{db: db, wake_tick_ms: 60_000})
     law = Tightbeam.TerminalReactionFixture.load!(root, Map.keys(handlers))
@@ -1144,7 +1142,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     assert root.session_key == "deliv-owner"
 
     assert :ok = Wakes.fire_due(ctx.scheduler)
-    [pending] = pending_reminders(ctx.db, root.wake_id)
+    [pending] = await_pending_reminders(ctx.db, root.wake_id)
     assert pending.session_key == "deliv-owner"
 
     unrelated_assignment =

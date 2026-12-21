@@ -331,6 +331,7 @@ defmodule Tightbeam.DBObservationTest do
       refute inspect(error) =~ "secret_sentinel"
       id = error.db_call_id
       assert_receive {:diagnostic, %{event: "db_call_abandoned", db_call_id: ^id} = abandoned}
+      refute Map.has_key?(abandoned, :result_class)
       assert abandoned.queue_ms == nil
       assert abandoned.execute_ms == nil
       assert abandoned.callback_ms == nil
@@ -372,7 +373,13 @@ defmodule Tightbeam.DBObservationTest do
                  deadline
                )
 
-      assert_receive {:diagnostic, %{event: "db_call_abandoned", db_call_id: id}}
+      assert_receive {:diagnostic,
+                      %{
+                        event: "db_call_abandoned",
+                        db_call_id: id,
+                        result_class: "deadline_exceeded"
+                      }}
+
       :sys.resume(db)
 
       assert_receive {:diagnostic, %{event: "db_server_completed", db_call_id: ^id} = terminal},

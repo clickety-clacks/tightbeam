@@ -1320,8 +1320,8 @@ defmodule Tightbeam.HarklightBriefings do
            briefing_thread_query(
              db,
              "briefing thread subscription lookup",
-             "SELECT handle FROM harklight_wake_requests WHERE senderId=?1 AND messageId=?2",
-             [operation.sender_id, operation.message_id]
+             "SELECT handle FROM harklight_wake_requests WHERE senderId=?1 AND messageId=?2 AND handle=?3",
+             [operation.sender_id, operation.message_id, operation.handle]
            ),
          true <- stored_handle == operation.handle,
          {:ok, [[owner, "active"]]} <-

@@ -79,7 +79,6 @@ end
 
 # Publication and source acknowledgment now commit atomically. Crash at the
 # real postcommit doorbell instead of inventing an unacknowledged source gap.
-{:ok, registry} = Tightbeam.ConnRegistry.start_link(name: :session_po_restart_registry)
 {:ok, lane} = Tightbeam.SessionPoRestartDoorbell.start_link({self(), :session_po_restart_lane})
 old_trap = Process.flag(:trap_exit, true)
 
@@ -94,7 +93,7 @@ committed =
         db: reopened,
         name: :session_po_restart_wakes,
         tick_ms: 60_000,
-        delivery_opts: [conn_registry: registry, lane_manager: lane],
+        delivery_opts: [lane_manager: lane],
         deliver: fn _ -> flunk("normal association used legacy callback") end
       )
 
@@ -158,7 +157,7 @@ try do
       db: retried,
       name: :session_po_restart_wakes,
       tick_ms: 60_000,
-      delivery_opts: [conn_registry: registry, lane_manager: healthy_lane],
+      delivery_opts: [lane_manager: healthy_lane],
       deliver: fn _ -> flunk("restart manufactured a second legacy delivery") end
     )
 
@@ -186,5 +185,4 @@ try do
 after
   GenServer.stop(retried)
   if Process.alive?(healthy_lane), do: GenServer.stop(healthy_lane)
-  if Process.alive?(registry), do: GenServer.stop(registry)
 end

@@ -74,7 +74,6 @@ defmodule Tightbeam.Acp.Adapter do
     preserve_native_policy: false,
     stderr_offset: 0,
     chunks: %{},
-    progress: %{},
     prompts: %{},
     queued_prompts: [],
     subagent_tasks: %{},
@@ -278,10 +277,42 @@ defmodule Tightbeam.Acp.Adapter do
 
   # `:noproc` stays an ATOM: it means the adapter was ALREADY dead when the call
   # went out, so this call carries no reason of its own and the caller should
-  # prefer the coordinator's record of the death. Every other exit yields text.
+  # prefer the coordinator's record of the death. A start refused because the
+  # account is out of usage keeps the provider's error, for start_refusal/1.
+  # Every other exit yields text.
   defp unavailable_reason({:noproc, {GenServer, :call, _args}}), do: :noproc
-  defp unavailable_reason({reason, {GenServer, :call, _args}}), do: failure_text(reason)
-  defp unavailable_reason(reason), do: failure_text(reason)
+  defp unavailable_reason({reason, {GenServer, :call, _args}}), do: unavailable_reason(reason)
+
+  defp unavailable_reason(reason) do
+    case account_limit(reason) do
+      nil -> failure_text(reason)
+      error -> {:account_limit, error}
+    end
+  end
+
+  @doc """
+  The provider's error when an adapter died because its start-up check found
+  the account out of usage, else nil. The engine itself works.
+  """
+  @spec account_limit(term()) :: term() | nil
+  def account_limit(reason) do
+    case ErrorDiagnostic.classified(reason) do
+      {:adapter_fault, %{reason: reason}} -> account_limit(reason)
+      {:gate_attestation_failed, {:account_limit, error}} -> error
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Give a result that failed because the account was already out of usage when
+  its engine started the error a prompt on that account gets, so that callers
+  handle both the same way. Any other result is returned as it is.
+  """
+  @spec start_refusal(term()) :: term()
+  def start_refusal({:error, {:adapter_unavailable, {:account_limit, error}}}),
+    do: {:error, error}
+
+  def start_refusal(result), do: result
 
   @doc """
   Render an adapter DEATH reason as the one-line turn-facing text. The stderr
@@ -294,6 +325,9 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp death_text({:adapter_fault, %{reason: reason, stderr: line}}),
     do: one_line("#{inspect(reason)}: #{line}")
+
+  defp death_text({:account_limit, %{"message" => message}}) when is_binary(message),
+    do: one_line("the account is out of usage: #{message}")
 
   defp death_text(reason), do: one_line(inspect(reason))
 
@@ -404,32 +438,6 @@ defmodule Tightbeam.Acp.Adapter do
       {:error, :invalid_prompt_timeout}
     end
   end
-
-  @doc """
-  Map one ACP session/update to a typing-indicator status line, or :skip.
-  Pure — the substrate relays what the harness reports; it never interprets.
-
-      iex> Tightbeam.Acp.Adapter.progress_status(%{"sessionUpdate" => "agent_thought_chunk"})
-      {:ok, "Thinking…"}
-
-      iex> Tightbeam.Acp.Adapter.progress_status(%{"sessionUpdate" => "tool_call", "title" => "Read config/runtime.exs"})
-      {:ok, "Read config/runtime.exs"}
-
-      iex> Tightbeam.Acp.Adapter.progress_status(%{"sessionUpdate" => "agent_message_chunk"})
-      :skip
-  """
-  @spec progress_status(map()) :: {:ok, String.t()} | :skip
-  def progress_status(%{"sessionUpdate" => "agent_thought_chunk"}), do: {:ok, "Thinking…"}
-
-  def progress_status(%{"sessionUpdate" => kind} = update)
-      when kind in ["tool_call", "tool_call_update"] do
-    case update["title"] || update["kind"] do
-      title when is_binary(title) and title != "" -> {:ok, title}
-      _ -> if kind == "tool_call", do: {:ok, "Using a tool"}, else: :skip
-    end
-  end
-
-  def progress_status(_update), do: :skip
 
   @doc """
   Whether THIS adapter process has created or loaded the harness session —
@@ -757,7 +765,7 @@ defmodule Tightbeam.Acp.Adapter do
 
             gate_log(
               opts,
-              "gate wiring-check FAIL detail=#{ErrorDiagnostic.classified(detail)} " <>
+              "gate wiring-check FAIL detail=#{gate_detail(detail)} " <>
                 "output=#{inspect(output)}" <> gate_diagnostic(detail)
             )
 
@@ -864,7 +872,7 @@ defmodule Tightbeam.Acp.Adapter do
     fields =
       case {kind, reply} do
         {:close_session, :ok} ->
-          residency ++ [:chunks, :progress]
+          residency ++ [:chunks]
 
         {:close_session, _} ->
           []
@@ -1044,7 +1052,6 @@ defmodule Tightbeam.Acp.Adapter do
             switchable_models: Map.delete(state.switchable_models, sid),
             config_options: Map.delete(state.config_options, sid),
             chunks: Map.delete(state.chunks, sid),
-            progress: Map.delete(state.progress, sid),
             subagent_roots: drop_subagent_root(state.subagent_roots, sid)
         }
 
@@ -1589,14 +1596,6 @@ defmodule Tightbeam.Acp.Adapter do
   defp dispatch_prompt(state, sid, text, opts, from) do
     state = put_in(state.chunks[sid], [])
     state = remember_tool_turn(state, sid, opts)
-    # Per-turn progress channel: {fun, last_status, seq}. Deduped on text so
-    # per-token thought chunks emit ONE "Thinking…" until something changes.
-    state =
-      case Keyword.get(opts, :progress) do
-        fun when is_function(fun, 2) -> put_in(state.progress[sid], {fun, nil, 0})
-        _ -> state
-      end
-
     # Fire the ACP prompt asynchronously so this GenServer keeps routing
     # session/update chunks while the turn runs.
     parent = self()
@@ -1794,7 +1793,6 @@ defmodule Tightbeam.Acp.Adapter do
     update = params["update"] || %{}
     maybe_emit_account_update(state, update)
     state = maybe_emit_subagent_event(state, sid, update)
-    state = emit_progress(state, sid, update)
     state = remember_config_model(state, sid, update)
     state = remember_context_usage(state, sid, update)
     state = record_tool_call(state, sid, update)
@@ -1872,8 +1870,7 @@ defmodule Tightbeam.Acp.Adapter do
   def handle_info({:acp_prompt_cancelling, request_id, sid, reason}, state) do
     case state.prompts[sid] do
       %{request_id: ^request_id} ->
-        state = put_in(state.prompts[sid][:cancel_reason], reason)
-        {:noreply, %{state | progress: Map.delete(state.progress, sid)}}
+        {:noreply, put_in(state.prompts[sid][:cancel_reason], reason)}
 
       _ ->
         {:noreply, state}
@@ -1943,11 +1940,10 @@ defmodule Tightbeam.Acp.Adapter do
           end
 
         {:error, reason} ->
-          {:error, reason}
+          {:error, failed_prompt_reason(state.harness, reason, messages)}
       end
 
     GenServer.reply(from, reply)
-    state = %{state | progress: Map.delete(state.progress, sid)}
 
     state = %{
       state
@@ -1965,6 +1961,15 @@ defmodule Tightbeam.Acp.Adapter do
     if function_exported?(module, :prompt_result_error, 1) do
       module.prompt_result_error(reply)
     end
+  end
+
+  defp failed_prompt_reason(harness, reason, messages) do
+    module = adapter_harness(harness)
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :failed_prompt_reason, 2),
+      do: module.failed_prompt_reason(reason, messages),
+      else: reason
   end
 
   defp next_prompt(state, sid) do
@@ -2023,7 +2028,7 @@ defmodule Tightbeam.Acp.Adapter do
     end
 
     {:stop, {:prompt_cancel_unacknowledged, cause_sid},
-     %{state | prompts: %{}, queued_prompts: [], progress: %{}, chunks: %{}}}
+     %{state | prompts: %{}, queued_prompts: [], chunks: %{}}}
   end
 
   def handle_info({:subagent_event_ingested, event_ref, {:ok, _result}}, state) do
@@ -2052,8 +2057,7 @@ defmodule Tightbeam.Acp.Adapter do
         {:noreply,
          %{
            state
-           | prompts: Map.put(state.prompts, sid, prompt),
-             progress: Map.delete(state.progress, sid)
+           | prompts: Map.put(state.prompts, sid, prompt)
          }}
 
       nil ->
@@ -2376,7 +2380,6 @@ defmodule Tightbeam.Acp.Adapter do
       sessions: MapSet.to_list(state.known),
       unprompted: MapSet.to_list(state.unprompted),
       models: state.models,
-      prompts_in_flight: map_size(state.progress),
       redacted: [:chunks, :preset, :config_options, :switchable_models, :callbacks]
     }
   end
@@ -2475,28 +2478,6 @@ defmodule Tightbeam.Acp.Adapter do
       {%{monitor: monitor, context: context}, tasks} ->
         Process.demonitor(monitor, [:flush])
         {context, %{state | subagent_tasks: tasks}}
-    end
-  end
-
-  # A slow or unavailable progress consumer must not hold the adapter loop.
-  defp emit_progress(state, sid, update) do
-    with {fun, last, seq} <- Map.get(state.progress, sid),
-         {:ok, text} when text != last <- progress_status(update) do
-      Task.start(fn ->
-        try do
-          fun.(text, seq + 1)
-        rescue
-          error -> Logger.warning("adapter progress callback failed: #{inspect(error)}")
-        catch
-          :exit, reason -> Logger.warning("adapter progress callback exited: #{inspect(reason)}")
-        end
-      end)
-
-      state
-      |> put_in([Access.key(:progress), sid], {fun, text, seq + 1})
-      |> record_notification_fields(sid, [:progress])
-    else
-      _ -> state
     end
   end
 
@@ -3035,7 +3016,8 @@ defmodule Tightbeam.Acp.Adapter do
   end
 
   defp fast_wire_value(option, requested) do
-    offered = option["options"] || []
+    # Ultrafast reads back as Fast on, but turning Fast on never selects it.
+    offered = Enum.reject(option["options"] || [], &(&1["value"] == "ultrafast"))
 
     case Enum.find_value(offered, fn candidate ->
            value = candidate["value"]
@@ -3055,7 +3037,10 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
-  defp canonical_fast_value(value) when value in [true, "on", "enabled"], do: {:ok, "on"}
+  # Codex's speed option says "fast", and "ultrafast" on a model that has it.
+  defp canonical_fast_value(value) when value in [true, "on", "enabled", "fast", "ultrafast"],
+    do: {:ok, "on"}
+
   defp canonical_fast_value(value) when value in [false, "off", "disabled"], do: {:ok, "off"}
   defp canonical_fast_value(_value), do: {:error, :runtime_config_unknown}
 
@@ -3461,7 +3446,7 @@ defmodule Tightbeam.Acp.Adapter do
              )
            ),
          {:ok, _} <- gate_step("session/set_mode", gate_mode(state, sid, request)) do
-      case gate_prompt(state.conn, sid) do
+      case gate_prompt(state, sid) do
         {:ok, output} ->
           case verify_guidance_hook(state, sid) do
             :ok -> {:ok, output}
@@ -3496,6 +3481,13 @@ defmodule Tightbeam.Acp.Adapter do
         )
       )
 
+  defp gate_detail(detail) do
+    case ErrorDiagnostic.classified(detail) do
+      {:account_limit, _error} -> "account_limit"
+      detail -> detail
+    end
+  end
+
   defp gate_diagnostic(detail) do
     case ErrorDiagnostic.of(detail) do
       nil -> ""
@@ -3509,7 +3501,7 @@ defmodule Tightbeam.Acp.Adapter do
   defp verify_guidance_hook(%{on_guidance_verified: nil}, _sid), do: :ok
   defp verify_guidance_hook(state, sid), do: state.on_guidance_verified.(sid)
 
-  defp gate_prompt(conn, sid) do
+  defp gate_prompt(%{conn: conn, harness: harness}, sid) do
     parent = self()
 
     Task.start(fn ->
@@ -3525,13 +3517,14 @@ defmodule Tightbeam.Acp.Adapter do
       send(parent, {:gate_attestation_prompt_done, sid, result})
     end)
 
-    gate_prompt_wait(sid, {[], []})
+    gate_prompt_wait(harness, sid, {[], []})
   end
 
-  defp gate_prompt_wait(sid, {output, raw_updates}) do
+  defp gate_prompt_wait(harness, sid, {output, raw_updates}) do
     receive do
       {:acp_notification, "session/update", %{"sessionId" => ^sid, "update" => update}} ->
         gate_prompt_wait(
+          harness,
           sid,
           {
             gate_update_output(update) ++ output,
@@ -3540,7 +3533,7 @@ defmodule Tightbeam.Acp.Adapter do
         )
 
       {:acp_notification, _method, _params} ->
-        gate_prompt_wait(sid, {output, raw_updates})
+        gate_prompt_wait(harness, sid, {output, raw_updates})
 
       {:gate_attestation_prompt_done, ^sid, result} ->
         collected = output |> Enum.reverse() |> Enum.join()
@@ -3552,13 +3545,39 @@ defmodule Tightbeam.Acp.Adapter do
               else: {:error, :no_marker, collected, raw_updates}
 
           {:error, error} ->
-            {:error, gate_failure(error, step: "session/prompt"), collected, raw_updates}
+            {:error, gate_prompt_failure(harness, error), collected, raw_updates}
         end
 
       {:acp_exit, status} ->
         {:error, gate_failure({:closed, status}, step: "session/prompt"),
          output |> Enum.reverse() |> Enum.join(), raw_updates}
     end
+  end
+
+  # The check's prompt uses the account like any turn. Its adapter says whether
+  # the provider refused it because the account is out of usage.
+  defp gate_prompt_failure(harness, error) do
+    reason = ErrorDiagnostic.classified(error)
+
+    evidence =
+      adapter_harness(harness).failure_evidence(reason, %{
+        origin: :turn,
+        stage: :prompt,
+        model: nil,
+        observed_at: System.system_time(:millisecond)
+      })
+
+    out_of_usage? =
+      evidence[:class] == "rate-limit-dead" and
+        (evidence[:authoritative?] == true or evidence[:account_quota?] == true)
+
+    if out_of_usage?,
+      do:
+        ErrorDiagnostic.diagnosed(
+          {:account_limit, reason},
+          ErrorDiagnostic.with_facts(error, step: "session/prompt")
+        ),
+      else: gate_failure(error, step: "session/prompt")
   end
 
   defp gate_update_output(%{

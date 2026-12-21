@@ -652,16 +652,29 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             path: "/agent/dispatch",
             body_json: serde_json::json!({ "verb": verb, "params": params }).to_string(),
         }),
+        Command::HarklightCapture { session, envelope } => Ok(request(
+            &Identity::Process("harklight-capture".into()),
+            "harklight-capture",
+            vec![],
+            vec![
+                string_field("originSession", session),
+                format!("\"envelope\":{envelope}"),
+            ],
+        )),
         Command::HarklightSend {
             identity,
+            mementos,
             session,
             sender_id,
+            display_name,
             title,
             message_type,
             message_kind,
             importance,
+            ask,
             stake,
             by_when,
+            thread,
             reply,
             body,
             choices,
@@ -675,6 +688,8 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             progress,
             progress_stage,
             progress_note,
+            progress_plan_json,
+            blocked,
             next_update_due,
             account,
         } => {
@@ -715,11 +730,20 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = importance {
                 params.push(string_field("importance", value));
             }
+            if let Some(value) = ask {
+                params.push(string_field("ask", value));
+            }
             if let Some(value) = stake {
                 params.push(string_field("stake", value));
             }
             if let Some(value) = by_when {
                 params.push(string_field("byWhen", value));
+            }
+            if let Some(value) = thread {
+                params.push(string_field("thread", value));
+            }
+            if let Some(value) = display_name {
+                params.push(string_field("displayName", value));
             }
             if let Some(value) = decision_request_id {
                 params.push(string_field("decisionRequestId", value));
@@ -736,37 +760,75 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = progress_note {
                 params.push(string_field("progressNote", value));
             }
+            if let Some(value) = progress_plan_json {
+                params.push(string_field("progressPlanJson", value));
+            }
+            if let Some(value) = blocked {
+                params.push(string_field("blocked", value));
+            }
             if let Some(value) = next_update_due {
                 params.push(string_field("nextUpdateDue", value));
             }
             if let Some(value) = account {
                 params.push(string_field("account", value));
             }
+            if let Some(mementos) = mementos {
+                params.push(format!(
+                    "\"mementos\":{}",
+                    serde_json::to_string(mementos).expect("mementos are strings")
+                ));
+            }
             Ok(request(identity, "harklight-send", vec![], params))
         }
         Command::HarklightProgress {
             identity,
+            mementos,
+            clear_mementos,
+            account,
             message,
             percent,
             stage,
             note,
+            progress_plan_json,
+            blocked,
             next_update_due,
         } => {
-            let mut params = vec![
-                string_field("messageId", message),
-                format!("\"percent\":{percent}"),
-                string_field("stage", stage),
-            ];
+            let mut params = vec![string_field("messageId", message)];
+            if let (Some(percent), Some(stage)) = (percent, stage) {
+                params.push(format!("\"percent\":{percent}"));
+                params.push(string_field("stage", stage));
+            }
             if let Some(value) = note {
                 params.push(string_field("note", value));
             }
+            if let Some(value) = progress_plan_json {
+                params.push(string_field("progressPlanJson", value));
+            }
+            if let Some(value) = blocked {
+                params.push(string_field("blocked", value));
+            }
             if let Some(value) = next_update_due {
                 params.push(string_field("nextUpdateDue", value));
+            }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
+            if let Some(mementos) = mementos {
+                params.push(format!(
+                    "\"mementos\":{}",
+                    serde_json::to_string(mementos).expect("mementos are strings")
+                ));
+            }
+            if *clear_mementos {
+                params.push("\"clearMementos\":true".to_owned());
             }
             Ok(request(identity, "harklight-progress", vec![], params))
         }
         Command::HarklightRevise {
             identity,
+            mementos,
+            clear_mementos,
+            account,
             message,
             base_revision,
             title,
@@ -776,16 +838,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             session,
             in_reply_to,
         } => {
-            let mut params = vec![
-                string_field("messageId", message),
-                string_field("title", title),
+            let mut params = vec![string_field("messageId", message)];
+            if let Some(title) = title {
+                params.push(string_field("title", title));
+            }
+            params.extend([
                 format!("\"baseRevision\":{base_revision}"),
                 format!("\"clearChoices\":{clear_choices}"),
                 format!(
                     "\"choices\":{}",
                     serde_json::to_string(choices).expect("choices are JSON serializable")
                 ),
-            ];
+            ]);
             if let Some(body) = body {
                 params.push(string_field("body", body));
             }
@@ -795,10 +859,23 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(entry) = in_reply_to {
                 params.push(string_field("inReplyTo", entry));
             }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
+            if let Some(mementos) = mementos {
+                params.push(format!(
+                    "\"mementos\":{}",
+                    serde_json::to_string(mementos).expect("mementos are strings")
+                ));
+            }
+            if *clear_mementos {
+                params.push("\"clearMementos\":true".to_owned());
+            }
             Ok(request(identity, "harklight-revise", vec![], params))
         }
         Command::HarklightRetract {
             identity,
+            account,
             message,
             session,
             in_reply_to,
@@ -810,10 +887,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(entry) = in_reply_to {
                 params.push(string_field("inReplyTo", entry));
             }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-retract", vec![], params))
         }
         Command::HarklightSettle {
             identity,
+            account,
             message,
             op_id,
         } => {
@@ -823,6 +904,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(op_id) = op_id {
                 params.push(string_field("opId", op_id));
+            }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
             }
             Ok(request(identity, "harklight-settle", vec![], params))
         }
@@ -891,6 +975,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         }
         Command::HarklightFollow {
             identity,
+            account,
             message,
             handle,
         } => {
@@ -899,25 +984,28 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 (None, Some(handle)) => string_field("handle", handle),
                 _ => unreachable!("the parser requires exactly one Harklight follow selector"),
             };
-            Ok(request(
-                identity,
-                "harklight-follow",
-                vec![],
-                vec![selector],
-            ))
+            let mut params = vec![selector];
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
+            Ok(request(identity, "harklight-follow", vec![], params))
         }
         Command::HarklightRetry {
             identity,
+            account,
             all,
             message,
             handle,
         } => {
-            let params = match (all, message, handle) {
+            let mut params = match (all, message, handle) {
                 (true, None, None) => vec!["\"all\":true".to_owned()],
                 (false, Some(message), None) => vec![string_field("messageId", message)],
                 (false, None, Some(handle)) => vec![string_field("handle", handle)],
                 _ => unreachable!("the parser requires exactly one Harklight retry selector"),
             };
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-retry", vec![], params))
         }
         Command::Described {
@@ -971,6 +1059,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             handle,
             host,
             work_item_id,
+            account,
         } => {
             let mut params = vec![
                 string_field("displayName", display_name),
@@ -990,6 +1079,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 ("handle", handle.clone().map(Some)),
                 ("host", host.clone().map(Some)),
                 ("workItemId", work_item_id.clone().map(Some)),
+                ("account", account.clone().map(Some)),
             ] {
                 match value {
                     Some(Some(value)) => params.push(string_field(name, &value)),
@@ -1152,6 +1242,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 TuneControl::Host(host) => vec![
                     string_field("setting", "set_host"),
                     string_field("host", host),
+                ],
+                TuneControl::Account(account) => vec![
+                    string_field("setting", "set_account"),
+                    string_field("account", account),
                 ],
             };
             Ok(request(
@@ -2130,16 +2224,24 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             idempotency_key,
             archetype,
             manifest,
+            operating_manual,
+            guidance,
             skill,
             remove,
             content,
         } => {
-            let mut params = vec![
-                string_field("idempotencyKey", idempotency_key),
-                string_field("archetype", archetype),
-                format!("\"manifest\":{manifest}"),
-                format!("\"remove\":{remove}"),
-            ];
+            let mut params = vec![string_field("idempotencyKey", idempotency_key)];
+            if let Some(value) = archetype {
+                params.push(string_field("archetype", value));
+            }
+            params.push(format!("\"manifest\":{manifest}"));
+            if *operating_manual {
+                params.push("\"operatingManual\":true".to_owned());
+            }
+            if let Some(value) = guidance {
+                params.push(string_field("guidance", value));
+            }
+            params.push(format!("\"remove\":{remove}"));
             if let Some(value) = skill {
                 params.push(string_field("skill", value));
             }
@@ -2425,7 +2527,11 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         } => {
             let encoded_value = if matches!(
                 setting.as_str(),
-                "default-priority" | "holder-prod-hourly-cap" | "holder-prod-quiet-minutes"
+                "default-priority"
+                    | "holder-prod-hourly-cap"
+                    | "holder-prod-quiet-minutes"
+                    | "holder-prod-scan-interval-seconds"
+                    | "holder-prod-per-scan-cap"
             ) {
                 format!("\"value\":{value}")
             } else {
@@ -4504,14 +4610,14 @@ pub fn run(command: Command) -> Result<(), String> {
     // A ceremony has its own lease. The resumable identity sweep bounds each
     // step so a large fleet can finish the sweep across multiple requests.
     let budget_each_exchange = matches!(
-        command,
+        &command,
         Command::Onboard { .. }
             | Command::IdentityApply {
                 session_key: None,
                 all: true,
                 ..
             }
-    );
+    ) || matches!(&command, Command::Described { verb, .. } if verb == "harklight-connect");
     run_with(
         command,
         move || {
@@ -4559,6 +4665,69 @@ where
             identity,
             json,
         } => crate::accounts_cli::run_accounts(&discover_endpoint()?, &identity, &action, json),
+        Command::Described {
+            identity,
+            verb,
+            mut params,
+        } if verb == "harklight-connect" => {
+            let endpoint = discover_endpoint()?;
+            if let Some((_, value)) = params.iter_mut().find(|(key, _)| key == "caPem") {
+                let path = value.as_str().ok_or("--ca-file requires a file path")?;
+                let pem = std::fs::read_to_string(path)
+                    .map_err(|error| format!("could not read the Harklight CA file: {error}"))?;
+                *value = Value::String(pem);
+            }
+            let account = params
+                .iter()
+                .find(|(key, _)| key == "account")
+                .and_then(|(_, value)| value.as_str())
+                .ok_or("harklight-connect requires an account name")?
+                .to_owned();
+            let start = build_request(&Command::Described {
+                identity: identity.clone(),
+                verb,
+                params,
+            })?;
+            let mut response = send_request(&endpoint, &start, None)?;
+            let status = response
+                .as_ref()
+                .and_then(|result| result["attemptId"].as_str())
+                .map(|attempt_id| {
+                    request(
+                        &identity,
+                        "harklight-connect-status",
+                        vec![],
+                        vec![
+                            string_field("account", &account),
+                            string_field("attemptId", attempt_id),
+                        ],
+                    )
+                });
+            let mut shown_url = None;
+            loop {
+                let result = response.ok_or("the gateway returned no Harklight enrollment status")?;
+                match result["state"].as_str() {
+                    Some("connected") => {
+                        println!("{result}");
+                        return Ok(());
+                    }
+                    Some("starting") => {}
+                    Some("approval_required") => {
+                        let url = result["url"]
+                            .as_str()
+                            .ok_or("the gateway returned no Harklight approval link")?;
+                        if shown_url.as_deref() != Some(url) {
+                            eprintln!("Open this link to approve your Harklight connection:\n{url}");
+                            shown_url = Some(url.to_owned());
+                        }
+                    }
+                    _ => return Err("the gateway returned an unknown Harklight enrollment status".to_owned()),
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                let status = status.as_ref().ok_or("the gateway returned no enrollment attempt")?;
+                response = send_request(&endpoint, status, None)?;
+            }
+        }
         Command::Capacity {
             identity,
             action,
@@ -4658,6 +4827,7 @@ where
                 &provider,
                 api_key,
                 daemon_credential,
+                account.is_some(),
                 local_endpoint.as_deref(),
                 local_provider_name.as_deref(),
                 &endpoint,
@@ -4782,9 +4952,52 @@ where
                     }
                 }
             }
+            // A keyed immediate wake comes from a caller that relies on it being
+            // passed on when its recipient has retired.
+            if let Command::Wake {
+                idempotency_key: Some(_),
+                after_ms: None,
+                at: None,
+                after_turn: false,
+                ..
+            } = &command
+            {
+                let version = RequestSpec {
+                    attempt_context,
+                    receipt_base_override: None,
+                    path: "/version",
+                    body_json: String::new(),
+                };
+                let advertised = send_request(&endpoint, &version, None)?;
+                if !advertised
+                    .as_ref()
+                    .and_then(|v| v.get("features"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|features| {
+                        features
+                            .iter()
+                            .any(|f| f.as_str() == Some("wake-successor-v1"))
+                    })
+                {
+                    return Err("capability_missing: wake-successor-v1; upgrade the gateway to use --key on an immediate wake".to_owned());
+                }
+            }
             let request = build_request(&command)?;
             let mut command_failure = None;
-            if let Some(result) = send_request(&endpoint, &request, None)? {
+            let result = send_request(&endpoint, &request, None)?;
+            if let Command::HarklightCapture { envelope, .. } = &command {
+                let receipt = result.as_ref().ok_or("missing Harklight capture receipt")?;
+                if receipt.get("accepted") != Some(&Value::Bool(true))
+                    || !["connectionId", "eventId"].iter().all(|key| {
+                        envelope.get(*key).and_then(Value::as_str).is_some_and(|id| {
+                            !id.is_empty() && receipt.get(*key).and_then(Value::as_str) == Some(id)
+                        })
+                    })
+                {
+                    return Err("gateway did not confirm this Harklight capture".into());
+                }
+            }
+            if let Some(result) = result {
                 if matches!(command, Command::Wake { .. })
                     || matches!(&command, Command::ConfigSet { setting, .. } if setting == "account-switching")
                 {
@@ -5083,6 +5296,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::GithubAuthCheck { .. }
         | Command::DecisionWatch { .. }
         | Command::UpdateClients { .. }
+        | Command::HarklightCapture { .. }
         | Command::Assimilate(_) => None,
     }
 }
@@ -5121,7 +5335,7 @@ fn print_current_session_identity() -> Result<(), String> {
     Ok(())
 }
 
-fn current_session_key_from(cwd: &Path) -> Result<String, String> {
+pub(crate) fn current_session_key_from(cwd: &Path) -> Result<String, String> {
     let root = std::env::var_os("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
     for directory in cwd.ancestors() {
         if root
@@ -5279,8 +5493,8 @@ mod tests {
 
         for (expected, argv) in cases {
             let result = match argv {
-                Some(argv) => {
-                    args::parse_with_catalog(argv, &catalog).and_then(|command| match command {
+                Some(argv) => args::parse_with_input(argv, &catalog, &mut b"{}".as_slice())
+                    .and_then(|command| match command {
                         Command::Assimilate(_) => Ok(build_register_host_request(
                             &Identity::Session,
                             "fixture",
@@ -5293,8 +5507,7 @@ mod tests {
                             Ok(build_update_clients_request(&identity))
                         }
                         _ => build_request(&command),
-                    })
-                }
+                    }),
                 None => Err("missing CLI arguments".to_owned()),
             };
 
@@ -5894,8 +6107,10 @@ mod tests {
         let command = Command::IdentityEdit {
             identity: Identity::User("carla".to_owned()),
             idempotency_key: "identity-edit-1".to_owned(),
-            archetype: "coder".to_owned(),
+            archetype: Some("coder".to_owned()),
             manifest: false,
+            operating_manual: false,
+            guidance: None,
             skill: Some("swift".to_owned()),
             remove: false,
             content: Some("line one\nline two".to_owned()),
@@ -7167,6 +7382,12 @@ mod tests {
                 if phase == "begin" {
                     Ok(Some(serde_json::json!({
                         "stagingPath": staging,
+                        "signIn": {
+                            "method": "program",
+                            "argv": ["true"],
+                            "env": {"CODEX_HOME": staging},
+                            "unset": []
+                        },
                         "leaseId": "lease-7",
                         "leaseTtlMs": 60_000
                     })))
@@ -7207,9 +7428,9 @@ mod tests {
 
         result.unwrap();
         assert_eq!(discoveries.get(), 1);
-        let catalog_calls = catalog_calls.into_inner();
-        assert_eq!(catalog_calls.len(), 1);
-        assert_eq!(catalog_calls[0].0, gateway);
+        // The gateway's sign-in step names the program, so a subscription sign-in
+        // needs no harness catalog of its own.
+        assert!(catalog_calls.into_inner().is_empty());
         assert_eq!(
             calls.into_inner(),
             vec![(gateway.clone(), "begin", false), (gateway, "finish", true),]
@@ -7281,6 +7502,12 @@ mod tests {
                 match phase {
                     "begin" => Ok(Some(serde_json::json!({
                         "stagingPath": staging,
+                        "signIn": {
+                            "method": "program",
+                            "argv": ["true"],
+                            "env": {"CODEX_HOME": staging},
+                            "unset": []
+                        },
                         "leaseId": "lease-7",
                         "leaseTtlMs": 60_000
                     }))),
@@ -7457,6 +7684,7 @@ mod tests {
                 token: "test-token".to_owned(),
                 origin: Origin::Provisioned,
             };
+            let (release, held) = std::sync::mpsc::channel::<()>();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
@@ -7480,6 +7708,9 @@ mod tests {
                     stream
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"result\":{}}")
                         .unwrap();
+                    // macOS refuses a socket timeout once the peer has closed,
+                    // so stay open until the client has read the reply.
+                    let _ = held.recv();
                 }
                 request_id.unwrap()
             });
@@ -7504,6 +7735,7 @@ mod tests {
                 GatewayBudget::Default(budget),
                 &state,
             );
+            drop(release);
             assert_eq!(result.is_ok(), reply, "{result:?}");
 
             // Force the caller's deadline branch after I/O finishes, before

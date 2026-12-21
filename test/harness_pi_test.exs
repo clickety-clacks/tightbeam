@@ -7,17 +7,18 @@ defmodule Tightbeam.HarnessPiTest do
   alias Tightbeam.ErrorDiagnostic
   alias Tightbeam.Harness.Pi
 
-  test "local stock adapter readiness is version-pinned and idempotent" do
+  test "local patched adapter readiness is version-pinned and idempotent" do
     root = tmp_dir!("pi-stock-local-readiness")
     {target, bundle, package_json} = adapter_fixture(root)
     stock_bytes = File.read!(bundle)
-    stock_hash = :crypto.hash(:sha256, stock_bytes)
+    patched_bytes = Pi.patch_adapter_source(stock_bytes)
+    patched_hash = :crypto.hash(:sha256, patched_bytes)
 
-    assert {:ok, "adapters present"} = Pi.ensure_adapter(target)
-    assert {:ok, "adapters present"} = Pi.ensure_adapter(target)
+    assert {:ok, "adapters present; pi adapter patch applied"} = Pi.ensure_adapter(target)
+    assert {:ok, "adapters present; pi adapter patch already present"} = Pi.ensure_adapter(target)
     assert JSON.decode!(File.read!(package_json))["version"] == "0.0.36"
-    assert File.read!(bundle) == stock_bytes
-    assert :crypto.hash(:sha256, File.read!(bundle)) == stock_hash
+    assert File.read!(bundle) == patched_bytes
+    assert :crypto.hash(:sha256, File.read!(bundle)) == patched_hash
   end
 
   test "local readiness replaces a Pi package outside the stock version pin" do
@@ -32,49 +33,10 @@ defmodule Tightbeam.HarnessPiTest do
         {"", 0}
       end)
 
-    assert {:ok, "deployed adapters"} = Pi.ensure_adapter(target)
+    assert {:ok, "deployed adapters; pi adapter patch applied"} = Pi.ensure_adapter(target)
     assert_receive {:pi_install_command, ["/bin/sh", "-c", script]}
     assert script =~ "pi-acp@0.0.36"
     assert JSON.decode!(File.read!(package_json))["version"] == "0.0.36"
-  end
-
-  test "remote stock adapter readiness checks the package pin without rewriting its bundle" do
-    owner = self()
-    adapter = "/remote/base/adapters/node_modules/.bin/pi-acp"
-    expected_package = "/remote/base/adapters/node_modules/pi-acp/package.json"
-
-    target = %{
-      adapter_binary: adapter,
-      base_dir: "/local/base",
-      host_name: "vector",
-      host_config: %{base_dir: "/remote/base", ssh: "vector@remote"},
-      sh: fn command ->
-        send(owner, {:remote_readiness_command, command})
-        joined = Enum.join(command, " ")
-
-        if String.contains?(joined, "cat "),
-          do: {~s({"version":"0.0.36"}), 0},
-          else: {"", 0}
-      end
-    }
-
-    assert {:ok, "adapters present"} = Pi.ensure_adapter(target)
-    assert {:ok, "adapters present"} = Pi.ensure_adapter(target)
-
-    commands =
-      for _ <- 1..4 do
-        assert_receive {:remote_readiness_command, command}
-        Enum.join(command, " ")
-      end
-
-    assert Enum.count(commands, &String.contains?(&1, "test -x")) == 2
-
-    assert Enum.count(commands, fn command ->
-             String.contains?(command, "cat ") and String.contains?(command, expected_package)
-           end) == 2
-
-    refute Enum.any?(commands, &String.contains?(&1, "node -e"))
-    refute Enum.any?(commands, &String.contains?(&1, "npm install"))
   end
 
   test "isolated engine launcher inventories workspace inputs without personal discovery" do
@@ -119,7 +81,7 @@ defmodule Tightbeam.HarnessPiTest do
     File.mkdir_p!(Path.join(home, "skills"))
     File.ln_s!(Path.dirname(baseline), Path.join(home, "skills/" <> name))
     write.(Path.join(home, "skills/unowned/SKILL.md"))
-    launcher = Path.join(home, "tightbeam-launch-pi")
+    launcher = Path.join(home, "tightbeam-launch-pi.cjs")
     File.write!(launcher, Pi.launcher_source())
     # This records argv only. No Pi engine or adapter is executed.
     fake = Path.join(bin, "pi")
@@ -410,7 +372,6 @@ defmodule Tightbeam.HarnessPiTest do
     end
 
     test "enabled readiness patches only the expected npm version" do
-      Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
       root = tmp_dir!("pi-acp-pin")
       {target, bundle, package_json} = adapter_fixture(root, "0.0.35")
       source = release_bundle()
@@ -435,7 +396,6 @@ defmodule Tightbeam.HarnessPiTest do
     end
 
     test "enabled remote readiness applies the same patch through the remote shell" do
-      Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
       root = tmp_dir!("pi-acp-remote")
       {target, bundle, _package_json} = adapter_fixture(root)
       source = release_bundle()
@@ -644,8 +604,7 @@ defmodule Tightbeam.HarnessPiTest do
       # Negative control: pristine 0.0.36 rejects a failed turn, but as a plain
       # internal error with no data, carrying the raw provider text.
       source = release_bundle()
-      results = turn_contract(source, "1.4.0", "0")
-      assert turn_contract(Pi.patch_adapter_source(source), "1.4.0", "0") == results
+      results = turn_contract(source, "1.4.0")
 
       assert results["exhausted"]["error"] == %{
                "code" => -32_603,
@@ -677,7 +636,7 @@ defmodule Tightbeam.HarnessPiTest do
     bundle
   end
 
-  defp turn_contract(source, pi_version, flag \\ "1") do
+  defp turn_contract(source, pi_version) do
     root = tmp_dir!("pi-turn-contract")
     runner = Path.join(root, "runner.mjs")
     bundle = Path.join(root, "bundle.js")
@@ -698,7 +657,7 @@ defmodule Tightbeam.HarnessPiTest do
     {output, 0} =
       System.cmd("node", [runner],
         cd: root,
-        env: [{"TMPDIR", root}, {"PI_ACP_TIGHTBEAM_TURN_FAILURES", flag}]
+        env: [{"TMPDIR", root}, {"PI_ACP_TIGHTBEAM_TURN_FAILURES", "1"}]
       )
 
     JSON.decode!(output)
@@ -714,7 +673,7 @@ defmodule Tightbeam.HarnessPiTest do
     File.write!(adapter, "#!/bin/sh\n")
     File.chmod!(adapter, 0o755)
     File.write!(package_json, JSON.encode!(%{"version" => version}))
-    File.write!(bundle, "stock package fixture bytes\n")
+    File.write!(bundle, release_bundle())
 
     target = %{
       adapter_binary: adapter,

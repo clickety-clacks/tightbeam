@@ -22,8 +22,11 @@ definitions. On Linux, reload systemd in the scopes you changed.
 Remove the setup-created `~/.local/bin/tightbeam` symlink. The gateway
 release files are under `~/.local/share/tightbeam` in quick mode and
 `/opt/tightbeam` in full mode. Chat's program files are under
-`~/.local/share/tightbeam-chat`. Remove the release files belonging to the
-installation you're removing.
+`~/.local/share/tightbeam-chat`. On Linux, Chat also has settings in
+`~/.config/tightbeam-chat/server.env` and an hourly release check,
+`tightbeam-chat-release-watch.timer` and its `.service`, under
+`~/.config/systemd/user`; disable the timer before removing them. Remove the
+release files belonging to the installation you're removing.
 
 If you installed with Homebrew, uninstall the formula to remove its copy.
 For an npx install, remove its downloaded release files under
@@ -34,6 +37,68 @@ Keep your base directory if you want to retain your installation's identity,
 credentials, sessions, and work records. It defaults to `~/.tightbeam`.
 Check your configured base directory before removing any program files so
 you can preserve your data.
+
+## Edit an included guidance file
+
+To replace a whole organization guidance file that archetypes include, use
+`--guidance <name>`. The name omits the `.md` suffix: `--guidance org-policy`
+publishes `guidance/org-policy.md`, which archetypes read with
+`#include "org-policy.md"`. It does not require an archetype of that name.
+Save the previous text before editing:
+
+```sh
+cp <base_dir>/identity/guidance/org-policy.md policy-before.md
+tightbeam identity edit --guidance org-policy --file policy.md
+tightbeam identity status <archetype>
+# To reverse:
+tightbeam identity edit --guidance org-policy --file policy-before.md
+```
+
+Without `--file`, the command reads the whole file from stdin. `--key`
+supplies an idempotency key. This uses the same candidate validation,
+publication and served-identity update as the shared manual command below.
+
+## Edit the shared operating manual
+
+Every archetype's guidance includes `guidance/operating-manual.md`, whether
+the archetype is the org's own (`default`) or comes from a learned kungfu
+bundle (`<bundle>.<name>`). An org can replace that shared manual with its
+own text. First run `tightbeam identity status` and compare its
+`liveRevision` and `sourceRevision`. If they differ, main holds changes that
+were never published: the working-tree file below is not what archetypes are
+served, and this edit would publish those changes too. Take the served text
+from the live revision instead
+(`git -C <base_dir>/identity show tightbeam/live:guidance/operating-manual.md`),
+or settle main first. When they match, an admin publishes the manual with:
+
+```sh
+cp <base_dir>/identity/guidance/operating-manual.md manual-before.md
+cp manual-before.md manual.md   # edit manual.md
+tightbeam identity edit --operating-manual --file manual.md
+```
+
+If `<base_dir>/identity/guidance/operating-manual.md` does not exist, the
+org has no copy of its own yet and every archetype is served the manual
+shipped with Tightbeam. Start from that text instead: it is
+`priv/guidance/operating-manual.md` in the Tightbeam release you run, and in
+the Tightbeam source at that release's tag. Keep it as `manual-before.md`.
+
+The file is the whole manual, not an addition to it. The edit goes through
+the same validation and publication as any `identity edit`: it is refused,
+and nothing changes live, if the manual does not render for every archetype
+or if the live identity moved while it was being made. A successful edit
+returns the new `liveRevision`.
+
+Check what each archetype is now served with
+`tightbeam identity status <archetype>`; its `guidance` field holds the
+rendered guidance per harness. Publishing does not reach running sessions;
+`tightbeam identity apply --all` asks them to re-read.
+
+To reverse the edit, publish the earlier text through the same command:
+
+```sh
+tightbeam identity edit --operating-manual --file manual-before.md
+```
 
 ## Further reference
 

@@ -1,22 +1,8 @@
 defmodule Tightbeam.HolderProdTest do
   use Tightbeam.TestCase, async: false
 
-  setup do
-    previous = Application.get_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
-    end)
-
-    :ok
-  end
-
   alias Tightbeam.{
     Assignments,
-    ConnRegistry,
     DB,
     Gateway,
     HolderProd,
@@ -24,11 +10,13 @@ defmodule Tightbeam.HolderProdTest do
     Model,
     NoticeBatcher,
     Org,
+    SessionLane,
     StateResources,
     Wakes
   }
 
   alias Tightbeam.DB.Txn
+  alias Tightbeam.HolderProd.TurnFinishMetrics
 
   @quiet 30 * 60 * 1_000
   @assignment "asg_fixture"
@@ -74,11 +62,9 @@ defmodule Tightbeam.HolderProdTest do
 
   test "assignment readback follows each attempt in the same episode until eligibility changes",
        ctx do
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
 
     delivery_opts = [
-      conn_registry: :holder_prod_test_registry,
       lane_manager: :holder_prod_test_lane
     ]
 
@@ -164,15 +150,6 @@ defmodule Tightbeam.HolderProdTest do
   end
 
   setup context do
-    previous_item_wait_flag = Application.get_env(:tightbeam, :work_item_waits_enabled)
-    Application.put_env(:tightbeam, :work_item_waits_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous_item_wait_flag),
-        do: Application.delete_env(:tightbeam, :work_item_waits_enabled),
-        else: Application.put_env(:tightbeam, :work_item_waits_enabled, previous_item_wait_flag)
-    end)
-
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = ensure_all_schemas(db)
 
@@ -269,7 +246,6 @@ defmodule Tightbeam.HolderProdTest do
     assert prompt =~ "one holder-level wait is enough"
     assert prompt =~ "If the work is done, attest completion."
 
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
     scheduler = start_scheduler(ctx.db)
     assert :ok = Wakes.fire_due(scheduler)
@@ -407,7 +383,6 @@ defmodule Tightbeam.HolderProdTest do
     sweep(ctx.db, at + @quiet)
     assert [[^wake_id, "holder", "pending"]] = notices(ctx.db)
 
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
     scheduler = start_scheduler(ctx.db)
     assert :ok = Wakes.fire_due(scheduler)
@@ -509,14 +484,13 @@ defmodule Tightbeam.HolderProdTest do
       for {reason, code} <- [
             {nil, "missing_reason"},
             {"  ", "missing_reason"},
-            {"first\nsecond", "invalid_wait_reason"},
-            {String.duplicate("a", 141), "wait_reason_too_long"}
+            {"first\nsecond", "invalid_wait_reason"}
           ] do
         params = if is_nil(reason), do: trigger, else: Map.put(trigger, :wait_reason, reason)
         assert %{code: ^code} = gateway_wake(ctx.db, "holder", params)
       end
 
-      reason = String.duplicate("é", 140)
+      reason = String.duplicate("é", 400)
 
       assert %{wake_id: wake_id, wait_reason: ^reason} =
                gateway_wake(ctx.db, "holder", Map.put(trigger, :wait_reason, reason))
@@ -526,25 +500,6 @@ defmodule Tightbeam.HolderProdTest do
       assert StateResources.wake(StateResources.query_wake(ctx.db, wake_id))["waitReason"] ==
                reason
     end
-  end
-
-  test "disabled optional reasons preserve legacy scheduling and mandatory holder reasons", ctx do
-    Application.delete_env(:tightbeam, :wait_links_enabled)
-
-    for trigger <- [%{after_ms: @quiet}, %{cron: "0 * * * *"}, %{}] do
-      for reason <- [nil, "Optional explanation", "two\nlines"] do
-        result = gateway_wake(ctx.db, "other", Map.put(trigger, :wait_reason, reason))
-        assert %{wake_id: id} = result
-        refute Enum.any?(result[:warnings] || [], &(&1.code == "missing_wait_reason"))
-        assert Wakes.get(ctx.db, id).wait_reason == nil
-        wire = StateResources.wake(StateResources.query_wake(ctx.db, id))
-        refute Map.has_key?(wire, "waitOn")
-        refute Map.has_key?(wire, "waitReason")
-      end
-    end
-
-    assert %{code: "missing_reason"} =
-             gateway_wake(ctx.db, "holder", %{condition_kind: "fixture-ready", after_ms: @quiet})
   end
 
   test "supplied reasons survive timed other-agent and cron wakes without new absence refusals",
@@ -563,12 +518,12 @@ defmodule Tightbeam.HolderProdTest do
       assert %{code: "invalid_wait_reason"} =
                gateway_wake(ctx.db, "other", Map.put(trigger, :wait_reason, "two\nlines"))
 
-      assert %{code: "wait_reason_too_long"} =
-               gateway_wake(
-                 ctx.db,
-                 "other",
-                 Map.put(trigger, :wait_reason, String.duplicate("a", 141))
-               )
+      long = String.duplicate("a", 400)
+
+      assert %{wake_id: long_id, wait_reason: ^long} =
+               gateway_wake(ctx.db, "other", Map.put(trigger, :wait_reason, long))
+
+      assert Wakes.get(ctx.db, long_id).wait_reason == long
     end
   end
 
@@ -577,7 +532,7 @@ defmodule Tightbeam.HolderProdTest do
       assert %{warnings: [%{code: "missing_wait_reason", message: message}]} =
                gateway_wake(ctx.db, "other", trigger)
 
-      assert message =~ "140 characters"
+      assert message =~ "short explanation"
       assert message =~ "--wait-reason"
     end
 
@@ -649,9 +604,8 @@ defmodule Tightbeam.HolderProdTest do
 
     assert %{code: "missing_reason"} = attest.(nil)
     assert %{code: "missing_reason"} = attest.("  ")
-    assert %{code: "wait_reason_too_long"} = attest.(String.duplicate("a", 141))
     assert %{code: "invalid_wait_reason"} = attest.("first\nsecond")
-    reason = String.duplicate("a", 140)
+    reason = String.duplicate("a", 400)
 
     assert %{cannotProceed: %{reason: ^reason}, decisionWake: %{wake_id: decision_wake}} =
              attest.(reason)
@@ -659,7 +613,6 @@ defmodule Tightbeam.HolderProdTest do
     assert %{replayed: true, cannotProceed: %{decisionWakeId: ^decision_wake}} = attest.(reason)
     assert %{session_key: "other", state: "pending"} = Wakes.get(ctx.db, decision_wake)
 
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
     assert :ok = ctx.db |> start_scheduler() |> Wakes.fire_due()
 
@@ -738,7 +691,6 @@ defmodule Tightbeam.HolderProdTest do
     assert %{timer: nil} = set.("holder-prod-mode", "off")
     assert {:ok, {"off", 0}} = HolderProd.sweep(ctx.db, ctx.opened + @quiet)
 
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
     assert :ok = ctx.db |> start_scheduler() |> Wakes.fire_due()
     assert [[_, _, "canceled"], [_, _, "canceled"]] = notices(ctx.db)
@@ -940,6 +892,92 @@ defmodule Tightbeam.HolderProdTest do
              report.(%{origin: "user:fixture-owner", params: %{since: ctx.opened, until: since}})
   end
 
+  test "turn finish metrics record turns finished through SessionLane once per winning transition",
+       ctx do
+    :ok = Org.put_setting(ctx.db, "holder-prod-mode", "off")
+    start_supervised!({HolderProd.Scheduler, db: ctx.db})
+    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+
+    task_sup =
+      start_supervised!(
+        {Task.Supervisor, name: :"holder_prod_tsup_#{System.unique_integer([:positive])}"}
+      )
+
+    parent = self()
+
+    start_supervised!(
+      {SessionLane,
+       session_key: "holder",
+       db: ctx.db,
+       task_sup: task_sup,
+       on_terminal: fn "holder", seq -> send(parent, {:lane_terminal, seq}) end,
+       runner: fn turn ->
+         send(parent, {:lane_running, turn.seq})
+
+         if turn.message_id == "lane-cancel" do
+           receive do: (:never -> :ok)
+         else
+           {:ok, %{text: "done"}}
+         end
+       end}
+    )
+
+    since = System.system_time(:millisecond)
+
+    assert {:ok, delivered_seq} =
+             Ledger.enqueue(ctx.db, %{
+               session_key: "holder",
+               message_id: "lane-delivered",
+               origin: "user:fixture-owner",
+               prompt: "Finish through SessionLane"
+             })
+
+    SessionLane.nudge("holder")
+    assert_receive {:lane_terminal, ^delivered_seq}, 2_000
+
+    until_delivered = System.system_time(:millisecond) + 1
+
+    assert %{count: 1, p50Us: us, p95Us: us, maxUs: us} =
+             TurnFinishMetrics.report(ctx.db, since, until_delivered)
+
+    assert is_integer(us) and us >= 0
+
+    assert {:ok, canceled_seq} =
+             Ledger.enqueue(ctx.db, %{
+               session_key: "holder",
+               message_id: "lane-cancel",
+               origin: "user:fixture-owner",
+               prompt: "Cancel through SessionLane"
+             })
+
+    SessionLane.nudge("holder")
+    assert_receive {:lane_running, ^canceled_seq}, 2_000
+    assert {:ok, %{seq: ^canceled_seq}} = SessionLane.cancel_current("holder")
+    assert_receive {:lane_terminal, ^canceled_seq}, 2_000
+
+    # Wait for the lane to settle the killed task's :DOWN handler (which loses
+    # the terminal CAS and must not record a duplicate finish metric).
+    wait_for_turn_boundary("holder", System.monotonic_time(:millisecond) + 2_000)
+
+    until_canceled = System.system_time(:millisecond) + 1
+
+    assert %{count: 2} = TurnFinishMetrics.report(ctx.db, since, until_canceled)
+  end
+
+  defp wait_for_turn_boundary(session_key, deadline) do
+    case SessionLane.at_turn_boundary(session_key, fn -> :ok end) do
+      {:ok, :ok} ->
+        :ok
+
+      :busy ->
+        assert System.monotonic_time(:millisecond) < deadline,
+               "timed out waiting for SessionLane turn boundary"
+
+        Process.sleep(10)
+        wait_for_turn_boundary(session_key, deadline)
+    end
+  end
+
   test "report-only durably meters would-send events without leaving a wake", ctx do
     :ok = Org.put_setting(ctx.db, "holder-prod-mode", "report-only")
     :ok = Org.put_setting(ctx.db, "holder-prod-hourly-cap", "1")
@@ -1064,7 +1102,6 @@ defmodule Tightbeam.HolderProdTest do
        name: nil,
        deliver: fn _ -> :ok end,
        delivery_opts: [
-         conn_registry: :holder_prod_test_registry,
          lane_manager: :holder_prod_test_lane
        ]}
     )

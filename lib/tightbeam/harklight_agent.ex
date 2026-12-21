@@ -174,25 +174,44 @@ defmodule Tightbeam.HarklightAgent do
 
   def result_args(item, status), do: ["result", "--item-id", item, "--status", status]
 
-  def progress_args(handle, item, percent, stage, note, next_update_due \\ nil) do
+  def progress_args(
+        handle,
+        item,
+        percent,
+        stage,
+        note,
+        next_update_due \\ nil,
+        plan_json \\ nil,
+        blocked \\ nil
+      ) do
     args = [
       "progress",
       "--session",
       handle,
       "--request",
-      item,
-      "--percent",
-      to_string(percent),
-      "--stage",
-      stage
+      item
     ]
 
+    args =
+      if is_nil(percent),
+        do: args,
+        else: args ++ ["--percent", to_string(percent), "--stage", stage]
+
     args = if is_nil(note), do: args, else: args ++ ["--note", note]
-    next_update_due_args(args, next_update_due)
+
+    args
+    |> progress_plan_args(plan_json)
+    |> blocked_args(blocked)
+    |> next_update_due_args(next_update_due)
   end
 
   # Passed through as given (an RFC 3339 time or a duration such as 6h); the
   # Agent parses it.
+  defp progress_plan_args(args, nil), do: args
+  defp progress_plan_args(args, value), do: args ++ ["--progress-plan-json", value]
+  defp blocked_args(args, nil), do: args
+  defp blocked_args(args, reason), do: args ++ ["--blocked=#{reason}"]
+
   defp next_update_due_args(args, nil), do: args
   defp next_update_due_args(args, value), do: args ++ ["--next-update-due", value]
 
@@ -204,15 +223,16 @@ defmodule Tightbeam.HarklightAgent do
       "--item-id",
       item,
       "--base-revision",
-      to_string(params.base_revision),
-      "--title",
-      params.title
+      to_string(params.base_revision)
     ]
 
+    args = if params[:title], do: args ++ ["--title", params.title], else: args
     args = if params[:body], do: args ++ ["--body", params.body], else: args
     args = if params[:clear_choices], do: args ++ ["--clear-choices"], else: args
     args = reply_target_args(args, params[:in_reply_to])
+
     Enum.reduce(choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
+    |> memento_update_args(params)
   end
 
   defp reply_target_args(args, nil), do: args
@@ -235,6 +255,12 @@ defmodule Tightbeam.HarklightAgent do
     ]
 
     args = if is_nil(agent_type), do: args, else: args ++ ["--type", agent_type]
+
+    args =
+      if is_binary(input[:display_name]),
+        do: args ++ ["--display-name=#{input.display_name}"],
+        else: args
+
     args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
 
     args =
@@ -244,8 +270,10 @@ defmodule Tightbeam.HarklightAgent do
 
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
+    args = if is_nil(input[:ask]), do: args, else: args ++ ["--ask=#{input.ask}"]
     args = if input.stake, do: args ++ ["--stake", input.stake], else: args
     args = if input.by_when, do: args ++ ["--by-when", input.by_when], else: args
+    args = thread_args(args, input[:thread])
 
     args =
       if input.reply and not (agent_type == "request" and input.choices != []),
@@ -266,9 +294,33 @@ defmodule Tightbeam.HarklightAgent do
         do: args,
         else: args ++ ["--progress-note", input.progress_note]
 
-    args = next_update_due_args(args, input[:next_update_due])
+    args =
+      args
+      |> progress_plan_args(input[:progress_plan_json])
+      |> blocked_args(input[:blocked])
+      |> next_update_due_args(input[:next_update_due])
+
     args = Enum.reduce(input.choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
     args = Enum.reduce(input.files, args, fn file, acc -> acc ++ ["--file", file] end)
+
     Enum.reduce(supersedes, args, fn id, acc -> acc ++ ["--supersedes", id] end)
+    |> memento_args(input[:mementos])
+  end
+
+  # Passed through as given; `=` keeps a value that starts with a dash a value.
+  defp thread_args(args, nil), do: args
+  defp thread_args(args, value), do: args ++ ["--thread=#{value}"]
+
+  defp memento_args(args, nil), do: args
+
+  defp memento_args(args, values),
+    do: Enum.reduce(values, args, fn value, acc -> acc ++ ["--memento", value] end)
+
+  def memento_update_args(args, params) do
+    args = memento_args(args, params[:mementos])
+
+    if params[:clear_mementos] == true or params[:mementos] == [],
+      do: args ++ ["--clear-mementos"],
+      else: args
   end
 end

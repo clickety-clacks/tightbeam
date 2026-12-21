@@ -1,19 +1,6 @@
 defmodule Tightbeam.FirehoseOrgEscalationTest do
   use Tightbeam.TestCase, async: false
 
-  setup do
-    previous = Application.get_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
-    end)
-
-    :ok
-  end
-
   alias Tightbeam.{DB, Escalation, Model, Org, Schema}
   alias Tightbeam.DB.Txn
 
@@ -434,39 +421,6 @@ defmodule Tightbeam.FirehoseOrgEscalationTest do
                     {:"$gen_cast", {:publish, %{"class" => "subagent_marker.appended"}}}}
 
     :erlang.trace(hub, false, [:receive])
-  end
-
-  test "connection takeover publishes once and preserves winning generation", %{db: db} do
-    alias Tightbeam.ConnRegistry
-    alias Tightbeam.Firehose.Hub
-    hub = start_supervised!({Hub, name: Hub})
-
-    :ok =
-      Hub.register(hub, self(), %{mode: :all, db: db, user_id: "synthetic-owner", is_admin: true})
-
-    reg = start_supervised!({ConnRegistry, name: :firehose_takeover_fixture})
-
-    conn = %{
-      pid: self(),
-      user_id: "synthetic-owner",
-      device_id: "synthetic-device",
-      is_admin: true,
-      subscriptions: MapSet.new(["chat"])
-    }
-
-    assert {:ok, old, nil} = ConnRegistry.register(reg, conn)
-    refute_receive {:firehose_notice, %{"class" => "lifecycle.takeover"}}
-    assert {:ok, current, ^old} = ConnRegistry.register(reg, conn)
-    assert_receive {:firehose_notice, %{"class" => "lifecycle.takeover", "refs" => refs}}
-    assert refs["deviceId"] == "synthetic-device"
-    assert refs["userId"] == "synthetic-owner"
-    Hub.delivered(hub, self())
-    ConnRegistry.unregister(reg, old)
-    state = :sys.get_state(reg)
-    assert Map.has_key?(state.conns, current)
-    refute Map.has_key?(state.conns, old)
-    assert map_size(state.conns) == 1
-    refute_receive {:firehose_notice, %{"class" => "lifecycle.takeover"}}
   end
 
   test "admin transitions publish distinct canonical events and preserve demotion", %{db: db} do

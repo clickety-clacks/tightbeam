@@ -1,21 +1,7 @@
 defmodule Tightbeam.Firehose.PublisherTest do
   use Tightbeam.TestCase, async: false
 
-  setup do
-    previous = Application.get_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
-    end)
-
-    :ok
-  end
-
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     Dispatch,
     Escalation,
@@ -67,7 +53,6 @@ defmodule Tightbeam.Firehose.PublisherTest do
     register_testhost(db)
     target = Org.personal_session_key("carla")
 
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneStub, name: Tightbeam.LaneManager})
 
     assert {:ok, _} =
@@ -260,7 +245,6 @@ defmodule Tightbeam.Firehose.PublisherTest do
     {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
     assert observed_state_classes() == ["session.spawned"]
-    start_supervised!({ConnRegistry, name: registry})
     start_supervised!({LaneStub, name: lane})
 
     Org.create(db, %{
@@ -283,7 +267,6 @@ defmodule Tightbeam.Firehose.PublisherTest do
                "user:carla",
                "exact A1 post reproduction",
                db: db,
-               conn_registry: registry,
                lane_manager: lane,
                sender: "user:carla",
                device_id: "device-1",
@@ -321,7 +304,6 @@ defmodule Tightbeam.Firehose.PublisherTest do
     {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
     assert observed_state_classes() == ["session.spawned"]
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneStub, name: Tightbeam.LaneManager})
 
     Org.create(db, %{
@@ -1184,7 +1166,6 @@ defmodule Tightbeam.Firehose.PublisherTest do
   end
 
   test "completion and operator-request publications preserve recorded FYIs" do
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneStub, name: Tightbeam.LaneManager})
     db = :firehose_record_fyis_db
     scheduler = :firehose_record_fyis_scheduler
@@ -1324,8 +1305,6 @@ defmodule Tightbeam.Firehose.PublisherTest do
   end
 
   test "0.1.9 operator decisions emit opened, ruled, and withdrawn classes" do
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
-
     start_supervised!(
       Supervisor.child_spec({LaneStub, name: Tightbeam.LaneManager},
         id: :operator_decisions_delivery_lane

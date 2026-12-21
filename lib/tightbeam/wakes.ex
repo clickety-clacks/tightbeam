@@ -39,7 +39,6 @@ defmodule Tightbeam.Wakes do
     Ledger,
     NoticeBatcher,
     NoticeProgress,
-    RetiredEffortWakes,
     RuleRuntime,
     Supervision,
     WakeMessages,
@@ -550,9 +549,11 @@ defmodule Tightbeam.Wakes do
   end
 
   defp start_health_redelivery_lanes_in_txn(txn, harness, host) do
+    # Repeat the turns_pending predicate so SQLite can use its partial index.
+    # Equality alone does not imply the IN predicate to SQLite's planner.
     Txn.q(
       txn,
-      "SELECT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued' GROUP BY s.sessionKey ORDER BY MIN(t.seq)",
+      "SELECT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status IN ('queued','running') AND t.status='queued' GROUP BY s.sessionKey ORDER BY MIN(t.seq)",
       [harness, host]
     )
     |> Enum.each(fn [session_key] ->
@@ -815,7 +816,13 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def admit_terminal_revocation_in_txn(%Txn{} = txn, assignment_id, revocation_id, before \\ nil, stage \\ nil)
+  def admit_terminal_revocation_in_txn(
+        %Txn{} = txn,
+        assignment_id,
+        revocation_id,
+        before \\ nil,
+        stage \\ nil
+      )
       when is_binary(revocation_id) do
     with {:ok, event} <- terminal_revocation_event_in_txn(txn, assignment_id, revocation_id) do
       Tightbeam.RowReactions.terminal_in_txn(txn, event, before, stage)
@@ -1794,7 +1801,8 @@ defmodule Tightbeam.Wakes do
             txn,
             wake,
             Map.fetch!(input, :prod_sender),
-            input.prod_id
+            input.prod_id,
+            input[:prod_recipient_session_key] || wake.session_key
           )
 
         Map.put(wake, :replaced_wake_ids, replaced_ids)
@@ -1938,11 +1946,7 @@ defmodule Tightbeam.Wakes do
 
   @doc false
   def register_work_item_wait_in_txn(txn, input, declaration) do
-    if Tightbeam.WorkItemWaits.enabled?() do
-      register_enabled_work_item_wait_in_txn(txn, input, declaration)
-    else
-      {:error, Tightbeam.WorkItemWaits.disabled_error()}
-    end
+    register_enabled_work_item_wait_in_txn(txn, input, declaration)
   end
 
   defp register_enabled_work_item_wait_in_txn(txn, input, declaration) do
@@ -3338,9 +3342,9 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def preserve_failed_intent_for_terminal_in_txn(txn, turn_seq, adapter_retry? \\ false)
+  def preserve_failed_intent_for_terminal_in_txn(txn, turn_seq, assessment \\ %{})
 
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq, adapter_retry?)
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq, assessment)
       when is_integer(turn_seq) and turn_seq > 0 do
     case Txn.q(
            txn,
@@ -3348,7 +3352,7 @@ defmodule Tightbeam.Wakes do
            [turn_seq]
          ) do
       [[^turn_seq, "failed", error, wake_id, request_ref, prompt, ended_at]] ->
-        disposition = Tightbeam.Harness.FailureEvidence.terminal_retry(error, adapter_retry?)
+        disposition = Tightbeam.Harness.FailureEvidence.terminal_retry(error, assessment)
 
         Txn.q(
           txn,
@@ -3386,7 +3390,7 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq, _adapter_retry?),
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq, _assessment),
     do: :not_retryable
 
   # A captured discussion remains in custody until its carrying turn finishes
@@ -3625,6 +3629,103 @@ defmodule Tightbeam.Wakes do
     :ok
   end
 
+  # A message whose turn failed on the account its session is pinned to stays
+  # held while that account's limit stands.
+  @pinned_account_limit_filter """
+  AND NOT EXISTS (
+    SELECT 1 FROM turns limited
+    JOIN sessions pinned_holder ON pinned_holder.sessionKey=a.sessionKey
+    JOIN account_limits standing
+      ON standing.accountId=limited.accountId AND standing.scope='account'
+        AND standing.clearedAt IS NULL
+    WHERE limited.seq=a.sourceTurnSeq
+      AND limited.accountId=#{Tightbeam.SessionAccountPins.pinned_sql("pinned_holder")}
+  )
+  """
+
+  # A message whose model was refused by a provider login stays held while
+  # that login serves the session's harness on its host.
+  @account_model_hold_filter """
+  AND NOT EXISTS (
+    SELECT 1 FROM turns refused
+    JOIN sessions holder ON holder.sessionKey=a.sessionKey
+    LEFT JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
+    WHERE a.failureClass='model_unavailable' AND refused.seq=a.sourceTurnSeq
+      AND refused.accountId=#{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")}
+  )
+  """
+
+  @doc """
+  Redeliver messages a provider login refused for their model once a different
+  login serves the harness on that host. Called when the serving login changes.
+  The new login is the release, so an incident the refusals opened does not
+  hold them.
+  """
+  def redeliver_account_model_holds_in_txn(%Txn{} = txn, harness, host) do
+    Txn.q(
+      txn,
+      """
+      SELECT a.idempotencyKey,a.sessionKey,a.sourceMessageId,a.sourceTurnSeq,
+             a.sourceWakeId,a.origin,a.prompt,a.roleRef,a.roleFallback,a.assignmentId,
+             a.jobRef,a.requestRef,a.cycleReleaseCorrelation
+      FROM health_redelivery_attempts a
+      JOIN turns refused ON refused.seq=a.sourceTurnSeq
+      JOIN sessions holder ON holder.sessionKey=a.sessionKey
+      LEFT JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
+      WHERE holder.harness=?1 AND holder.host=?2 AND a.failureClass='model_unavailable'
+        AND refused.accountId IS NOT NULL
+        AND #{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")} IS NOT NULL
+        AND refused.accountId!=#{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")}
+        AND a.redeliveryTurnSeq IS NULL AND a.parentSessionKey IS NULL
+        AND a.cycleReleaseCorrelation IS NULL AND a.cycleReleaseTurnSeq IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM wake_retry_attempts retry
+          WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
+        )
+      ORDER BY a.sourceTurnSeq
+      """,
+      [harness, host]
+    )
+    |> Enum.reduce(0, fn [_, _, _, source_turn_seq | _] = source, count ->
+      # The refused turn is the causal turn recorded for this redelivery.
+      count + redeliver_health_source_in_txn(txn, source, source_turn_seq)
+    end)
+  end
+
+  @doc """
+  Redeliver messages held because the account their session is pinned to ran
+  out, once that account's limit `limit_id` clears.
+  """
+  def redeliver_pinned_account_holds_in_txn(%Txn{} = txn, limit_id) do
+    Txn.q(
+      txn,
+      """
+      SELECT a.idempotencyKey,a.sessionKey,a.sourceMessageId,a.sourceTurnSeq,
+             a.sourceWakeId,a.origin,a.prompt,a.roleRef,a.roleFallback,a.assignmentId,
+             a.jobRef,a.requestRef,a.cycleReleaseCorrelation
+      FROM account_limits cleared
+      JOIN turns failed ON failed.accountId=cleared.accountId
+      JOIN health_redelivery_attempts a ON a.sourceTurnSeq=failed.seq
+      JOIN sessions holder ON holder.sessionKey=a.sessionKey
+      WHERE cleared.id=?1
+        AND #{Tightbeam.SessionAccountPins.pinned_sql("holder")}=failed.accountId
+        AND a.redeliveryTurnSeq IS NULL AND a.parentSessionKey IS NULL
+        AND a.cycleReleaseCorrelation IS NULL AND a.cycleReleaseTurnSeq IS NULL
+        #{@pinned_account_limit_filter}
+        AND NOT EXISTS (
+          SELECT 1 FROM wake_retry_attempts retry
+          WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
+        )
+      ORDER BY a.sourceTurnSeq
+      """,
+      [limit_id]
+    )
+    |> Enum.reduce(0, fn [_, _, _, source_turn_seq | _] = source, count ->
+      # The failed turn is the causal turn recorded for this redelivery.
+      count + redeliver_health_source_in_txn(txn, source, source_turn_seq)
+    end)
+  end
+
   def redeliver_account_switch_in_txn(%Txn{} = txn, failed_turn_seq) do
     case Txn.q(
            txn,
@@ -3632,14 +3733,17 @@ defmodule Tightbeam.Wakes do
            SELECT source.idempotencyKey,source.sessionKey,source.sourceMessageId,
                   source.sourceTurnSeq,source.sourceWakeId,source.origin,source.prompt,
                   source.roleRef,source.roleFallback,source.assignmentId,source.jobRef,
-                  source.requestRef,source.cycleReleaseCorrelation,serving.accountId
+                  source.requestRef,source.cycleReleaseCorrelation,
+                  #{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")}
            FROM health_redelivery_attempts source
            JOIN account_turn_limit_attempts attempt ON attempt.failedTurnSeq=source.sourceTurnSeq
-           JOIN account_serving serving
+           JOIN sessions holder ON holder.sessionKey=source.sessionKey
+           LEFT JOIN account_serving serving
              ON serving.harness=source.sourceHarness AND serving.host=source.sourceHost
            WHERE source.sourceTurnSeq=?1 AND source.redeliveryTurnSeq IS NULL
              AND source.parentSessionKey IS NULL AND source.cycleReleaseCorrelation IS NULL
-             AND source.cycleReleaseTurnSeq IS NULL AND serving.accountId IS NOT NULL
+             AND source.cycleReleaseTurnSeq IS NULL
+             AND #{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")} IS NOT NULL
              AND NOT EXISTS (
                SELECT 1 FROM wake_retry_attempts retry
                WHERE retry.sourceTurnSeq=?1 AND retry.retryWakeId IS NOT NULL
@@ -3679,6 +3783,11 @@ defmodule Tightbeam.Wakes do
       # A session that has moved to another route can still consume its own
       # pending prompt on its next normal turn. Keep other sessions gated on
       # recovery of the source route; this does not resolve that shared incident.
+      pinned_limit_filter =
+        if Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_limits'") == [[1]],
+          do: @pinned_account_limit_filter,
+          else: ""
+
       model_hold_filter =
         if Tightbeam.ModelLimitReads.account_schema?(txn) do
           """
@@ -3691,11 +3800,12 @@ defmodule Tightbeam.Wakes do
               AND (
                 (scope.accountId IS NULL AND a.sessionKey!=?3)
                 OR (
-                  scope.accountId=serving.accountId
+                  scope.accountId=#{Tightbeam.SessionAccountPins.effective_sql("target", "serving.accountId")}
                   AND (a.sessionKey!=?3 OR target.model=held.model)
                 )
               )
           )
+          #{@account_model_hold_filter}
           """
         else
           """
@@ -3735,6 +3845,7 @@ defmodule Tightbeam.Wakes do
             )
           )
           #{model_hold_filter}
+          #{pinned_limit_filter}
           AND NOT EXISTS (
             SELECT 1 FROM wake_retry_attempts retry
             WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
@@ -3841,6 +3952,11 @@ defmodule Tightbeam.Wakes do
         ""
       end
 
+    account_model_hold =
+      if failure_class == "model_unavailable" and Tightbeam.ModelLimitReads.account_schema?(txn),
+        do: @account_model_hold_filter,
+        else: ""
+
     Txn.q(
       txn,
       """
@@ -3860,6 +3976,7 @@ defmodule Tightbeam.Wakes do
         AND observed.messageId IS NOT NULL
         AND a.failureClass=?2
         #{auth_scope}
+        #{account_model_hold}
         AND (
           a.redeliveryTurnSeq IS NULL OR
           (?3=1 AND a.redeliveryTurnSeq=observed.seq)
@@ -4975,18 +5092,6 @@ defmodule Tightbeam.Wakes do
        when reason_kind in ["target_unresolvable", "consumer_unavailable"],
        do: true
 
-  defp scheduler_delivery_without_source?(
-         %{
-           requester: %{kind: "process", id: "tightbeam:wake-scheduler"},
-           reason_kind: "consumer_unavailable",
-           causal_source: %{kind: "scheduler_delivery", id: wake_id},
-           outcome: %{kind: "no_replacement"}
-         },
-         %{wake_id: wake_id, consumer: consumer}
-       )
-       when consumer in ["effort_probe", "effort_deadline"],
-       do: true
-
   defp scheduler_delivery_without_source?(_command, _wake), do: false
 
   defp cancellation_reference(command, canceled_at) do
@@ -5953,7 +6058,7 @@ defmodule Tightbeam.Wakes do
       ", (SELECT startedAt FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
       ", (SELECT endedAt FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
       ", " <>
-      if(Tightbeam.WaitLinks.enabled?(), do: Tightbeam.WaitLinks.excluded_sql("wakes"), else: "0")
+      Tightbeam.WaitLinks.excluded_sql("wakes")
   end
 
   defp wake_with_delivery_projection(row) do
@@ -5975,7 +6080,7 @@ defmodule Tightbeam.Wakes do
 
   @doc "Record a failed carrier's outcome in its sender's existing transcript, without a turn."
   def report_failed_delivery(db, seq) do
-    result =
+    _result =
       transaction!(db, fn txn ->
         case Txn.q(
                txn,
@@ -6024,23 +6129,6 @@ defmodule Tightbeam.Wakes do
             report_failed_dispatch_brief_in_txn(txn, seq)
         end
       end)
-
-    case result do
-      {:notices, notices} ->
-        Enum.each(notices, fn {recipient, owner, marker} ->
-          Tightbeam.ConnRegistry.publish_message(
-            Tightbeam.ConnRegistry,
-            recipient,
-            owner,
-            marker.seq,
-            Tightbeam.Wire.Payloads.server_message(marker),
-            fn pid, payload -> send(pid, {:push_message, recipient, marker.seq, payload}) end
-          )
-        end)
-
-      _ ->
-        :ok
-    end
 
     :ok
   end
@@ -6451,7 +6539,6 @@ defmodule Tightbeam.Wakes do
   @doc false
   @spec materialize_digests(db(), integer()) :: [String.t()]
   def materialize_digests(db, at) do
-    cancel_retired_effort_wakes(db)
     NoticeBatcher.recover(db, at) ++ legacy_materialize_digests(db, at)
   end
 
@@ -6467,7 +6554,6 @@ defmodule Tightbeam.Wakes do
         FROM wakes
         WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
           AND deliveryRule = ?1
-          AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
         """,
         [@legacy_digest_rule]
       )
@@ -6555,7 +6641,6 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole = ?2 AND class = ?3
-        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, role, class]
@@ -6571,7 +6656,6 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole IS NULL AND sessionKey = ?2 AND class = ?3
-        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, session_key, class]
@@ -7055,6 +7139,21 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
+  def rails_assignment_changed_in_txn(txn, assignment_id, work_item_id) do
+    signal_rails_subject_in_txn(txn, "assignment_current_state", assignment_id)
+    rails_work_item_changed_in_txn(txn, work_item_id)
+  end
+
+  @doc false
+  def rails_work_item_changed_in_txn(txn, work_item_id),
+    do: signal_rails_subject_in_txn(txn, "work_item_current_state", work_item_id)
+
+  defp signal_rails_subject_in_txn(txn, kind, id) when is_binary(id),
+    do: schedule_changed_in_txn(txn, {:rails_subject_changed, kind, id})
+
+  defp signal_rails_subject_in_txn(_txn, _kind, _id), do: :ok
+
+  @doc false
   def recipient_ready(server \\ Tightbeam.WakeScheduler, session_key) do
     GenServer.cast(server, {:recipient_ready, session_key})
   end
@@ -7212,12 +7311,23 @@ defmodule Tightbeam.Wakes do
 
   def handle_cast({:recipient_ready, session_key}, state) do
     DB.background_pass(fn ->
-      cancel_retired_effort_wakes(state.db)
       deliver_eligible_waits(state.db, state.delivery_opts, session_key)
       NoticeBatcher.recover(state.db, now(), state.delivery_opts, session_key)
     end)
 
     {:noreply, arm_due_timer(state)}
+  end
+
+  def handle_cast({:rails_subject_changed, kind, id}, state) do
+    DB.background_pass(fn ->
+      case Tightbeam.RowReactions.recheck_current_state(state.db, kind, id) do
+        {:ok, :ok} -> :ok
+        {:error, error} ->
+          Logger.warning("Rails current-state recheck failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+      end
+    end)
+
+    {:noreply, state}
   end
 
   def handle_cast({:source_records_changed, recipient_session_key, wake_id}, state) do
@@ -7230,7 +7340,6 @@ defmodule Tightbeam.Wakes do
     # Recognize overdue conditions before recovery forms a carrier. Otherwise
     # a timed source can occupy the recipient ahead of its due condition peers.
     DB.background_pass(fn -> evaluate_conditions(state, :tick) end)
-    cancel_retired_effort_wakes(state.db)
     # Release pre-crash, unclaimed memberships once. Later drains are driven
     # only by recipient readiness and due events.
     try do
@@ -7495,11 +7604,6 @@ defmodule Tightbeam.Wakes do
     recognize_due_dependency_waits(db)
     evaluate_conditions(state, :tick)
 
-    # E's old generations are historical data, not scheduler input. Retire
-    # their pending wake rows without consulting effort_checkin_generations so
-    # an upgrade cannot probe a generation or expire an existing request.
-    cancel_retired_effort_wakes(db)
-
     (deliver_eligible_waits(db, state.delivery_opts) ++ due_prompt_recipients(db))
     |> Enum.uniq()
     |> Enum.each(&NoticeBatcher.recover(db, now(), state.delivery_opts, &1))
@@ -7584,39 +7688,6 @@ defmodule Tightbeam.Wakes do
           clear_retry(state, wake.wake_id)
         end
       end
-    end)
-  end
-
-  defp cancel_retired_effort_wakes(db) do
-    transaction!(db, fn txn ->
-      wake_ids =
-        Txn.q(
-          txn,
-          """
-          SELECT wakeId FROM wakes
-          WHERE state='pending' AND (
-            consumer IN ('effort_probe','effort_deadline') OR
-            (consumer='prompt' AND #{RetiredEffortWakes.retired_prompt_sql(:match)})
-          )
-          ORDER BY rowid
-          """,
-          []
-        )
-        |> Enum.map(&hd/1)
-
-      Enum.each(wake_ids, fn wake_id ->
-        command = %{
-          requester: %{kind: "process", id: "tightbeam:wake-scheduler"},
-          reason_kind: "consumer_unavailable",
-          causal_source: %{kind: "scheduler_delivery", id: wake_id},
-          outcome: %{kind: "no_replacement"},
-          wake_id: wake_id
-        }
-
-        if not cancel_in_txn(txn, command) do
-          raise "retired effort wake could not be canceled: #{wake_id}"
-        end
-      end)
     end)
   end
 
@@ -7959,38 +8030,6 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  @doc false
-  def publish_undeliverable_notice({_wake_id, recipient, owner, marker}) do
-    try do
-      Tightbeam.ConnRegistry.publish_message(
-        Tightbeam.ConnRegistry,
-        recipient,
-        owner,
-        marker.seq,
-        Tightbeam.Wire.Payloads.server_message(marker),
-        fn pid, payload -> send(pid, {:push_message, recipient, marker.seq, payload}) end
-      )
-    rescue
-      error ->
-        Logger.warning(
-          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary(error)}"
-        )
-
-        :ok
-    catch
-      kind, reason ->
-        Logger.warning(
-          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
-        )
-
-        :ok
-    end
-  end
-
-  def publish_undeliverable_notice(_), do: :ok
-
-  defp publish_undeliverable_notice_safely(effect), do: publish_undeliverable_notice(effect)
-
   # A wake nobody can deliver is still CONSUMED — leaving it pending would spin the
   # sweep forever on what is necessarily a code bug — but it is recorded as
   # `canceled`, NEVER as `fired`. `fired` is this substrate's word for delivered,
@@ -7999,8 +8038,7 @@ defmodule Tightbeam.Wakes do
   # silently eat a decision request while the record showed it delivered.
   #
   # No new state value: `canceled` already means "will not be delivered", and the
-  # named lifecycle row carries WHY. The sender notice is stored with that outcome;
-  # only publishing it to a connected client happens after commit.
+  # named lifecycle row carries WHY. The sender notice is stored with that outcome.
   defp undeliverable(db, wake, reason) do
     Logger.error("wake #{wake.wake_id} undeliverable: #{reason}")
 
@@ -8013,8 +8051,7 @@ defmodule Tightbeam.Wakes do
              "consumer_unavailable"
            )
          end) do
-      {:canceled, {wake_id, sender_notice}} ->
-        publish_undeliverable_notice_safely(sender_notice)
+      {:canceled, {wake_id, _sender_notice}} ->
         delivery_outcome_committed(db, wake.session_key, wake_id)
 
       :unresolved ->
@@ -8672,7 +8709,6 @@ defmodule Tightbeam.Wakes do
           end)
 
         if ready do
-          cancel_retired_effort_wakes(state.db)
           deliver_eligible_waits(state.db, state.delivery_opts, recipient)
           NoticeBatcher.recover(state.db, at, state.delivery_opts, recipient)
 

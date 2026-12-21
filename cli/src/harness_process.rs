@@ -18,7 +18,7 @@ use std::os::darwin::fs::MetadataExt as DarwinMetadataExt;
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::MetadataExt as UnixMetadataExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -208,6 +208,17 @@ fn publish_writer_receipt(path: &Path, lease: &str, code: i32) -> Result<(), Str
 }
 
 fn acquire_writer_lock(path: &Path) -> Result<fs::File, String> {
+    // A login found on this host has no home of Tightbeam's until a launch or a
+    // writer needs its lock.
+    if let Some(parent) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|error| {
+                format!("account writer lock directory could not be created: {error}")
+            })?;
+    }
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)

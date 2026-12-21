@@ -23,6 +23,7 @@ defmodule Tightbeam.Spinup do
     module = Harness.module!(harness)
     credential_provider = Keyword.get(opts, :credential_provider, module.credential_provider())
     credential_names = Keyword.get(opts, :credential_names)
+    slot = Keyword.get(opts, :account_slot, "shared")
 
     {result, detail} =
       case Map.fetch(Placement.hosts(config.base_dir, db), host_name) do
@@ -44,7 +45,7 @@ defmodule Tightbeam.Spinup do
               :error -> target
             end
 
-          ensure_host(target, module, credential_provider, credential_names)
+          ensure_host(target, module, credential_provider, credential_names, slot, config, db)
       end
 
     :ok = EventLog.lifecycle(db, "spinup", "#{harness}@#{host_name}", detail)
@@ -243,14 +244,14 @@ defmodule Tightbeam.Spinup do
       " (reinstall the ACP adapters on #{target.host_name}, then verify the ACP adapter installation on #{target.host_name} produced an executable at #{path})"
   end
 
-  defp ensure_host(target, Tightbeam.Harness.Antigravity, _provider, _names) do
+  defp ensure_host(target, Tightbeam.Harness.Antigravity, _provider, _names, _slot, _config, _db) do
     case Tightbeam.Harness.Antigravity.native_ready(target) do
       :ok -> {:ok, "verified Antigravity executable and dedicated profile on the execution host"}
       {:error, denial} -> {{:error, denial}, "DENIED: #{denial.message}"}
     end
   end
 
-  defp ensure_host(target, module, credential_provider, credential_names) do
+  defp ensure_host(target, module, credential_provider, credential_names, slot, config, db) do
     host = target.host_config
 
     reachability =
@@ -315,21 +316,36 @@ defmodule Tightbeam.Spinup do
               {:ok, adapter_detail} ->
                 case Harness.materialize_legacy_credential_link(module, target, home) do
                   :ok ->
-                    if credential_ready?(
-                         target,
-                         module,
-                         home,
-                         credential_provider,
-                         credential_names
-                       ) do
+                    # A Claude subscription sign-in banks its login in the
+                    # home the sign-in committed, not the slot root. As in
+                    # credential status, a verified committed sign-in home is
+                    # the login: on macOS it may be a Keychain entry with no
+                    # file. Otherwise check the file where a launch reads it.
+                    credential_home =
+                      Credentials.resolved_home(
+                        Map.put_new(config, :db, db),
+                        target,
+                        module.id(),
+                        slot
+                      )
+
+                    if credential_home != home or
+                         credential_ready?(
+                           target,
+                           module,
+                           credential_home,
+                           credential_provider,
+                           credential_names
+                         ) do
                       {:ok,
                        "reached; directories ensured; #{adapter_detail}; credentials present"}
                     else
+                      auth_dir = module.credential_auth_dir(host.base_dir, home)
+
                       credential_location =
                         cond do
-                          module == Tightbeam.Harness.Cursor ->
-                            store = Credentials.store_dir(host.base_dir, :cursor)
-                            "Tightbeam keeps its own credential under #{store}."
+                          auth_dir not in [nil, home] ->
+                            "Tightbeam keeps its own credential under #{auth_dir}."
 
                           credential_provider == :local_openai ->
                             auth_dir = Providers.providers_dir(host.base_dir)
@@ -374,9 +390,7 @@ defmodule Tightbeam.Spinup do
   end
 
   defp credential_ready?(target, module, home, provider, names) do
-    if Tightbeam.FeatureFlags.registry_routes?(),
-      do: route_credential_ready?(target, module, home, provider, names),
-      else: legacy_credential_ready?(target, module, home, provider, names)
+    route_credential_ready?(target, module, home, provider, names)
   end
 
   # A registry-validated local route always names its endpoint file.
@@ -391,18 +405,6 @@ defmodule Tightbeam.Spinup do
   defp route_credential_ready?(_target, _module, _home, :local_openai, _names), do: false
 
   defp route_credential_ready?(target, module, home, _provider, _names),
-    do: module.credential_ready?(target, home)
-
-  defp legacy_credential_ready?(target, _module, _home, provider, names)
-       when provider == :local_openai and is_list(names),
-       do:
-         Homes.credential_ready?(
-           target,
-           Providers.providers_dir(target.host_config.base_dir),
-           names
-         )
-
-  defp legacy_credential_ready?(target, module, home, _provider, _names),
     do: module.credential_ready?(target, home)
 
   defp migration_reason(:source_missing), do: "the expected auth file is missing"

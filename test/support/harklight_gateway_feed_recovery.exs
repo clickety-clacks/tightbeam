@@ -39,7 +39,6 @@ for {key, value} <- [
       default_harness: :fixture,
       default_model: Model.new("fixture-model"),
       drain_timeout_ms: 1_000,
-      harklight_focus_optin: false,
       kungfu_bundle_root_dir: Path.expand("fixtures/kungfu", __DIR__)
     ],
     do: Application.put_env(:tightbeam, key, value)
@@ -98,6 +97,10 @@ if phase == "prepare" do
   if [ '#{scenario}' = 'crash-limit-partial-catch-up' ] && [ "$1" = messages ]; then
     printf '%s\n' '{"messages":[]}'
     exit 0
+  fi
+  if [ "$1" = focus ]; then
+    printf '%s\n' '{"kind":"focus","data":{"focus":{"clients":[]}}}'
+    exec sleep 300
   fi
   printf '%s\n' "$*" >> '#{calls_path}'
   if [ '#{scenario}' = 'crash-limit-partial-catch-up' ] && [ ! -f '#{root}/resume' ]; then

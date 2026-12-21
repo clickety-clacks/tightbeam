@@ -1,7 +1,7 @@
 defmodule Tightbeam.RecoveryProbeStdinTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Placement}
+  alias Tightbeam.{Credentials, DB, Placement}
   alias Tightbeam.Harness.{Claude, ClaudeCli, RecoveryProbe, Support}
 
   @codex_help ~w(--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C -m -s -c
@@ -22,7 +22,14 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
 
   # Every CLI call reads standard input to end of file before answering, as
   # `codex exec` does. The check call also fails unless that input is empty.
-  defp fake_cli!(dir, name, help, features, version \\ "2.1.337") do
+  defp fake_cli!(
+         dir,
+         name,
+         help,
+         features,
+         version \\ "2.1.337",
+         prompt_command \\ ~S(touch "$0.called")
+       ) do
     path = Path.join(dir, name)
 
     File.write!(path, """
@@ -33,7 +40,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
       "--version ") echo "#{version} (Claude Code)" ;;
       "exec --help"|"--help ") echo "#{Enum.join(help, " ")}" ;;
       "features list") echo "#{Enum.join(features, " ")}" ;;
-      *) touch "$0.called" ;;
+      *) #{prompt_command} ;;
     esac
     """)
 
@@ -68,6 +75,16 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     host = "stdinhost"
     assert {:ok, _} = Placement.register_host(ctx.db, host, %{ssh: ssh, base_dir: dir})
 
+    if harness == "claude" do
+      path = Credentials.credential_path(dir, host, :anthropic)
+      File.mkdir_p!(Path.dirname(path))
+
+      File.write!(
+        path,
+        JSON.encode!(%{claudeAiOauth: %{accessToken: "synthetic-probe-token"}})
+      )
+    end
+
     pin_name = if harness == "codex", do: "CODEX_PATH", else: "CLAUDE_CODE_EXECUTABLE"
 
     if binary do
@@ -87,6 +104,77 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
   end
 
   @tag :tmp_dir
+  test "Claude recovery records the JSON error even when the result subtype says success", ctx do
+    File.ln_s!(real_node!(), Path.join(ctx.tmp_dir, "node"))
+    with_fixture_path(ctx.tmp_dir)
+    fake_claude_adapter!(ctx.tmp_dir)
+
+    error = "Failed to authenticate: OAuth session expired and could not be refreshed"
+    result = JSON.encode!(%{type: "result", subtype: "success", is_error: true, result: error})
+    prompt_command = "printf '%s\\n' #{Support.shell_quote(result)}; exit 1"
+    binary = fake_cli!(ctx.tmp_dir, "claude", @claude_help, [], "2.1.337", prompt_command)
+
+    assert {{:failed, ^error}, _} = run(ctx, "claude", binary, nil, 20_000)
+  end
+
+  @tag :tmp_dir
+  test "a legacy Codex API-key route retries with a model from the platform catalog", ctx do
+    File.ln_s!(real_node!(), Path.join(ctx.tmp_dir, "node"))
+    with_fixture_path(ctx.tmp_dir)
+
+    host = "stdinhost"
+    auth = Credentials.credential_path(ctx.tmp_dir, host, :openai)
+    metadata = Credentials.metadata_path(ctx.tmp_dir, host, :openai, "shared")
+    File.mkdir_p!(Path.dirname(metadata))
+    File.write!(auth, JSON.encode!(%{"OPENAI_API_KEY" => "synthetic-api-key"}))
+    File.write!(metadata, JSON.encode!(%{"kind" => "api_key", "onboarded" => true}))
+
+    server = Credentials.server(host)
+    start_supervised!({Credentials, name: server, base_dir: ctx.tmp_dir, machine: host})
+    assert Credentials.kind(:openai, server) == :api_key
+
+    curl = Path.join(ctx.tmp_dir, "curl")
+    File.write!(curl, """
+    #!/bin/sh
+    [ "$1" = "--disable" ] || exit 9
+    case "$*" in
+      *"synthetic-api-key"*) exit 9 ;;
+    esac
+    IFS= read -r header
+    [ "$header" = "Authorization: Bearer synthetic-api-key" ] || exit 9
+    case "$*" in
+      *"/v1/models") printf '%s\\n' '{"data":[{"id":"offered-model"}]}' 200 ;;
+      *) exit 9 ;;
+    esac
+    """)
+    File.chmod!(curl, 0o755)
+
+    error =
+      "unexpected status 404 Not Found: " <>
+        "The model `fixture-model` does not exist or you do not have access to it., " <>
+        "url: https://api.openai.com/v1/responses, request id: req_fixture"
+
+    event = JSON.encode!(%{type: "turn.failed", error: %{message: error}})
+
+    prompt_command = """
+    case " $* " in
+      *" -m fixture-model "*) printf '%s\\n' #{Support.shell_quote(event)}; exit 1 ;;
+      *" -m offered-model "*) exit 0 ;;
+      *) exit 9 ;;
+    esac
+    """
+
+    binary =
+      fake_cli!(ctx.tmp_dir, "codex", @codex_help, @codex_features, "0.145.0", prompt_command)
+
+    assert {{:succeeded, nil}, _} = run(ctx, "codex", binary, nil, 20_000)
+
+    refute RecoveryProbe.model_not_offered?(
+             "unexpected status 404 Not Found: Unknown endpoint, url: https://api.openai.com/v1/responses"
+           )
+  end
+
+  @tag :tmp_dir
   test "a Codex check uses real Node and finishes when the CLI waits for end of input", ctx do
     File.ln_s!(real_node!(), Path.join(ctx.tmp_dir, "node"))
     with_fixture_path(ctx.tmp_dir)
@@ -94,6 +182,34 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     binary = fake_cli!(ctx.tmp_dir, "codex", @codex_help, @codex_features)
     assert {{:succeeded, nil}, elapsed} = run(ctx, "codex", binary, nil, 20_000)
     assert elapsed < 15_000
+  end
+
+  for ssh <- [nil, "fixture@remote"] do
+    @tag :tmp_dir
+    test "Codex recovery runs the engine sessions launch, ssh: #{inspect(ssh)}", ctx do
+      if unquote(ssh), do: fake_ssh!(ctx.tmp_dir)
+      bundled = fake_codex_adapter!(ctx.tmp_dir)
+      on_path = fake_cli!(ctx.tmp_dir, "codex", @codex_help, @codex_features)
+      with_fixture_path(ctx.tmp_dir)
+      with_env("CODEX_PATH", nil)
+
+      assert {{:succeeded, nil}, _} = run(ctx, "codex", nil, unquote(ssh), 20_000)
+      assert File.exists?(bundled <> ".called")
+      refute File.exists?(on_path <> ".called")
+      File.rm!(bundled <> ".called")
+
+      inherited = fake_cli!(ctx.tmp_dir, "inherited codex", @codex_help, @codex_features)
+      with_env("CODEX_PATH", inherited)
+      assert {{:succeeded, nil}, _} = run(ctx, "codex", nil, unquote(ssh), 20_000)
+      assert File.exists?(inherited <> ".called")
+      File.rm!(inherited <> ".called")
+
+      set = fake_cli!(ctx.tmp_dir, "set-codex", @codex_help, @codex_features)
+      assert {{:succeeded, nil}, _} = run(ctx, "codex", set, unquote(ssh), 20_000)
+      assert File.exists?(set <> ".called")
+
+      for other <- [bundled, on_path, inherited], do: refute(File.exists?(other <> ".called"))
+    end
   end
 
   @tag :tmp_dir
@@ -221,6 +337,26 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     assert elapsed < 15_000
   end
 
+  defp fake_codex_adapter!(dir) do
+    modules = Path.join(dir, "adapters/node_modules")
+    entry = Path.join(modules, "@agentclientprotocol/codex-acp/dist/index.js")
+    engine = Path.join(modules, "@openai/codex/bin/codex.js")
+    adapter = Path.join(modules, ".bin/codex-acp")
+    for path <- [entry, engine, adapter], do: File.mkdir_p!(Path.dirname(path))
+    File.write!(entry, "")
+    File.ln_s!(entry, adapter)
+
+    File.write!(engine, """
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    if (args[1] === "--help") console.log(#{JSON.encode!(Enum.join(@codex_help, " "))});
+    else if (args[0] === "features") console.log(#{JSON.encode!(Enum.join(@codex_features, " "))});
+    else fs.writeFileSync(__filename + ".called", "");
+    """)
+
+    engine
+  end
+
   defp fake_claude_adapter!(dir, version \\ "2.1.337") do
     root = Path.join(dir, "adapters")
     package = Path.join(root, "node_modules/@agentclientprotocol/claude-agent-acp")
@@ -291,8 +427,9 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     on_exit(fn -> System.put_env("PATH", path) end)
   end
 
-  defp with_claude_override(value) do
-    env = "CLAUDE_CODE_EXECUTABLE"
+  defp with_claude_override(value), do: with_env("CLAUDE_CODE_EXECUTABLE", value)
+
+  defp with_env(env, value) do
     previous = System.get_env(env)
     set_override(env, value)
     on_exit(fn -> set_override(env, previous) end)

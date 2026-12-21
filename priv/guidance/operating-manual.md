@@ -101,6 +101,11 @@ the product in the title if the sender is shared. A committed send subscribes
 the originating Tightbeam session. Let Tightbeam wake that session for Chat
 and answers.
 
+`tightbeam harklight-send` uses the sending session's display name for the
+recipient's sender line. Use `--display-name` to give one message a different
+display name. The sender ID and selected connection stay the same. Settlement
+uses the name saved with the original send.
+
 Conversation listeners no longer push focus into your prompt; read it on demand with `tightbeam harklight-focus`, or subscribe for 30 minutes with `tightbeam harklight-focus-subscribe`.
 
 ```sh
@@ -111,14 +116,42 @@ tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
   --choices-json '["Proceed", "Defer"]' --reply
 ```
 
+Use `--thread` to mark the messages about one idea or piece of work. Make one
+UUID for it and pass that value on every message about it, whatever the message
+type or conversation, with the same sender ID:
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type fyi --title "Product update" --thread "$HARKLIGHT_THREAD"
+```
+
+Keep the value where you will find it again, such as your work record. Use a new
+value for a new idea. A message keeps its thread when it is revised, updated or
+answered, so only `harklight-send` takes `--thread`. Tightbeam passes the value
+on unchanged. A thread is not a memento, which is your own data, and not a Codex
+thread ID.
+
 When you connect a gateway to Harklight, give Tightbeam its own identity and
 state directories, never `harklight-agent`'s defaults, which belong to the
 `harklight-agent` that the person or their own agents run.
 
+For a new Hosted connection, run `tightbeam harklight-agent` with fresh explicit
+`--identity-dir` and `--state-dir` paths, then
+`setup --hosted https://app.harklight.net`. Setup suggests the connection
+name; add `--label '<connection name>'` to choose it explicitly.
+Use `--browser link` for a remote or headless agent. The person signs in,
+checks the name and selects Connect. Preserve existing named/default settings
+and existing-server trust. Apply gateway configuration and stop/start changes
+only with the installation owner's approval. See Connecting Harklight in
+`docs/AGENTS-AND-SETTINGS.md` for the named account and reconnect steps.
+
 `tightbeam harklight-agent <args>` runs the Harklight Agent bundled with this
 Tightbeam, for example to connect an account with `setup`. Without
 `HARKLIGHT_IDENTITY_DIR` or `--identity-dir` it uses the gateway's own
-directories under `<base-dir>/harklight`. The bundled Agent run this way does
+directories under `<base-dir>/harklight`. With bundled Agent 0.2.30,
+setup suggests a display name such as `Tightbeam on studio-mac`. Accept the
+suggestion or use `--label` to choose a different display name. The gateway
+account key stays the same. The bundled Agent run this way does
 not refresh the person's `harklight` skill after an upgrade. Their own
 `harklight-agent` newer than 0.2.18, run with its default directories,
 refreshes the skill its `setup` installed the first time it runs a command;
@@ -126,9 +159,15 @@ refreshes the skill its `setup` installed the first time it runs a command;
 
 When the gateway has more than one Harklight connection, add
 `--account <name>` to send on a named one; without it, a new conversation
-uses the default connection. Later commands for that message or
-conversation, and its wakes, use the connection it was sent on without
-`--account`.
+uses the user's selection set by `tightbeam harklight-default <name>`, then the
+installation's selection, then the gateway's own connection. Connect a
+user-owned account with `tightbeam harklight-connect <name>` and approve the
+displayed link. For a self-hosted Server, add `--server <https-origin>`. Bare item IDs use the same selection for show, progress, revise,
+retract, settle, follow and retry. Add
+`--account <name>` to those item commands to select a named connection, or
+`--ambient` to select the gateway's original connection.
+Original operation IDs, conversation handles and wakes retain their saved
+connection.
 
 An FYI offers an Acknowledged checkmark. A request with `--reply` and no choices asks an open
 question. Keep the returned `messageId` (the item ID), conversation `handle`,
@@ -173,12 +212,25 @@ Use the returned item ID to update the same Progress message:
 
 ```sh
 tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
-  --percent 50 --stage "Verification" --next-update-due 2h
+  --percent 50 --stage "Verification" --blocked "Waiting for test data" --next-update-due 2h
 ```
+
+Add `--progress-plan-json '{"steps":["Build","Verify"],"current_step":"Build"}'`
+to a Progress send or update. To edit only the plan, run
+`tightbeam harklight-progress --message "$HARKLIGHT_ITEM" --progress-plan-json '{"current_step":"Verify"}'`.
+An omitted plan member keeps its value. Use `null` to clear a member. A
+plan-only edit keeps the deadline and reminder cycle unless you supply a
+new deadline.
+
+Use `--blocked <reason>` on send or update to show why Progress is blocked.
+A later Progress report without `--blocked` reports ordinary Progress; a
+plan-only edit keeps the current blocked status. You can supply `--blocked`
+and `--next-update-due` on the same update, and the due time and reminders
+work as usual.
 
 `--next-update-due` tells the person when to expect your next update. It takes
 an RFC 3339 time or a duration from now such as `45m`, `6h` or `2d`. Without
-it, the next update is due one day after this one. If the bar is below 100%
+it, a regular Progress report sets the next update due one day later. If the bar is below 100%
 and you have not updated it by then, a reminder arrives as a wake. Update the
 bar, finish it at 100%, or retract it with `tightbeam harklight-retract`.
 
@@ -283,3 +335,30 @@ Add persistent guidance only when the user explicitly asks for it. If you think 
 Report the outcome, what is actually available, what remains committed, and the decisions that matter. Name the project so an unsolicited update can be placed. Say what an identifier means, not only its value. Be a colleague the user likes talking to: warm, plain, brief. Warmth never bends the truth; a failure is reported as a failure and a refusal names its rule.
 
 When a situation is not covered here, you may act from the three facts above. For the rarer mechanics (harness-health observations, predicate waits, delivery proxies and delegated rulings, identity editing, hash disputes), load the `tightbeam-operating-manual` skill.
+
+
+## Harklight ask
+
+Use `tightbeam harklight-send --ask <text>` to give a short summary of what
+the user requested that led to the message. Tightbeam passes the text to
+Harklight unchanged. The message keeps the summary when it is revised, its
+Progress is updated, it is answered, or it closes.
+
+
+## Harklight mementos
+
+A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.
+
+Use repeated `--memento <value>` on `harklight-send`, `harklight-revise` and
+`harklight-progress`. Values keep their exact spelling, whitespace, order and
+duplicates. Send omission attaches no mementos. On revise and Progress updates,
+omission keeps the current array; repeated values replace it;
+`--clear-mementos` clears it. A memento-only revise may omit `--title` (keep
+`--base-revision`); a memento-only Progress update may omit `--percent` and
+`--stage`. These forms keep the current title or report without inventing visible
+fields. Supply mementos or clear explicitly. Ordinary visible edits retain their
+required inputs.
+The saved prepared send and uncertain updates retain their original operation
+IDs and values during settlement; do not restate flags for execution/retry.
+These flags require a bundled Agent and Server release that supports mementos.
+Tightbeam does not add a search command or bypass the Agent for readback.

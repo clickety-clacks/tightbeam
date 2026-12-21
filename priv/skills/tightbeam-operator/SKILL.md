@@ -5,7 +5,7 @@ description: Operate a Tightbeam organization from outside it on behalf of a nam
 
 # Operate a Tightbeam organization as an outside operator
 
-Written for Tightbeam 0.1.17. If `tightbeam --version` prints a different version, run
+Written for Tightbeam 0.1.18. If `tightbeam --version` prints a different version, run
 `tightbeam skill install` locally, without `--as-user`, to replace this skill with the
 edition that ships with the installed CLI, then start a fresh agent session. This command
 installs local skill files; it does not act on the organization.
@@ -76,6 +76,9 @@ tightbeam artifacts --work-item <workItemId> --as-user <userId>
 ```
 
 `list` shows the sessions you can address, archetypes, hosts, and the model catalog.
+Where a host's provider listing is unavailable, such as a subscription login, its
+models come from the known models list. Either list is advisory: a model id
+outside it is passed to the harness, which may decline it.
 `execution-map` shows every visible work item with who holds it, whether anything is
 running, and how long it has been quiet; add `--tree` for the causal forest.
 

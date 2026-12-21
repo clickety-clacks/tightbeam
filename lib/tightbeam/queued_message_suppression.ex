@@ -101,7 +101,7 @@ defmodule Tightbeam.QueuedMessageSuppression do
   end
 
   @doc "Record a new prod and withdraw only older eligible prods in the same scope."
-  def replace_prod_in_txn(%Txn{} = txn, wake, %{kind: kind, id: sender}, prod_id) do
+  def replace_prod_in_txn(%Txn{} = txn, wake, %{kind: kind, id: sender}, prod_id, recipient) do
     [[latest]] =
       Txn.q(
         txn,
@@ -109,7 +109,7 @@ defmodule Tightbeam.QueuedMessageSuppression do
           SELECT MAX(requestedAt) FROM queued_message_prod_requests
           WHERE recipientSessionKey=?1 AND senderKind=?2 AND senderId=?3 AND prodId=?4
         """,
-        [wake.session_key, kind, sender, prod_id]
+        [recipient, kind, sender, prod_id]
       )
 
     requested_at = max(System.system_time(:millisecond), (latest || -1) + 1)
@@ -121,7 +121,7 @@ defmodule Tightbeam.QueuedMessageSuppression do
           (wakeId,recipientSessionKey,senderKind,senderId,prodId,requestedAt)
         VALUES (?1,?2,?3,?4,?5,?6)
       """,
-      [wake.wake_id, wake.session_key, kind, sender, prod_id, requested_at]
+      [wake.wake_id, recipient, kind, sender, prod_id, requested_at]
     )
 
     candidates =
@@ -142,7 +142,7 @@ defmodule Tightbeam.QueuedMessageSuppression do
             )
           ORDER BY p.requestedAt,w.rowid
         """,
-        [wake.session_key, kind, sender, prod_id, requested_at]
+        [recipient, kind, sender, prod_id, requested_at]
       )
 
     pending_ids =
@@ -177,7 +177,7 @@ defmodule Tightbeam.QueuedMessageSuppression do
             AND w.conditionKind IS NULL AND w.waitMode IS NULL AND w.obligationRef IS NULL
           ORDER BY p.requestedAt,t.seq
         """,
-        [wake.session_key, kind, sender, prod_id, requested_at]
+        [recipient, kind, sender, prod_id, requested_at]
       )
 
     queued_ids =

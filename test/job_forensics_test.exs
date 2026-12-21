@@ -8,19 +8,6 @@ defmodule Tightbeam.JobForensicsTest do
   """
   use Tightbeam.TestCase, async: false
 
-  setup do
-    previous = Application.get_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
-    end)
-
-    :ok
-  end
-
   alias Tightbeam.Model
 
   alias Tightbeam.{
@@ -57,11 +44,6 @@ defmodule Tightbeam.JobForensicsTest do
     db = :"forensics_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
 
-    registry =
-      start_supervised!(
-        {Tightbeam.ConnRegistry, name: :"forensics_reg_#{System.unique_integer([:positive])}"}
-      )
-
     lane =
       start_supervised!({LaneDoorbell, :"forensics_lane_#{System.unique_integer([:positive])}"})
 
@@ -73,7 +55,7 @@ defmodule Tightbeam.JobForensicsTest do
         "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',1,1)"
       )
 
-    %{db: db, registry: registry, lane: lane}
+    %{db: db, lane: lane}
   end
 
   ## Proof 9 — final schema
@@ -499,7 +481,6 @@ defmodule Tightbeam.JobForensicsTest do
 
   test "cancel and fire ordering has one winner and never writes losing provenance", %{
     db: db,
-    registry: registry,
     lane: lane
   } do
     work_item(db, "wi_cancel_first")
@@ -519,7 +500,7 @@ defmodule Tightbeam.JobForensicsTest do
        db: db,
        name: scheduler,
        tick_ms: 60_000,
-       delivery_opts: [conn_registry: registry, lane_manager: lane],
+       delivery_opts: [lane_manager: lane],
        deliver: fn _wake -> flunk("normal cancellation-order source used legacy callback") end}
     )
 

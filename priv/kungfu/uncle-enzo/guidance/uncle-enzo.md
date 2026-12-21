@@ -32,6 +32,13 @@ On Tightbeam and Harklight work, the docs rule refuses a completion on an assign
 
 Assignments opened without `--effect-kind` count as code, so when you open non-code work here, set its effect kind.
 
+## End-to-end test line on Harklight code work
+
+On Harklight work, the end-to-end rule refuses a completion on an assignment whose effect kind is code until the attest names the end-to-end test you added or changed, or says why none was needed. Add one line, alongside the docs line:
+
+- `--memento uncle-enzo/e2e-updated="<the e2e tests you added or changed>"`
+- `--memento uncle-enzo/no-e2e-needed="<reason>"`
+
 ## Do what was asked, and nothing more
 
 Build what the ask says. Don't add limits, thresholds, caps, quotas, guards, refusals, checks or security that nobody asked for. Don't restrict what another system already accepts: that system decides what's allowed. Don't turn an ask into a bigger one. If you think more is needed, tell whoever owns the ask, with your reason, and build it only once they agree. This applies to every brief, spec, change and review: anything a change adds beyond the ask is a defect until someone with the authority to decide accepts it.

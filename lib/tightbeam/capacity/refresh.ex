@@ -62,6 +62,8 @@ defmodule Tightbeam.Capacity.Refresh do
        eligible?: Keyword.get(opts, :eligible?, fn _ -> true end),
        task_supervisor: Keyword.fetch!(opts, :task_supervisor),
        now: Keyword.get(opts, :now, fn -> System.system_time(:millisecond) end),
+       # Runs once each time the refresh timer fires, alongside the reads due then.
+       on_cycle: Keyword.get(opts, :on_cycle, fn -> :ok end),
        active: %{},
        task_ids: %{},
        due_by_account: %{},
@@ -157,6 +159,7 @@ defmodule Tightbeam.Capacity.Refresh do
   end
 
   def handle_info({:due, tag}, %{timer: {tag, _}} = state) do
+    state.on_cycle.()
     now = state.now.()
 
     state =

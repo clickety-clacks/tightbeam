@@ -4,7 +4,6 @@ defmodule Tightbeam.WorkStateTest do
 
   alias Tightbeam.{
     Assignments,
-    ConnRegistry,
     DB,
     Gateway,
     Org,
@@ -15,7 +14,6 @@ defmodule Tightbeam.WorkStateTest do
   setup do
     db = :"work_state_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
-    start_supervised!({ConnRegistry, name: ConnRegistry})
 
     :ok = Tightbeam.Schema.ensure_all(db)
 
@@ -201,15 +199,7 @@ defmodule Tightbeam.WorkStateTest do
 
   test "gateway mutation sites emit exact doorbells and suppress replays, no-ops, and equal states",
        ctx do
-    {:ok, _, _} =
-      ConnRegistry.register(ConnRegistry, %{
-        pid: self(),
-        user_id: "carla",
-        device_id: "observer",
-        is_admin: false,
-        subscriptions: MapSet.new(["work_state"])
-      })
-
+    mark = doorbell_mark(ctx.db)
     handlers = Gateway.handlers(%{db: ctx.db, wake_tick_ms: 1_000})
     item = create_item(ctx, "Emitted")
 
@@ -219,17 +209,21 @@ defmodule Tightbeam.WorkStateTest do
 
     assignment = handlers["assign"].(call)
 
-    assert_receive {:push, %{"type" => "work_state_event", "from" => nil, "to" => "open"}}
-    assert_receive {:push, %{"type" => "work_item_event", "kind" => "composition"}}
+    {[
+       %{"type" => "work_state_event", "from" => nil, "to" => "open"},
+       %{"type" => "work_item_event", "kind" => "composition"}
+     ], mark} = doorbells_since(ctx.db, mark)
 
     assert handlers["assign"].(call).id == assignment.id
-    refute_receive {:push, _}
+    {[], mark} = doorbells_since(ctx.db, mark)
 
     handlers["attest"].(attest_call(assignment.id, "progress", "holder"))
-    assert_receive {:push, %{"type" => "work_state_event", "from" => "open", "to" => "active"}}
+
+    {[%{"type" => "work_state_event", "from" => "open", "to" => "active"}], mark} =
+      doorbells_since(ctx.db, mark)
 
     handlers["attest"].(attest_call(assignment.id, "progress", "holder"))
-    refute_receive {:push, _}
+    {[], mark} = doorbells_since(ctx.db, mark)
 
     update = %{
       principal: {:user, "carla"},
@@ -237,28 +231,21 @@ defmodule Tightbeam.WorkStateTest do
     }
 
     handlers["work-item-update"].(update)
-    assert_receive {:push, %{"type" => "work_item_event", "kind" => "metadata"}}
+
+    {[%{"type" => "work_item_event", "kind" => "metadata"}], mark} =
+      doorbells_since(ctx.db, mark)
+
     handlers["work-item-update"].(update)
-    refute_receive {:push, _}
+    {[], _mark} = doorbells_since(ctx.db, mark)
 
     assert {:ok, [[2]]} = DB.query(ctx.db, "SELECT count(*) FROM work_state_events")
     assert {:ok, [[2]]} = DB.query(ctx.db, "SELECT count(*) FROM work_item_events")
   end
 
-  test "denied gateway verbs emit neither event rows nor frames", ctx do
-    {:ok, _, _} =
-      ConnRegistry.register(ConnRegistry, %{
-        pid: self(),
-        user_id: "carla",
-        device_id: "denied-observer",
-        is_admin: false,
-        subscriptions: MapSet.new(["work_state"])
-      })
-
+  test "denied gateway verbs emit no event rows", ctx do
     handlers = Gateway.handlers(%{db: ctx.db, wake_tick_ms: 1_000})
     assignment = handlers["assign"].(assign_call("holder", "closed"))
     handlers["attest"].(attest_call(assignment.id, "completion", "holder"))
-    flush_pushes()
 
     assignment_count = event_count(ctx.db, "work_state_events")
     item_count = event_count(ctx.db, "work_item_events")
@@ -268,13 +255,11 @@ defmodule Tightbeam.WorkStateTest do
 
     assert event_count(ctx.db, "work_state_events") == assignment_count
     assert event_count(ctx.db, "work_item_events") == item_count
-    refute_receive {:push, _}
   end
 
-  test "emission failures preserve verb results and domain rows on both grains", ctx do
+  test "gateway verbs keep their results and record domain rows on both grains", ctx do
     item = create_item(ctx, "Before")
     assignment = assign(ctx, "holder", "failure", item.id)
-    assert :ok = stop_supervised(ConnRegistry)
 
     handlers = Gateway.handlers(%{db: ctx.db, wake_tick_ms: 1_000})
 
@@ -298,16 +283,8 @@ defmodule Tightbeam.WorkStateTest do
 
   test "client contract converges after duplicate and reordered delivery and heals explicit drops",
        ctx do
-    {:ok, _, _} =
-      ConnRegistry.register(ConnRegistry, %{
-        pid: self(),
-        user_id: "carla",
-        device_id: "client-observer",
-        is_admin: false,
-        subscriptions: MapSet.new(["work_state"])
-      })
-
     handlers = Gateway.handlers(%{db: ctx.db, wake_tick_ms: 1_000})
+    mark = doorbell_mark(ctx.db)
     item = create_item(ctx, "Original")
     assignment_snapshot = WorkState.list(ctx.db, %{state: "all"})
     item_snapshot = WorkState.item_detail(ctx.db, item.id)
@@ -321,7 +298,8 @@ defmodule Tightbeam.WorkStateTest do
     })
 
     handlers["attest"].(attest_call(assignment.id, "completion", "holder"))
-    frames = receive_pushes(5)
+    {frames, mark} = doorbells_since(ctx.db, mark)
+    assert length(frames) == 5
     assignment_frames = Enum.filter(frames, &(&1["type"] == "work_state_event"))
     item_frames = Enum.filter(frames, &(&1["type"] == "work_item_event"))
 
@@ -359,18 +337,21 @@ defmodule Tightbeam.WorkStateTest do
     # Exact shapes, not blind binds: a `_frame` match cannot fail for its
     # stated reason — it would swallow any frame at all. (Salvaged from the
     # observability worktree's uncommitted delta, 2026-08-04.)
-    [
-      %{"type" => "work_state_event", "from" => nil, "to" => "open"},
-      %{"type" => "work_item_event", "kind" => "composition"}
-    ] = receive_pushes(2)
+    {[
+       %{"type" => "work_state_event", "from" => nil, "to" => "open"},
+       %{"type" => "work_item_event", "kind" => "composition"}
+     ], mark} = doorbells_since(ctx.db, mark)
 
     handlers["attest"].(attest_call(dropped_assignment.id, "progress", "holder"))
-    [%{"type" => "work_state_event", "from" => "open", "to" => "active"}] = receive_pushes(1)
+
+    {[%{"type" => "work_state_event", "from" => "open", "to" => "active"}], mark} =
+      doorbells_since(ctx.db, mark)
+
     stale_assignment_client = assignment_client(WorkState.list(ctx.db, %{state: "all"}))
     handlers["attest"].(attest_call(dropped_assignment.id, "completion", "holder"))
 
-    [%{"type" => "work_state_event", "from" => "active", "to" => "claims-done"}] =
-      receive_pushes(1)
+    {[%{"type" => "work_state_event", "from" => "active", "to" => "claims-done"}], _mark} =
+      doorbells_since(ctx.db, mark)
 
     refute stale_assignment_client.view == assignment_truth(ctx.db)
     refute stale_item_client.view == item_truth(ctx.db, dropped_item.id)
@@ -384,15 +365,6 @@ defmodule Tightbeam.WorkStateTest do
 
   test "retire captures every open assignment pre-state before terminal interruption",
        ctx do
-    {:ok, _, _} =
-      ConnRegistry.register(ConnRegistry, %{
-        pid: self(),
-        user_id: "carla",
-        device_id: "retire-observer",
-        is_admin: false,
-        subscriptions: MapSet.new(["work_state"])
-      })
-
     parent = self()
 
     handlers =
@@ -406,7 +378,6 @@ defmodule Tightbeam.WorkStateTest do
     active = handlers["assign"].(assign_call("retiring", "active"))
     handlers["attest"].(attest_call(active.id, "progress", "retiring"))
 
-    flush_pushes()
     {:ok, _} = DB.query(ctx.db, "DELETE FROM work_state_events")
 
     result =
@@ -424,8 +395,7 @@ defmodule Tightbeam.WorkStateTest do
            } = result
 
     assert_receive {:retired, "retiring"}
-    assert_receive {:push, first}
-    assert_receive {:push, second}
+    {[first, second], _mark} = doorbells_since(ctx.db, {0, item_cursor(ctx.db)})
 
     observed = MapSet.new(Enum.map([first, second], &{&1["ref"], &1["from"], &1["to"]}))
 
@@ -578,11 +548,34 @@ defmodule Tightbeam.WorkStateTest do
     count
   end
 
-  defp receive_pushes(count) do
-    for _ <- 1..count do
-      assert_receive {:push, frame}
-      frame
-    end
+  # The doorbell rows a client reads work-state changes from, oldest first per
+  # grain: assignment events, then work-item events, each since its cursor.
+  defp doorbell_mark(db), do: {assignment_cursor(db), item_cursor(db)}
+
+  defp doorbells_since(db, {assignment_mark, item_mark}) do
+    {:ok, assignment_rows} =
+      DB.query(
+        db,
+        "SELECT id, assignmentId, fromState, toState FROM work_state_events WHERE id > ?1 ORDER BY id",
+        [assignment_mark]
+      )
+
+    {:ok, item_rows} =
+      DB.query(
+        db,
+        "SELECT id, workItemId, kind FROM work_item_events WHERE id > ?1 ORDER BY id",
+        [item_mark]
+      )
+
+    frames =
+      Enum.map(assignment_rows, fn [id, ref, from, to] ->
+        %{"type" => "work_state_event", "ref" => ref, "from" => from, "to" => to, "cursor" => id}
+      end) ++
+        Enum.map(item_rows, fn [id, ref, kind] ->
+          %{"type" => "work_item_event", "ref" => ref, "kind" => kind, "cursor" => id}
+        end)
+
+    {frames, doorbell_mark(db)}
   end
 
   defp assignment_client(snapshot) do
@@ -636,13 +629,5 @@ defmodule Tightbeam.WorkStateTest do
     db
     |> WorkState.item_detail(work_item_id)
     |> Map.delete(:cursor)
-  end
-
-  defp flush_pushes do
-    receive do
-      {:push, _} -> flush_pushes()
-    after
-      0 -> :ok
-    end
   end
 end

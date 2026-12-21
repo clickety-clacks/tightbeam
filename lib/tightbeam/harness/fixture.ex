@@ -12,11 +12,39 @@ defmodule Tightbeam.Harness.Fixture do
   @impl true
   def id, do: :fixture
 
+  @capacity_reading "fixture-capacity.json"
+
+  @impl true
+  def capacity_reporting?, do: true
+
+  # The fixture harness reports whatever reading a test leaves in the account's
+  # home, in the same normalized form the OAuth probe emits, and otherwise says
+  # it has none.
+  @impl true
+  def capacity_usage(target, %{home: home}) do
+    case target.sh.(["cat", Path.join(home, @capacity_reading)]) do
+      {output, 0} -> Tightbeam.Harness.CapacityProbe.decode(output)
+      _ -> {:unsupported, "The fixture harness has no usage reading in this home."}
+    end
+  end
+
   @impl true
   def wire_name, do: "fixture"
 
   @impl true
+  def sign_in_renewal_due(_context), do: {:no_renewal, "the test fixture has no sign-in"}
+
+  @impl true
+  def renew_sign_in(_context), do: {:no_renewal, "the test fixture has no sign-in"}
+
+  @impl true
+  def renews_as_account_writer?, do: false
+
+  @impl true
   def credential_provider, do: :fixture_provider
+
+  @impl true
+  def credential_file, do: "fixture.json"
 
   @doc false
   def onboarding_provider("fixture-provider"), do: {credential_provider(), nil}
@@ -138,6 +166,56 @@ defmodule Tightbeam.Harness.Fixture do
   end
 
   @impl true
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["conversations"])
+
+  @impl true
+  def account_sign_in(_target, home, _opts) do
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "Fixture key",
+       "path" => Path.join(home, "fixture.json"),
+       "template" => %{"key" => "{{secret}}"}
+     }}
+  end
+
+  @impl true
+  def account_complete_sign_in(target, home, _opts) do
+    if credential_ready?(target, home),
+      do: {:ok, %{"identityReason" => "not_exposed_by_provider"}},
+      else: {:error, :account_sign_in_not_ready}
+  end
+
+  @impl true
+  def account_credential_entries, do: ["fixture.json"]
+
+  @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  @impl true
+  def credential_auth_dir(_base_dir, _home), do: nil
+
+  @impl true
   def credential_live?(_target, _home, _opts),
     do: {:unknown, :no_cheap_authenticated_probe}
 
@@ -155,6 +233,18 @@ defmodule Tightbeam.Harness.Fixture do
 
   @impl true
   def classify_subagent_event(_event), do: :skip
+
+  @impl true
+  def conversation_missing?(%{"data" => %{"errorKind" => "fixture_conversation_missing"}}),
+    do: true
+
+  def conversation_missing?(_reason), do: false
+
+  @impl true
+  def failure_evidence(%{"data" => %{"errorKind" => "fixture_account_out"}}, _context),
+    do: %{class: "rate-limit-dead", account_quota?: true}
+
+  def failure_evidence(_reason, _context), do: %{}
 
   @impl true
   def fetch_catalog(state) do
@@ -205,6 +295,7 @@ defmodule Tightbeam.Harness.Fixture do
       home_scope: wire_name(),
       home_env: "FIXTURE_HOME",
       credential_file: "fixture.json",
+      capacity: Support.oauth_capacity_vector(),
       credential_live: :unsupported,
       rails_file: "fixture.rails",
       rails: %{"fixture" => true},
@@ -228,6 +319,8 @@ defmodule Tightbeam.Harness.Fixture do
       cli_name: "fixture",
       cli_version: "fixture vector 1.0",
       probe_path: :discovered,
+      conversation_missing: %{"data" => %{"errorKind" => "fixture_conversation_missing"}},
+      account_out: %{"data" => %{"errorKind" => "fixture_account_out"}},
       auth_events: [
         %{
           case: "positive",

@@ -11,7 +11,7 @@ end
 defmodule GuardRemoteUrl do
   import ExUnit.Assertions
   import Tightbeam.TestCase, only: [register_hosts: 2]
-  alias Tightbeam.{ConnRegistry, Gateway, Identity, Ledger, Model, Org, Rails}
+  alias Tightbeam.{Gateway, Identity, Ledger, Model, Org, Rails}
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
 
   def run do
@@ -31,16 +31,6 @@ defmodule GuardRemoteUrl do
       {:ok, lane} = GenServer.start_link(GuardRemoteUrlDoorbell, self())
       {:ok, adapter} = AdapterStub.start_link(self())
       {:ok, coordinator} = CoordinatorStub.start_link(adapter)
-      exact_registry = Tightbeam.ConnRegistry
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(exact_registry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "remote-url",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       try do
         manifest_path = Path.join([base, "identity", "archetypes", "default.toml"])
@@ -151,7 +141,6 @@ defmodule GuardRemoteUrl do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "remote ping",
                    db: db,
-                   conn_registry: exact_registry,
                    lane_manager: lane,
                    device_id: "d1",
                    client_message_id: "c_remote_url"

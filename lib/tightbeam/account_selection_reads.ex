@@ -5,22 +5,46 @@ defmodule Tightbeam.AccountSelectionReads do
   alias Tightbeam.DB.Txn
 
   @fresh_ms 30 * 60 * 1_000
-  @automatic_switching_harnesses ~w(claude codex)
+  @plan_key_harnesses Application.compile_env!(:tightbeam, :account_plan_key_harnesses)
 
   def setting_key(harness), do: "account-switching:" <> harness
-  def automatic_switching_harnesses, do: @automatic_switching_harnesses
 
-  def subscription_in_txn?(txn, id) do
-    Txn.q(txn, "SELECT 1 FROM provider_accounts WHERE id=?1 AND kind='subscription'", [id]) == [
-      [1]
-    ]
+  @doc """
+  SQL for "this account's login is a usage plan's", the accounts automatic
+  switching moves between. A subscription is one everywhere; an API key is one
+  only for a harness whose adapter says its key belongs to a plan.
+  """
+  def plan_login_sql(account) do
+    {module, function} = @plan_key_harnesses
+    harnesses = Enum.map_join(apply(module, function, []), ",", &"'#{&1}'")
+    "(#{account}.kind='subscription' OR #{account}.harness IN (#{harnesses}))"
+  end
+
+  def plan_login_in_txn?(txn, id) do
+    Txn.q(
+      txn,
+      "SELECT 1 FROM provider_accounts account WHERE id=?1 AND #{plan_login_sql("account")}",
+      [id]
+    ) == [[1]]
+  end
+
+  @doc "Whether automatic switching may move sessions off this account."
+  def switches_from_in_txn?(txn, harness, account_id),
+    do: switching_enabled_in_txn?(txn, harness) and plan_login_in_txn?(txn, account_id)
+
+  @doc "Whether a standing limit already says this account is out."
+  def limited_in_txn?(txn, account_id) do
+    Txn.q(
+      txn,
+      "SELECT 1 FROM account_limits WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL",
+      [account_id]
+    ) != []
   end
 
   def switching_enabled_in_txn?(txn, harness) do
-    harness in @automatic_switching_harnesses and
-      Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [setting_key(harness)]) == [
-        ["on"]
-      ]
+    Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [setting_key(harness)]) == [
+      ["on"]
+    ]
   end
 
   def next_in_txn(txn, harness, host, current_account, now) do
@@ -58,7 +82,7 @@ defmodule Tightbeam.AccountSelectionReads do
       FROM provider_accounts account
       JOIN org_settings setting ON setting.key='account-switching:' || account.harness
         AND setting.value='on'
-      WHERE account.enabled=1 AND account.kind='subscription'
+      WHERE account.enabled=1 AND #{plan_login_sql("account")}
         AND (account.loginState='signed_in' OR (
           account.loginState='needs_sign_in' AND account.loginReason='rejected_by_provider'
         ))
@@ -77,7 +101,7 @@ defmodule Tightbeam.AccountSelectionReads do
       identities =
         for [_, _, _, _, "signed_in", identity, _] <- accounts, uniq: true, do: identity
 
-      if harness in @automatic_switching_harnesses and length(identities) >= 2 and
+      if length(identities) >= 2 and
            Enum.all?(hosts, &(ranked_accounts(txn, harness, &1, nil, now) == [])) do
         details =
           Enum.map(accounts, fn [_, host, id, label, state, _identity, reset] ->
@@ -108,7 +132,7 @@ defmodule Tightbeam.AccountSelectionReads do
       FROM provider_accounts AS candidate
       WHERE candidate.harness = ?1 AND candidate.host = ?2 AND candidate.id IS NOT ?3
         AND candidate.enabled = 1 AND candidate.loginState = 'signed_in'
-        AND candidate.kind = 'subscription'
+        AND #{plan_login_sql("candidate")}
         AND NOT EXISTS (
           SELECT 1 FROM account_limits AS standing
           WHERE standing.scope = 'account' AND standing.clearedAt IS NULL
@@ -137,6 +161,29 @@ defmodule Tightbeam.AccountSelectionReads do
     end)
     |> Enum.sort()
     |> Enum.map(fn {_band, _first, _second, _signed_in_at, id} -> id end)
+  end
+
+  @doc "Usable accounts whose current readings say they are out, with the reset read for each."
+  def read_exhausted_in_txn(txn, harness, host, now) do
+    Txn.q(
+      txn,
+      """
+      SELECT account.id, MAX(window.resetAt) FROM provider_accounts account
+      JOIN capacity_windows window ON window.accountId=account.id
+      WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
+        AND account.loginState='signed_in' AND #{plan_login_sql("account")}
+        AND window.windowScope='account' AND window.freshness='current'
+        AND window.usedPercent>=100 AND window.resetAt>?3
+        AND window.observedAt BETWEEN ?4 AND ?3
+        AND NOT EXISTS (
+          SELECT 1 FROM account_limits standing
+          WHERE standing.accountId=account.id AND standing.scope='account'
+            AND standing.clearedAt IS NULL
+        )
+      GROUP BY account.id
+      """,
+      [harness, host, now, now - @fresh_ms]
+    )
   end
 
   def replay_claim_allowed?(txn, turn_seq, account_id) do

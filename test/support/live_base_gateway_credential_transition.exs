@@ -13,7 +13,7 @@ end
 
 defmodule GuardCredentialTransition do
   import ExUnit.Assertions
-  alias Tightbeam.{ConnRegistry, Credentials, Gateway, Model, Org}
+  alias Tightbeam.{Credentials, Gateway, Model, Org}
   alias Tightbeam.Firehose.Hub
 
   def run do
@@ -144,15 +144,6 @@ defmodule GuardCredentialTransition do
       model: Model.new("claude-fable-5")
     })
 
-    {:ok, _ref, nil} =
-      ConnRegistry.register(Tightbeam.ConnRegistry, %{
-        pid: self(),
-        user_id: "carla",
-        device_id: "credential-emission-device",
-        is_admin: false,
-        subscriptions: MapSet.new(["chat"])
-      })
-
     parent = self()
 
     park = fn :openai ->
@@ -220,56 +211,38 @@ defmodule GuardCredentialTransition do
       assert :ok = Credentials.mark_terminal(:openai, evidence, server)
       assert_receive :parked
 
-      terminal_frames = collect_pushes(4, [])
-      assert_message_notices(hub, [first.session_key, second.session_key])
-
-      assert Enum.frequencies_by(terminal_frames, & &1["type"]) == %{
-               "message" => 2,
-               "stream_updated" => 2
-             }
+      terminal_notices = assert_message_notices(hub, [first.session_key, second.session_key])
 
       assert MapSet.new(
                for %{
-                     "type" => "message",
-                     "role" => "user",
-                     "sessionKey" => key,
-                     "sender" => "process:tightbeam",
-                     "content" => content
-                   } <- terminal_frames,
+                     "payload" => %{
+                       "role" => "user",
+                       "sessionKey" => key,
+                       "content" => content
+                     }
+                   } <- terminal_notices,
                    content =~ "credential" and content =~ "parked pending re-onboarding",
-                   do: key
-             ) == MapSet.new([first.session_key, second.session_key])
-
-      assert MapSet.new(
-               for %{"type" => "stream_updated", "stream" => %{"sessionKey" => key}} <-
-                     terminal_frames,
                    do: key
              ) == MapSet.new([first.session_key, second.session_key])
 
       assert :ok = Credentials.mark_terminal(:openai, evidence, server)
       refute_receive :parked
-      refute_receive {:push, _}
-      refute_receive {:push_message, _, _, _}
       _barrier = Hub.sequence(hub, self())
       refute_received {:firehose_notice, _}
 
       assert :ok = Credentials.onboard(:openai, server)
-      onboarded_frames = collect_pushes(4, [])
-      assert_message_notices(hub, [second.session_key, "agent:credential-late"])
 
-      assert Enum.frequencies_by(onboarded_frames, & &1["type"]) == %{
-               "message" => 2,
-               "stream_updated" => 2
-             }
+      onboarded_notices =
+        assert_message_notices(hub, [second.session_key, "agent:credential-late"])
 
       assert MapSet.new(
                for %{
-                     "type" => "message",
-                     "role" => "user",
-                     "sessionKey" => key,
-                     "sender" => "process:tightbeam",
-                     "content" => content
-                   } <- onboarded_frames,
+                     "payload" => %{
+                       "role" => "user",
+                       "sessionKey" => key,
+                       "content" => content
+                     }
+                   } <- onboarded_notices,
                    content =~ "re-onboarded" and content =~ "may resume",
                    do: key
              ) ==
@@ -278,22 +251,10 @@ defmodule GuardCredentialTransition do
                  "agent:credential-late"
                ])
 
-      assert MapSet.new(
-               for %{"type" => "stream_updated", "stream" => %{"sessionKey" => key}} <-
-                     onboarded_frames,
-                   do: key
-             ) ==
-               MapSet.new([
-                 second.session_key,
-                 "agent:credential-late"
-               ])
-
       assert :ok = Credentials.onboard(:local_openai, server)
-      _local_frames = collect_pushes(2, [])
       assert_message_notices(hub, [pi_local.session_key])
 
       assert :ok = Credentials.onboard(:opencode_go, server)
-      _opencode_frames = collect_pushes(2, [])
       assert_message_notices(hub, [pi_opencode.session_key])
 
       assert Org.get(db, fixture_session.session_key).provider == "fixture_provider"
@@ -323,18 +284,7 @@ defmodule GuardCredentialTransition do
 
     _barrier = Hub.sequence(hub, self())
     refute_received {:firehose_notice, _}
-  end
-
-  defp collect_pushes(0, acc), do: Enum.reverse(acc)
-
-  defp collect_pushes(n, acc) do
-    receive do
-      {:push, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:push_message, _key, _seq, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:ensure_lane, _key} -> collect_pushes(n, acc)
-    after
-      1_000 -> flunk("timed out collecting credential frames")
-    end
+    notices
   end
 end
 

@@ -6,9 +6,9 @@ defmodule Tightbeam.Harness.Codex do
   alias Tightbeam.Harness.{AdapterPatch, Support}
   alias Tightbeam.{ErrorDiagnostic, Model, Placement}
 
-  @adapter_version "2.13.0"
+  @adapter_version "2.16.1"
   @adapter_package "codex-acp"
-  # rust-v0.172.0 MAX_USER_INPUT_TEXT_CHARS and validate_v2_input_limit:
+  # rust-v0.178.0 MAX_USER_INPUT_TEXT_CHARS and validate_v2_input_limit:
   # Unicode scalar values summed across every submitted text item.
   @submission_text_limit 1_048_576
   # Two routes, one per credential kind, because they are two different accounts'
@@ -48,14 +48,14 @@ defmodule Tightbeam.Harness.Codex do
 
   @adapter_bundle "index.js"
   # codex-acp 2.x forwards developer instructions on resume and load only when
-  # the client sends an ACP systemPrompt. Tightbeam serves them in
+  # the client sends an ACP systemPrompt; both paths build their thread/resume
+  # params in one place, restoreSession. Tightbeam serves them in
   # `_meta.developerInstructions` instead; a systemPrompt, if one is ever sent,
   # still takes precedence through the stock spread that follows.
   @adapter_replacements [
     {
-      "      modelProvider: await this.getResumeModelProvider(),\n      threadId: request.sessionId,\n      ...instructions?.text",
-      "      modelProvider: await this.getResumeModelProvider(),\n      threadId: request.sessionId,\n      developerInstructions: request._meta?.developerInstructions,\n      ...instructions?.text",
-      global: true
+      "      ...!restoreModel && { modelProvider },\n      threadId: request.sessionId,\n      ...instructions?.text",
+      "      ...!restoreModel && { modelProvider },\n      threadId: request.sessionId,\n      developerInstructions: request._meta?.developerInstructions,\n      ...instructions?.text"
     }
   ]
 
@@ -72,10 +72,50 @@ defmodule Tightbeam.Harness.Codex do
   def running_model_tuning_supported?, do: true
 
   @impl true
+  def capacity_reporting?, do: true
+
+  @impl true
+  def capacity_usage(target, request),
+    do: Tightbeam.Harness.CapacityProbe.oauth_usage(target, request, credential_provider())
+
+  # Codex rewrites `auth.json` on every renewal, and its ChatGPT access token
+  # lasts about ten days; a running Codex renews only within minutes of that
+  # expiry, or after eight days when the token states none. Asking for a
+  # renewal once the file is five days old keeps an idle host's login current
+  # with days to spare for a host that is offline when the renewal falls due.
+  @sign_in_renew_after_ms :timer.hours(24 * 5)
+  @api_key_no_renewal "an OpenAI API key sign-in does not expire"
+
+  @impl true
+  def sign_in_renewal_due(%{credential_kind: :subscription} = context),
+    do: Support.renewal_due_by_file(context, login_file(context), @sign_in_renew_after_ms)
+
+  def sign_in_renewal_due(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  @impl true
+  def renew_sign_in(%{credential_kind: :subscription} = context) do
+    sh = Map.get(context.options, :sh, &Support.system_cmd_out/1)
+
+    Support.renewal_by_file(context, login_file(context), fn ->
+      renew_login(context, sh, catalog_executable(context, :subscription))
+    end)
+  end
+
+  def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  @impl true
+  def renews_as_account_writer?, do: true
+
+  defp login_file(context), do: Path.join(Support.sign_in_home(context, id()), "auth.json")
+
+  @impl true
   def wire_name, do: "codex"
 
   @impl true
   def credential_provider, do: :openai
+
+  @impl true
+  def credential_file, do: "auth.json"
 
   @impl true
   def credential_env_vars, do: []
@@ -88,6 +128,10 @@ defmodule Tightbeam.Harness.Codex do
 
   @impl true
   def cli_binary, do: "codex"
+
+  @impl true
+  def check_launch(opts, host, run),
+    do: Tightbeam.Harness.CodexCli.prepare_launch(opts, host, run)
 
   @impl true
   def wire_projection do
@@ -256,7 +300,9 @@ defmodule Tightbeam.Harness.Codex do
       |> Map.put_new(:patch_adapter, &patch_local/1)
       |> Map.put_new(:remote_patch, &patch_remote(target, &1, &2))
 
-    Tightbeam.Spinup.ensure_adapter(target, __MODULE__, adapter_binary(target))
+    Tightbeam.Spinup.ensure_adapter(target, __MODULE__, adapter_binary(target),
+      verify_version: @adapter_version
+    )
   end
 
   @impl true
@@ -294,7 +340,109 @@ defmodule Tightbeam.Harness.Codex do
     do: Support.owned_home_entries("hooks.json")
 
   @impl true
-  def conversation_directory, do: "sessions"
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["sessions"])
+
+  # Codex's own device sign-in, writing one CODEX_HOME.
+  @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    {:ok,
+     %{
+       "method" => "program",
+       "argv" => [cli_binary(), "login", "--with-api-key"],
+       "env" => %{"CODEX_HOME" => path},
+       "unset" => [],
+       "stdin" => "secret",
+       "label" => "`codex login --with-api-key`",
+       "expect" => [Path.join(path, "auth.json")],
+       "keyVariable" => "OPENAI_API_KEY",
+       # Recorded 2026-07-28: an invalid key gets 401 `invalid_api_key`, and a
+       # ChatGPT subscription token gets 403 for the missing `api.model.read`
+       # scope, so this route tells an API key from a subscription token.
+       "validate" => %{
+         "name" => "openai",
+         "method" => "GET",
+         "url" => "https://api.openai.com/v1/models",
+         "headers" => %{"authorization" => "Bearer {{secret}}"}
+       }
+     }}
+  end
+
+  @impl true
+  def account_sign_in(_target, home, _opts) do
+    {:ok,
+     %{
+       "method" => "program",
+       "argv" => [cli_binary(), "login", "--device-auth"],
+       "env" => %{"CODEX_HOME" => home},
+       "unset" => [],
+       "label" => "codex device-code login",
+       # Codex prints its device code, then polls for fifteen minutes.
+       "deliverable" => "deviceCode",
+       # Codex prints its code after these words, below the verification URL.
+       "deliverableAfter" => "one-time code",
+       "deliverableTimeoutSeconds" => 900,
+       # Codex exits zero when its device-code login is cancelled.
+       "expect" => [Path.join(home, "auth.json")]
+     }}
+  end
+
+  # The account identifier comes from the signed-in auth.json's own token
+  # claims, read on the login's host by the CLI's identity helper.
+  @impl true
+  def account_complete_sign_in(target, home, opts) do
+    argv = [
+      Support.account_helper(target),
+      "account-identity",
+      Atom.to_string(credential_provider()),
+      Path.join(home, "auth.json")
+    ]
+
+    script = "exec " <> Enum.map_join(argv, " ", &Support.shell_quote/1)
+
+    with {:ok, {output, 0}} <- Support.run_account_command(target, script, opts),
+         {:ok, %{} = staged} <- JSON.decode(output) do
+      {:ok, Map.take(staged, ["identityKey", "identityReason"])}
+    else
+      _ -> {:error, :staged_credential_identity_unavailable}
+    end
+  end
+
+  @impl true
+  def account_credential_entries, do: ["auth.json"]
+
+  @impl true
+  def rechecks_credential?, do: true
+
+  @impl true
+  def credential_format, do: "codex-auth"
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  # The usage endpoint answers for the token; an expired token is reported
+  # rather than refreshed, since the serving harness is its only writer.
+  @impl true
+  def recheck_credential(target, home, kind, opts) do
+    credential_live?(
+      target,
+      home,
+      opts |> Keyword.put(:credential_kind, kind) |> Keyword.put(:check_expiry, true)
+    )
+  end
+
+  @impl true
+  def confirm_terminal_auth(_target, _home, evidence, _opts),
+    do: if(classify_auth_event(evidence) == :terminal, do: :terminal, else: :not_terminal)
+
+  @impl true
+  def credential_auth_dir(_base_dir, _home), do: nil
 
   @impl true
   def reconcile_home(target, home, desired) do
@@ -831,9 +979,10 @@ defmodule Tightbeam.Harness.Codex do
   # host where codex had already run (#67). Nothing reads that file now.
   #
   # Two facts the probe needs exist only on the owning host, and both are taken
-  # there: the access token out of `auth.json`, and the version of the `codex`
-  # binary. Neither is interpolated into a command line by us — the remote shell
-  # expands both — so no credential transits and none appears in a process table.
+  # there: the access token out of `auth.json`, and the version of the Codex
+  # engine its sessions launch. Neither is interpolated into a command line by
+  # us — the remote shell expands both — so no credential transits and none
+  # appears in a process table.
   @impl true
   def fetch_catalog(state) do
     kind = Map.fetch!(state, :credential_kind)
@@ -856,6 +1005,67 @@ defmodule Tightbeam.Harness.Codex do
     end
   end
 
+  @impl true
+  def recovery_models(%{home: home, command: command, kind: kind, run: run}, refused) do
+    url = if kind == :subscription, do: @models_url, else: @api_models_url
+
+    argv = [
+      "node",
+      "-e",
+      recovery_catalog_js(),
+      "--",
+      Path.join(home, "auth.json"),
+      Atom.to_string(kind),
+      Tightbeam.ProviderEndpoints.url(url)
+      | command
+    ]
+
+    script = Enum.map_join(argv, " ", &Support.shell_quote/1)
+
+    with {:ok, body, _trailer} <- Support.catalog_probe(run, ["sh", "-c", script]),
+         {:ok, models} <- decode_catalog(kind, body),
+         {:ok, entries} <- derive_catalog_entries(kind, models) do
+      {:ok, for(%{family: model} <- entries, model != refused, uniq: true, do: model)}
+    end
+  end
+
+  defp recovery_catalog_js do
+    """
+    const fs = require("node:fs");
+    const {spawnSync} = require("node:child_process");
+    const [path, kind, endpoint, executable, ...args] = process.argv.slice(1);
+    let login;
+    try { login = JSON.parse(fs.readFileSync(path, "utf8")); }
+    catch { process.exit(66); }
+    const token = kind === "subscription" ? login.tokens?.access_token : login.OPENAI_API_KEY;
+    if (typeof token !== "string" || !token || /[\\r\\n]/.test(token)) process.exit(67);
+    const headers = ["Authorization: Bearer " + token];
+    const url = new URL(endpoint);
+    if (kind === "subscription") {
+      const version = spawnSync(executable, [...args, "--version"], {encoding:"utf8"});
+      if (version.status !== 0) process.exit(69);
+      url.searchParams.set("client_version", version.stdout.trim().split(/\\s+/).at(-1));
+      const account = login.tokens?.account_id;
+      if (typeof account === "string" && account && !/[\\r\\n]/.test(account))
+        headers.push("ChatGPT-Account-ID: " + account);
+    }
+    const result = spawnSync("curl", [
+      "--disable", "-sS", "--max-time", "#{Support.catalog_probe_timeout_s()}",
+      "-w", "\\n%{http_code}", "--header", "@-", url.href
+    ], {input: headers.join("\\n") + "\\n", stdio: ["pipe", "inherit", "inherit"]});
+    process.exit(result.status ?? 1);
+    """
+  end
+
+  @impl true
+  def recovery_cli(%{home: home, path: path}, executable, args, _ordinary) do
+    home = Support.shell_quote(home)
+    auth_store = Support.shell_quote(~s(cli_auth_credentials_store="file"))
+
+    "env -i PATH=#{path} HOME=#{home} CODEX_HOME=#{home} " <>
+      "#{executable} -c #{auth_store} #{args}"
+  end
+
   # An empty answer means two different things on the two routes, and saying the
   # wrong one sends the operator after the wrong fix. Only the account route
   # filters by client version (see `probe_script/2`); the platform route has no
@@ -869,27 +1079,136 @@ defmodule Tightbeam.Harness.Codex do
     sh = Map.get(state.options, :sh, &Support.system_cmd_out/1)
     executable = catalog_executable(state, kind)
 
-    auth =
-      Tightbeam.Credentials.credential_path(
-        state.base_dir,
-        Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
-        credential_provider()
-      )
+    auth = Support.catalog_credential_path(state, __MODULE__)
 
-    sh
-    |> Support.catalog_probe(
-      Support.catalog_probe_argv(
-        Map.get(state, :host_config, %{ssh: nil}).ssh,
-        probe_script(kind, auth, executable)
+    run = fn ->
+      sh
+      |> Support.catalog_probe(
+        Support.catalog_probe_argv(
+          Map.get(state, :host_config, %{ssh: nil}).ssh,
+          probe_script(kind, auth, executable)
+        )
       )
-    )
-    |> classify_extraction(kind, auth, executable)
+      |> classify_extraction(kind, auth, executable)
+    end
+
+    case {kind, run.()} do
+      # The access token in `auth.json` ages out on a host where no Codex ran to
+      # rotate it, and the account route answers that with the same 401 it gives
+      # a login that is gone. Codex renews its own login, so it is asked to, and
+      # the probe runs once more: only that second 401 says the login was
+      # rejected. A renewal that could not run says nothing about the login.
+      {:subscription, {:error, {:http_status, 401, _body}}} ->
+        with :ok <- renew_login(state, sh, executable), do: run.()
+
+      {_kind, result} ->
+        result
+    end
   end
 
-  # codex-acp receives this same host/harness CODEX_PATH overlay when it
-  # launches. The account route uses its version for `client_version`; the API
-  # route uses it for a separate native model/list capability check. Without an
-  # overlay both use the adapter's host-local PATH selection.
+  # `account/read` with `refreshToken` is Codex's own request for a renewal: it
+  # reloads `auth.json`, renews through the login's issuer and rewrites the
+  # file in place. Codex's cross-process auth lock covers the reload and the
+  # rewrite, not the exchange with the issuer; what keeps two Codex processes
+  # from spending one renewal token twice is Codex's in-process refresh lock and
+  # its reload before renewing, which adopts a file another process already
+  # renewed. Codex answers the request once that attempt has finished, whether
+  # or not the account read that follows succeeds, so any answer means the
+  # attempt was made.
+  @login_renewal_js ~S"""
+  const {spawn} = require("node:child_process");
+  const binary = process.argv[1];
+  const home = process.argv[2];
+  const child = spawn(binary, ["app-server"], {
+    env: {...process.env, CODEX_HOME: home},
+    stdio: ["pipe", "pipe", "ignore"]
+  });
+  let done = false, buffer = "";
+  const timer = setTimeout(() => finish(1), 30000);
+  function finish(code) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    child.kill();
+    process.exit(code);
+  }
+  function send(message) { child.stdin.write(JSON.stringify(message) + "\n"); }
+  child.on("error", () => finish(1));
+  child.on("exit", () => finish(1));
+  child.stdout.on("data", chunk => {
+    buffer += chunk;
+    if (buffer.length > 2000000) return finish(1);
+    let end;
+    while ((end = buffer.indexOf("\n")) >= 0 && !done) {
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      let reply;
+      try { reply = JSON.parse(line); }
+      catch { return finish(1); }
+      if (reply.id === 1) {
+        if (!reply.result) return finish(1);
+        send({method: "initialized"});
+        send({id: 2, method: "account/read", params: {refreshToken: true}});
+      } else if (reply.id === 2) {
+        finish(0);
+      }
+    }
+  });
+  send({id: 1, method: "initialize", params: {
+    clientInfo: {name: "tightbeam-catalog", title: "Tightbeam Catalog", version: "1"}
+  }});
+  """
+
+  # With provider accounts or sign-in renewal on, the login's home has a writer
+  # custodian, so the renewal runs as its idle writer. While an adapter holds the home the writer
+  # is refused at once rather than queued; that adapter renews the login itself
+  # the next time it uses it, and the next check asks again. The model-list
+  # check's own renewal names no sign-in; it reads the shared login.
+  defp renew_login(state, sh, executable) do
+    host = Map.get(state, :host_name, Placement.local_host_name())
+
+    script = fn home ->
+      "#{engine_assignment(executable)} && " <>
+        "exec node -e #{Support.shell_quote(@login_renewal_js)} " <>
+        "\"$codex_engine\" #{Support.shell_quote(home)}"
+    end
+
+    result =
+      case Map.get(state.options, :account_writer_config) do
+        nil ->
+          home = Tightbeam.Homes.home_path(state.base_dir, host, :codex)
+          ssh = Map.get(state, :host_config, %{ssh: nil}).ssh
+          {:ok, sh.(Support.catalog_probe_argv(ssh, script.(home)))}
+
+        config ->
+          Tightbeam.Credentials.with_idle_account_writer(
+            config,
+            Map.get(state, :sign_in) ||
+              %{"host" => host, "harness" => wire_name(), "slot" => "shared"},
+            fn %{home: home} -> ["/bin/sh", "-c", script.(home)] end
+          )
+      end
+
+    case result do
+      {:ok, {_output, 0}} ->
+        :ok
+
+      {:ok, {output, exit}} ->
+        {:error,
+         {:codex_login_renewal_failed,
+          {:exit, exit, ErrorDiagnostic.encode_term(String.trim(output))}}}
+
+      {:error, reason} ->
+        {:error, {:codex_login_renewal_failed, reason}}
+    end
+  end
+
+  # The Codex engine this host's sessions launch. codex-acp receives this same
+  # host/harness CODEX_PATH overlay when it launches. Without an overlay it runs
+  # the CODEX_PATH of its own environment, or else the `@openai/codex` installed
+  # with it; it never looks for `codex` on PATH. The account route uses the
+  # engine's version for `client_version` and the engine itself to renew the
+  # login; the API route asks it for its native model/list.
   defp catalog_executable(state, _kind) do
     with {:ok, db} <- Map.fetch(state.options, :db),
          host <- Map.get(state, :host_name, Placement.local_host_name()),
@@ -897,11 +1216,48 @@ defmodule Tightbeam.Harness.Codex do
            Enum.find(Placement.env_overlays(db, host, wire_name()), &("CODEX_PATH" == &1.name)) do
       {:bound, path}
     else
-      _ -> :bare_path
+      _ ->
+        base_dir = Map.get(state, :host_config, %{})[:base_dir] || state.base_dir
+        {:adapter, adapter_binary(%{host_config: %{base_dir: base_dir}})}
     end
   end
 
-  # Query the same native model/list visibility that stock codex-acp 2.13.0
+  # Resolves `@openai/codex` from the installed adapter, as codex-acp does.
+  # A spawn reads the model list before it installs the adapter on a new host,
+  # so until the adapter is there the answer comes from `codex` on PATH.
+  @bundled_engine_js ~S"""
+  let engine = "codex";
+  try {
+    const adapter = require("node:fs").realpathSync(process.argv[1]);
+    engine = require("node:module").createRequire(adapter).resolve("@openai/codex/bin/codex.js");
+  } catch {}
+  process.stdout.write(engine);
+  """
+
+  @doc """
+  Shell that sets `codex_engine` to the engine Codex sessions launch on the host
+  whose base directory is `base_dir`. `overlay` is that host's CODEX_PATH setting.
+  """
+  def session_engine_assignment(overlay, base_dir) do
+    engine_assignment(
+      if overlay in [nil, ""],
+        do: {:adapter, adapter_binary(%{host_config: %{base_dir: base_dir}})},
+        else: {:bound, overlay}
+    )
+  end
+
+  # Sets `codex_engine` in a script run on the owning host. The script inherits
+  # the environment an adapter on that host inherits, so CODEX_PATH there is the
+  # one codex-acp would see.
+  defp engine_assignment({:bound, path}), do: "codex_engine=#{Support.shell_quote(path)}"
+
+  defp engine_assignment({:adapter, adapter}) do
+    "if [ -n \"${CODEX_PATH:-}\" ]; then codex_engine=$CODEX_PATH; " <>
+      "else codex_engine=$(node -e #{Support.shell_quote(@bundled_engine_js)} " <>
+      "#{Support.shell_quote(adapter)}); fi"
+  end
+
+  # Query the same native model/list visibility that stock codex-acp 2.16.1
   # queries. It does not pass includeHidden, and its set_config_option rejects
   # any model absent from that result. The provider's /v1/models IDs establish
   # entitlement separately; they cannot establish this client capability.
@@ -989,11 +1345,10 @@ defmodule Tightbeam.Harness.Codex do
         "PATH=#{Support.shell_quote(path)}"
       end
 
-    binary = if match?({:bound, _}, executable), do: elem(executable, 1), else: "codex"
-
     script =
-      "#{path_assignment} exec node -e #{Support.shell_quote(@engine_model_list_js)} " <>
-        "#{Support.shell_quote(binary)} #{Support.shell_quote(home)}"
+      "#{path_assignment} && export PATH && #{engine_assignment(executable)} && " <>
+        "exec node -e #{Support.shell_quote(@engine_model_list_js)} " <>
+        "\"$codex_engine\" #{Support.shell_quote(home)}"
 
     argv = Support.catalog_probe_argv(Map.get(state, :host_config, %{ssh: nil}).ssh, script)
 
@@ -1085,9 +1440,9 @@ defmodule Tightbeam.Harness.Codex do
   # `client_version` is a SILENT filter ON THIS BRANCH ONLY: every model carries
   # a `minimal_client_version` and the account route drops the ones the caller is
   # too old for — returning 200 with an EMPTY list, not an error. So the version
-  # must be the one the `codex` binary on THAT host reports (it is an operator
-  # prerequisite there, #76). A constant in our source would filter the catalog
-  # to nothing and blame the account. It rides back on the status line so the
+  # must be the one the Codex engine that THAT host's sessions launch reports
+  # (see `catalog_executable/2`). A constant in our source would filter the
+  # catalog to nothing and blame the account. It rides back on the status line so the
   # refusal can name the version that produced an empty answer. The platform
   # route has no such filter — see the api-key clause below.
   defp probe_script(:subscription, auth_path, executable) do
@@ -1112,8 +1467,11 @@ defmodule Tightbeam.Harness.Codex do
 
     version =
       case executable do
-        :bare_path ->
-          "raw=$(codex --version)"
+        {:adapter, _adapter} ->
+          """
+          #{engine_assignment(executable)}
+          raw=$("$codex_engine" --version)
+          """
 
         {:bound, path} ->
           """
@@ -1194,6 +1552,7 @@ defmodule Tightbeam.Harness.Codex do
       home_scope: wire_name(),
       home_env: "CODEX_HOME",
       credential_file: "auth.json",
+      capacity: Support.oauth_capacity_vector(),
       credential_live: %{
         live_fixture: Application.app_dir(:tightbeam, "priv/credential_live/codex-live.json"),
         dead_fixture: Application.app_dir(:tightbeam, "priv/credential_live/codex-dead.json")
@@ -1223,6 +1582,17 @@ defmodule Tightbeam.Harness.Codex do
       cli_name: "codex",
       cli_version: "codex vector 1.0",
       probe_path: :discovered,
+      conversation_missing: %{
+        "code" => -32_603,
+        "message" => "Internal error",
+        "data" => %{
+          "details" => "no rollout found for thread id 019b2f5e-0000-7000-8000-000000000000"
+        }
+      },
+      account_out: %{
+        "code" => -32_003,
+        "message" => "You’ve hit your usage limit."
+      },
       auth_events: [
         %{
           case: "positive",
@@ -1293,7 +1663,7 @@ defmodule Tightbeam.Harness.Codex do
 
         # One HTTPS call made BY the owning host, so the seam is the runner and
         # the vector is a RESPONSE: body, then curl's status on a trailing line,
-        # then the `codex --version` that decided what the server would list.
+        # then the engine version that decided what the server would list.
         sh = fn command ->
           script = Enum.join(command, " ")
 
@@ -1317,7 +1687,7 @@ defmodule Tightbeam.Harness.Codex do
                   raise "codex api-key probe did not read the native api-key field: #{script}"
                 end
 
-                if String.contains?(script, "codex --version") do
+                if String.contains?(script, "--version") do
                   raise "codex api-key probe asked for a client_version the route ignores"
                 end
 
@@ -1622,9 +1992,69 @@ defmodule Tightbeam.Harness.Codex do
     |> AdapterPatch.remote_result(detail, "codex")
   end
 
+  # codex-acp 2.16.1 streams why a turn failed as a message without an id, then
+  # fails the prompt with this placeholder. It leaves out codexErrorInfo when
+  # Codex gave none.
+  @impl true
+  def failed_prompt_reason(
+        %{"data" => %{"message" => "Codex turn failed."} = data} = reason,
+        messages
+      ) do
+    data = Map.put_new(data, "codexErrorInfo", "other")
+
+    with %{message_id: nil, text: text} <- List.last(messages),
+         text when text != "" <- String.trim(text) do
+      %{reason | "message" => text, "data" => Map.delete(data, "message")}
+    else
+      _ -> %{reason | "data" => data}
+    end
+  end
+
+  def failed_prompt_reason(reason, _messages), do: reason
+
+  # What codex-acp answers session/load with when Codex has no such thread: the
+  # engine's own message inside a generic internal error, so the details decide.
+  @impl true
+  def conversation_missing?(%{
+        "code" => -32_603,
+        "data" => %{"details" => "no rollout found for thread id " <> _}
+      }),
+      do: true
+
+  def conversation_missing?(_reason), do: false
+
+  # codex-acp keeps the conversation resident across app-server restarts, but
+  # rejects its first prompt if the engine has no rollout to reopen.
+  @impl true
+  def unused_conversation_lost?(%{
+        "code" => 1001,
+        "data" => %{"restartable" => false},
+        "message" => "Session " <> message
+      }) do
+    String.ends_with?(
+      message,
+      " had no messages yet and was lost when the Codex app-server restarted. Start a new session."
+    )
+  end
+
+  def unused_conversation_lost?(_reason), do: false
+
   @impl true
   def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
     do: %{class: "rate-limit-dead", authoritative?: true}
 
-  def failure_evidence(_reason, _context), do: %{}
+  # codex-acp 2.16.1 reports an account that is out of usage as ACP's quota
+  # error, usually without data.
+  def failure_evidence(%{"code" => -32_003}, _context),
+    do: %{class: "rate-limit-dead", authoritative?: true}
+
+  # Codex ran the turn, made its own retries and reported how it ended. The
+  # message is already in its thread, and the account and harness still work.
+  def failure_evidence(%{"code" => -32_603, "data" => %{"codexErrorInfo" => _}}, _context),
+    do: %{class: nil, adapter_retry?: true}
+
+  def failure_evidence(reason, _context) do
+    text = Tightbeam.Harness.FailureEvidence.evidence_text(reason)
+    %{account_wide?: Regex.match?(~r/you(?:['’]ve| have) hit your|insufficient_quota/iu, text)}
+  end
 end
