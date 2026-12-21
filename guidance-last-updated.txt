@@ -3,6 +3,7 @@
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-21
+# 2026-12-21: Documented the read-only gateway-version command in the Tightbeam CLI skill.
 # 2026-12-21: Checked artifact guidance for the REST pagination fix. The release notes describe the optional custody field.
 # 2026-12-20: Documented session display names on native Harklight sends.
 # 2026-12-20: Described first-prompt recovery when a harness loses an unused conversation.
