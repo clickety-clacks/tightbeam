@@ -2075,7 +2075,10 @@ defmodule Tightbeam.CliIntegrationTest do
     list_page = fn query ->
       url = ~c"http://127.0.0.1:#{ctx.port}/api/artifacts?workItemId=#{item.id}&#{query}"
       headers = [{~c"authorization", ~c"Bearer #{ctx.session.cli_token}"}]
-      assert {:ok, {{_, 200, _}, _, body}} = :httpc.request(:get, {url, headers}, [], [])
+
+      assert {:ok, {{_, 200, _}, _, body}} =
+               :httpc.request(:get, {url, headers}, [], body_format: :binary)
+
       JSON.decode!(body)
     end
 
