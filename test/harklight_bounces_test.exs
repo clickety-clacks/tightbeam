@@ -1525,6 +1525,7 @@ defmodule Tightbeam.HarklightBouncesTest do
                "at 40%, update was due at 2026-12-10T10:53:20.000Z; this is reminder 2 of 2, the last until the next update.\n" <>
                "Send an update with `tightbeam harklight-progress --message <message id> --percent <0..100> --stage <label>`; " <>
                "add `--next-update-due <when>` (an RFC 3339 time or a duration such as 45m, 6h or 2d) to say when the next update is due, otherwise it is due one day later. " <>
+               "When you update the bar, reconsider the plan list. If it needs a change, use `--progress-plan-json` to update `steps` or `current_step`. " <>
                "If the work is done, send the update at 100%; if the bar no longer applies, retract it with `tightbeam harklight-retract --message <message id>`. " <>
                "Harklight reminds at most twice per update."
 
