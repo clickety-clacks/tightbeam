@@ -17,7 +17,8 @@ defmodule Tightbeam.Harness.ClaudeCli do
   @previous_bundles %{
     "0.81.0" => "dist/acp-agent.js",
     "0.102.0" => "dist/claude-cli.js",
-    "0.115.1" => "dist/claude-cli.js"
+    "0.115.1" => "dist/claude-cli.js",
+    "0.118.1" => "dist/claude-cli.js"
   }
   @timeout_ms 10_000
   @selection_env_names ["PATH", "CLAUDE_CODE_EXECUTABLE"]
