@@ -1159,6 +1159,10 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
 
     File.chmod!(path, 0o700)
 
+    login = Tightbeam.Credentials.credential_path(base_dir, "build-host", :anthropic)
+    File.mkdir_p!(Path.dirname(login))
+    File.write!(login, JSON.encode!(%{claudeAiOauth: %{accessToken: "synthetic-probe-token"}}))
+
     root = Path.join(base_dir, "adapters")
     installed = Claude.installed_adapter(root)
     package = Path.join(root, "node_modules/@agentclientprotocol/claude-agent-acp")
