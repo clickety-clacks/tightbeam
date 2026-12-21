@@ -1725,7 +1725,8 @@ defmodule Tightbeam.HarklightSend do
 
       not valid_mementos?(params) or not valid_progress_plan?(params) or
         not valid_blocked_reason?(params) or
-        not text_or_nil?(params[:next_update_due]) or not text_or_nil?(params[:thread]) ->
+        not text_or_nil?(params[:next_update_due]) or not text_or_nil?(params[:thread]) or
+        not text_or_nil?(params[:ask]) ->
         {:error, "invalid_harklight_send"}
 
       not is_nil(params[:filing_wake_id]) and
