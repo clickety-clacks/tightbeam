@@ -1,4 +1,4 @@
-// Runs the real PiAcpSession and PiRpcProcess classes from a pi-acp@0.0.35
+// Runs the real PiAcpSession and PiRpcProcess classes from a pi-acp@0.0.36
 // dist/index.js (pristine or Tightbeam-patched) against synthetic Pi RPC event
 // streams. No Pi process, model or provider is involved.
 //
@@ -19,10 +19,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Verbatim subset of @agentclientprotocol/sdk@0.26.0 dist/acp.js RequestError,
-// the class pi-acp@0.0.35 imports. Its connection serializes a thrown
-// RequestError as the JSON-RPC error { code, message, data }.
+// the class pi-acp imports. Its connection serializes a thrown RequestError
+// as the JSON-RPC error { code, message, data }. pi-acp@0.0.36 also calls
+// invalidParams; it is the same shape with its own code.
 const sdkStub = `
-class RequestError extends Error {
+class __RequestError extends Error {
   code;
   data;
   constructor(code, message, data) {
@@ -31,53 +32,43 @@ class RequestError extends Error {
     this.name = "RequestError";
     this.data = data;
   }
+  static invalidParams(data, additionalMessage) {
+    return new __RequestError(-32602, \`Invalid params\${additionalMessage ? \`: \${additionalMessage}\` : ""}\`, data);
+  }
   static internalError(data, additionalMessage) {
-    return new RequestError(-32603, \`Internal error\${additionalMessage ? \`: \${additionalMessage}\` : ""}\`, data);
+    return new __RequestError(-32603, \`Internal error\${additionalMessage ? \`: \${additionalMessage}\` : ""}\`, data);
   }
   static authRequired(data, additionalMessage) {
-    return new RequestError(-32000, \`Authentication required\${additionalMessage ? \`: \${additionalMessage}\` : ""}\`, data);
+    return new __RequestError(-32000, \`Authentication required\${additionalMessage ? \`: \${additionalMessage}\` : ""}\`, data);
   }
 }
+const __sdk = { RequestError: __RequestError, AgentSideConnection: class {}, ndJsonStream: () => null };
 `;
 
-function extractClass(source, name) {
-  const start = source.indexOf(`var ${name} = class`);
-  if (start === -1) throw new Error(`bundle has no class ${name}`);
-  const end = source.indexOf("\n};\n", start);
-  return source.slice(start, end + 4);
-}
-
-function extractFunction(source, name, { optional = false } = {}) {
-  const start = source.indexOf(`\nfunction ${name}(`);
-  if (start === -1) {
-    if (optional) return "";
-    throw new Error(`bundle has no function ${name}`);
-  }
-  const end = source.indexOf("\n}\n", start);
-  return source.slice(start + 1, end + 3);
-}
-
-function extractConstant(source, name) {
-  const start = source.indexOf(`\nvar ${name} = `);
-  if (start === -1) throw new Error(`bundle has no constant ${name}`);
-  return source.slice(start + 1, source.indexOf(";\n", start) + 2);
-}
-
+// The whole published bundle runs, minus its stdio entry point (src/index.ts).
+// The ACP SDK is the stub above; no Pi process is ever spawned.
 async function loadBundle(source) {
+  // esbuild labels the import header and the stdio entry both src/index.ts.
+  const entry = source.lastIndexOf("\n// src/index.ts\n");
+  if (entry === -1) throw new Error("bundle has no src/index.ts entry");
+  const body = source
+    .slice(0, entry)
+    .replace(/^#!.*\n/, "")
+    .replace(/import\s*\{([^}]*)\}\s*from\s*"@agentclientprotocol\/sdk";/g, (_all, names) =>
+      names
+        .split(",")
+        .map((name) => name.trim())
+        .filter(Boolean)
+        .map((name) => {
+          const [imported, local = imported] = name.split(/\s+as\s+/);
+          return `var ${local} = __sdk.${imported};`;
+        })
+        .join("\n")
+    )
+    .replace(/import (\w+) from "cross-spawn";/g, (_all, local) => `var ${local} = () => { throw new Error("no spawn in the contract"); };`);
   const module = [
     sdkStub,
-    extractConstant(source, "PI_SETUP_METHOD_ID"),
-    extractConstant(source, "SESSION_STATS_TIMEOUT_MS"),
-    ...["getAuthMethods", "terminalAuthLaunchSpec", "maybeAuthRequiredError", "expandSlashCommand",
-      "formatAutoRetryMessage", "toUsageUpdate"].map((name) => extractFunction(source, name)),
-    // Present only in the Tightbeam-patched bundle.
-    extractFunction(source, "tightbeamPiFailuresEnabled", { optional: true }),
-    extractFunction(source, "tightbeamPiMaskValue", { optional: true }),
-    extractFunction(source, "tightbeamPiRedact", { optional: true }),
-    extractFunction(source, "tightbeamPiSafeError", { optional: true }),
-    extractFunction(source, "tightbeamPiTurnError", { optional: true }),
-    extractClass(source, "PiRpcProcess"),
-    extractClass(source, "PiAcpSession"),
+    body,
     "export { PiAcpSession, PiRpcProcess };",
     source.includes("\nfunction tightbeamPiRedact(") ? "export { tightbeamPiRedact };" : ""
   ].join("\n");
@@ -172,6 +163,9 @@ class Turns {
     // request transport; events reach handlers the way its stdout reader does.
     const proc = Object.create(PiRpcProcess.prototype);
     proc.eventHandlers = [];
+    proc.exitHandlers = [];
+    proc.earlyEvents = null;
+    proc.terminalError = null;
     proc.pending = new Map();
     proc.request = async (message, options) => {
       if (message.type === "get_session_stats") {
@@ -179,6 +173,8 @@ class Turns {
         return { success: true, data: { contextUsage: { tokens: 42, contextWindow: 128000 } } };
       }
       this.requests.push(message.type);
+      // pi-acp 0.0.36 clears Pi's steering queue on cancel, alongside the abort.
+      if (message.type === "clear_queue") return { success: true };
       if (message.type === "abort") {
         const abort = this.onAbort;
         this.onAbort = null;
@@ -274,12 +270,13 @@ export async function runTurnContract(source, version) {
   }
 
   {
-    // Consecutive prompts on one session: the second is queued behind the
-    // failing first and must not inherit its failure.
+    // Consecutive prompts on one session must not inherit an earlier failure.
+    // Tightbeam's ACP adapter sends a session's next prompt only after the
+    // previous one ends, so pi-acp never queues one behind a failing turn.
     const t = turns("consecutive");
     const first = t.prompt({ events: scripts.exhausted(version) });
-    const second = t.prompt({ events: scripts.success(version) });
-    const third = Promise.all([first, second]).then(() => t.prompt({ events: scripts.assistantError(version) }));
+    const second = first.then(() => t.prompt({ events: scripts.success(version) }));
+    const third = second.then(() => t.prompt({ events: scripts.assistantError(version) }));
     results.consecutive = [await first, await second, await third];
   }
 

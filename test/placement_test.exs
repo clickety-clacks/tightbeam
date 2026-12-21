@@ -2824,7 +2824,7 @@ defmodule Tightbeam.PlacementTest do
     adapter = Path.join([base, "adapters", "node_modules", ".bin", "pi-acp"])
 
     source =
-      Path.join(__DIR__, "fixtures/pi_acp/pi-acp-0.0.35-dist-index.js.gz.b64")
+      Path.join(__DIR__, "fixtures/pi_acp/pi-acp-0.0.36-dist-index.js.gz.b64")
       |> File.read!()
       |> String.replace(~r/\s+/u, "")
       |> Base.decode64!()
@@ -2832,7 +2832,7 @@ defmodule Tightbeam.PlacementTest do
 
     File.mkdir_p!(Path.join(package, "dist"))
     File.mkdir_p!(Path.dirname(adapter))
-    File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => "0.0.35"}))
+    File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => "0.0.36"}))
     File.write!(Path.join(package, "dist/index.js"), source)
     File.write!(adapter, "#!/bin/sh\nexit 0\n")
     File.chmod!(adapter, 0o755)
