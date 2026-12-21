@@ -636,6 +636,11 @@ defmodule Tightbeam.AccountSelectionTest do
     File.mkdir_p!(bin)
     File.mkdir_p!(home)
 
+    File.write!(
+      Tightbeam.Credentials.credential_path(home, :anthropic),
+      JSON.encode!(%{claudeAiOauth: %{accessToken: "synthetic-probe-token"}})
+    )
+
     selected =
       JSON.encode!(%{
         command: [binary],
@@ -645,11 +650,22 @@ defmodule Tightbeam.AccountSelectionTest do
         pinned: true
       })
     node = Path.join(bin, "node")
+    darwin? = :os.type() == {:unix, :darwin}
+    native_node = darwin? && System.find_executable("node")
+
+    recovery_command =
+      if darwin?, do: ~s(exec #{Support.shell_quote(native_node)} "$@"), else: "exit 64"
 
     executable!(node, """
     case "$1" in
       -p) printf '%s\n' #{Support.shell_quote(node)} ;;
-      -e) printf 'tightbeam-node-ready\n%s' #{Support.shell_quote(selected)} ;;
+      -e)
+        if [ "$3" = -- ]; then
+          #{recovery_command}
+        else
+          printf 'tightbeam-node-ready\n%s' #{Support.shell_quote(selected)}
+        fi
+        ;;
       *) exit 64 ;;
     esac
     """)
@@ -669,13 +685,21 @@ defmodule Tightbeam.AccountSelectionTest do
     exit "$code"
     """)
 
+    quoted_home = Support.shell_quote(home)
+
+    probe_environment =
+      if darwin?,
+        do: ~s([ "$HOME" != #{quoted_home} ] && [ "$CLAUDE_CODE_OAUTH_TOKEN" = synthetic-probe-token ]),
+        else: ~s([ "$HOME" = #{quoted_home} ])
+
     executable!(binary, """
-    [ "$HOME" = #{Support.shell_quote(home)} ] &&
-      [ "$CLAUDE_CONFIG_DIR" = "$HOME" ] && [ -f "$HOME/writer-live" ] || exit 72
+    [ "$CLAUDE_CONFIG_DIR" = "$HOME" ] && [ -f #{quoted_home}/writer-live ] || exit 72
     if [ "$1" = --help ]; then
+      [ "$HOME" = #{quoted_home} ] || exit 72
       echo '-p --tools --model --safe-mode --strict-mcp-config --no-session-persistence --output-format'
     else
-      touch "$HOME/probed"
+      #{probe_environment} || exit 72
+      touch #{quoted_home}/probed
     fi
     """)
 

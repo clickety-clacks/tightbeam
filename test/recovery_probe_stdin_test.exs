@@ -240,7 +240,8 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     fake_claude_adapter!(ctx.tmp_dir)
     binary = fake_cli!(ctx.tmp_dir, "claude", @claude_help, [])
     assert {{:succeeded, nil}, _} = run(ctx, "claude", binary, "fixture@remote", 20_000)
-    assert File.read!(marker) == "-p\n"
+    expected_resolutions = if :os.type() == {:unix, :darwin}, do: "-p\n-p\n", else: "-p\n"
+    assert File.read!(marker) == expected_resolutions
     assert File.exists?(binary <> ".called")
   end
 
