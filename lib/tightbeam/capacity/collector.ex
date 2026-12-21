@@ -3,7 +3,7 @@ defmodule Tightbeam.Capacity.Collector do
 
   require Logger
 
-  alias Tightbeam.{AccountServing, DB, ErrorDiagnostic, ProviderAccounts}
+  alias Tightbeam.{AccountServing, DB, ErrorDiagnostic, Harness, ProviderAccounts}
   alias Tightbeam.Capacity.{Selection, Store}
   alias Tightbeam.Firehose.Publisher
   alias Tightbeam.HarnessHealth.AccountLogin
@@ -54,16 +54,18 @@ defmodule Tightbeam.Capacity.Collector do
 
   defp recognize_shared_login(
          txn,
-         %{"id" => id, "host" => host, "harness" => "antigravity", "slot" => "shared"},
+         %{"id" => id, "host" => host, "harness" => harness, "slot" => "shared"},
          {:ok, _sample},
          opts
        ) do
-    if opts[:provider_accounts_enabled] do
+    with true <- opts[:provider_accounts_enabled],
+         module when not is_nil(module) <- Harness.enabled_module(harness),
+         true <- Harness.discovers_capacity_shared_account?(module) do
       :ok = AccountLogin.mark_found_login_working_in_txn(txn, id)
-      AccountServing.select_missing_shared_in_txn(txn, "antigravity", host)
-    else
-      :ok
+      AccountServing.select_missing_shared_in_txn(txn, harness, host)
     end
+
+    :ok
   end
 
   defp recognize_shared_login(_txn, _account, _outcome, _opts), do: :ok

@@ -28,14 +28,14 @@ defmodule Tightbeam.Capacity.Discovery do
   # Recover defaults for formerly discovered logins before serving capacity
   # snapshots. Startup can do this from the stored verification alone.
   def restore_shared_selection(%{provider_accounts_enabled: true} = config) do
-    if Harness.enabled_module("antigravity") != nil do
-      hosts = Placement.hosts(config.base_dir, config.db)
+    modules = Enum.filter(Harness.all(), &Harness.discovers_capacity_shared_account?/1)
+    hosts = Map.keys(Placement.hosts(config.base_dir, config.db))
 
+    if modules != [] do
       DB.transaction(config.db, fn txn ->
-        Enum.each(
-          Map.keys(hosts),
-          &AccountServing.select_missing_shared_in_txn(txn, "antigravity", &1)
-        )
+        for module <- modules, host <- hosts do
+          AccountServing.select_missing_shared_in_txn(txn, module.wire_name(), host)
+        end
       end)
     end
 

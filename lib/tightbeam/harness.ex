@@ -679,11 +679,14 @@ defmodule Tightbeam.Harness do
   @doc "The shared account a harness already holds on a host, if it registers one by itself."
   @spec capacity_shared_account(module(), target()) :: {:ok, map()} | :none
   def capacity_shared_account(module, target) do
-    Code.ensure_loaded!(module)
-
-    if function_exported?(module, :capacity_shared_account, 1),
+    if discovers_capacity_shared_account?(module),
       do: module.capacity_shared_account(target),
       else: :none
+  end
+
+  @doc false
+  def discovers_capacity_shared_account?(module) do
+    Code.ensure_loaded?(module) and function_exported?(module, :capacity_shared_account, 1)
   end
 
   @optional_callbacks legacy_credential_names: 2,
@@ -955,7 +958,8 @@ defmodule Tightbeam.Harness do
   # The wire still names the login-home source `nativeCli`, as released CLIs send it.
   def onboarding_source(ceremony, phase, :subscription, nil)
       when ceremony in @login_home_ceremonies and phase in ["begin", "finish"],
-      do: {:error,
+      do:
+        {:error,
          {:credential_source,
           "the tightbeam CLI on this host is older than the gateway; refresh it, then sign in again"}}
 

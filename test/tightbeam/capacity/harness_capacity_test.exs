@@ -373,10 +373,6 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
       Service.account_changed(first, :signed_in)
       later = await_shared(ctx.db, @later)
 
-      # Registration is for capacity only: it does not change where turns run.
-      assert ProviderAccounts.serving(ctx.db, "antigravity", @satellite) == nil
-      assert ProviderAccounts.serving(ctx.db, "antigravity", @later) == nil
-
       assert {200, %{"accounts" => accounts}} = get(ctx.db, "/api/accounts")
       accounts = Map.new(accounts, &{&1["id"], &1})
 
@@ -394,18 +390,22 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
       results = Map.new(results, &{&1["accountId"], &1})
 
       for id <- [first, later] do
-        assert %{"status" => "live", "sample" => %{"windows" => windows}} = results[id]
+        assert %{"status" => "live", "sample" => %{"windows" => windows, "serving" => true}} =
+                 results[id]
 
         assert by_id(windows, ~w(id scope model usedPercent windowSeconds resetsAt)) ==
                  by_id(@agy_windows, ~w(id scope model usedPercent windowSeconds resetsAt))
       end
 
-      # The provider answered, so each found login is signed in and selectable.
-      for id <- [first, later] do
+      # The provider answered, so each found login is signed in and serves its host.
+      for {id, host} <- [{first, @satellite}, {later, @later}] do
         assert %{"loginState" => "signed_in", "loginReason" => "ok", "signedInAt" => nil} =
                  ProviderAccounts.get(ctx.db, id)
 
-        assert {:ok, {:ok, _revision}} = ProviderAccounts.use_account(ctx.db, id, 0)
+        assert %{"accountId" => ^id, "revision" => revision} =
+                 ProviderAccounts.serving(ctx.db, "antigravity", host)
+
+        assert {:ok, {:ok, _revision}} = ProviderAccounts.use_account(ctx.db, id, revision)
       end
 
       assert {501, %{"error" => %{"code" => "CAPACITY_UNSUPPORTED"}}} =
@@ -543,6 +543,8 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
 
       assert %{"loginState" => "unknown"} =
                ProviderAccounts.for_slot(ctx.db, @satellite, "antigravity", "shared")
+
+      assert ProviderAccounts.serving(ctx.db, "antigravity", @satellite) == nil
 
       assert %{providers: %{"antigravity" => %{accounts: %{"reauthRequired" => 1}}}} =
                Service.health(ctx.db)
