@@ -20,7 +20,7 @@ defmodule Tightbeam.E2E.ClaudeCurrentModelsTest do
       assert listed, "the Claude catalog does not list #{model}: #{cli!(ctx, ["list"])}"
 
       assert Enum.sort(listed["efforts"] || []) == Enum.sort(@efforts) and
-               listed["max_input_tokens"] == 1_000_000,
+               listed["maxInputTokens"] == 1_000_000,
              "#{model} is listed with #{inspect(listed)}"
 
       word = "READY-" <> String.upcase(String.replace(model, "-", ""))

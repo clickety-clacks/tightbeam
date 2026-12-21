@@ -882,7 +882,8 @@ defmodule Tightbeam.ModelCatalogTest do
     # The retained capture predates these models. Add synthetic rows using the
     # documented context window and efforts, without claiming account evidence.
     documented =
-      for id <- ~w(claude-haiku-5-5 claude-fable-5-2 claude-opus-5-5 claude-sonnet-5-5) do
+      for id <-
+            ~w(claude-haiku-5-5 claude-fable-5-2 claude-opus-5-6 claude-opus-5-5 claude-sonnet-5-6 claude-sonnet-5-5) do
         %{
           "id" => id,
           "display_name" => id,
