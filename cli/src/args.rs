@@ -262,6 +262,7 @@ pub enum Command {
         identity: Identity,
         session: String,
         sender_id: String,
+        display_name: Option<String>,
         title: String,
         message_type: String,
         message_kind: Option<String>,
@@ -1320,7 +1321,7 @@ COMMANDS:
   harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
-      [--thread <value>]
+      [--thread <value>] [--display-name <text>]
       [--reply] [--supersedes <id>]... [--memento <value>]...
       [--body <text>] [--choices-json <array>] [--choice-groups-json <array>]
       [--files-json <array>] [--answer-ui <path>]
@@ -1330,6 +1331,8 @@ COMMANDS:
       A new conversation without --account uses TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT
       when configured, or the gateway's own connection otherwise.
       An existing conversation uses its saved account.
+      The sending session's display name appears to recipients. Use --display-name
+      to override it for this message. The sender ID and account stay the same.
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
       --blocked marks Progress as blocked and shows the reason. It can be used
@@ -3798,6 +3801,7 @@ fn parse_flags(
                             | "as-process"
                             | "session"
                             | "sender-id"
+                            | "display-name"
                             | "title"
                             | "type"
                             | "kind"
@@ -3826,7 +3830,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--thread <value>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--thread <value>] [--display-name <text>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3920,11 +3924,15 @@ fn parse_flags(
             if parsed.missing_values.contains("thread") {
                 return Err("--thread requires a value".to_owned());
             }
+            if parsed.missing_values.contains("display-name") {
+                return Err("--display-name requires a value".to_owned());
+            }
             let sender_identity = identity(flags)?;
             Ok(Command::HarklightSend {
                 identity: sender_identity,
                 session: nonempty(flags, "session").ok_or("--session is required")?,
                 sender_id: nonempty(flags, "sender-id").ok_or("--sender-id is required")?,
+                display_name: flags.get("display-name").cloned(),
                 title: nonempty(flags, "title").ok_or("--title is required")?,
                 message_type,
                 message_kind: flags.get("kind").cloned(),
@@ -7124,6 +7132,7 @@ mod tests {
                 identity: Identity::Session,
                 session: "new".to_owned(),
                 sender_id: "sender".to_owned(),
+                display_name: None,
                 title: "Question".to_owned(),
                 message_type: "request".to_owned(),
                 message_kind: Some("blocker".to_owned()),

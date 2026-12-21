@@ -2472,6 +2472,63 @@ def scenario_threads(w):
         g.stop()
 
 
+DISPLAY_NAMES_REQUIRED = ["display_name.sessions", "display_name.override", "display_name.unnamed",
+                          "display_name.settle"]
+
+
+def scenario_display_names(w):
+    g = Gateway(w, "display-names")
+    g.start()
+    try:
+        g.setup_org()
+        second_name = "Release Coordinator"
+        second_key, second_dir = g.spawn(second_name, "release-coordinator")
+
+        def readback(item):
+            row, _ = g.item(item)
+            assert row, "the recipient could not read the item"
+            return row.get("sender"), (row.get("message") or {}).get("display_name")
+
+        def send(title, *args, session_dir=None):
+            ok, result, raw = g.send("--type", "fyi", "--title", title, *args, session_dir=session_dir)
+            assert ok and result.get("messageId"), raw
+            return result["messageId"]
+
+        first = readback(send("First message"))
+        second = readback(send("Second message", session_dir=second_dir))
+        g.R.check("display_name.sessions", first == (SENDER, "compat receiver") and second == (SENDER, second_name),
+                  f"recipient (sender, message.display_name): {first!r}, {second!r}")
+
+        overridden = readback(send("One-off message", "--display-name", "Release Desk"))
+        g.R.check("display_name.override", overridden == (SENDER, "Release Desk"),
+                  f"recipient (sender, message.display_name): {overridden!r}")
+
+        rc, out, err = g.cli("send", "--session", "new", "--sender-id", SENDER, "--type", "fyi",
+                             "--title", "Historical message without a display name")
+        item = next((frame["item_id"] for frame in json_lines(out) if frame.get("item_id")), None)
+        assert rc == 0 and item, err[-300:]
+        unnamed = readback(item)
+        g.R.check("display_name.unnamed", unnamed == (SENDER, None),
+                  f"recipient (sender, message.display_name): {unnamed!r}")
+
+        with g.w.proxy:
+            ok, pending, raw = g.send("--type", "fyi", "--title", "Send before rename", "--body", BIG,
+                                      session_dir=second_dir)
+        op = pending.get("opId")
+        assert not ok and pending.get("outcome") == "outcome_unknown" and op, raw
+        rc, _, err = g.admin("session-rename", "--session", second_key, "--display-name", "Renamed Coordinator")
+        assert rc == 0, err[-300:]
+        rc, settled, raw = g.tb("harklight-settle", "--op-id", op, session_dir=second_dir)
+        assert rc == 0 and settled.get("outcome") == "committed", raw
+        after_rename = readback(settled["messageId"])
+        prepared = g.db("SELECT json_extract(payload, '$.request.prepared.message.display_name') "
+                        "FROM harklight_send_operations WHERE opId=?", (op,))
+        g.R.check("display_name.settle", after_rename == (SENDER, second_name) and prepared == [(second_name,)],
+                  f"prepared display name: {prepared!r}, settled recipient fields: {after_rename!r}")
+    finally:
+        g.stop()
+
+
 # Opt-in released-package qualification. Do not substitute a development Agent
 # or infer support from a version number; the input provenance is recorded by World.
 MEMENTOS_REQUIRED = ["mementos.send", "mementos.progress_send", "mementos.legacy",
@@ -2636,6 +2693,7 @@ LONG["direct-sends"] = (DIRECT_REQUIRED, scenario_direct)
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
 LONG["refused-receipt"] = (REFUSED_RECEIPT_REQUIRED, scenario_refused_receipt)
 LONG["threads"] = (THREADS_REQUIRED, scenario_threads)
+LONG["display-names"] = (DISPLAY_NAMES_REQUIRED, scenario_display_names)
 LONG["mementos"] = (MEMENTOS_REQUIRED, scenario_mementos)
 LONG["mementos-progress"] = (
     [op for op in MEMENTOS_REQUIRED if not op.startswith("mementos.revise.")

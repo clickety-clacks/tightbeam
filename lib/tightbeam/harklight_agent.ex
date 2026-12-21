@@ -255,6 +255,12 @@ defmodule Tightbeam.HarklightAgent do
     ]
 
     args = if is_nil(agent_type), do: args, else: args ++ ["--type", agent_type]
+
+    args =
+      if is_binary(input[:display_name]),
+        do: args ++ ["--display-name=#{input.display_name}"],
+        else: args
+
     args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
 
     args =

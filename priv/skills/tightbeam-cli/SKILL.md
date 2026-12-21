@@ -347,6 +347,13 @@ Never write directly to a Tightbeam database, identity tree, credential store, o
 projection. Never claim an effect that the returned result and durable rows do not show.
 
 
+## Harklight sender names
+
+`tightbeam harklight-send` sends the originating session's display name in
+`message.display_name`. An explicit `--display-name` takes precedence for
+that message. The sender ID and connection stay the same. Retries keep the
+name from the prepared send, including when the session has since been renamed.
+
 ## Harklight threads
 
 Use `--thread` to mark the messages about one idea or piece of work. Make one
