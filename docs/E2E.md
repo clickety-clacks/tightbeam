@@ -111,8 +111,11 @@ the map.
   must mark its account signed in and run the messages held meanwhile.
   It also holds Antigravity on a usage limit, once with provider accounts
   turned on after the hold (the upgrade order) and once with them on from the
-  first start, restarts the gateway during the hold, and requires the message
-  waiting on the host's own login to run at the reset.
+  first start, restarts the gateway during the hold, and requires the held
+  message and one queued before the restart to run after the reset, the queued
+  one with exactly one answer of its own. An Antigravity agent moved to an added
+  account must keep its conversation, leave no process on the host's login and
+  not be woken when a background command it started there ends.
   On the Codex leg only, converse also starts the gateway on a Codex
   subscription login whose access token the account model list answers with
   401, and requires the adapter's bundled Codex to renew the login, the leg to be
@@ -163,10 +166,11 @@ the map.
   `TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED` to `0`.
   Pi has no scripted leg; the **pi-launch** area covers its turn, usage hold,
   account move and restart with provider accounts on. Antigravity is covered
-  for a turn, a usage hold and a restart on the host's own login, not for
-  moving between accounts: adding a second Antigravity account needs a real
-  Google sign-in through the pinned `agy`, which the sandbox cannot reach.
-  None of these is covered for Cursor, which has no CLI or stand-in here.
+  for a turn, a usage hold and a restart on the host's own login, and for a
+  move to an added account while a background command runs: the added
+  account's Google sign-in is stood in for by writing agy's placeholder token
+  into the login home the gateway's onboarding begins. None of these is
+  covered for Cursor, which has no CLI or stand-in here.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
@@ -215,8 +219,8 @@ the map.
   waiting messages run. Signing in again on a shared login that needs a
   sign-in runs the messages held on it. A Pi agent moved to the added account
   keeps its conversation and leaves no process on the shared login, and agents
-  on both accounts answer a message running at a gateway restart and one
-  waiting behind it, once each. Pi has no background tasks, so there is no
+  on each account answer a message running at a gateway restart and one
+  waiting behind it, each with exactly one answer linked to it. Pi has no background tasks, so there is no
   late task to wake an old copy.
   It also adds a satellite, a second base directory behind its own `sshd` on
   the same machine, signs Pi in there, and checks that Pi answers, comes back

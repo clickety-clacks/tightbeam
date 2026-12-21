@@ -654,7 +654,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     machine = E2E.machine()
 
     mover = spawn_pi!(cli)
-    other = spawn_pi!(cli, ["--account", added])
+    other = spawn_pi!(cli)
     Enum.each([mover, other], &answers!(sandbox, cli, &1))
     assert [conversation] = conversations(sandbox.base, mover)
     assert resident(sandbox.base, mover) == shared
@@ -672,62 +672,94 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
     assert "pi:#{added}@#{machine}" in running(sandbox.base)
 
-    # Each agent is answering one message when the gateway stops, and has
-    # another waiting behind it.
+    assert resident(sandbox.base, other) == shared
+
+    # When the gateway stops, each agent, one on each account, is answering one
+    # message and has another waiting behind it. Each gets one answer of its own.
     script = Path.join(sandbox.dir, "model-script.json")
     working = File.read!(script)
-    slow = %{"text" => String.duplicate("working\n", 19) <> @reply, "slow" => 20}
-    rule = %{"id" => "pi-slow", "when" => %{"text" => "PI-SLOW-CHECK"}, "reply" => slow}
-    rules = working |> JSON.decode!() |> Map.update!("rules", &[rule | &1])
-    File.write!(script, JSON.encode!(rules))
+    names = %{mover => "MOVER", other => "OTHER"}
+
+    rules =
+      Enum.flat_map(Map.values(names), fn name ->
+        slow = String.duplicate("working\n", 19) <> "DONE-SLOW-#{name}"
+
+        [
+          %{
+            "id" => "slow-#{name}",
+            "when" => %{"text" => "SLOW-#{name}"},
+            "reply" => %{"text" => slow, "slow" => 20}
+          },
+          %{
+            "id" => "queued-#{name}",
+            "when" => %{"text" => "QUEUED-#{name}"},
+            "reply" => %{"text" => "DONE-QUEUED-#{name}"}
+          }
+        ]
+      end)
+
+    File.write!(
+      script,
+      working |> JSON.decode!() |> Map.update!("rules", &(rules ++ &1)) |> JSON.encode!()
+    )
 
     sessions = [mover, other]
-    before = Map.new(sessions, &{&1, answers(sandbox.base, &1)})
     conversations = Map.new(sessions, &{&1, conversations(sandbox.base, &1)})
 
-    for session <- sessions do
-      cli!(cli, [
-        "wake",
-        "--session",
-        session,
-        "--prompt",
-        "Say PI-SLOW-CHECK",
-        "--as-user",
-        @user
-      ])
+    say = fn session, marker ->
+      cli!(cli, ["wake", "--session", session, "--prompt", "Say #{marker}", "--as-user", @user])
     end
 
-    assert await_until(fn -> Enum.all?(sessions, &running_turn?(sandbox.base, &1)) end),
-           "the slow messages did not start: #{inspect(Enum.map(sessions, &Substrate.turns_for_session(sandbox.base, &1)))}"
+    for session <- sessions, do: say.(session, "SLOW-#{names[session]}")
 
-    for session <- sessions do
-      cli!(cli, [
-        "wake",
-        "--session",
-        session,
-        "--prompt",
-        "Say PI-LAUNCH-CHECK",
-        "--as-user",
-        @user
-      ])
-    end
+    assert await_until(fn ->
+             Enum.all?(sessions, &turn?(sandbox.base, &1, "running", "SLOW-#{names[&1]}"))
+           end),
+           "the slow messages did not start: " <>
+             inspect(Enum.map(sessions, &Substrate.turns_for_session(sandbox.base, &1)))
+
+    for session <- sessions, do: say.(session, "QUEUED-#{names[session]}")
+
+    # At the stop: each slow message is running and each later one is queued.
+    assert await_until(fn ->
+             Enum.all?(sessions, fn session ->
+               turn?(sandbox.base, session, "running", "SLOW-#{names[session]}") and
+                 turn?(sandbox.base, session, "queued", "QUEUED-#{names[session]}")
+             end)
+           end),
+           "not one running and one queued message each at the stop: " <>
+             inspect(Enum.map(sessions, &Substrate.turns_for_session(sandbox.base, &1)))
+
+    asked =
+      for session <- sessions, kind <- ["SLOW", "QUEUED"], into: %{} do
+        marker = "#{kind}-#{names[session]}"
+        assert [message] = asked(sandbox.base, session, marker)
+        {{session, marker}, message}
+      end
 
     assert {:ok, sandbox} = Sandbox.restart(sandbox)
 
-    for session <- sessions do
-      assert await(
-               fn -> answers(sandbox.base, session) >= before[session] + 2 end,
-               @turn_wait_ms
-             ),
-             "a message running or waiting at the restart was not answered: " <>
+    for {{session, marker}, message} <- asked do
+      assert await(fn -> replies(sandbox.base, session, message) != [] end, @turn_wait_ms),
+             "#{marker}, running or waiting at the restart, was not answered: " <>
                inspect(Substrate.turns_for_session(sandbox.base, session)) <>
                "\n" <> File.read!(sandbox.gateway.log_path)
     end
 
     Process.sleep(10_000)
 
+    for {{session, marker}, message} <- asked do
+      assert [reply] = replies(sandbox.base, session, message), "#{marker} was answered twice"
+      assert contains?(reply["content"], "DONE-#{marker}"), "#{marker}: #{inspect(reply)}"
+      assert asked(sandbox.base, session, marker) == [message], "#{marker} was asked twice"
+
+      assert Enum.count(
+               Substrate.messages(sandbox.base, session),
+               &(&1["role"] == "assistant" and contains?(&1["content"], "DONE-#{marker}"))
+             ) == 1
+    end
+
     for session <- sessions do
-      assert answers(sandbox.base, session) == before[session] + 2, "a message was answered twice"
       assert conversations(sandbox.base, session) == conversations[session]
 
       refute Enum.any?(
@@ -737,7 +769,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     end
 
     assert resident(sandbox.base, mover) == added
-    assert resident(sandbox.base, other) == added
+    assert resident(sandbox.base, other) == shared
     File.write!(script, working)
   end
 
@@ -954,8 +986,28 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     end
   end
 
-  defp running_turn?(base, session),
-    do: Enum.any?(Substrate.turns_for_session(base, session), &(&1["status"] == "running"))
+  defp turn?(base, session, status, marker) do
+    Enum.any?(
+      Substrate.turns_for_session(base, session),
+      &(&1["status"] == status and contains?(&1["prompt"], marker))
+    )
+  end
+
+  # The agent's messages that ask `marker`.
+  defp asked(base, session, marker) do
+    Enum.filter(
+      Substrate.messages(base, session),
+      &(&1["role"] != "assistant" and contains?(&1["content"], marker))
+    )
+  end
+
+  # The answers linked to the message they reply to.
+  defp replies(base, session, %{"id" => id}) do
+    Enum.filter(
+      Substrate.messages(base, session),
+      &(&1["role"] == "assistant" and &1["replyToMessageId"] == id)
+    )
+  end
 
   # Each Pi process the gateway launched, and why a refused one did not start.
   defp launches(base),

@@ -28,6 +28,8 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{Sandbox, Scripted}
 
+  @task_seconds 90
+
   @placeholder ~s({"access_token":"e2e-placeholder","refresh_token":"e2e-placeholder",) <>
                  ~s("token_type":"Bearer","expiry":"2000-01-01T00:00:00Z"})
 
@@ -267,31 +269,67 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       agy_args = ["--harness", "antigravity", "--model", gemini_model(ctx), "--key", "agy-limit"]
       spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
       session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+      # The provider says the limit resets 2m30s after it is met, which is after
+      # this message is sent.
+      reset_at = System.system_time(:millisecond) + 150_000
       cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer"])
 
       assert await(fn -> held?(ctx, machine) end),
              "the usage limit did not hold Antigravity: #{inspect(turns(ctx, session))}\n" <>
                File.read!(ctx.gateway.log_path)
 
-      Scripted.script!(ctx.sandbox.scripted, answers.("ANSWERED-AFTER-RESET"))
+      # A message queued behind the hold, before the gateway restarts, gets its
+      # own answer; the held one gets the default.
+      Scripted.script!(ctx.sandbox.scripted, %{
+        "rules" => [
+          %{
+            "id" => "queued",
+            "when" => %{"text" => "QUEUED-DURING-HOLD"},
+            "reply" => %{"text" => "ANSWERED-QUEUED"}
+          }
+        ],
+        "default" => %{"text" => "ANSWERED-AFTER-RESET"}
+      })
+
+      cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer QUEUED-DURING-HOLD"])
+      assert [queued] = user_messages(ctx, session, "QUEUED-DURING-HOLD")
+      assert held?(ctx, machine)
 
       {:ok, sandbox} =
         Sandbox.restart(ctx.sandbox, fn -> :ok end, [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}])
 
       ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
       assert await(fn -> account(ctx, machine) == ["unknown", "never_verified"] end)
-      cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer after the reset"])
-      assert held?(ctx, machine)
+      assert held?(ctx, machine), "the hold did not survive the restart"
 
       assert await(fn -> not held?(ctx, machine) end),
              "the hold did not lift at the reset:\n" <> File.read!(ctx.gateway.log_path)
 
+      assert await(fn -> replies(ctx, session, queued) != [] end),
+             "the message queued during the hold was not answered: " <>
+               "#{inspect(turns(ctx, session))}\n" <> File.read!(ctx.gateway.log_path)
+
+      Process.sleep(10_000)
+
+      assert [reply] = replies(ctx, session, queued),
+             "the queued message was answered more than once"
+
+      assert to_string(reply["content"]) =~ "ANSWERED-QUEUED",
+             "the queued message got another message's answer: #{inspect(reply)}"
+
+      assert reply["timestamp"] >= reset_at, "the queued message ran before the reset"
+      assert user_messages(ctx, session, "QUEUED-DURING-HOLD") == [queued]
+
+      assert Enum.count(messages(ctx, session), &(to_string(&1["content"]) =~ "ANSWERED-QUEUED")) ==
+               1
+
       assert await(fn ->
-               ctx.base_dir
-               |> Substrate.messages(session)
-               |> Enum.any?(&(to_string(&1["content"]) =~ "ANSWERED-AFTER-RESET"))
+               Enum.any?(
+                 messages(ctx, session),
+                 &(to_string(&1["content"]) =~ "ANSWERED-AFTER-RESET")
+               )
              end),
-             "the waiting message did not run: #{inspect(turns(ctx, session))}\n" <>
+             "the held message did not run: #{inspect(turns(ctx, session))}\n" <>
                File.read!(ctx.gateway.log_path)
 
       refute Enum.any?(turns(ctx, session), &(to_string(&1["error"]) =~ "Sign in")),
@@ -299,6 +337,253 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
       assert_rows(ctx, rows)
     end
+  end
+
+  defp messages(ctx, session), do: Substrate.messages(ctx.base_dir, session)
+
+  defp user_messages(ctx, session, marker) do
+    Enum.filter(
+      messages(ctx, session),
+      &(&1["role"] != "assistant" and to_string(&1["content"]) =~ marker)
+    )
+  end
+
+  # The answers linked to the message they reply to.
+  defp replies(ctx, session, %{"id" => id}) do
+    Enum.filter(
+      messages(ctx, session),
+      &(&1["role"] == "assistant" and &1["replyToMessageId"] == id)
+    )
+  end
+
+  # With provider accounts on, an Antigravity agent moved from the host's own
+  # login to an account signed in through Tightbeam keeps its conversation,
+  # leaves no process on the login it left, and a background command it started
+  # there does not wake anything when it ends. The added account's Google
+  # sign-in is stood in for: the sandbox writes agy's placeholder token into the
+  # login home the gateway's onboarding begins, then finishes the onboarding as
+  # the CLI would. The pinned agy runs every turn.
+  @tag stands_in:
+         "Google's sign-in, by a placeholder token in the onboarding's login home; " <>
+           "Gemini's API, by the scripted model server"
+  test "with provider accounts on, an Antigravity agent moved between accounts leaves no copy",
+       context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    agy = install_agy!()
+    native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
+    profile = Path.join([native, ".gemini", "antigravity-cli"])
+
+    for dir <- [native, Path.join(native, ".gemini"), profile] do
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o700)
+    end
+
+    File.write!(Path.join(profile, "antigravity-oauth-token"), @placeholder)
+    File.chmod!(Path.join(profile, "antigravity-oauth-token"), 0o600)
+    started = Path.join(ctx.sandbox.dir, "task-started")
+    ended = Path.join(ctx.sandbox.dir, "task-ended")
+
+    ask = fn letter ->
+      %{
+        "id" => letter,
+        "when" => %{"text" => "ASK-#{letter}"},
+        "reply" => %{"text" => "DONE-#{letter}"}
+      }
+    end
+
+    task = %{
+      "id" => "task",
+      "when" => %{"text" => "ASK-T"},
+      "reply" => %{
+        "shell" => "echo $$ > '#{started}'; sleep #{@task_seconds}; echo $$ > '#{ended}'"
+      },
+      "then" => %{"text" => "DONE-T"}
+    }
+
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "rules" => [task | Enum.map(~w(A B C), ask)],
+      "default" => %{"text" => "OK"}
+    })
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn -> :ok end, [
+        {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
+        {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
+        {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+      ])
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    spawn = ["spawn", "--display", "Antigravity move", "--name", "e2e:antigravity-move"]
+    agy_args = ["--harness", "antigravity", "--model", gemini_model(ctx), "--key", "agy-move"]
+    spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
+    agent = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+
+    answered! = fn letter ->
+      cli!(ctx, ["wake", "--session", agent, "--prompt", "Please answer ASK-#{letter}"])
+      assert [asked] = await_value(fn -> user_messages(ctx, agent, "ASK-#{letter}") end)
+
+      assert await(fn -> replies(ctx, agent, asked) != [] end),
+             "ASK-#{letter} was not answered: #{inspect(turns(ctx, agent))}\n" <>
+               File.read!(ctx.gateway.log_path)
+
+      assert [reply] = replies(ctx, agent, asked)
+      assert to_string(reply["content"]) =~ "DONE-#{letter}"
+    end
+
+    answered!.("A")
+    assert [conversation] = conversations(ctx, agent)
+    shared = account_id!(ctx, "shared")
+    assert resident(ctx, agent) == shared
+    old = running(ctx)
+    assert old != [], "no Antigravity process ran the agent: #{inspect(launches(ctx))}"
+
+    # A background command the agent starts on the host's own login.
+    answered!.("T")
+    assert await(fn -> File.exists?(started) end), "the background command did not start"
+    begun = File.stat!(started, time: :posix).mtime
+
+    added = onboard_added!(ctx)
+    cli!(ctx, ["tune", "--session", agent, "--account", added])
+    answered!.("B")
+    assert conversations(ctx, agent) == [conversation], "the agent lost its conversation"
+    assert resident(ctx, agent) == added
+
+    assert await(fn -> Enum.all?(old, &(&1 not in running(ctx))) end),
+           "the login the agent left still runs it: #{inspect(launches(ctx))}"
+
+    before = {turns(ctx, agent), length(Scripted.requests(ctx.sandbox.scripted))}
+    Process.sleep(max(0, begun + @task_seconds + 15 - System.os_time(:second)) * 1_000)
+
+    assert {turns(ctx, agent), length(Scripted.requests(ctx.sandbox.scripted))} == before,
+           "something woke after the background command ended"
+
+    answered!.("C")
+    assert resident(ctx, agent) == added
+    assert conversations(ctx, agent) == [conversation]
+
+    assert Substrate.query(
+             ctx.base_dir,
+             "SELECT detail FROM lifecycle_events WHERE kind='runtime_cleanup_unverified'"
+           ) == []
+
+    assert_rows(ctx, rows)
+  end
+
+  # Signs in an added Antigravity account through the gateway's own onboarding:
+  # begin gives the login home, the placeholder token stands in for agy's Google
+  # sign-in there, and finish commits it. Returns the account's ID.
+  defp onboard_added!(ctx) do
+    begun =
+      dispatch!(ctx, "onboard", %{
+        provider: "antigravity",
+        phase: "begin",
+        kind: "subscription",
+        account: "new",
+        label: "Second"
+      })
+
+    home = begun["stagingPath"] || begun["staging_path"]
+    lease = begun["leaseId"] || begun["lease_id"]
+    id = begun["accountId"] || begun["account_id"]
+    assert is_binary(home) and is_binary(lease) and is_binary(id), "begin: #{inspect(begun)}"
+    token = Path.join([home, ".gemini", "antigravity-cli", "antigravity-oauth-token"])
+    File.mkdir_p!(Path.dirname(token))
+    File.write!(token, @placeholder)
+    File.chmod!(token, 0o600)
+
+    finished =
+      dispatch!(ctx, "onboard", %{
+        provider: "antigravity",
+        phase: "finish",
+        kind: "subscription",
+        account: id,
+        leaseId: lease
+      })
+
+    assert finished["status"] == "onboarded", "finish: #{inspect(finished)}"
+    id
+  end
+
+  defp dispatch!(ctx, verb, params) do
+    {:ok, _} = Application.ensure_all_started(:inets)
+    {:ok, token} = Substrate.cli_token(ctx.base_dir)
+    body = %{verb: verb, params: params, asUser: ctx.client.user_id}
+
+    {:ok, {{_, status, _}, _headers, response}} =
+      :httpc.request(
+        :post,
+        {~c"http://127.0.0.1:#{ctx.sandbox.port}/agent/dispatch",
+         [
+           {~c"authorization", ~c"Bearer #{token}"},
+           {~c"x-tightbeam-cli-version",
+            String.to_charlist(Tightbeam.CliCompatibility.required_version())}
+         ], ~c"application/json", JSON.encode!(body)},
+        [timeout: 120_000],
+        body_format: :binary
+      )
+
+    assert status == 200, "#{verb} answered #{status}: #{response}"
+    decoded = JSON.decode!(response)
+    result = decoded["result"] || decoded
+    refute result["code"], "#{verb} refused: #{response}"
+    result
+  end
+
+  defp account_id!(ctx, slot) do
+    [%{"id" => id}] =
+      Substrate.query(
+        ctx.base_dir,
+        "SELECT id FROM provider_accounts WHERE harness='antigravity' AND slot='#{slot}' " <>
+          "AND host='#{E2E.machine()}' AND loginState != 'removed'"
+      )
+
+    id
+  end
+
+  defp conversations(ctx, agent) do
+    ctx.base_dir
+    |> Substrate.query(
+      "SELECT DISTINCT harnessSessionId FROM harness_pointers WHERE sessionKey='#{agent}'"
+    )
+    |> Enum.map(& &1["harnessSessionId"])
+  end
+
+  # The account the agent's latest conversation was loaded on.
+  defp resident(ctx, agent) do
+    case Substrate.query(
+           ctx.base_dir,
+           "SELECT r.accountId FROM harness_pointers p JOIN account_pointer_residency r " <>
+             "ON r.pointerId=p.id WHERE p.sessionKey='#{agent}' ORDER BY p.id DESC LIMIT 1"
+         ) do
+      [%{"accountId" => account}] -> account
+      [] -> nil
+    end
+  end
+
+  defp running(ctx) do
+    ctx.base_dir
+    |> Substrate.query(
+      "SELECT adapterKey, osPid FROM harness_processes WHERE harness='antigravity' " <>
+        "AND state='running' AND resolvedAt IS NULL"
+    )
+    |> Enum.map(&{&1["adapterKey"], &1["osPid"]})
+  end
+
+  defp await_value(fun, deadline \\ System.monotonic_time(:millisecond) + 60_000) do
+    value = fun.()
+
+    cond do
+      value != [] -> value
+      System.monotonic_time(:millisecond) >= deadline -> value
+      true -> retry(fun, deadline)
+    end
+  end
+
+  defp retry(fun, deadline) do
+    Process.sleep(500)
+    await_value(fun, deadline)
   end
 
   # A Gemini model the pinned agy lists itself.
