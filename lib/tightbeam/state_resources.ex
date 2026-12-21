@@ -438,6 +438,7 @@ defmodule Tightbeam.StateResources do
     {"artifacts", "kind"} => ~w(spec report doc data other),
     {"artifacts", "recordedTurnEvidence"} => ~w(tool-call-observed session-concurrent none),
     {"artifacts", "state"} => ~w(in-workspace archived released),
+    {"artifacts", "custody"} => ~w(pinned unpinned external_pointer),
     {"transcript messages", "role"} => ~w(user assistant),
     {"transcript messages", "attentionTier"} => [-1, 0, 1],
     {"tool calls", "status"} => ~w(pending in_progress completed failed),
@@ -2366,15 +2367,13 @@ defmodule Tightbeam.StateResources do
   def role(row), do: row |> public() |> closed_projection("roles")
 
   def artifact(row) do
-    {custody, row} = Map.pop(row, :custody)
     reject_public_shape_drift!(row, "artifacts")
     version = value(row, :row_version)
 
     unless is_integer(version) and version > 0,
       do: raise(ArgumentError, "artifact rowVersion is projection_invalid")
 
-    projection = row |> public() |> closed_projection("artifacts")
-    if custody, do: Map.put(projection, "custody", custody), else: projection
+    row |> public() |> closed_projection("artifacts")
   end
 
   def message(row) do
@@ -2853,6 +2852,9 @@ defmodule Tightbeam.StateResources do
 
   defp conditional_fields!("work items", fields, %{"activeTurnSeqs" => _}),
     do: fields ++ ["activeTurnSeqs"]
+
+  defp conditional_fields!("artifacts", fields, %{"custody" => _}),
+    do: fields ++ ["custody"]
 
   defp conditional_fields!(_resource, fields, _item), do: fields
 
@@ -3981,7 +3983,7 @@ defmodule Tightbeam.StateResources do
       expected = item_fields(resource)
 
       expected =
-        if resource in ["wakes", "sessions"],
+        if resource in ["wakes", "sessions", "artifacts"],
           do: conditional_fields!(resource, expected, row),
           else: expected
 

@@ -2065,11 +2065,33 @@ defmodule Tightbeam.CliIntegrationTest do
     assert unavailable =~ "unpinned"
 
     {list, 0} = run.(["artifacts", "--work-item", item.id])
+    native_artifacts = JSON.decode!(list)["artifacts"]
 
     assert Enum.any?(
-             JSON.decode!(list)["artifacts"],
+             native_artifacts,
              &(&1["artifactId"] == id and &1["custody"] == "unpinned")
            )
+
+    list_page = fn query ->
+      url = ~c"http://127.0.0.1:#{ctx.port}/api/artifacts?workItemId=#{item.id}&#{query}"
+      headers = [{~c"authorization", ~c"Bearer #{ctx.session.cli_token}"}]
+
+      assert {:ok, {{_, 200, _}, _, body}} =
+               :httpc.request(:get, {url, headers}, [], body_format: :binary)
+
+      JSON.decode!(body)
+    end
+
+    first_page = list_page.("limit=1&tail=false")
+    assert first_page["page"]["hasMoreAfter"]
+    cursor = URI.encode_www_form(first_page["page"]["newestCursor"])
+    last_page = list_page.("limit=500&after=" <> cursor)
+    refute last_page["page"]["hasMoreAfter"]
+
+    identity_and_custody = &{&1["artifactId"], &1["custody"]}
+
+    assert Enum.map(first_page["items"] ++ last_page["items"], identity_and_custody) ==
+             Enum.map(Enum.reverse(native_artifacts), identity_and_custody)
 
     {capacity, 0} = run.(["artifact-content-capacity"])
 
