@@ -325,8 +325,13 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
 
           Tightbeam.RowReactions.remember_harness_health_recovery_check_in_txn(txn, check)
 
-          if outcome == "uncheckable",
-            do: warn_uncheckable_in_txn(txn, hold_id, "route capability unavailable", finished_at)
+          if outcome == "uncheckable" do
+            if recovery_by_reset?(route["harness"], excerpt) do
+              Tightbeam.RateLimitReset.schedule_skipped_probe_in_txn(txn, route)
+            else
+              warn_uncheckable_in_txn(txn, hold_id, "route capability unavailable", finished_at)
+            end
+          end
 
           operator_retry? = RecoverySchedule.operator_requested_in_txn?(txn, hold_id, cycle_id)
           result = finalize_cycle_in_txn(txn, hold_id, cycle_id, finished_at)
@@ -522,6 +527,77 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   end
 
   def cycle_routes_in_txn(_txn, _hold, _cycle_id), do: []
+
+  @doc false
+  def wait_for_reset_in_txn?(txn, account_id) do
+    case Txn.q(
+           txn,
+           """
+           SELECT account.harness,check_row.outcome,check_row.errorExcerpt
+           FROM provider_accounts account
+           JOIN harness_health_incidents hold
+             ON hold.harness=account.harness AND hold.host=account.host
+             AND hold.state='open' AND hold.failureClass='rate-limit-dead'
+           JOIN harness_health_recovery_checks check_row ON check_row.holdId=hold.id
+           WHERE account.id=?1 AND check_row.sharedAccount=account.slot
+             AND check_row.finishedAt IS NOT NULL
+             AND (
+               (json_extract(check_row.routeJson,'$.accountId')=account.id
+                 AND json_extract(check_row.routeJson,'$.accountVersion')=account.rowVersion)
+               OR (account.slot='shared' AND json_extract(check_row.routeJson,'$.accountId') IS NULL)
+             )
+           ORDER BY check_row.finishedAt DESC,check_row.routeKey LIMIT 1
+           """,
+           [account_id]
+         ) do
+      [[harness, "uncheckable", error]] -> recovery_by_reset?(harness, error)
+      _ -> false
+    end
+  end
+
+  defp recovery_by_reset?(harness, error) do
+    module = Tightbeam.Harness.parse!(harness)
+    function_exported?(module, :recovery_by_reset?, 1) and module.recovery_by_reset?(error)
+  end
+
+  @doc false
+  def expired_logins_in_txn?(txn, hold, cycle_id) do
+    eligible = cycle_routes_in_txn(txn, hold, nil)
+    expired = expired_logins_for_cycle(txn, hold["id"], cycle_id)
+
+    eligible != [] and Enum.all?(eligible, &(recovery_login(&1) in expired))
+  end
+
+  @doc false
+  def expired_login_renewed_in_txn?(txn, hold_id, cycle_id, sign_in) do
+    Enum.any?(expired_logins_for_cycle(txn, hold_id, cycle_id), fn route ->
+      route["sharedAccount"] == sign_in["slot"] and
+        (is_nil(route["accountId"]) or route["accountId"] == sign_in["id"])
+    end)
+  end
+
+  defp expired_logins_for_cycle(txn, hold_id, cycle_id) do
+    Txn.q(
+      txn,
+      """
+      SELECT routeJson,errorExcerpt FROM harness_health_recovery_checks
+      WHERE holdId=?1 AND cycleId=?2 AND outcome='failed'
+      """,
+      [hold_id, cycle_id]
+    )
+    |> Enum.flat_map(fn [encoded, error] ->
+      route = JSON.decode!(encoded)
+      module = Tightbeam.Harness.parse!(route["harness"])
+
+      if function_exported?(module, :recovery_login_expired?, 1) and
+           module.recovery_login_expired?(error),
+         do: [recovery_login(route)],
+         else: []
+    end)
+  end
+
+  defp recovery_login(route),
+    do: Map.take(route, ~w(harness host sharedAccount accountId accountVersion))
 
   def recovery_witness_in_txn(
         txn,

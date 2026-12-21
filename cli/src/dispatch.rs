@@ -666,6 +666,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             mementos,
             session,
             sender_id,
+            display_name,
             title,
             message_type,
             message_kind,
@@ -740,6 +741,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = thread {
                 params.push(string_field("thread", value));
+            }
+            if let Some(value) = display_name {
+                params.push(string_field("displayName", value));
             }
             if let Some(value) = decision_request_id {
                 params.push(string_field("decisionRequestId", value));

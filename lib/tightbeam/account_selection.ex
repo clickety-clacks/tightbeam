@@ -575,7 +575,7 @@ defmodule Tightbeam.AccountSelection do
     case Txn.q(
            txn,
            """
-           SELECT account.harness FROM turns served
+           SELECT account.harness,account.id FROM turns served
            JOIN provider_accounts account ON account.id=served.accountId
            JOIN account_serving serving ON serving.accountId=account.id
            JOIN account_limits passed ON passed.accountId=account.id AND passed.scope='account'
@@ -586,7 +586,10 @@ defmodule Tightbeam.AccountSelection do
            """,
            [turn_seq, observed_at]
          ) do
-      [[harness]] -> not recovery_check?(harness)
+      [[harness, account_id]] ->
+        not recovery_check?(harness) or
+          Tightbeam.HarnessHealth.RecoveryCheck.wait_for_reset_in_txn?(txn, account_id)
+
       [] -> false
     end
   end

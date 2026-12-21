@@ -1047,8 +1047,10 @@ defmodule Tightbeam.ModelCatalog do
 
   defp default_sign_in_renewed(%{db: nil}, _sign_in, _module), do: :ok
 
-  defp default_sign_in_renewed(%{db: db}, sign_in, module),
-    do: SignInRenewal.sign_in_works(db, sign_in, module)
+  defp default_sign_in_renewed(%{db: db}, sign_in, module) do
+    :ok = SignInRenewal.sign_in_works(db, sign_in, module)
+    Tightbeam.HarnessHealth.RecoverySchedule.sign_in_renewed(db, sign_in)
+  end
 
   defp wall_ms, do: System.system_time(:millisecond)
 

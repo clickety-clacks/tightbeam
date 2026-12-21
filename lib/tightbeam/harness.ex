@@ -413,6 +413,18 @@ defmodule Tightbeam.Harness do
   @callback recovery_models(map(), String.t()) :: {:ok, [String.t() | nil]} | {:error, term()}
   @optional_callbacks recovery_models: 2
 
+  @doc "Wrap a throwaway recovery invocation using the held login's probe authentication."
+  @callback recovery_cli(map(), String.t(), String.t(), String.t()) :: String.t()
+  @optional_callbacks recovery_cli: 4
+
+  @doc "Whether a recovery diagnostic positively identifies an expired login."
+  @callback recovery_login_expired?(String.t() | nil) :: boolean()
+  @optional_callbacks recovery_login_expired?: 1
+
+  @doc "Whether this probe must leave recovery to a real turn at the provider reset."
+  @callback recovery_by_reset?(String.t() | nil) :: boolean()
+  @optional_callbacks recovery_by_reset?: 1
+
   @callback records_tool_calls?() :: boolean()
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
