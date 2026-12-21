@@ -6,6 +6,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
 
   alias Tightbeam.{
     Archetypes,
+    ArtifactCustody,
     Artifacts,
     Assignments,
     DB,
@@ -398,12 +399,22 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     assert Plug.Conn.get_resp_header(unknown_parent, "cache-control") == ["no-store"]
   end
 
-  test "artifact pagination uses the default and clamped limits and survives deleted tuple neighbors",
+  test "artifact pagination includes custody rows and survives deleted tuple neighbors",
        ctx do
     work_item = create_work_item(ctx.db, "carla", "artifact pagination")
     prefix = "art_collection_page_"
     ids = page_ids(prefix, 0, 503)
     insert_artifact_rows(ctx, work_item.id, ctx.carla_session.session_key, ids, 12_000)
+    pinned_id = Enum.at(ids, 500)
+    unpinned_id = Enum.at(ids, 501)
+    pointer_id = Enum.at(ids, 502)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               :ok = ArtifactCustody.store(txn, pinned_id, "pinned")
+               :ok = ArtifactCustody.store(txn, unpinned_id, "unpinned")
+               ArtifactCustody.store(txn, pointer_id, "external_pointer")
+             end)
 
     default_page = get(ctx, "/api/artifacts?workItemId=#{work_item.id}&tail=false")
     assert length(JSON.decode!(default_page.resp_body)["items"]) == 50
@@ -429,15 +440,25 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     rest =
       get(
         ctx,
-        "/api/artifacts?workItemId=#{work_item.id}&after=" <>
+        "/api/artifacts?workItemId=#{work_item.id}&limit=500&after=" <>
           URI.encode_www_form(first_page["page"]["newestCursor"])
       )
 
-    assert Enum.map(
-             first_page["items"] ++ JSON.decode!(rest.resp_body)["items"],
-             & &1["artifactId"]
-           ) ==
-             ids
+    assert rest.status == 200
+    rest_page = JSON.decode!(rest.resp_body)
+    refute rest_page["page"]["hasMoreAfter"]
+
+    assert Enum.map(rest_page["items"], &{&1["artifactId"], &1["custody"]}) == [
+             {pinned_id, "pinned"},
+             {unpinned_id, "unpinned"},
+             {pointer_id, "external_pointer"}
+           ]
+
+    assert Enum.map(first_page["items"] ++ rest_page["items"], & &1["artifactId"]) ==
+             ctx.db
+             |> Artifacts.list(%{work_item_id: work_item.id})
+             |> Enum.reverse()
+             |> Enum.map(& &1.artifact_id)
 
     latest = get(ctx, "/api/artifacts?workItemId=#{work_item.id}&limit=501&tail=true")
     latest_page = JSON.decode!(latest.resp_body)
