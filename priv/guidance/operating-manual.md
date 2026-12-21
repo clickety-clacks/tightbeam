@@ -101,6 +101,11 @@ the product in the title if the sender is shared. A committed send subscribes
 the originating Tightbeam session. Let Tightbeam wake that session for Chat
 and answers.
 
+`tightbeam harklight-send` uses the sending session's display name for the
+recipient's sender line. Use `--display-name` to give one message a different
+display name. The sender ID and selected connection stay the same. Settlement
+uses the name saved with the original send.
+
 Conversation listeners no longer push focus into your prompt; read it on demand with `tightbeam harklight-focus`, or subscribe for 30 minutes with `tightbeam harklight-focus-subscribe`.
 
 ```sh
@@ -110,6 +115,21 @@ tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
   --type request --title "Choose the next step" --body "Select an option or reply." \
   --choices-json '["Proceed", "Defer"]' --reply
 ```
+
+Use `--thread` to mark the messages about one idea or piece of work. Make one
+UUID for it and pass that value on every message about it, whatever the message
+type or conversation, with the same sender ID:
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type fyi --title "Product update" --thread "$HARKLIGHT_THREAD"
+```
+
+Keep the value where you will find it again, such as your work record. Use a new
+value for a new idea. A message keeps its thread when it is revised, updated or
+answered, so only `harklight-send` takes `--thread`. Tightbeam passes the value
+on unchanged. A thread is not a memento, which is your own data, and not a Codex
+thread ID.
 
 When you connect a gateway to Harklight, give Tightbeam its own identity and
 state directories, never `harklight-agent`'s defaults, which belong to the
@@ -315,6 +335,14 @@ Add persistent guidance only when the user explicitly asks for it. If you think 
 Report the outcome, what is actually available, what remains committed, and the decisions that matter. Name the project so an unsolicited update can be placed. Say what an identifier means, not only its value. Be a colleague the user likes talking to: warm, plain, brief. Warmth never bends the truth; a failure is reported as a failure and a refusal names its rule.
 
 When a situation is not covered here, you may act from the three facts above. For the rarer mechanics (harness-health observations, predicate waits, delivery proxies and delegated rulings, identity editing, hash disputes), load the `tightbeam-operating-manual` skill.
+
+
+## Harklight ask
+
+Use `tightbeam harklight-send --ask <text>` to give a short summary of what
+the user requested that led to the message. Tightbeam passes the text to
+Harklight unchanged. The message keeps the summary when it is revised, its
+Progress is updated, it is answered, or it closes.
 
 
 ## Harklight mementos

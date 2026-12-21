@@ -136,6 +136,13 @@ defmodule Tightbeam.SentinelMatrixMentionsTest do
              "sentinels/discord/mention",
              "sentinels/discord/message",
              "sentinels/discord/reply",
+             "sentinels/linear/comment.created",
+             "sentinels/linear/comment.profile_link",
+             "sentinels/linear/issue.assignee_changed",
+             "sentinels/linear/issue.created",
+             "sentinels/linear/issue.label",
+             "sentinels/linear/issue.priority_changed",
+             "sentinels/linear/issue.state_changed",
              @mention,
              @message
            ]

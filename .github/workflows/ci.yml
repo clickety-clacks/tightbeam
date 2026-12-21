@@ -218,6 +218,9 @@ jobs:
       - name: Verify Enzo GitHub observations
         run: python3 test/enzo_github_watch_test.py
 
+      - name: Verify known-model site pull script
+        run: python3 -I test/known_models_site_pull_test.py
+
       - name: Verify Discord sentinel watcher
         run: python3 test/sentinel_discord_watcher_test.py
 

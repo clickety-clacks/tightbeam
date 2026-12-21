@@ -2,7 +2,8 @@
 
 `scripts/e2e.sh` installs one Tightbeam package build into throwaway
 sandboxes on a test host and drives it the way users and agents do: the
-packaged gateway and CLI, the WebSocket and HTTP wire a client uses, and the
+packaged gateway and CLI, the wire Tightbeam Chat uses (REST over HTTP and the
+Firehose change stream over a WebSocket), and the
 real `claude` and `codex` CLIs with the real ACP adapters the gateway installs.
 No test fakes the thing it checks. A test may stand in for an outside party
 only for a property wholly on Tightbeam's side, and is then tagged
@@ -101,6 +102,66 @@ the map.
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses
   the ordinary answers for Main's order and the live-delivery checks.
+  On the Claude leg only, converse also signs a fresh install in through
+  `tightbeam onboard anthropic` (a Claude subscription) and requires its first
+  Claude `spawn` to be placed, both when the sign-in leaves a login file and
+  when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
+  sign-in is stood in for by a wrapper around the real `claude` CLI. Signing in
+  again on a rejected shared login, with an API key and with a subscription,
+  must mark its account signed in and run the messages held meanwhile.
+  It also holds Antigravity on a usage limit, turns provider accounts on, and
+  requires the message waiting on the host's own login to run at the reset.
+  On the Codex leg only, converse also starts the gateway on a Codex
+  subscription login whose access token the account model list answers with
+  401, and requires the adapter's bundled Codex to renew the login, the leg to be
+  ready and a Codex `spawn` to be placed; a login whose renewal is refused must
+  still be reported as rejected, and signing in again must clear that and run
+  the messages held meanwhile. It also requires the listed Codex models to
+  be the bundled engine's when `codex` on `PATH` is another version or absent,
+  and the `CODEX_PATH` engine's when that is set. A session on a second Codex
+  account whose conversation was created but never prompted must get a fresh one
+  after a gateway restart, with its waiting message run there once. With no
+  shared Codex login, a signed-in added account's models must be listed, and
+  sessions must run on it pinned, unpinned and moved from Claude; it must not
+  clear a shared login's rejection. It turns
+  Fast on and off for
+  a Codex session on the real adapter and requires the session status and the
+  speed Codex asks the model for to follow, including for a session that starts
+  on Ultrafast. A usage limit the model server answers with must put the
+  Codex route on hold at once, and so must one that meets Codex's start-up
+  check after a gateway restart: the messages sent meanwhile must run once the
+  account has usage again, or on a second account that has room. An agent whose wake or dispatch brief fails on a
+  rate limit that is not a used-up account must be told it was not delivered.
+  A turn Codex fails for another reason (the model
+  is unsupported or overloaded, requests are throttled, the context is full)
+  must show that reason once, must not be sent again and must not hold the
+  route. When a record saved alongside an answer fails, the answer must still be
+  saved once and reach the open chat, and an answer that cannot be saved must
+  never leave its turn delivered. OpenAI's account model list and sign-in token
+  renewal are stood in for by the scripted model server, and its device sign-in
+  by a placeholder `codex login`. A test module limits itself to some
+  harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
+  Once, on the Codex leg, a `local-openai` sign-in must succeed when temporary
+  folders with the names an older gateway gave its sign-ins can't be written to.
+  Also on the Codex leg, a route held after a usage limit must be released by a
+  recovery turn on the engine sessions launch, with a `codex` on `PATH` that
+  does not offer the model and with a host `CODEX_PATH` setting.
+  On both legs, with two accounts signed in, an account that runs out must hand
+  its agents to the one with room, with no hold. When no account has room, or
+  automatic switching is off, the hold must stay while usage is out, lift by
+  itself when usage returns, and let the queued messages run. A message refused
+  on both accounts, once or repeatedly, must then have its answer in the chat
+  exactly once. An agent moved between accounts while a background task it
+  started is still running must keep its conversation, leave one copy running,
+  and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account
+  and conversation through a gateway restart, and answer the messages it
+  interrupted once each.
+  Every test gateway starts with provider accounts on, as a working
+  installation runs them. A test that needs them off sets
+  `TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED` to `0`.
+  Pi has no scripted leg: `pi_launch_test.exs` covers a Pi turn, not usage
+  limits or moving between accounts. Neither is covered for Cursor or
+  Antigravity.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
@@ -137,6 +198,29 @@ the map.
   are brought forward on upgrade. An archive record from before the archive
   directory was configured is settled once, and `workspace-cleanup status`
   and `doctor` answer promptly over thousands of cleanup rows.
+- **pi-launch**: needs no harness leg. The packaged gateway boots with its
+  base directory under a package.json that says `"type": "module"`, and a Pi
+  agent spawned there answers a turn. Its model is the e2e fake model on
+  Tightbeam's local-model provider and its pi CLI is the one the Harklight
+  compatibility harness pins, so it needs no credential. With provider accounts
+  on, several Pi sessions answer side by side on the shared login and on an
+  added account. While they run, an account cannot be removed, and replacing
+  its key stops them and starts them again on the new one. With both accounts
+  out of usage, the hold must lift at the earlier of their resets and the
+  waiting messages run. Signing in again on a shared login that needs a
+  sign-in runs the messages held on it.
+  It also adds a satellite, a second base directory behind its own `sshd` on
+  the same machine, signs Pi in there, and checks that Pi answers, comes back
+  after a gateway restart and stops, with provider accounts off and on.
+- **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
+  both directly and as `node tightbeam-select`, from an install root under a
+  package.json that says `"type": "module"` and from one with no package.json
+  above it.
+- **user-accounts**: an agent session and a person change and read users'
+  lists of accounts on other services through the packaged CLI. The agent
+  reads its own user's list without naming the user, each change shows on the
+  next lookup, and the lists survive a packaged restart. It runs on the Codex
+  leg only.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
@@ -158,8 +242,9 @@ only the changed and named areas.
 
 ### Pi and Cursor
 
-Pi and Cursor are not tested by this harness; their currently shipped
-versions are already cleared. Their adapter code, version pins, patches and
+Pi and Cursor have no harness legs; their currently shipped versions are
+already cleared. The **pi-launch** area above runs a Pi agent on a fake
+model to check that it starts; it is not a signed-in Pi test. Their adapter code, version pins, patches and
 launchers map to `manual:pi` and `manual:cursor` (the shared harness registry
 counts only when the Pi or Cursor entry itself changes). When the change range
 modifies one of those (for `full`, the changes since the previous published
@@ -178,6 +263,11 @@ and `RELEASE_*` variables are removed before anything starts. The gateway is
 started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
+The CLI looks for `.tightbeam-session` only inside the run directory
+(`TIGHTBEAM_SESSION_DISCOVERY_ROOT`), so a run started from, or with
+`TB_E2E_SCRATCH` inside, an agent's session workdir never reaches that agent's
+gateway. The workflow checks this on every run: it starts the run under a
+decoy `.tightbeam-session` and fails if the decoy's listener is contacted.
 A failed test's logs and a copy of its `state.db` are kept under
 `OUT/evidence/`; credential homes are never copied out. The `e2e.yml`
 artifact carries that directory as `evidence.tar.gz`, because some kept file

@@ -3,9 +3,26 @@ defmodule Tightbeam.AccountWriter do
 
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
+  alias Tightbeam.Harness
   alias Tightbeam.Harness.Support
 
   @launch_grace_ms 2_000
+
+  @doc "Whether sign-in homes have account writers on this installation."
+  defdelegate enabled?(config), to: Tightbeam.FeatureFlags, as: :account_writers?
+
+  @doc """
+  The name a home's writers and launches meet under. A session's own process
+  runs in the home of its harness's shared login.
+  """
+  def home_key(key) do
+    {harness, slot, host} =
+      if match?({:session, _}, Harness.adapter_key_scope(key)),
+        do: Tightbeam.Placement.placement_adapter_key(key),
+        else: key
+
+    "#{harness}:#{slot}@#{host}"
+  end
 
   def ensure_schema(db) do
     DB.execute(db, """
@@ -41,17 +58,26 @@ defmodule Tightbeam.AccountWriter do
     end
   end
 
+  # With sign-in renewal on, launches still settle an interrupted renewal's
+  # lease; only a replacement sign-in's lease needs provider accounts to settle.
   def assert_opt_out_safe!(db) do
+    table =
+      if Tightbeam.FeatureFlags.sign_in_renewal?(),
+        do: "account_writer_replacements",
+        else: "account_writer_leases"
+
     {:ok, writer_schema} =
-      DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='account_writer_leases'")
+      DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name=?1", [table])
 
     if writer_schema != [] do
-      {:ok, outstanding} = DB.query(db, "SELECT 1 FROM account_writer_leases LIMIT 1")
+      {:ok, outstanding} = DB.query(db, "SELECT 1 FROM #{table} LIMIT 1")
 
       if outstanding != [] do
         raise Tightbeam.Schema.ShapeError,
           message:
-            "cannot disable provider accounts while a credential writer lease remains unsettled"
+            "cannot disable provider accounts while a credential writer lease remains unsettled" <>
+              " (nor sign-in renewal; start with TIGHTBEAM_SIGN_IN_RENEWAL on and run a turn" <>
+              " on the harness whose sign-in was being renewed to settle it)"
       end
     end
 
@@ -317,11 +343,7 @@ defmodule Tightbeam.AccountWriter do
       reserved?(txn, adapter_key) ->
         {:error, :credential_writer_active}
 
-      Txn.q(
-        txn,
-        "SELECT 1 FROM harness_processes WHERE adapterKey = ?1 AND resolvedAt IS NULL LIMIT 1",
-        [adapter_key]
-      ) != [] ->
+      adapter_unresolved_in_txn?(txn, adapter_key) ->
         {:error, :adapter_unresolved}
 
       true ->
@@ -338,11 +360,15 @@ defmodule Tightbeam.AccountWriter do
   end
 
   defp adapter_unresolved_in_txn?(txn, key) do
-    Txn.q(
-      txn,
-      "SELECT 1 FROM harness_processes WHERE adapterKey=?1 AND resolvedAt IS NULL LIMIT 1",
-      [key]
-    ) != []
+    txn
+    |> Txn.q("SELECT adapterKey, harness, preset, host FROM harness_processes WHERE resolvedAt IS NULL")
+    |> Enum.any?(fn [adapter_key, harness, preset, host] ->
+      adapter_key == key or process_home_key(harness, preset, host) == key
+    end)
+  end
+
+  defp process_home_key(harness, preset, host) do
+    if module = Harness.known_module(harness), do: home_key({module.id(), preset, host})
   end
 
   @replacement_sql """

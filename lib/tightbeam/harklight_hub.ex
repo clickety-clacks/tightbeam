@@ -964,6 +964,8 @@ defmodule Tightbeam.HarklightHub do
   defp route(_state, _row), do: :pass
 
   # A conversation whose send has not settled is not known yet; its row is kept.
+  # The stream also carries direct conversations; the Agent that sent them
+  # brings their rows.
   defp followed(state, handle, row) do
     case DB.query(
            state.db,
@@ -973,13 +975,15 @@ defmodule Tightbeam.HarklightHub do
                LEFT JOIN harklight_command_results c ON c.opId=s.opId
                WHERE s.state='pending' AND s.attemptedAt IS NOT NULL AND c.opId IS NULL
                  AND json_extract(s.payload,'$.request.session_handle')=?1
-                 AND json_extract(s.payload,'$.request.protocol')=2)
+                 AND json_extract(s.payload,'$.request.protocol')=2),
+             EXISTS(SELECT 1 FROM harklight_direct_conversations WHERE handle=?1)
            """,
            [handle]
          ) do
-      {:ok, [[known, _]]} when known in ["active", "unavailable"] -> {:ok, handle, row}
-      {:ok, [["complete", _]]} -> reopened(state, handle, row)
-      {:ok, [[nil, 1]]} -> {:keep, handle, row}
+      {:ok, [[_, _, 1]]} -> :pass
+      {:ok, [[known, _, _]]} when known in ["active", "unavailable"] -> {:ok, handle, row}
+      {:ok, [["complete", _, _]]} -> reopened(state, handle, row)
+      {:ok, [[nil, 1, _]]} -> {:keep, handle, row}
       {:ok, _} -> :pass
       {:error, reason} -> db_error("shared feed route", reason)
     end

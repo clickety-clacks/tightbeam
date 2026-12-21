@@ -15,7 +15,7 @@ defmodule Tightbeam.Harness.Antigravity do
     "enableTerminalSandbox" => false,
     "toolPermission" => "strict"
   }
-  @interactive_version "1.5.21"
+  @interactive_version "1.5.22"
   @release_manifest Path.expand("../../../priv/antigravity/releases.json", __DIR__)
   @external_resource @release_manifest
   @releases @release_manifest |> File.read!() |> JSON.decode!()
@@ -60,6 +60,10 @@ defmodule Tightbeam.Harness.Antigravity do
         {binary, home} -> absolute?(binary) and absolute?(home)
       end
   end
+
+  # The pinned releases the runtime verifier accepts. Tests that stand in for
+  # the vendor binary pin it here, as they set its path with `:antigravity_cli`.
+  defp cli_pins, do: Application.get_env(:tightbeam, :antigravity_cli_pins, @cli_pins)
 
   defp explicit_paths do
     {explicit_path(:antigravity_cli), explicit_path(:antigravity_native_home)}
@@ -167,9 +171,9 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   @doc false
-  def native_ready(target) do
+  def native_ready(target, account_home \\ nil) do
     with {:ok, _} <- probe_cli(target),
-         %{home: home} <- target_configuration(target),
+         %{home: home} <- account_config(target_configuration(target), account_home),
          :ok <-
            if(Support.local?(target),
              do: verify_native_home(home),
@@ -208,6 +212,129 @@ defmodule Tightbeam.Harness.Antigravity do
   @doc false
   def native_account_kind, do: :subscription
 
+  # Antigravity's login lives in its profile, not the credential store.
+  @impl true
+  def fixed_credential_kind, do: native_account_kind()
+
+  @usage_timeout_ms 30_000
+
+  @impl true
+  def capacity_reporting?, do: true
+
+  @impl true
+  def capacity_cli_available?,
+    do: File.regular?(binary_path(Tightbeam.BaseDir.configured()))
+
+  # A host whose native profile is provisioned holds the shared Antigravity
+  # login. Tightbeam cannot tell a signed-in profile from a fresh one without
+  # reading usage, so the account is registered unverified. It can serve turns
+  # like that. A usage read marks it signed in, or reports that it needs sign-in.
+  @impl true
+  def capacity_shared_account(target) do
+    case native_ready(target) do
+      :ok ->
+        {:ok,
+         %{
+           kind: native_account_kind(),
+           login_state: "unknown",
+           login_reason: "never_verified",
+           signed_in_at: nil
+         }}
+
+      {:error, _refusal} ->
+        :none
+    end
+  end
+
+  # agy has no command that only renews; it refreshes its Google sign-in, and
+  # saves it to the file storage Tightbeam forces in its sign-in home, on any
+  # authenticated call. `agy usage` is the lightest one: it reads quota
+  # without a model turn. Google ends a refresh token unused for six months,
+  # and agy refreshes the access token hourly, so one call a day once the file
+  # is a day old keeps an idle host's sign-in alive with wide margin.
+  @sign_in_renew_after_ms :timer.hours(24)
+
+  @impl true
+  def sign_in_renewal_due(context),
+    do:
+      Support.renewal_due_by_file(
+        context,
+        context |> Support.sign_in_target() |> token_file(usage_request(context)),
+        @sign_in_renew_after_ms
+      )
+
+  @impl true
+  def renew_sign_in(context) do
+    target = Support.sign_in_target(context)
+    request = usage_request(context)
+
+    Support.renewal_by_file(context, token_file(target, request), fn ->
+      case capacity_usage(target, request) do
+        {:ok, _sample} -> :ok
+        {:error, error} -> {:error, error}
+      end
+    end)
+  end
+
+  # `agy usage` renews beside a running agy, as any other agy call does.
+  @impl true
+  def renews_as_account_writer?, do: false
+
+  defp usage_request(context),
+    do: %{home: Support.sign_in_home(context, id()), account: context.sign_in}
+
+  defp token_file(target, request),
+    do:
+      Path.join([
+        usage_config(target, request).home,
+        ".gemini",
+        "antigravity-cli",
+        "antigravity-oauth-token"
+      ])
+
+  # An account signed in through Tightbeam reads its own login home; a shared
+  # login that was not reads the host's native profile.
+  defp usage_config(target, %{account: %{"slot" => "acct_" <> _}, home: home})
+       when is_binary(home),
+       do: %{target_configuration(target) | home: home}
+
+  defp usage_config(target, %{home: home}) when is_binary(home),
+    do: account_config(target_configuration(target), home)
+
+  defp usage_config(target, _request), do: target_configuration(target)
+
+  @impl true
+  def capacity_usage(target, capacity_request) do
+    config = usage_config(target, capacity_request)
+
+    request =
+      config
+      |> target_request()
+      |> Map.put(
+        :environment,
+        Map.new(launch_environment(config.home, config.cli_bin, launch_env_opts(config)))
+      )
+
+    case Target.run(
+           config.destination,
+           "usage",
+           request,
+           Map.get(target, :sh, &Support.system_cmd_out/1),
+           @usage_timeout_ms
+         ) do
+      {:ok, report} ->
+        Tightbeam.Harness.Antigravity.Usage.decode(report, System.system_time(:millisecond))
+
+      {:error, {_code, detail}} ->
+        {:error, %{code: usage_error_code(detail)}}
+    end
+  end
+
+  defp usage_error_code("target helper exited with status 255"), do: "HOST_UNREACHABLE"
+  defp usage_error_code("target helper timed out" <> _), do: "UPSTREAM_TIMEOUT"
+  defp usage_error_code("could not stat binary" <> _), do: "CLI_MISSING"
+  defp usage_error_code(_detail), do: "UPSTREAM_UNAVAILABLE"
+
   @impl true
   def owned_home_entries, do: []
 
@@ -215,10 +342,125 @@ defmodule Tightbeam.Harness.Antigravity do
   def reconcile_home(_target, home, _desired), do: %{home_path: home}
 
   @impl true
-  def credential_ready?(target, _home), do: native_ready(target) == :ok
+  def credential_ready?(target, home) do
+    if Tightbeam.Homes.login_home?(home),
+      do: native_ready(target, home) == :ok and signed_in?(target, home),
+      else: native_ready(target) == :ok
+  end
+
+  @token_file Path.join([".gemini", "antigravity-cli", "antigravity-oauth-token"])
+
+  defp signed_in?(target, home),
+    do: Tightbeam.Homes.credential_ready?(target, home, [@token_file])
+
+  # Logins share conversations with the native home, so a session resumes on
+  # whichever login serves it.
+  @impl true
+  def account_shared_entries(target, _machine) do
+    native = target_configuration(target).home
+
+    for entry <- ["conversations", "brain"] do
+      relative = Path.join([".gemini", "antigravity-cli", entry])
+      {relative, Path.join(native, relative)}
+    end
+  end
+
+  # Antigravity's own Google sign-in (`agy --login`) in a private profile at
+  # the login home, run through the pinned-runtime verifier on the host.
+  @impl true
+  def account_sign_in(target, home, _opts) do
+    config = %{target_configuration(target) | home: home}
+
+    with :ok <- ensure_managed(target),
+         :ok <- private_profile_dirs(target, home),
+         :ok <- prepare_login_profile(target, config) do
+      {:ok,
+       %{
+         "method" => "program",
+         "argv" => [
+           "/usr/bin/python3",
+           "-I",
+           "-c",
+           File.read!(Application.app_dir(:tightbeam, "priv/antigravity/target_runtime.py")),
+           "login",
+           JSON.encode!(target_request(config))
+         ],
+         "env" => %{},
+         "unset" => [],
+         "label" => "Antigravity sign-in"
+       }}
+    else
+      {:error, %{code: _}} = error -> error
+      {:error, {code, detail}} when is_atom(code) -> launch_refusal(code, to_string(detail))
+      {:error, reason} when is_atom(reason) -> launch_refusal(reason)
+      {:error, reason} -> launch_refusal(:unverified_antigravity_native_home, inspect(reason))
+    end
+  end
+
+  defp private_profile_dirs(target, home) do
+    dirs = [home, Path.join(home, ".gemini"), Path.join([home, ".gemini", "antigravity-cli"])]
+
+    if Support.local?(target) do
+      Enum.each(dirs, fn dir ->
+        File.mkdir_p!(dir)
+        File.chmod!(dir, 0o700)
+      end)
+    else
+      quoted = Enum.map_join(dirs, " ", &Support.shell_quote/1)
+      script = "umask 077; mkdir -p #{quoted} && chmod 700 #{quoted}"
+
+      case Support.run_account_command(target, script) do
+        {:ok, {_output, 0}} -> :ok
+        _ -> {:error, :unverified_antigravity_native_home}
+      end
+    end
+  end
+
+  @impl true
+  def account_complete_sign_in(target, home, _opts) do
+    if signed_in?(target, home),
+      do: {:ok, %{"identityReason" => "not_exposed_by_provider"}},
+      else: {:error, :account_sign_in_not_ready}
+  end
+
+  @impl true
+  def account_credential_entries, do: [@token_file]
+
+  @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  @impl true
+  def credential_auth_dir(_base_dir, _home), do: nil
 
   @impl true
   def credential_live?(_target, _home, _opts), do: {:unknown, :native_antigravity_sign_in}
+
+  @impl true
+  def native_shared_login_readiness({:error, {:needs_onboarding, :antigravity_sign_in_required}}),
+    do: :unavailable
+
+  def native_shared_login_readiness({:ok, _entries}), do: :ready
+  def native_shared_login_readiness({:ok, _entries, _omitted}), do: :ready
+  def native_shared_login_readiness(_result), do: nil
 
   @impl true
   def install_cli_projection(_cli_bin), do: :ok
@@ -237,6 +479,11 @@ defmodule Tightbeam.Harness.Antigravity do
 
     Support.conformance_vectors(__MODULE__, %{
       native_disabled: true,
+      # With the harness off, sign-in refuses before provisioning the runtime.
+      account: %{
+        expected: {:refused, "antigravity_interactive_disabled"},
+        support: {:unsupported, "DIV-ANTIGRAVITY-INTERACTIVE-DISABLED"}
+      },
       wire_name: wire_name(),
       provider: credential_provider(),
       adapter_bin: "agy",
@@ -250,10 +497,97 @@ defmodule Tightbeam.Harness.Antigravity do
       skills_path: ".agents/skills",
       rails: %{},
       credential_file: "synthetic-only.json",
+      capacity: %{
+        output:
+          JSON.encode!(%{
+            "exit" => 0,
+            "error" => "",
+            "output" =>
+              JSON.encode!(%{
+                "status" => "SUCCESS",
+                "command" => %{
+                  "name" => "usage",
+                  "data" => %{
+                    "groups" => [
+                      %{
+                        "name" => "Gemini Models",
+                        "buckets" => [
+                          %{
+                            "id" => "gemini-weekly",
+                            "window" => "weekly",
+                            "remaining_fraction" => 0.125,
+                            "reset_time" => "2026-12-21T03:47:07Z"
+                          },
+                          %{
+                            "id" => "gemini-5h",
+                            "window" => "5h",
+                            "remaining_fraction" => 0.73,
+                            "reset_time" => "2026-12-18T01:18:39Z"
+                          }
+                        ]
+                      },
+                      %{
+                        "name" => "Claude and GPT models",
+                        "buckets" => [
+                          %{"id" => "3p-5h", "window" => "5h", "remaining_fraction" => 0.5}
+                        ]
+                      }
+                    ]
+                  }
+                }
+              })
+          }),
+        expected:
+          {:ok,
+           %{
+             observed_at: 0,
+             plan: nil,
+             windows: [
+               %{
+                 id: "gemini-weekly",
+                 name: "Gemini Models weekly",
+                 used_percent: 87.5,
+                 resets_at: 1_797_824_827_000,
+                 reset_after_seconds: nil,
+                 window_seconds: 604_800,
+                 scope: "model",
+                 model: "Gemini Models"
+               },
+               %{
+                 id: "gemini-5h",
+                 name: "Gemini Models 5h",
+                 used_percent: 27.0,
+                 resets_at: 1_797_556_719_000,
+                 reset_after_seconds: nil,
+                 window_seconds: 18_000,
+                 scope: "model",
+                 model: "Gemini Models"
+               },
+               %{
+                 id: "3p-5h",
+                 name: "Claude and GPT models 5h",
+                 used_percent: 50.0,
+                 resets_at: nil,
+                 reset_after_seconds: nil,
+                 window_seconds: 18_000,
+                 scope: "model",
+                 model: "Claude and GPT models"
+               }
+             ],
+             diagnostics: [],
+             subscription: %{}
+           }}
+      },
       credential_live: :unsupported,
       credential_live_unknown_reason: :native_antigravity_sign_in,
       credential_live_divergence: "DIV-ANTIGRAVITY-NATIVE-SIGN-IN",
       session_meta: %{antigravity: %{systemPrompt: %{append: "vector guidance"}}},
+      conversation_missing: %{"code" => -32_002, "message" => "Resource not found"},
+      account_out: %{
+        "code" => -32_000,
+        "message" => "⚠ Individual quota reached. Resets in 27m52s.",
+        "data" => %{"errorKind" => "rate_limit", "reason" => "RESOURCE_EXHAUSTED"}
+      },
       auth_events: [
         %{
           case: "positive",
@@ -351,6 +685,12 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def prompt_result_error(_reply), do: nil
+
+  # `agy acp` answers `session/load` with -32002 when the conversation does not
+  # exist or belongs to another app.
+  @impl true
+  def conversation_missing?(%{"code" => -32_002}), do: true
+  def conversation_missing?(_reason), do: false
 
   @impl true
   def failure_evidence(reason, context) when is_map(reason) or is_binary(reason) do
@@ -467,15 +807,6 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   @runtimes %{
-    cli:
-      Enum.map(@releases, fn row ->
-        %{
-          platform: String.to_atom(row["platform"]),
-          version: row["version"],
-          sha256: row["sha256"],
-          args: row["args"]
-        }
-      end),
     registry: [
       %{
         platform: :linux_x86_64,
@@ -487,7 +818,7 @@ defmodule Tightbeam.Harness.Antigravity do
   }
 
   def runtime(distribution, path) when is_binary(path) do
-    with [_ | _] = candidates <- Map.get(@runtimes, distribution),
+    with [_ | _] = candidates <- runtime_candidates(distribution),
          :absolute <- Path.type(path),
          {:ok, %File.Stat{type: :regular, mode: mode}} <- File.lstat(path),
          true <- Bitwise.band(mode, 0o111) != 0,
@@ -510,6 +841,20 @@ defmodule Tightbeam.Harness.Antigravity do
       Logger.warning("Antigravity runtime verification could not read the file (#{error.reason})")
       {:error, :unverified_antigravity_runtime}
   end
+
+  # The CLI launch accepts the same pinned releases as sign-in.
+  defp runtime_candidates(:cli) do
+    Enum.map(cli_pins(), fn {sha256, row} ->
+      %{
+        platform: String.to_atom(row["platform"]),
+        version: row["version"],
+        sha256: sha256,
+        args: row["args"]
+      }
+    end)
+  end
+
+  defp runtime_candidates(distribution), do: Map.get(@runtimes, distribution)
 
   # Only the reason's class: an atom, or the tag of a tagged tuple.
   defp error_class(reason) when is_atom(reason), do: reason
@@ -741,7 +1086,7 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   defp target_request(config) do
-    %{binary: config.binary, home: config.home, pins: @cli_pins, settings: @cli_settings}
+    %{binary: config.binary, home: config.home, pins: cli_pins(), settings: @cli_settings}
   end
 
   defp ensure_managed(target) do
@@ -781,28 +1126,6 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
-  @doc false
-  def native_onboarding(target) do
-    with :ok <- ensure_managed(target),
-         :ok <- native_ready(target),
-         config <- target_configuration(target),
-         :ok <- prepare_login_profile(target, config) do
-      {:ok, %{status: "native_login", binary: config.binary, home: config.home}}
-    else
-      {:error, %{code: _}} = error ->
-        error
-
-      {:error, {code, detail}} when is_atom(code) and is_binary(detail) ->
-        launch_refusal(code, detail)
-
-      {:error, detail} when is_binary(detail) ->
-        launch_refusal(:unverified_antigravity_native_home, detail)
-
-      {:error, reason} when is_atom(reason) ->
-        launch_refusal(reason)
-    end
-  end
-
   defp prepare_login_profile(target, config) do
     if Support.local?(target) do
       prepare_cli_home(config.home)
@@ -826,8 +1149,15 @@ defmodule Tightbeam.Harness.Antigravity do
     Target.launch(destination, request)
   end
 
+  # A login home signed in through the account API replaces the native home
+  # for the adapter serving that login.
+  defp account_config(config, home) do
+    if Tightbeam.Homes.login_home?(home), do: %{config | home: home}, else: config
+  end
+
   defp configured_native_home(home) when is_binary(home) do
-    configured = explicit_path(:antigravity_native_home)
+    configured =
+      if Tightbeam.Homes.login_home?(home), do: nil, else: explicit_path(:antigravity_native_home)
 
     cond do
       home == "" ->
@@ -852,13 +1182,13 @@ defmodule Tightbeam.Harness.Antigravity do
     do: {:error, {:unverified_antigravity_native_home, "native home path is not configured"}}
 
   @impl true
-  def preflight_launch(target, _home, opts) do
-    with :ok <- native_ready(target), do: {:ok, opts}
+  def preflight_launch(target, home, opts) do
+    with :ok <- native_ready(target, home), do: {:ok, opts}
   end
 
   @impl true
-  def prepare_launch(target, _home, opts) do
-    config = target_configuration(target, opts)
+  def prepare_launch(target, home, opts) do
+    config = account_config(target_configuration(target, opts), home)
 
     cond do
       not Tightbeam.FeatureFlags.antigravity_interactive?() ->
@@ -868,7 +1198,7 @@ defmodule Tightbeam.Harness.Antigravity do
         launch_refusal(:unverified_antigravity_runtime)
 
       not Support.local?(target) ->
-        with :ok <- native_ready(target) do
+        with :ok <- native_ready(target, home) do
           {:ok, cmd: satellite_command(config), antigravity_cli: config}
         end
 

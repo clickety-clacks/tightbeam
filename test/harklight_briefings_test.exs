@@ -640,12 +640,15 @@ defmodule Tightbeam.HarklightBriefingsTest do
 
     handle = "a1424ed8-763c-4b13-9a0d-55a70cd65b17"
     message_id = "decision-briefing-thread"
+    display_name = ctx.consumer.display_name
+    display_name_arg = "--display-name=#{display_name}"
 
     prepared = %{
       "sender" => "briefing-sender",
       "session" => handle,
       "message" => %{
         "title" => "Decision briefing",
+        "display_name" => display_name,
         "message_type" => "request",
         "answer_ui" => %{
           "schema" => "attention-client.actions/1",
@@ -673,6 +676,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
         "Decision briefing",
         "--type",
         "request",
+        ^display_name_arg,
         "--reply"
       ] ->
         {JSON.encode!(%{

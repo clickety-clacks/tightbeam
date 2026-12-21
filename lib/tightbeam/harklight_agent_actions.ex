@@ -51,6 +51,12 @@ defmodule Tightbeam.HarklightAgentActions do
         :ok ->
           %{command: "ack", outcome: "acknowledged", handle: handle, event_id: event}
 
+        {:refused, reason} ->
+          failure("ack", "harklight_receipt_refused", reason, "refused", %{
+            handle: handle,
+            event_id: event
+          })
+
         {:error, reason} ->
           failure("ack", "harklight_outcome_unknown", reason, "outcome_unknown", %{
             handle: handle,

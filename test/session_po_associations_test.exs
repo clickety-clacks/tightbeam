@@ -299,7 +299,6 @@ defmodule Tightbeam.SessionPoAssociationsTest do
        ctx do
     registry = :"po_notice_registry_#{System.unique_integer([:positive])}"
     lane = :"po_notice_lane_#{System.unique_integer([:positive])}"
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
     first = set(ctx.db, {:user, "owner"}, "product-owner:one", "delayed-a")
     second = set(ctx.db, {:user, "owner"}, "product-owner:two", "replace-with-b")
@@ -327,7 +326,6 @@ defmodule Tightbeam.SessionPoAssociationsTest do
       {:ok, {:staged, %{wake_id: source_wake_id}}} ->
         _ =
           NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000,
-            conn_registry: registry,
             lane_manager: lane
           )
 

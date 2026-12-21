@@ -119,24 +119,24 @@ defmodule Tightbeam.GithubAuth do
 
       {:auth, {:ok, {detail, _status}}} ->
         # gh reports a rate-limited 403 exactly like a bad token ("The token
-        # ... is invalid"), so ask the rate-limit endpoint before calling the
-        # token invalid. Mirrors cli/src/github_auth/probe.rs.
-        reset =
+        # ... is invalid"), so ask GitHub how it answers this account before
+        # calling the token invalid. Mirrors cli/src/github_auth/probe.rs.
+        limit =
           if String.contains?(String.downcase(detail), "invalid"),
-            do: exhausted_rate_limit_reset(hostname, env)
+            do: rate_limit_refusal(hostname, env)
 
-        case reset do
+        case limit do
           nil -> {:error, :needs_onboarding, scrub_detail(detail)}
-          reset -> {:error, :rate_limited, rate_limited_detail(hostname, reset)}
+          limit -> {:error, :rate_limited, rate_limited_detail(limit)}
         end
 
       {:api, {:ok, {detail, _status}}} ->
         case classify_api_failure(detail) do
           :rate_limited ->
             detail =
-              case exhausted_rate_limit_reset(hostname, env) do
+              case rate_limit_refusal(hostname, env) do
                 nil -> scrub_detail(detail)
-                reset -> "#{scrub_detail(detail)}; #{rate_limited_detail(hostname, reset)}"
+                limit -> rate_limited_detail(limit)
               end
 
             {:error, :rate_limited, detail}
@@ -227,11 +227,16 @@ defmodule Tightbeam.GithubAuth do
     end
   end
 
-  # The reset time (Unix seconds) of the hostname's core API rate limit when
-  # it is exhausted, else nil. GitHub's rate_limit endpoint does not count
-  # against the limit and answers while it is exhausted; a bad token gets 401
-  # there, so any failure or unparsable answer means "not rate limited".
-  defp exhausted_rate_limit_reset(hostname, env) do
+  # Whether GitHub refuses this account's API requests because its rate
+  # limit is used up: `%{reset: unix_seconds | nil}`, else nil. Repeats an
+  # authenticated request with -i and reads the answer's own status line,
+  # headers and body: a 403 or 429 carrying x-ratelimit-remaining: 0 or
+  # GitHub's "API rate limit exceeded" message is a rate limit; a bad token
+  # gets 401. The rate_limit endpoint cannot decide this: it has
+  # been seen to report quota left in its core bucket while GitHub refused
+  # the account's requests as over the limit. Mirrors
+  # cli/src/github_auth/probe.rs.
+  defp rate_limit_refusal(hostname, env) do
     args = [
       "-c",
       ~s(exec "$@" 2>/dev/null),
@@ -240,29 +245,65 @@ defmodule Tightbeam.GithubAuth do
       "api",
       "--hostname",
       hostname,
-      "rate_limit",
-      "--jq",
-      ~S{.resources.core | "\(.remaining) \(.reset)"}
+      "user",
+      "-i"
     ]
 
-    with {:ok, {output, 0}} <- bounded_cmd("/bin/sh", args, env: env),
-         [remaining, reset | _] <- String.split(output),
-         {0, ""} <- Integer.parse(remaining),
-         {reset, ""} <- Integer.parse(reset) do
-      reset
+    case bounded_cmd("/bin/sh", args, env: env) do
+      {:ok, {response, _status}} -> parse_rate_limit_refusal(response)
+      _ -> nil
+    end
+  end
+
+  defp parse_rate_limit_refusal(response) do
+    [status_line | rest] = String.split(response, ~r/\r?\n/)
+
+    headers =
+      rest
+      |> Enum.take_while(&(String.trim(&1) != ""))
+      |> Enum.flat_map(fn line ->
+        case String.split(line, ":", parts: 2) do
+          [name, value] -> [{String.downcase(String.trim(name)), String.trim(value)}]
+          _ -> []
+        end
+      end)
+      |> Map.new()
+
+    says_rate_limited =
+      headers["x-ratelimit-remaining"] == "0" or
+        String.contains?(String.downcase(response), "api rate limit exceeded")
+
+    with [_protocol, status | _] when status in ["403", "429"] <- String.split(status_line),
+         true <- says_rate_limited do
+      reset =
+        case Integer.parse(headers["x-ratelimit-reset"] || "") do
+          {reset, ""} -> reset
+          _ -> nil
+        end
+
+      %{reset: reset}
     else
       _ -> nil
     end
   end
 
-  defp rate_limited_detail(hostname, reset) do
-    case DateTime.from_unix(reset) do
-      {:ok, at} ->
-        "GitHub API rate limit exceeded for #{hostname}; resets at " <>
-          DateTime.to_iso8601(DateTime.truncate(at, :second))
+  defp rate_limited_detail(%{reset: reset}) do
+    when_text =
+      with reset when is_integer(reset) <- reset,
+           {:ok, at} <- DateTime.from_unix(reset) do
+        "It resets at #{Calendar.strftime(at, "%H:%M")} UTC, " <>
+          minutes_from_now(reset - System.os_time(:second))
+      else
+        _ -> "GitHub did not say when it resets"
+      end
 
-      _ ->
-        "GitHub API rate limit exceeded for #{hostname}"
+    "GitHub's API rate limit for this account is used up. #{when_text}. The sign-in is fine"
+  end
+
+  defp minutes_from_now(seconds) do
+    case div(seconds + 59, 60) do
+      minutes when minutes <= 1 -> "in about a minute"
+      minutes -> "in about #{minutes} minutes"
     end
   end
 

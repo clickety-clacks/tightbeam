@@ -149,6 +149,11 @@ ceremony unless someone is ready to complete it within a few minutes.
 and a newline to the waiting process on stdin. Claude Code reads the line
 directly, so a terminal is optional.
 
+**Ctrl-C ends a ceremony on every harness.** At a terminal, the vendor's sign-in
+runs on a private one and Tightbeam passes your typing through, so a sign-in that
+ignores Ctrl-C cannot keep going. Its processes are stopped and the lease is
+released. Nothing is signed in, and a login that was already there stays.
+
 **An abandoned ceremony reaps itself.** After 1800s the watchdog terminates the
 harness CLI and its whole process group — including children in their own
 process groups — names what it killed, and leaves the harness-home credential
@@ -165,6 +170,8 @@ a wedged host.
 
 Claude subscription readiness uses the configured login and does not need an
 API model catalog. A turn through Claude Code establishes provider acceptance.
+Where no provider listing can be read, `tightbeam list` offers that host the
+known models list; a model id outside it still goes to the harness.
 Claude Code manages authentication and renewal for its own config directory.
 
 Other credentials can use the direct probes below. Choose the route by the
@@ -246,6 +253,14 @@ through `ANTHROPIC_API_KEY`. The filename is NOT evidence of the kind.
 File-backed credentials require a file in the account's home. Claude's native
 sign-in checks its own auth status before a new home becomes current. A provider
 401 remains the evidence that an active login was rejected.
+
+A Codex subscription's access token ages out on a host where no Codex ran to
+renew it, and the account model list answers that with a 401 too. On that 401
+the model-list check asks Codex to renew its own login (`codex app-server`,
+`account/read` with `refreshToken`) in its home on the owning host and reads
+the list once more. Only a 401 after that renewal attempt is the rejection. A
+renewal that could not run leaves the login as it was, and the next model-list
+check tries again.
 
 Pi's backing file is its native provider map:
 `{"opencode-go":{"type":"api_key","key":"…"}}`. Tightbeam refuses any

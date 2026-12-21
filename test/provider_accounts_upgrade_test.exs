@@ -290,26 +290,26 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
     assert {:ok, {:ok, writer}} = AccountWriter.reserve(db, adapter_key)
 
     assert {:ok, {:error, :credential_writer_active}} =
-             ProviderAccounts.publish_claude_home(db, @host, "shared", home, nil)
+             ProviderAccounts.publish_home(db, @host, :claude, "shared", home, nil)
 
-    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == nil
+    assert ProviderAccounts.committed_home(db, @host, :claude, "shared") == nil
     assert ProviderAccounts.get(db, account_id) == previous
 
     assert {:ok, true} = AccountWriter.settle(db, adapter_key, writer)
 
-    assert {:ok, :ok} = ProviderAccounts.publish_claude_home(db, @host, "shared", home, nil)
-    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == home
+    assert {:ok, :ok} = ProviderAccounts.publish_home(db, @host, :claude, "shared", home, nil)
+    assert ProviderAccounts.committed_home(db, @host, :claude, "shared") == home
     assert ProviderAccounts.get(db, account_id)["signedInAt"] > previous["signedInAt"]
 
     assert {:ok, {:ok, next_writer}} = AccountWriter.reserve(db, adapter_key)
 
     assert {:ok, {:error, :credential_writer_active}} =
-             ProviderAccounts.retire_shared_claude_home(db, @host)
+             ProviderAccounts.retire_shared_home(db, @host, :claude)
 
-    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == home
+    assert ProviderAccounts.committed_home(db, @host, :claude, "shared") == home
     assert {:ok, true} = AccountWriter.settle(db, adapter_key, next_writer)
-    assert {:ok, :ok} = ProviderAccounts.retire_shared_claude_home(db, @host)
-    assert ProviderAccounts.committed_claude_home(db, @host, "shared") == nil
+    assert {:ok, :ok} = ProviderAccounts.retire_shared_home(db, @host, :claude)
+    assert ProviderAccounts.committed_home(db, @host, :claude, "shared") == nil
   end
 
   test "new sign-in targets reserve a disabled slot bound to the selected host and harness" do
@@ -418,17 +418,17 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
     {:ok, %{"id" => id, "slot" => slot}} =
       ProviderAccounts.onboarding_target(db, @host, "anthropic", "claude", "new", "Claude")
 
-    assert ProviderAccounts.committed_claude_home(db, @host, slot) == nil
+    assert ProviderAccounts.committed_home(db, @host, :claude, slot) == nil
 
     identity = %{"identityReason" => "not_exposed_by_provider"}
     home = %{epoch: "epoch-1", path: "/fixture/claude/epoch-1"}
 
     assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, identity, :subscription, home)
-    assert ProviderAccounts.committed_claude_home(db, @host, slot) == home
+    assert ProviderAccounts.committed_home(db, @host, :claude, slot) == home
     refute Map.has_key?(ProviderAccounts.get(db, id), "path")
 
     assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, identity)
-    assert ProviderAccounts.committed_claude_home(db, @host, slot) == home
+    assert ProviderAccounts.committed_home(db, @host, :claude, slot) == home
 
     assert {:ok, :ok} = ProviderAccounts.remove(db, id)
 
@@ -441,7 +441,7 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
     assert {:ok, [["epoch-1"]]} =
              DB.query(db, "SELECT epoch FROM account_home_epochs WHERE accountId = ?1", [id])
 
-    assert ProviderAccounts.committed_claude_home(db, @host, slot) == nil
+    assert ProviderAccounts.committed_home(db, @host, :claude, slot) == nil
   end
 
   test "account management keeps attribution and refuses removal under writer custody" do

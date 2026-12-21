@@ -17,7 +17,7 @@ defmodule Tightbeam.Ledger do
   - No automatic retries: `failed_unknown` is terminal; nothing here re-sends.
   """
 
-  alias Tightbeam.{DB, FeatureFlags, HarnessHealth, Org, QueuedMessageSuppression}
+  alias Tightbeam.{DB, HarnessHealth, Org, QueuedMessageSuppression}
   alias Tightbeam.{NoticeTransition, TurnLifecycle}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
@@ -220,16 +220,6 @@ defmodule Tightbeam.Ledger do
       )
 
       [[seq]] = Txn.q(txn, "SELECT last_insert_rowid()")
-
-      if FeatureFlags.antigravity_interactive?() and attrs[:direct_device_post] == true and
-           is_nil(attrs[:wake_id]) and trigger_source == "human" do
-        Tightbeam.EventLog.lifecycle_in_txn(
-          txn,
-          "turn_direct_device_post",
-          Integer.to_string(seq),
-          nil
-        )
-      end
 
       if Tightbeam.Ephemeral.available?(txn),
         do:
@@ -578,16 +568,18 @@ defmodule Tightbeam.Ledger do
   @doc """
   Claim the next queued turn for a session — refuses if one is running
   (one-turn-per-session in SQL). Returns {:ok, %{seq:, prompt:, ...}}, :busy,
-  :none, {:unclaimable, reason}, or {:claim_refused, durable_hold}.
+  :none, :claim_head_changed, {:unclaimable, reason}, or {:claim_refused, durable_hold}.
 
-  `:none` is the EMPTY answer only. "Queued work that no claim can ever reach"
-  is a different fact and gets its own answer: while the two shared `:none`, six
-  orphaned turns were indistinguishable from an idle queue for hours.
+  `:claim_head_changed` means the writer found a different queued head for an
+  active session, including a head queued after an empty candidate read. A
+  fresh claim must check the new head for prior claim effects before it can run.
   """
   @spec claim_next(db(), String.t(), String.t()) ::
           {:ok, turn()}
           | :busy
           | :none
+          | :held
+          | :claim_head_changed
           | {:unclaimable, unclaimable()}
           | {:claim_refused, map()}
           | {:claim_stale, map()}
@@ -880,14 +872,6 @@ defmodule Tightbeam.Ledger do
                        origin: origin,
                        prompt: prompt,
                        wake_id: wake_id,
-                       direct_device_post:
-                         FeatureFlags.antigravity_interactive?() and is_nil(retry_target) and
-                           elem(selected_mind, 3) == "antigravity" and
-                           Txn.q(
-                             txn,
-                             "SELECT 1 FROM lifecycle_events WHERE kind='turn_direct_device_post' AND subject=?1 LIMIT 1",
-                             [Integer.to_string(seq)]
-                           ) == [[1]],
                        trigger_source: trigger_source,
                        assignment_id: assignment_id,
                        job_ref: job_ref,
@@ -896,7 +880,7 @@ defmodule Tightbeam.Ledger do
                      }
                      |> put_claim_account(route)}
                   else
-                    if route == :held, do: :held, else: no_claim(txn, session_key)
+                    no_claim(txn, session_key, expected_seq, route)
                   end
               end
           end
@@ -1183,6 +1167,9 @@ defmodule Tightbeam.Ledger do
   defp claim_account_route(_txn, _session_key, false), do: :legacy
 
   defp claim_account_route(txn, session_key, true) do
+    # A pinned session runs on its pinned account; others on the serving one.
+    account_column = Tightbeam.SessionAccountPins.effective_sql("sessions", "serving.accountId")
+
     {trial_seq, trial_join} =
       case Txn.q(
              txn,
@@ -1199,24 +1186,28 @@ defmodule Tightbeam.Ledger do
     case Txn.q(
            txn,
            """
-           SELECT serving.accountId, account.slot, account.signedInAt, account.loginState,
-                  account.enabled, #{trial_seq}, fence.adapterKey
-           FROM sessions INNER JOIN account_serving AS serving
+           SELECT #{account_column}, account.slot, account.signedInAt, account.loginState,
+                  account.enabled, #{trial_seq}, sessions.harness, sessions.host
+           FROM sessions LEFT JOIN account_serving AS serving
              ON sessions.harness = serving.harness AND sessions.host = serving.host
-           LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
+           LEFT JOIN provider_accounts AS account ON account.id = #{account_column}
            #{trial_join}
-           LEFT JOIN harness_park_fences AS fence
-             ON fence.adapterKey = serving.harness || ':shared@' || serving.host
            WHERE sessions.sessionKey = ?1
+             AND (serving.harness IS NOT NULL OR #{account_column} IS NOT NULL)
            """,
            [session_key]
          ) do
-      [[id, slot, signed_in_at, "signed_in", 1, nil, nil]]
+      [[id, slot, signed_in_at, "signed_in", 1, nil, harness, host]]
       when is_binary(id) and is_binary(slot) ->
-        {id, slot, signed_in_at}
+        if Tightbeam.HarnessRouteCustody.turn_parked_in_txn?(txn, {harness, slot, host}),
+          do: :held,
+          else: {id, slot, signed_in_at}
 
-      [] -> :legacy
-      _ -> :held
+      [] ->
+        :legacy
+
+      _ ->
+        :held
     end
   end
 
@@ -1258,48 +1249,44 @@ defmodule Tightbeam.Ledger do
     won
   end
 
-  # Nothing moved. Either the queue is empty, or it holds work whose session
-  # cannot host a turn — the same read the claim UPDATE's EXISTS clause makes,
-  # asked as a question instead of collapsed into a nil result.
-  defp no_claim(%Txn{} = txn, session_key) do
-    queued? =
-      Txn.q(
-        txn,
-        "SELECT 1 FROM turns WHERE sessionKey = ?1 AND status = 'queued' " <>
-          "AND status IN ('queued','running') LIMIT 1",
-        [session_key]
-      ) != []
+  defp no_claim(%Txn{} = txn, session_key, expected_seq, route) do
+    case Txn.q(
+           txn,
+           """
+           SELECT t.seq, s.state FROM turns AS t
+           LEFT JOIN sessions AS s ON s.sessionKey = t.sessionKey
+           WHERE t.sessionKey = ?1 AND t.status = 'queued'
+             AND t.status IN ('queued','running')
+           ORDER BY t.seq LIMIT 1
+           """,
+           [session_key]
+         ) do
+      [[seq, "active"]] when seq != expected_seq ->
+        # The candidate and its account replay check belong to the old head.
+        :claim_head_changed
 
-    if queued? do
-      case Txn.q(txn, "SELECT state FROM sessions WHERE sessionKey = ?1", [session_key]) do
-        [] ->
-          {:unclaimable, :no_session}
+      _ when route == :held ->
+        :held
 
-        [["retired"]] ->
-          {:unclaimable, :session_retired}
+      [] ->
+        :none
 
-        # UNREACHABLE BY CONSTRUCTION since adjudication was deleted. The claim
-        # UPDATE's only session predicate is `state = 'active'`, so an active
-        # session with queued work and no running row must have matched it in
-        # this same transaction. The hold used to make this arm ordinary
-        # ("designed waiting, healed by the ruling"); nothing does now.
-        #
-        # It stays `:none` rather than raising because a lane must not crash on
-        # a queue read, but it must not be SILENT either: reaching here means
-        # the claim UPDATE and this read disagree inside one transaction, and
-        # reporting that as a plain empty queue is the same collapse the
-        # `:unclaimable` split above exists to prevent.
-        [[state]] ->
-          Logger.error(
-            "claim_next: #{session_key} is #{state} with queued work that the claim " <>
-              "UPDATE did not match, in one transaction — reporting :none, but this " <>
-              "is an invariant violation, not an idle queue"
-          )
+      [[_seq, nil]] ->
+        {:unclaimable, :no_session}
 
-          :none
-      end
-    else
-      :none
+      [[_seq, "retired"]] ->
+        {:unclaimable, :session_retired}
+
+      [[_seq, state]] ->
+        # An eligible, unchanged head should have matched the UPDATE in this
+        # transaction. Keep the diagnostic for a genuine invariant violation.
+        Logger.error(
+          "claim_next: #{session_key} is #{state} with queued work that the claim " <>
+            "UPDATE did not match, in one transaction — reporting :none, but this " <>
+            "is an invariant violation, not an idle queue"
+        )
+
+        :none
     end
   end
 
@@ -1398,11 +1385,7 @@ defmodule Tightbeam.Ledger do
         data_kind: "row-commit-effects"
       )
 
-    {seqs, route_publications} = result
-
-    Enum.each(route_publications, fn publication ->
-      Tightbeam.EventLog.publish(publication.plan)
-    end)
+    {seqs, _route_publications} = result
 
     seqs
   end
@@ -1764,7 +1747,6 @@ defmodule Tightbeam.Ledger do
     Enum.each(publications, fn publication ->
       cond do
         is_function(publication, 0) -> publication.()
-        is_map(publication) -> Tightbeam.EventLog.publish(publication.plan)
         true -> :ok
       end
     end)
@@ -1838,7 +1820,6 @@ defmodule Tightbeam.Ledger do
         Enum.each(publications, fn publication ->
           cond do
             is_function(publication, 0) -> publication.()
-            is_map(publication) -> Tightbeam.EventLog.publish(publication.plan)
             true -> :ok
           end
         end)
@@ -2105,7 +2086,7 @@ defmodule Tightbeam.Ledger do
   def end_turns_in_txn(_txn, [], _terminal, _kind, _opts), do: []
 
   def end_turns_in_txn(%Txn{} = txn, seqs, terminal, kind, opts) do
-    Enum.flat_map(terminal_effects(kind), fn
+    run = fn
       :history ->
         Enum.each(seqs, &append_terminal_in_txn(txn, &1, terminal, opts))
         []
@@ -2170,6 +2151,10 @@ defmodule Tightbeam.Ledger do
 
       :interrupted_health ->
         interrupted_health_in_txn(txn, seqs, terminal, Keyword.fetch!(opts, :settled_at))
+    end
+
+    Enum.flat_map(terminal_effects(kind), fn effect ->
+      Txn.side_record(txn, "turn end #{effect}", fn -> run.(effect) end) || []
     end)
   end
 

@@ -32,11 +32,92 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def running_model_tuning_supported?, do: true
 
+  @claude_renewal_diagnostics [
+    "Claude renewal: invalid writer descriptor",
+    "Claude renewal: invalid writer descriptor encoding",
+    "Claude renewal: spawn executable missing",
+    "Claude renewal: spawn permission denied",
+    "Claude renewal: spawn failed",
+    "Claude renewal: interrupted",
+    "Claude renewal: timed out",
+    "Claude renewal: supervision failed",
+    "Claude renewal: child terminated by signal",
+    "Claude renewal: signed out"
+  ]
+
+  @impl true
+  def capacity_reporting?, do: true
+
+  @impl true
+  def capacity_usage(target, request),
+    do: Tightbeam.Harness.CapacityProbe.oauth_usage(target, request, credential_provider())
+
+  @impl true
+  def capacity_credential_renewal(executable, home),
+    do: [executable, "capacity-probe", "--renew-claude", home, cli_binary()]
+
+  @impl true
+  def capacity_renewal_diagnostics, do: @claude_renewal_diagnostics
+
+  # Claude rewrites `.credentials.json` each time it renews, and `claude plugin
+  # list` (run by `capacity-probe --renew-claude`) renews only an access token
+  # that has expired, which takes hours. Asking once the file is eight
+  # hours old renews as soon as Claude will, and keeps the renewal token in use
+  # on a host where Claude is idle. The command runs only as the home's account
+  # writer, which is refused while a Claude runs in that home.
+  @sign_in_renew_after_ms :timer.hours(8)
+  @api_key_no_renewal "an Anthropic API key sign-in does not expire"
+
+  @impl true
+  def sign_in_renewal_due(%{credential_kind: :subscription} = context),
+    do: Support.renewal_due_by_file(context, sign_in_file(context), @sign_in_renew_after_ms)
+
+  def sign_in_renewal_due(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  @impl true
+  def renew_sign_in(%{credential_kind: :subscription} = context),
+    do: Support.renewal_by_file(context, sign_in_file(context), fn -> renew_as_writer(context) end)
+
+  def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  @impl true
+  def renews_as_account_writer?, do: true
+
+  defp sign_in_file(context) do
+    context
+    |> Support.sign_in_home(id())
+    |> Tightbeam.Credentials.credential_path(credential_provider())
+  end
+
+  defp renew_as_writer(%{options: %{account_writer_config: config}, sign_in: sign_in})
+       when is_map(config) do
+    result =
+      Tightbeam.Credentials.with_idle_account_writer(config, sign_in, fn %{
+                                                                           target: target,
+                                                                           home: home
+                                                                         } ->
+        capacity_credential_renewal(Tightbeam.Harness.CapacityProbe.executable(target), home)
+      end)
+
+    Tightbeam.Harness.CapacityProbe.log_renewal_diagnostics(result, @claude_renewal_diagnostics)
+
+    case result do
+      {:ok, {_output, 0}} -> :ok
+      {:ok, {_output, status}} -> {:refused, {:claude_sign_in_renewal_failed, {:exit, status}}}
+      {:error, reason} -> {:error, {:claude_sign_in_renewal_failed, reason}}
+    end
+  end
+
+  defp renew_as_writer(_context), do: {:error, :no_account_writer}
+
   @impl true
   def wire_name, do: "claude"
 
   @impl true
   def credential_provider, do: :anthropic
+
+  @impl true
+  def credential_file, do: @credential_file
 
   @impl true
   def credential_env_vars, do: @credential_env_vars |> Map.values() |> Enum.sort()
@@ -224,7 +305,276 @@ defmodule Tightbeam.Harness.Claude do
     do: Support.owned_home_entries("settings.json")
 
   @impl true
-  def conversation_directory, do: "projects"
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["projects"])
+
+  @sign_in_unset [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES"
+  ]
+
+  # Claude Code's own subscription sign-in, writing one config directory.
+  # The sign-in runs the same Claude Code executable the adapter selects.
+  @doc """
+  The native Claude Code executable the host's pinned adapter selects, for its
+  own sign-in. Plain-script installs cannot sign in.
+  """
+  def native_executable(config, host) do
+    alias Tightbeam.Harness.ClaudeCli
+    alias Tightbeam.Placement
+
+    # Quick setup asks for sign-in right after the gateway answers, while the
+    # boot readiness task may still be installing the adapter this probe runs.
+    # Wait out that install before probing.
+    with {:ok, target} <- Placement.account_target(config, host),
+         :ok <- Tightbeam.Spinup.Flight.await(host) do
+      root = Path.join(target.host_config.base_dir, "adapters")
+      adapter = Map.get(target, :adapter_binary) || installed_adapter(root)
+
+      pin =
+        config
+        |> Map.get(:db, Tightbeam.DB)
+        |> Placement.env_overlays(host, wire_name())
+        |> Enum.find_value(fn
+          %{name: "CLAUDE_CODE_EXECUTABLE", value: value} ->
+            "CLAUDE_CODE_EXECUTABLE=" <> Support.shell_quote(value) <> " "
+
+          _ ->
+            nil
+        end)
+
+      script =
+        Support.toolchain_path_prefix(config, host) <>
+          (pin || "") <>
+          "exec " <>
+          Enum.map_join(ClaudeCli.selection_args(adapter, ""), " ", &Support.shell_quote/1)
+
+      command = Support.catalog_probe_argv(target.host_config.ssh, script)
+      # The answer is the probe's stdout. Satellite shells can chatter on stderr
+      # (startup warnings, ssh notices), which must not land inside the JSON.
+      runner = Map.get(config, :sh_out) || Map.get(config, :sh) || (&Support.system_cmd_out/1)
+
+      with {:ok, {output, 0}} <- Support.bounded_run(runner, command, 10_000),
+           {:ok, %{"command" => [executable]}} <- ClaudeCli.selection_result(output, host),
+           true <- Path.type(executable) == :absolute do
+        {:ok, executable}
+      else
+        failure ->
+          {:error,
+           {:native_claude_executable_unavailable, native_executable_explanation(failure, host)}}
+      end
+    end
+  end
+
+  # Say what the selection probe found, so onboarding names the actual problem.
+  defp native_executable_explanation({:error, %{message: message}}, _host), do: message
+
+  defp native_executable_explanation({:ok, %{"command" => [_node, script]}}, host),
+    do:
+      "the Claude Code CLI on #{host} is the script #{script}; sign-in needs a native executable"
+
+  defp native_executable_explanation({:ok, {output, status}}, host) when is_integer(status) do
+    detail = output |> to_string() |> String.trim()
+
+    "could not check the Claude adapter on #{host} (exit #{status})" <>
+      if(detail == "", do: "", else: ": " <> detail)
+  end
+
+  defp native_executable_explanation({:error, {:timeout, ms}}, host),
+    do: "the Claude adapter check on #{host} did not answer within #{div(ms, 1000)} seconds"
+
+  defp native_executable_explanation(_failure, host),
+    do: "could not find a native Claude Code executable on #{host}"
+
+  @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    # Claude takes an API key from its environment; the key is staged as-is
+    # under the credential name the subscription sign-in also uses.
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "Anthropic API key",
+       "path" => Path.join(path, @credential_file),
+       "template" => "{{secret}}",
+       "keyVariable" => "ANTHROPIC_API_KEY",
+       # Recorded 2026-07-28: an invalid key gets 401 "API key is invalid."
+       "validate" => %{
+         "name" => "anthropic",
+         "method" => "GET",
+         "url" => "https://api.anthropic.com/v1/models?limit=1",
+         "headers" => %{"x-api-key" => "{{secret}}", "anthropic-version" => "2023-06-01"}
+       }
+     }}
+  end
+
+  @impl true
+  def account_sign_in(target, home, opts) do
+    with {:ok, executable} <- sign_in_executable(target, opts) do
+      {:ok,
+       %{
+         "method" => "program",
+         "argv" => [executable, "auth", "login", "--claudeai"],
+         "env" => %{"CLAUDE_CONFIG_DIR" => home},
+         "unset" => @sign_in_unset,
+         "label" => "Claude subscription login",
+         "deliverable" => "browserUrl",
+         # Claude Code prints the manual URL after these words: 2.1.280 on the
+         # same line, 2.1.353 on the next.
+         "deliverableAfter" => "If the browser didn't open, visit:"
+       }}
+    end
+  end
+
+  # Finishing a sign-in reuses the executable its begin step named
+  # (`opts[:sign_in]`), so the probe is not run a second time.
+  defp sign_in_executable(target, opts) do
+    cond do
+      is_binary(opts[:executable]) ->
+        {:ok, opts[:executable]}
+
+      match?(%{"argv" => [executable | _]} when is_binary(executable), opts[:sign_in]) ->
+        {:ok, hd(opts[:sign_in]["argv"])}
+
+      is_map(opts[:config]) ->
+        case native_executable(opts[:config], target.host_name) do
+          {:ok, executable} -> {:ok, executable}
+          {:error, {code, message}} -> {:error, %{code: to_string(code), message: message}}
+          {:error, reason} -> {:error, reason}
+        end
+
+      true ->
+        {:ok, cli_binary()}
+    end
+  end
+
+  # Claude's status can name an organization or email without exposing a stable
+  # user account identifier. Do not turn either into a verified account match.
+  # Status can refresh, so it runs only against the new login home, which no
+  # adapter serves yet.
+  @impl true
+  def account_complete_sign_in(target, home, opts) do
+    unset = Enum.flat_map(@sign_in_unset, &["-u", &1])
+
+    # A failed executable probe keeps its own reason, so the operator sees
+    # why the finish could not check the login.
+    with {:ok, executable} <- sign_in_executable(target, opts) do
+      status(target, home, opts, ["env" | unset] ++ ["CLAUDE_CONFIG_DIR=#{home}", executable])
+    end
+  end
+
+  defp status(target, home, opts, command) do
+    argv = command ++ ["auth", "status", "--json"]
+
+    script =
+      Keyword.get(opts, :path_prefix, "") <>
+        "exec " <> Enum.map_join(argv, " ", &Support.shell_quote/1)
+
+    with {:ok, {output, 0}} <- Support.run_account_command(target, script, opts),
+         {:ok,
+          %{
+            "loggedIn" => true,
+            "authMethod" => "claude.ai",
+            "apiProvider" => "firstParty",
+            "configDirectory" => ^home
+          }} <- JSON.decode(output) do
+      {:ok, %{"identityReason" => "not_exposed_by_provider"}}
+    else
+      _ -> {:error, :native_claude_login_not_ready}
+    end
+  end
+
+  @impl true
+  def account_credential_entries, do: [@credential_file]
+
+  # On macOS Claude Code may keep a sign-in in a Keychain entry scoped to its
+  # config directory, which deleting files does not remove.
+  @impl true
+  def account_credential_removal, do: {:refuse, :native_claude_logout_required}
+
+  @impl true
+  def rechecks_credential?, do: true
+
+  @impl true
+  def credential_format, do: "claude-oauth"
+
+  # A Claude credential is either a bare API key or Claude Code's own OAuth
+  # record wrapped in `claudeAiOauth`. Only the wrapped record has fields that
+  # can be present yet empty. An unwrapped record is not a shape Claude writes,
+  # so it is not claimed here.
+  @impl true
+  def credential_hollow_reason(bytes) do
+    case JSON.decode(bytes) do
+      {:ok, %{"claudeAiOauth" => oauth}} when is_map(oauth) -> hollow_oauth(oauth)
+      {:ok, %{"claudeAiOauth" => _unusable}} -> "claudeAiOauth is present but is not an OAuth record"
+      _ -> nil
+    end
+  end
+
+  # Each answer names the FIELD, so the operator knows which value went missing.
+  defp hollow_oauth(oauth) do
+    cond do
+      blank_token?(Map.get(oauth, "accessToken")) ->
+        "claudeAiOauth.accessToken is empty"
+
+      # Present-but-empty only. An OMITTED refresh token is a different record (a setup
+      # token has none), and refusing it here would reject credentials that work.
+      Map.has_key?(oauth, "refreshToken") and blank_token?(Map.get(oauth, "refreshToken")) ->
+        "claudeAiOauth.refreshToken is present but empty, so the credential could never renew"
+
+      match?(expiry when is_integer(expiry) and expiry <= 0, Map.get(oauth, "expiresAt")) ->
+        "claudeAiOauth.expiresAt is #{Map.get(oauth, "expiresAt")}, so the credential is born expired"
+
+      true ->
+        nil
+    end
+  end
+
+  defp blank_token?(nil), do: true
+  defp blank_token?(token) when is_binary(token), do: String.trim(token) == ""
+  defp blank_token?(_other), do: true
+
+  # A bare API key and the OAuth record are both banked trimmed, with one newline.
+  @impl true
+  def banked_credential(bytes), do: String.trim(bytes) <> "\n"
+
+  # Non-secret timing evidence lets the credential owner distinguish the first
+  # adapter status from later terminal reports without a provider probe.
+  @impl true
+  def onboarded_metadata(:subscription),
+    do: %{subscription_status: "supported", onboarded_at_ms: System.system_time(:millisecond)}
+
+  def onboarded_metadata(:api_key), do: %{}
+
+  # Claude ACP can report `none` when subscriptionType is absent. A subscription
+  # becomes terminal on authenticated turn evidence. Running auth status here
+  # could refresh the same login while its adapter is still running.
+  @impl true
+  def confirm_terminal_auth(target, home, %{"authStatus" => %{"kind" => "none"}}, opts) do
+    case opts[:kind] do
+      kind when kind in [:subscription, :api_key] ->
+        case credential_live?(target, home, credential_kind: kind, transport: opts[:transport]) do
+          {:dead, _reason} -> :terminal
+          :live -> :ignored
+          {:unknown, reason} -> {:error, {:auth_status_unconfirmed, reason}}
+        end
+
+      reason ->
+        {:error, {:auth_status_unconfirmed, reason}}
+    end
+  end
+
+  def confirm_terminal_auth(_target, _home, evidence, _opts),
+    do: if(classify_auth_event(evidence) == :terminal, do: :terminal, else: :not_terminal)
+
+  @impl true
+  def auth_event_needs_confirmation?(event),
+    do: match?(%{"authStatus" => %{"kind" => "none"}}, event)
+
+  @impl true
+  def credential_auth_dir(_base_dir, _home), do: nil
 
   @impl true
   def reconcile_home(target, home, desired) do
@@ -298,6 +648,7 @@ defmodule Tightbeam.Harness.Claude do
   end
 
   @doc "Verify the banked login without starting or refreshing a Claude runtime."
+  @impl true
   def recheck_credential(target, home, :api_key, opts), do: api_key_live?(target, home, opts)
 
   def recheck_credential(target, home, :subscription, opts) do
@@ -459,6 +810,69 @@ defmodule Tightbeam.Harness.Claude do
     end
   end
 
+  # Claude Code resolves its default on the current login, including subscriptions
+  # that do not have access to the platform model-list endpoint.
+  @impl true
+  def recovery_models(_context, _refused), do: {:ok, [nil]}
+
+  @recovery_expired "Claude OAuth access token has expired"
+  @recovery_auth_unavailable "Claude recovery could not read the sign-in"
+  @recovery_reset "Claude login is unavailable to a Keychain-free check; waiting for the usage reset"
+  @recovery_environment_js """
+  const fs = require("node:fs");
+  const {spawnSync} = require("node:child_process");
+  const [path, kind, executable, ...args] = process.argv.slice(1);
+  function fail(result) {
+    process.stdout.write(JSON.stringify({type:"result", is_error:true, result}) + "\\n");
+    process.exit(1);
+  }
+  let value;
+  try { value = fs.readFileSync(path, "utf8").trim(); }
+  catch (error) {
+    if (kind === "subscription" && error.code === "ENOENT")
+      fail(#{JSON.encode!(@recovery_reset)});
+    fail(#{JSON.encode!(@recovery_auth_unavailable)});
+  }
+  const env = {...process.env};
+  if (kind === "subscription") {
+    let login;
+    try { login = JSON.parse(value).claudeAiOauth; }
+    catch { fail(#{JSON.encode!(@recovery_auth_unavailable)}); }
+    if (!login || typeof login.accessToken !== "string" || !login.accessToken.trim())
+      fail(#{JSON.encode!(@recovery_auth_unavailable)});
+    if (Number.isFinite(login.expiresAt) && login.expiresAt <= Date.now())
+      fail(#{JSON.encode!(@recovery_expired)});
+    env.CLAUDE_CODE_OAUTH_TOKEN = login.accessToken;
+  } else {
+    if (!value) fail(#{JSON.encode!(@recovery_auth_unavailable)});
+    env.ANTHROPIC_API_KEY = value;
+  }
+  const result = spawnSync(executable, args, {env, stdio:"inherit"});
+  process.exit(result.status ?? 1);
+  """
+
+  @impl true
+  def recovery_cli(%{home: home, kind: kind, path: path}, executable, args, ordinary) do
+    program = Support.shell_quote(@recovery_environment_js)
+    credential = Support.shell_quote(Path.join(home, @credential_file))
+    environment = ~s(env -i PATH=#{path} HOME="$scratch" CLAUDE_CONFIG_DIR="$scratch")
+
+    """
+    if [ "$(/usr/bin/uname -s)" = Darwin ]; then
+      #{environment} node -e #{program} -- #{credential} #{kind} #{executable} #{args}
+    else
+      #{ordinary}
+    fi
+    """
+  end
+
+  @impl true
+  def recovery_login_expired?(error),
+    do: error in [@recovery_expired, "Failed to authenticate: OAuth session expired and could not be refreshed"]
+
+  @impl true
+  def recovery_by_reset?(error), do: error == @recovery_reset
+
   # Subscription inference and refresh belong to Claude Code. The optional fetcher
   # supplies synthetic catalog responses for the catalog derivation tests.
   defp catalog_getter(%{credential_kind: :subscription, options: options}) do
@@ -469,12 +883,7 @@ defmodule Tightbeam.Harness.Claude do
   end
 
   defp catalog_getter(%{credential_kind: :api_key} = state) do
-    credential_path =
-      Tightbeam.Credentials.credential_path(
-        state.base_dir,
-        Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
-        credential_provider()
-      )
+    credential_path = Support.catalog_credential_path(state, __MODULE__)
 
     case Map.get(state, :host_config, %{ssh: nil}).ssh do
       nil -> local_api_key_getter(state, credential_path)
@@ -553,6 +962,7 @@ defmodule Tightbeam.Harness.Claude do
       home_env: "CLAUDE_CONFIG_DIR",
       credential_file: @credential_file,
       credential_live_kind: :api_key,
+      capacity: Support.oauth_capacity_vector(),
       credential_live: %{
         live_fixture: Application.app_dir(:tightbeam, "priv/credential_live/claude-live.json"),
         dead_fixture: Application.app_dir(:tightbeam, "priv/credential_live/claude-dead.json")
@@ -599,6 +1009,15 @@ defmodule Tightbeam.Harness.Claude do
       cli_name: "claude",
       cli_version: "claude vector 1.0",
       probe_path: :discovered,
+      conversation_missing: %{
+        "code" => -32_002,
+        "message" => "Resource not found",
+        "data" => %{"sessionId" => "0c2e769f-2e0b-4aeb-bc97-cd4919409b5d"}
+      },
+      account_out: %{
+        "message" => "Internal error: You've hit your weekly limit · resets Aug 15, 12am (UTC)",
+        "data" => %{"errorKind" => "rate_limit"}
+      },
       auth_events: [
         %{
           case: "positive",
@@ -912,17 +1331,26 @@ defmodule Tightbeam.Harness.Claude do
   def installed_adapter(adapter_root),
     do: Path.join([adapter_root, "node_modules", ".bin", "claude-agent-acp"])
 
+  # What claude-agent-acp answers for a session with no transcript
+  # (`RequestError.sessionNotFound`).
+  @impl true
+  def conversation_missing?(%{"code" => -32_002}), do: true
+  def conversation_missing?(_reason), do: false
+
   @impl true
   def failure_evidence(%{"data" => %{"errorKind" => "rate_limit"}} = reason, context) do
+    account_quota? = reason |> without_acp_prefix() |> claude_account_quota?()
+
     case context.origin do
       :compactor ->
-        %{class: "rate-limit-dead", authoritative?: claude_account_quota?(reason)}
+        %{class: "rate-limit-dead", authoritative?: account_quota?}
 
       :turn ->
         %{
           class: "rate-limit-dead",
           reset_at: reset_deadline(reason, context.observed_at),
-          account_quota?: claude_account_quota?(reason)
+          account_quota?: account_quota?,
+          account_wide?: claude_plan_limit?(reason)
         }
     end
   end
@@ -934,14 +1362,32 @@ defmodule Tightbeam.Harness.Claude do
     to: Tightbeam.Harness.Claude.ResetDeadline,
     as: :from_error
 
+  # The plan's monthly spend limit. The reset it states is the weekly limit's.
+  @spend_limit ~r/\Ayou(?:['’]ve| have) hit your monthly spend limit(?: · raise it at \S+)?(?: · your weekly limit resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu
+
+  # The ACP library puts its own label before the provider's message.
+  defp without_acp_prefix(%{"message" => "Internal error: " <> message} = reason),
+    do: %{reason | "message" => message}
+
+  defp without_acp_prefix(reason), do: reason
+
+  # Claude's wording for any plan limit, including one it scopes further.
+  defp claude_plan_limit?(%{"message" => message}) when is_binary(message),
+    do: Regex.match?(~r/you(?:['’]ve| have) hit your|extra usage/iu, message)
+
+  defp claude_plan_limit?(_reason), do: false
+
   # Match only the provider's model-free account messages and optional reset
   # suffix. Extra wording can carry model scope even after an account-like prefix.
   defp claude_account_quota?(%{"data" => %{"errorKind" => "rate_limit"}, "message" => message})
        when is_binary(message) do
-    Regex.match?(
-      ~r/\Ayou(?:['’]ve| have) hit your (?:weekly|[0-9]+-hour|usage) limit[.!]?(?: · resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu,
-      String.trim(message)
-    )
+    message = String.trim(message)
+
+    Regex.match?(@spend_limit, message) or
+      Regex.match?(
+        ~r/\Ayou(?:['’]ve| have) hit your (?:weekly|session|[0-9]+-hour|usage) limit[.!]?(?: · resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu,
+        message
+      )
   end
 
   defp claude_account_quota?(_), do: false

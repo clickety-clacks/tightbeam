@@ -21,7 +21,7 @@ defmodule Tightbeam.FeatureFlagsTest do
             rows = Regex.scan(~r/^\| (.+?) \|/m, body, capture: :all_but_first)
 
             for [name] <- Enum.drop(rows, 2),
-                name != "Automatic account switching on/off",
+                name != "`account-switching`",
                 do: String.trim(name)
 
           _ ->

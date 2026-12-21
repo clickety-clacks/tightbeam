@@ -15,6 +15,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
   @cli Path.expand("../cli/target/release/tightbeam", __DIR__)
   @bundles Path.expand("../priv/kungfu", __DIR__)
   @docs_rule Path.expand("../docs/saved-rules/docs-on-code-completion.toml", __DIR__)
+  @e2e_rule Path.expand("../docs/saved-rules/e2e-on-code-completion.toml", __DIR__)
 
   setup do
     root = Path.join(System.tmp_dir!(), "enzo-workflow-#{System.unique_integer([:positive])}")
@@ -371,6 +372,79 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
       assert %{"attest" => _} = cli!(ctx, args)
       assert {:ok, [["closed"]]} = state.(id)
     end
+
+    # A code assignment opened outside the role's subtree is not covered.
+    outside = reviewer_context(ctx) |> Map.put(:holder, "fixture-reviewer")
+    {id, args} = complete.(outside, "code", [])
+    assert %{"attest" => _} = cli!(outside, args)
+    assert {:ok, [["closed"]]} = state.(id)
+  end
+
+  test "the e2e rule refuses a code completion in its subtree until it names its e2e tests",
+       ctx do
+    previous = Application.get_env(:tightbeam, :subtree_rules)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :subtree_rules),
+        else: Application.put_env(:tightbeam, :subtree_rules, previous)
+    end)
+
+    Application.put_env(:tightbeam, :subtree_rules, true)
+    Roles.create!(ctx.db, "exec:fixture", "owner", "fixture-deliverator")
+    File.cp!(@e2e_rule, Path.join(ctx.session_dir, "e2e.toml"))
+
+    assert %{"rules" => [%{"name" => "e2e-on-code-completion"}]} =
+             cli!(ctx, ["rule", "set", "--role", "exec:fixture", "--file", "e2e.toml"])
+
+    item = work!(ctx, "E2E line on code completion")
+    remedy = "--memento uncle-enzo/e2e-updated=<e2e tests you added or changed>"
+    other = "--memento uncle-enzo/no-e2e-needed=<reason>"
+    state = fn id -> DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id]) end
+
+    complete = fn ctx, effect_kind, extra ->
+      id =
+        cli!(ctx, [
+          "assign",
+          "--subject",
+          "Change " <> effect_kind,
+          "--session",
+          ctx.holder,
+          "--work-item",
+          item,
+          "--effect-kind",
+          effect_kind
+        ])
+        |> Map.fetch!("id")
+
+      {id, ["attest", id, "--kind", "completion", "--note", "Done"] ++ extra}
+    end
+
+    inside = Map.put(ctx, :holder, "fixture-deliverator")
+
+    {bare, args} = complete.(inside, "code", [])
+    {refusal, status} = run_cli(ctx, args)
+    assert status != 0
+    assert refusal =~ remedy
+    assert refusal =~ other
+    assert {:ok, [["open"]]} = state.(bare)
+
+    tests = "journeys/signup.spec.ts"
+    filed = cli!(ctx, args ++ ["--memento", "uncle-enzo/e2e-updated=" <> tests])
+    assert {:ok, [["closed"]]} = state.(bare)
+
+    assert metadata_for(ctx, "attest:" <> filed["attest"]["id"])["uncle-enzo/e2e-updated"] ==
+             [tests]
+
+    {none, args} =
+      complete.(inside, "code", ["--memento", "uncle-enzo/no-e2e-needed=build script only"])
+
+    assert %{"attest" => _} = cli!(ctx, args)
+    assert {:ok, [["closed"]]} = state.(none)
+
+    {policy, args} = complete.(inside, "policy", [])
+    assert %{"attest" => _} = cli!(ctx, args)
+    assert {:ok, [["closed"]]} = state.(policy)
 
     # A code assignment opened outside the role's subtree is not covered.
     outside = reviewer_context(ctx) |> Map.put(:holder, "fixture-reviewer")

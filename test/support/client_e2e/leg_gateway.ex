@@ -121,7 +121,7 @@ defmodule Tightbeam.ClientE2E.LegGateway do
     unless File.regular?(launcher), do: raise("no packaged gateway launcher at #{launcher}")
     opts = Keyword.put(opts, :package_dir, package_dir)
 
-    env =
+    explicit_env =
       [
         {~c"RELEASE_NODE", false},
         {~c"TIGHTBEAM_NODE", false},
@@ -135,6 +135,19 @@ defmodule Tightbeam.ClientE2E.LegGateway do
         {~c"TIGHTBEAM_BASE_DIR", to_charlist(base_dir)},
         {~c"TIGHTBEAM_PORT", to_charlist(Integer.to_string(port))}
       ] ++ extra_env(opts)
+
+    # The leg is its own scratch org: no Tightbeam or release variable from the
+    # caller's environment (another install's advertised url, archive dir or
+    # release root) reaches it, the same hygiene scripts/e2e.sh applies.
+    explicit_names = MapSet.new(explicit_env, &elem(&1, 0))
+
+    inherited_unset =
+      for {name, _} <- System.get_env(),
+          String.starts_with?(name, ["TIGHTBEAM_", "RELEASE_"]),
+          not MapSet.member?(explicit_names, to_charlist(name)),
+          do: {to_charlist(name), false}
+
+    env = inherited_unset ++ explicit_env
 
     # `:wrap` is an argv prefix the launcher runs under (for example a
     # network sandbox); without it the launcher is exec'd directly.
@@ -241,6 +254,21 @@ defmodule Tightbeam.ClientE2E.LegGateway do
     poll_verdict(gateway, "#{harness} on #{host_name}", deadline, poll_ms, progress, nil)
   end
 
+  @doc """
+  The same verdict from summary lines the caller already holds, such as the
+  `lines` of `GET /api/setup-readiness`: the gateway's readiness now, where
+  its log only has the readiness it found at boot.
+  """
+  @spec leg_verdict([String.t()], String.t(), String.t()) ::
+          :ok | {:error, {:not_ready | :no_verdict, String.t()}}
+  def leg_verdict(lines, harness, host_name) do
+    case verdict(lines, "#{harness} on #{host_name}") do
+      :runnable -> :ok
+      {:not_runnable, quoted} -> {:error, {:not_ready, quoted}}
+      :no_verdict -> {:error, {:no_verdict, Enum.join(lines, "\n")}}
+    end
+  end
+
   defp poll_verdict(gateway, leg_name, deadline, poll_ms, progress, last_progress_at) do
     {lines, read_error} = log_lines(gateway.log_path)
 
@@ -284,7 +312,8 @@ defmodule Tightbeam.ClientE2E.LegGateway do
 
   # Strip the Logger console prefix ("12:34:56.789 [info] ") so the summary
   # lines compare against what Tightbeam.Readiness.render/2 actually produced,
-  # indentation intact.
+  # indentation intact. The console writes a blank line after every entry; left
+  # in, it would end a gap's row before its reason.
   # A read failure is kept beside the (empty) lines: a log that could not be
   # read must not be reported as a gateway that never published its verdict.
   defp log_lines(path) do
@@ -294,6 +323,7 @@ defmodule Tightbeam.ClientE2E.LegGateway do
           content
           |> String.split("\n")
           |> Enum.map(&String.replace(&1, ~r/^\d{2}:\d{2}:\d{2}\.\d+ (?:[^\[]*)?\[[a-z]+\] /, ""))
+          |> Enum.reject(&(String.trim(&1) == ""))
 
         {lines, nil}
 

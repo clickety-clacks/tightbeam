@@ -4,7 +4,6 @@ defmodule Tightbeam.EscalationTest do
 
   alias Tightbeam.{
     ConditionFacts,
-    ConnRegistry,
     DB,
     Devices,
     Escalation,
@@ -54,7 +53,6 @@ defmodule Tightbeam.EscalationTest do
         model: nil
       })
 
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     start_supervised!(

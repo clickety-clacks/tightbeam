@@ -660,6 +660,75 @@ build ID after verification and authorization, and restart the service as a
 separate operation. If the process exits before that restart, the service still
 starts the currently selected complete build.
 
+On a production systemd host, the install-and-restart step is
+`tightbeam deploy`, described next, in place of the separate select and restart
+above. The other steps (backup, relearn, the
+checks after starting) stay as written.
+
+## Production hosts: install and restart with `tightbeam deploy`
+
+`tightbeam deploy` stages and selects the release package, writes any approved
+systemd unit file or drop-in, reloads systemd when needed, and restarts the
+service once. Around those changes it records who deployed what build to which
+host, when, under whose approval and with what result, and it tells the work
+item's owner. It checks that the approval and records exist and match. It does
+not prove or sign them, and it does not stop someone who changes the host
+another way.
+
+Run it on the production host, in the Tightbeam session that holds an open
+assignment on the deploy's work item. The approval is the owner's existing yes
+to the exact change: either an operator decision request the owner ruled
+`approve`, or an artifact on the work item holding the owner's
+`deploy-approval decision=approve approvedBy=user:<owner> source=<where>` line.
+The text approved must contain exactly one change block naming the host, the
+service, the restart, and each item's SHA-256:
+
+```
+deploy-change host=<host> service=tightbeam.service restart=yes [reload=yes]
+deploy-item package sha256=<package SHA-256 from SHA256SUMS>
+deploy-item config sha256=<file SHA-256> path=<installed path>
+```
+
+Use the CLI from the release being installed, extracted to a temporary
+directory:
+
+```sh
+deploy_cli_dir=$(mktemp -d)
+trap 'rm -rf "$deploy_cli_dir"' EXIT HUP INT TERM
+tar -xzf <release-package.tgz> -C "$deploy_cli_dir"
+"$deploy_cli_dir/tightbeam/bin/tightbeam" deploy \
+  --host <host> --service tightbeam.service \
+  --assignment <assignment-id> --approval <decision-or-artifact-id> \
+  --release-tag <release-tag> --package <release-package.tgz> \
+  --sums SHA256SUMS --provenance release-provenance.json
+```
+
+For a service unit or drop-in, add `--config <artifact-id>:<installed path>`
+for each recorded file; the approval must also say `reload=yes`. The command
+runs host changes with the caller's own privileges.
+
+What it records, on the assignment:
+
+1. Before the host changes, a `deploy-attempt` progress attest per item and a
+   notice to the owner's session.
+2. It waits up to `--notice-wait` (default 5m) for each start notice to be
+   delivered before restarting. If a notice is not delivered in time, it does
+   not restart, records `not-in-effect`, and says the restart is still owed.
+3. After the restart, a readback artifact (what `/version` and systemd report),
+   a `deploy-result` progress attest with `in-effect`, `not-in-effect`,
+   `unchanged` or `unknown`, and a second notice to the owner.
+
+If the run ends before it records a result, or records `unknown`, any session
+holding an open assignment on the same work item can finish it later:
+
+```sh
+tightbeam deploy --readback <attempt-id> --work-item <work-item-id> --assignment <its assignment>
+```
+
+Readback reads the host named in the recorded attempt and files the result and
+the owner's notice. It never installs, reloads or restarts anything, and it
+refuses an attempt that already has a determinate result.
+
 ## What the stop actually does
 
 `Application.prep_stop/1` sets a `draining` flag and then waits, polling every

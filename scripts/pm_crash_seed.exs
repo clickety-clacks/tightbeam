@@ -50,7 +50,13 @@ cli = Path.expand("cli/target/release/tightbeam")
   System.cmd(
     "sh",
     ["-c", "cat $HOME/tb-test-keys/anthropic | #{cli} onboard anthropic --api-key --as-user carla"],
-    env: [{"TIGHTBEAM_BASE_DIR", base}],
+    cd: base,
+    env: [
+      {"TIGHTBEAM_BASE_DIR", base},
+      {"TIGHTBEAM_SESSION_DISCOVERY_ROOT", base},
+      {"TIGHTBEAM_URL", nil},
+      {"TIGHTBEAM_TOKEN", nil}
+    ],
     stderr_to_stdout: true
   )
 

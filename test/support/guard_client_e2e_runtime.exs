@@ -1,8 +1,10 @@
 defmodule GuardClientWire do
   import ExUnit.Assertions
-  alias Tightbeam.{Model, ConnRegistry, DB, Gateway, Org, Rules}
+  alias Tightbeam.{Model, DB, Gateway, Org, Rules}
   alias Tightbeam.ClientE2E.{Journeys, SimClient}
   alias Tightbeam.Wire.Router
+
+  @cli_token "tbc_client_e2e"
 
   def run(base, selected) do
     {:ok, supervisor} = Supervisor.start_link([], strategy: :one_for_one)
@@ -29,7 +31,10 @@ defmodule GuardClientWire do
     {:ok, %{token: token}} =
       SimClient.pair("127.0.0.1", ctx.port, device_id: "sim-j0", claimed_name: "Carla")
 
-    {:ok, client} = SimClient.connect("127.0.0.1", ctx.port, token, device_id: "sim-j0")
+    {:ok, _main_key} = SimClient.seed_main("127.0.0.1", ctx.port, token)
+
+    {:ok, client} =
+      SimClient.connect("127.0.0.1", ctx.port, token, device_id: "sim-j0", cli_token: @cli_token)
 
     {journey_ctx, rows} = Journeys.run(journey_ctx(ctx, client), "J0")
     SimClient.disconnect(journey_ctx.client)
@@ -49,25 +54,28 @@ defmodule GuardClientWire do
     {:ok, %{token: token}} =
       SimClient.pair("127.0.0.1", ctx.port, device_id: "sim-bad-id", claimed_name: "Carla")
 
-    {:ok, client} = SimClient.connect("127.0.0.1", ctx.port, token, device_id: "sim-bad-id")
-    watermark = SimClient.mark(client)
-    key = Org.personal_session_key(client.user_id)
+    {:ok, _main_key} = SimClient.seed_main("127.0.0.1", ctx.port, token)
 
-    :ok =
-      Tightbeam.ClientE2E.WS.send_text(
-        client.ws,
-        JSON.encode!(%{
-          "type" => "message",
-          "id" => "nope",
-          "sessionKey" => key,
-          "content" => "hi"
-        })
+    {:ok, client} =
+      SimClient.connect("127.0.0.1", ctx.port, token,
+        device_id: "sim-bad-id",
+        cli_token: @cli_token
       )
 
-    assert {:ok, frame, client} =
-             SimClient.await(client, watermark, &(&1["type"] == "error"), 5_000)
+    key = Org.personal_session_key(client.user_id)
 
-    assert frame["code"] == "invalid_message"
+    # SimClient.post/3 only mints well-formed ids, so the malformed one goes
+    # through the same REST send by hand.
+    {status, body} =
+      SimClient.post_json_as(client, @cli_token, "/agent/dispatch", %{
+        "verb" => "post",
+        "sessionKey" => key,
+        "asUser" => client.user_id,
+        "params" => %{"clientMessageId" => "nope", "deviceId" => "sim-bad-id", "content" => "hi"}
+      })
+
+    assert status == 400
+    assert body["error"]["code"] == "invalid_message"
     SimClient.disconnect(client)
   end
 
@@ -92,10 +100,7 @@ defmodule GuardClientWire do
 
     :ok = Tightbeam.Schema.ensure_all(db)
 
-    start_supervised!(%{
-      id: :client_e2e_conn_registry,
-      start: {ConnRegistry, :start_link, [[name: Tightbeam.ConnRegistry]]}
-    })
+    start_supervised!({Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub})
 
     handlers = Gateway.handlers(%{db: db, base_dir: base_dir, port: 0})
     Rules.load!(Path.join(base_dir, "no-rules"), Map.keys(handlers))
@@ -105,8 +110,7 @@ defmodule GuardClientWire do
         db: db,
         base_dir: base_dir,
         handlers: handlers,
-        conn_registry: Tightbeam.ConnRegistry,
-        cli_token: "tbc_client_e2e",
+        cli_token: @cli_token,
         session_status: fn _key -> nil end,
         defaults: %{
           archetype: "default",

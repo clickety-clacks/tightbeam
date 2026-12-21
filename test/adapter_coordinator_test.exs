@@ -259,6 +259,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
 
     assert {:error, {:launch_refused, %{code: "credential_writer_busy"}}} =
              Task.await(checkout, 15_000)
+
     assert %{failures: 0, circuit: :closed, pid: nil} = :sys.get_state(coordinator).adapters[key]
 
     checkout = Task.async(fn -> AdapterCoordinator.adapter_for(coordinator, key) end)
@@ -3502,7 +3503,9 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert marker.sender == "process:tightbeam"
     assert marker.attention_tier == 0
 
-    assert Tightbeam.Wire.Payloads.server_message(marker)["attentionTier"] == 0
+    assert Tightbeam.StateResources.message(
+             Tightbeam.StateResources.query_message(ctx.db, marker.id)
+           )["attentionTier"] == 0
   end
 
   test "a session resident on the adapter is told even with no turn in flight", ctx do

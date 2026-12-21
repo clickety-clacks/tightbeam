@@ -383,7 +383,7 @@ defmodule Tightbeam.SessionLane do
         do: Map.put(audit, :principal_ref, assignment_stop_principal_ref(audit.principal)),
         else: nil
 
-    {:ok, {result, route_publication}} =
+    {:ok, {result, _route_publication}} =
       Ledger.measure_finish(state.db, fn ->
         tx =
           DB.transaction_then(
@@ -458,7 +458,6 @@ defmodule Tightbeam.SessionLane do
 
     case result do
       {:ok, message_id} ->
-        publish_route_publication(route_publication)
         notify_terminal(state, state.current_seq)
         reply = {:ok, %{seq: state.current_seq, message_id: message_id}}
         # Assignment stops rely on the ACP session/cancel notification sent by
@@ -887,6 +886,31 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
+  defp harness_parked?(%{provider_accounts_enabled: true} = state) do
+    account = Tightbeam.SessionAccountPins.effective_sql("session", "serving.accountId")
+
+    DB.read_transaction!(state.db, fn txn ->
+      case DB.Txn.q(
+             txn,
+             """
+             SELECT session.harness, COALESCE(account.slot,'shared'), session.host
+             FROM sessions session
+             LEFT JOIN account_serving serving
+               ON serving.harness=session.harness AND serving.host=session.host
+             LEFT JOIN provider_accounts account ON account.id=#{account}
+             WHERE session.sessionKey=?1
+             """,
+             [state.session_key]
+           ) do
+        [[harness, slot, host]] ->
+          Tightbeam.HarnessRouteCustody.turn_parked_in_txn?(txn, {harness, slot, host})
+
+        [] ->
+          false
+      end
+    end)
+  end
+
   defp harness_parked?(state) do
     case DB.query(state.db, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [
            state.session_key
@@ -976,6 +1000,11 @@ defmodule Tightbeam.SessionLane do
         end
 
       :busy ->
+        state
+
+      :claim_head_changed ->
+        # Re-enter through the regular lane checks with a fresh candidate.
+        send(self(), :nudge)
         state
 
       result when result in [:none, :held] ->
@@ -1098,28 +1127,34 @@ defmodule Tightbeam.SessionLane do
     # Alert routing settles on prompt receipt. The turn itself records work failure.
     receipt_status = if refused?, do: "delivered", else: terminal
 
-    transaction =
+    finish = fn action, spare? ->
       Ledger.measure_finish(state.db, fn ->
         tx =
           DB.transaction_then(
             state.db,
             fn txn ->
+              txn = %{txn | spare_side_records?: spare?}
+
               if Ledger.finish_in_txn(txn, seq, terminal, error, terminal_opts) do
                 # Reminder consumption belongs to the winning terminal transition,
-                # not the runner's optional response-record callback. The fallback
-                # terminal path applies the same fenced transition below.
-                if terminal == "delivered",
-                  do: Tightbeam.ReminderDelivery.delivered_in_txn(txn, seq)
+                # not the runner's response record.
+                if terminal == "delivered" do
+                  DB.Txn.side_record(txn, "reminder delivery", fn ->
+                    Tightbeam.ReminderDelivery.delivered_in_txn(txn, seq)
+                  end)
+                end
 
-                recorded = if is_function(in_txn, 1), do: in_txn.(txn), else: nil
+                recorded = if is_function(action, 1), do: action.(txn), else: nil
 
                 route_publication =
-                  HarnessHealth.settle_other_route_in_txn(
-                    txn,
-                    seq,
-                    receipt_status,
-                    System.system_time(:millisecond)
-                  )
+                  DB.Txn.side_record(txn, "alert route settlement", fn ->
+                    HarnessHealth.settle_other_route_in_txn(
+                      txn,
+                      seq,
+                      receipt_status,
+                      System.system_time(:millisecond)
+                    )
+                  end)
 
                 {true, {:terminal_recorded, recorded, route_publication}}
               else
@@ -1135,10 +1170,15 @@ defmodule Tightbeam.SessionLane do
 
         {match?({:ok, {true, _}}, tx), tx}
       end)
+    end
 
-    required_record? = refused? or not is_nil(prewrite_evidence)
+    # A delivered turn never ends without its answer. The second attempt gives
+    # up the side records that fail, not the answer; if the answer itself cannot
+    # be saved, the turn stays running and recovery ends it as interrupted.
+    delivered? = terminal == "delivered"
+    required_record? = delivered? or refused? or not is_nil(prewrite_evidence)
 
-    case transaction do
+    case finish.(in_txn, false) do
       {:ok, {won, recorded}} ->
         finish_result(state, seq, terminal, error, publish, after_commit, won, recorded)
 
@@ -1150,45 +1190,7 @@ defmodule Tightbeam.SessionLane do
           inspect(reason, limit: 20)
         )
 
-        fallback =
-          Ledger.measure_finish(state.db, fn ->
-            tx =
-              DB.transaction_then(
-                state.db,
-                fn txn ->
-                  if Ledger.finish_in_txn(txn, seq, terminal, error, terminal_opts) do
-                    if terminal == "delivered",
-                      do: Tightbeam.ReminderDelivery.delivered_in_txn(txn, seq)
-
-                    recorded =
-                      if required_record? and is_function(in_txn, 1),
-                        do: in_txn.(txn),
-                        else: nil
-
-                    route_publication =
-                      HarnessHealth.settle_other_route_in_txn(
-                        txn,
-                        seq,
-                        receipt_status,
-                        System.system_time(:millisecond)
-                      )
-
-                    {true, {:terminal_recorded, recorded, route_publication}}
-                  else
-                    {false, nil}
-                  end
-                end,
-                fn txn, result ->
-                  Tightbeam.Wakes.row_commit_in_txn(txn, [])
-                  result
-                end,
-                data_kind: "row-commit-effects"
-              )
-
-            {match?({:ok, {true, _}}, tx), tx}
-          end)
-
-        case fallback do
+        case finish.(if(required_record?, do: in_txn), delivered?) do
           {:ok, {won, recorded}} ->
             finish_result(
               state,
@@ -1261,10 +1263,9 @@ defmodule Tightbeam.SessionLane do
 
     case finish_result do
       :ok ->
-        {recorded, route_publication} = split_terminal_recorded(recorded)
+        {recorded, _route_publication} = split_terminal_recorded(recorded)
 
         if is_function(after_commit, 1), do: after_commit.(recorded)
-        publish_route_publication(route_publication)
 
         if publish do
           publish.(terminal)
@@ -1287,9 +1288,9 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  # At-least-once publication: the runner already broadcast the
-  # assistant message + turn-state during the turn; here we ensure the terminal
-  # row is marked published. The publisher hook is injected by the composition
+  # At-least-once publication: the runner already recorded the assistant
+  # message during the turn; here we ensure the terminal row is marked
+  # published. The publisher hook is injected by the composition
   # root; in E1 the ledger's publishedAt marking is the observable seam.
   defp publish_terminal(state, seq), do: Ledger.mark_published(state.db, seq)
 
@@ -1468,9 +1469,4 @@ defmodule Tightbeam.SessionLane do
     do: {recorded, route_publication}
 
   defp split_terminal_recorded(recorded), do: {recorded, nil}
-
-  defp publish_route_publication(nil), do: :ok
-
-  defp publish_route_publication(%{plan: plan}) when is_list(plan),
-    do: Tightbeam.EventLog.publish(plan)
 end

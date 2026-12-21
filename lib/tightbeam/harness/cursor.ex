@@ -36,11 +36,33 @@ defmodule Tightbeam.Harness.Cursor do
   @impl true
   def id, do: :cursor
 
+  @capacity_unsupported "Cursor does not report subscription quota to Tightbeam."
+
+  @impl true
+  def capacity_reporting?, do: false
+
+  @impl true
+  def capacity_usage(_target, _request), do: {:unsupported, @capacity_unsupported}
+
   @impl true
   def wire_name, do: "cursor"
 
+  @no_renewal "Cursor signs in with an API key, which does not expire"
+
+  @impl true
+  def sign_in_renewal_due(_context), do: {:no_renewal, @no_renewal}
+
+  @impl true
+  def renew_sign_in(_context), do: {:no_renewal, @no_renewal}
+
+  @impl true
+  def renews_as_account_writer?, do: false
+
   @impl true
   def credential_provider, do: :cursor
+
+  @impl true
+  def credential_file, do: @api_key_file
 
   @impl true
   def credential_env_vars, do: ["CURSOR_API_KEY"]
@@ -90,6 +112,37 @@ defmodule Tightbeam.Harness.Cursor do
       {:ok, "Cursor execution launcher present"}
     end
   end
+
+  # Cursor's execution identity is a dedicated local user, so it runs only on
+  # the gateway's own host.
+  @impl true
+  def local_only?, do: true
+
+  # The dedicated identity's launcher pins PATH, so the rails hooks carry the
+  # helper directory ahead of the adapter's PATH.
+  @impl true
+  def rails_path(adapter_path), do: helper_path_dir() <> ":" <> adapter_path
+
+  # A projected home is readied for the dedicated identity: its runtime, access
+  # to the credential bank and its rails, whose digest the launch checks.
+  @impl true
+  def home_projected(home, %{config: config} = context) do
+    prepare_projection_runtime!(home)
+    grant_bank_access!(context.base_dir, Map.get(config, :cursor_execution_home))
+
+    sha256 =
+      project_execution_rails!(
+        Map.get(config, :cursor_execution_home),
+        context.rails,
+        path: context.rails_path,
+        publisher: Map.get_lazy(config, :cursor_rails_publisher, context.publisher)
+      )
+
+    [cursor_rails_sha256: sha256]
+  end
+
+  @impl true
+  def process_identity_dir(home), do: Path.join(home, ".tightbeam")
 
   @impl true
   def preflight_launch(target, _home, opts) do
@@ -436,6 +489,103 @@ defmodule Tightbeam.Harness.Cursor do
 
   def harvest_credential(_target, _home), do: nil
 
+  # Cursor reads one machine-wide API key from the credential store, not from
+  # a home, so it has no separate login homes to sign in.
+  @impl true
+  def account_shared_entries(_target, _machine), do: []
+
+  @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    # cursor-agent takes its key only from CURSOR_API_KEY; the bare key is
+    # banked outside every home and injected at spawn.
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "Cursor API key",
+       "path" => Path.join(path, @api_key_file),
+       "template" => "{{secret}}",
+       "keyVariable" => "CURSOR_API_KEY",
+       # Cursor documents /v0/me with HTTP Basic authentication: the key is
+       # the username and the password is empty.
+       "validate" => %{
+         "name" => "cursor",
+         "method" => "GET",
+         "url" => "https://api.cursor.com/v0/me",
+         "headers" => %{"authorization" => "Basic {{secretBasic}}"}
+       }
+     }}
+  end
+
+  @impl true
+  def account_sign_in(_target, _home, _opts) do
+    {:error,
+     %{
+       code: "account_sign_in_unsupported",
+       message: "Cursor uses one API key per machine; add it with tightbeam onboard cursor."
+     }}
+  end
+
+  @impl true
+  def account_complete_sign_in(_target, _home, _opts), do: {:error, :account_sign_in_unsupported}
+
+  @impl true
+  def account_credential_entries, do: []
+
+  @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: String.trim(bytes) <> "\n"
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  @impl true
+  def credential_auth_dir(base_dir, _home), do: Tightbeam.Credentials.store_dir(base_dir, credential_provider())
+
+  # Cursor's pinned loader merges defaults into this version-only seed,
+  # validates the completed document, and replaces the file atomically. Seed
+  # the non-secret canonical document beside the banked key before home
+  # reconciliation. Reconciliation projects a read-only copy; the fresh Cursor
+  # process can then replace it inside the group-writable home with its own
+  # writable runtime copy. An existing canonical preference file is operator
+  # state and remains untouched.
+  @impl true
+  def credential_banked(dir) do
+    path = Path.join(dir, @credential_file)
+
+    case :file.open(path, [:write, :exclusive, :binary]) do
+      {:ok, io} ->
+        :ok = :file.write(io, @initial_cli_config)
+        :ok = :file.close(io)
+        File.chmod!(path, 0o600)
+
+      {:error, :eexist} ->
+        :ok
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "seed Cursor preferences", path: path
+    end
+
+    :ok
+  end
+
+  @impl true
+  def onboard_command_flags, do: " --api-key"
+
   @impl true
   def credential_live?(_target, _home, _opts),
     do: {:unknown, :no_captured_cursor_liveness_fixtures}
@@ -505,6 +655,17 @@ defmodule Tightbeam.Harness.Cursor do
 
   @impl true
   def classify_subagent_event(_event), do: :skip
+
+  # What `cursor-agent acp` answers when it has no store for the session.
+  @impl true
+  def conversation_missing?(%{"code" => -32_602, "data" => %{"message" => message}})
+      when is_binary(message),
+      do: Regex.match?(~r/\ASession ".*" not found\z/, message)
+
+  def conversation_missing?(_reason), do: false
+
+  @impl true
+  def failure_evidence(_reason, _context), do: %{}
 
   @impl true
   def fetch_catalog(state) do
@@ -636,6 +797,7 @@ defmodule Tightbeam.Harness.Cursor do
       home_scope: wire_name(),
       home_env: "CURSOR_CONFIG_DIR",
       credential_file: @api_key_file,
+      capacity: Support.unsupported_capacity_vector(@capacity_unsupported),
       credential_live: :unsupported,
       credential_live_unknown_reason: :no_captured_cursor_liveness_fixtures,
       credential_live_divergence: "DIV-CREDENTIAL-LIVE-CURSOR-NO-FIXTURES",
@@ -669,6 +831,13 @@ defmodule Tightbeam.Harness.Cursor do
       session_meta: %{instructions: "vector guidance"},
       cli_version: "cursor-agent vector 1.0",
       probe_path: :discovered,
+      conversation_missing: %{
+        "code" => -32_602,
+        "message" => "Invalid params",
+        "data" => %{"message" => ~s(Session "6f1d1c0e-1111-4222-8333-944444444444" not found)}
+      },
+      # One API key serves the whole machine, so there is no second account.
+      account_out: {:unsupported, "DIV-CURSOR-MACHINE-WIDE-API-KEY"},
       auth_events: [
         %{
           case: "positive",
@@ -719,6 +888,12 @@ defmodule Tightbeam.Harness.Cursor do
         "process_markers" => ["cursor-agent acp"]
       }
     }
+
+    profile =
+      Map.put(profile, :account, %{
+        expected: {:refused, "account_sign_in_unsupported"},
+        support: {:unsupported, "DIV-CURSOR-MACHINE-WIDE-API-KEY"}
+      })
 
     vectors = Support.conformance_vectors(__MODULE__, profile)
 

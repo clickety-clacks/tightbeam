@@ -3473,10 +3473,14 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
     :ok = run_storage_steps(db, @wake_storage_upgrade_phase, __MODULE__)
+    :ok = ensure_session_account_pins(db)
+    :ok = ensure_user_related_accounts(db)
+
+    if Tightbeam.AccountWriter.enabled?(%{provider_accounts_enabled: provider_accounts_enabled}),
+      do: :ok = Tightbeam.AccountWriter.ensure_schema(db)
 
     if provider_accounts_enabled do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
-      :ok = Tightbeam.AccountWriter.ensure_schema(db)
       :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
       :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
       :ok = Tightbeam.HarnessHealth.ModelRateLimit.ensure_account_schema(db)
@@ -3492,6 +3496,41 @@ defmodule Tightbeam.Schema do
       :ok -> :ok
       {:error, error} -> raise error
     end
+  end
+
+  # A session pinned to one provider account; see Tightbeam.SessionAccountPins.
+  defp ensure_session_account_pins(db) do
+    {:ok, _} =
+      DB.transaction(db, fn txn ->
+        Txn.exec(txn, """
+        CREATE TABLE IF NOT EXISTS session_account_pins (
+          sessionKey TEXT PRIMARY KEY NOT NULL,
+          accountId TEXT NOT NULL,
+          pinnedAt INTEGER NOT NULL,
+          pinnedBy TEXT
+        )
+        """)
+      end)
+
+    :ok
+  end
+
+  # A user's accounts on other services; see Tightbeam.UserAccounts.
+  defp ensure_user_related_accounts(db) do
+    {:ok, _} =
+      DB.transaction(db, fn txn ->
+        Txn.exec(txn, """
+        CREATE TABLE IF NOT EXISTS user_related_accounts (
+          userId TEXT NOT NULL REFERENCES users(userId),
+          service TEXT NOT NULL,
+          account TEXT NOT NULL,
+          isDefault INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (userId, service, account)
+        )
+        """)
+      end)
+
+    :ok
   end
 
   defp upgrade_compactor_model_rate_limit_source(db) do

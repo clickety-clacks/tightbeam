@@ -12,7 +12,10 @@ defmodule Tightbeam.Harness.Pi do
   alias Tightbeam.PiProvider.OpenCodeGo
 
   @models_json "models.json"
-  @launcher "tightbeam-launch-pi"
+  # The .cjs extension makes Node load the launcher as CommonJS whatever
+  # package.json encloses the base directory; an extensionless file under a
+  # "type": "module" package is loaded as an ES module and cannot `require`.
+  @launcher "tightbeam-launch-pi.cjs"
   @external_resource Path.expand("../../../priv/pi-launcher.cjs", __DIR__)
   @launcher_template File.read!(@external_resource)
 
@@ -216,6 +219,15 @@ defmodule Tightbeam.Harness.Pi do
     {@pi_agent_settled, @pi_agent_settled_patched}
   ]
 
+  # OpenCode Go answers a request on a used-up plan with HTTP 429 and
+  # `{"type":"error","error":{"type":"GoUsageLimitError","message":"Weekly usage
+  # limit reached. Resets in 3 days. ..."}}`. Pi does not retry it, and its final
+  # error is the status followed by that body or by the message alone.
+  @plan_limit ~r/\bGoUsageLimitError\b|\b(?:5-hour|weekly|monthly) usage limit reached\. Resets in /i
+
+  # The reset that message states: "3 days", "2hr 5min" or "12min".
+  @plan_reset ~r/\bResets in (?:(?<days>\d+) days?|(?:(?<hours>\d+)hr )?(?<minutes>\d+)min)\b/i
+
   @credential_file "auth.json"
   @probe_model %Model{family: "opencode-go/gpt-5.6-luna", effort: "medium", context: nil}
   @identity_skill "served-identity"
@@ -231,11 +243,36 @@ defmodule Tightbeam.Harness.Pi do
   @impl true
   def id, do: :pi
 
+  @capacity_unsupported "Pi serves API-key and local endpoints that report no subscription quota."
+
+  @impl true
+  def capacity_reporting?, do: false
+
+  @impl true
+  def capacity_usage(_target, _request), do: {:unsupported, @capacity_unsupported}
+
   @impl true
   def wire_name, do: "pi"
 
+  # Pi's own renewal (`pi auth print-bearer-token --min-expiry`) applies only to
+  # OAuth sign-ins. Tightbeam's Pi signs in to OpenCode Go and named local
+  # providers with API keys, which do not expire.
+  @no_renewal "Pi signs in with API keys (OpenCode Go and local providers), which do not expire"
+
+  @impl true
+  def sign_in_renewal_due(_context), do: {:no_renewal, @no_renewal}
+
+  @impl true
+  def renew_sign_in(_context), do: {:no_renewal, @no_renewal}
+
+  @impl true
+  def renews_as_account_writer?, do: false
+
   @impl true
   def credential_provider, do: :opencode_go
+
+  @impl true
+  def credential_file, do: @credential_file
 
   @impl true
   def legacy_credential_names(:local_openai, %Model{family: family}) do
@@ -249,6 +286,10 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def runtime_credential_providers, do: [:opencode_go, :local_openai]
+
+  # Endpoints the operator names are local OpenAI-compatible providers.
+  @impl true
+  def named_credential_provider, do: :local_openai
 
   @impl true
   def persisted_credential_provider(provider) when provider in ["opencode_go", :opencode_go],
@@ -282,6 +323,11 @@ defmodule Tightbeam.Harness.Pi do
   @doc false
   def private_home(%{base_dir: base_dir}, "shared") do
     Path.join([base_dir, "work", "pi-readiness-home"])
+  end
+
+  # Each provider account runs in its own adapter with its own private HOME.
+  def private_home(%{base_dir: base_dir}, "acct_" <> _ = account_id) do
+    Path.join([base_dir, "work", "pi-account-homes", account_id])
   end
 
   def private_home(%{base_dir: _base_dir} = host, @session_identity_prefix <> session_key) do
@@ -602,8 +648,6 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def reconcile_home(target, home, desired) do
-    desired = Map.put_new(desired, :auth_dir, home)
-
     rails =
       case desired.rails do
         nil ->
@@ -618,7 +662,6 @@ defmodule Tightbeam.Harness.Pi do
 
     result =
       Tightbeam.Homes.reconcile(target, home, %{desired | rails: rails},
-        credential_names: [@credential_file],
         rails_filename: "extensions/tightbeam.ts"
       )
 
@@ -781,6 +824,144 @@ defmodule Tightbeam.Harness.Pi do
   end
 
   @impl true
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["sessions"])
+
+  # Pi signs in to OpenCode Go with the plan's API key, stored in Pi's own
+  # auth.json record shape in the login's PI_CODING_AGENT_DIR.
+  #
+  # Recorded 2026-08-23 against OpenCode Go with a valid key: a Pi-shaped
+  # Responses request returned 200 and Pi reported `stop_reason=stop`. The
+  # floor of 16 output tokens is the provider minimum Pi applies itself. Only a
+  # 401 says the key is bad; another refusal may be about the model.
+  @impl true
+  def api_key_sign_in(target, path, opts) do
+    with {:ok, step} <- account_sign_in(target, path, opts) do
+      {:ok,
+       Map.merge(step, %{
+         "keyVariable" => "OPENCODE_API_KEY",
+         "validate" => %{
+           "name" => "OpenCode Go",
+           "method" => "POST",
+           "url" => "https://opencode.ai/zen/go/v1/responses",
+           "headers" => %{
+             "authorization" => "Bearer {{secret}}",
+             "x-opencode-client" => "pi",
+             "x-opencode-session" => "{{requestId}}",
+             "x-client-request-id" => "{{requestId}}",
+             "content-type" => "application/json"
+           },
+           "body" => %{
+             "model" => "{{model}}",
+             "input" => [
+               %{
+                 "role" => "user",
+                 "content" => [%{"type" => "input_text", "text" => "Reply with OK."}]
+               }
+             ],
+             "max_output_tokens" => 16,
+             "stream" => false,
+             "store" => false
+           },
+           "model" => %{"setting" => "TIGHTBEAM_DEFAULT_MODEL", "prefix" => "opencode-go/"},
+           "rejectedStatuses" => [401]
+         }
+       })}
+    end
+  end
+
+  @impl true
+  def account_sign_in(_target, home, _opts) do
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "OpenCode Go API key",
+       "path" => Path.join(home, @credential_file),
+       "template" => %{"opencode-go" => %{"type" => "api_key", "key" => "{{secret}}"}}
+     }}
+  end
+
+  @impl true
+  def account_complete_sign_in(target, home, _opts) do
+    if credential_ready?(target, home),
+      do: {:ok, %{"identityReason" => "not_exposed_by_provider"}},
+      else: {:error, :account_sign_in_not_ready}
+  end
+
+  @impl true
+  def account_credential_entries, do: [@credential_file]
+
+  @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  # Recorded from Pi 0.84.1 on 2026-08-23. Pi's native file is a provider map,
+  # and `pi auth check --provider opencode-go` accepts this exact API-key shape.
+  # A missing or differently typed key cannot authenticate, so refuse it at the
+  # write seam rather than banking a file that Pi will later report as absent.
+  @impl true
+  def credential_hollow_reason(bytes) do
+    case JSON.decode(bytes) do
+      {:ok, %{"opencode-go" => %{"type" => "api_key", "key" => key}}}
+      when is_binary(key) ->
+        if String.trim(key) == "", do: "opencode-go.key is empty", else: nil
+
+      {:ok, %{"opencode-go" => %{"type" => "api_key"}}} ->
+        "opencode-go.key is missing or is not text"
+
+      {:ok, %{"opencode-go" => %{"type" => type}}} ->
+        "opencode-go.type is #{inspect(type)}; Pi requires api_key"
+
+      {:ok, %{"opencode-go" => _other}} ->
+        "opencode-go is present but is not a Pi API-key record"
+
+      {:ok, _other} ->
+        "the Pi auth.json has no opencode-go API-key record"
+
+      {:error, error} ->
+        "the Pi auth.json is not valid JSON: #{json_error_text(error)}"
+    end
+  end
+
+  # Name the position only; the bytes may hold the key.
+  defp json_error_text({:invalid_byte, offset, _byte}), do: "invalid byte at offset #{offset}"
+  defp json_error_text({:unexpected_end, offset}), do: "unexpected end at offset #{offset}"
+
+  defp json_error_text({:unexpected_sequence, offset, _bytes}),
+    do: "unexpected sequence at offset #{offset}"
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  # Pi reads its auth.json from the agent directory, which is its home.
+  @impl true
+  def credential_auth_dir(_base_dir, home), do: home
+
+  # A daemon seeds OpenCode Go once from an owner-only key file, without the
+  # key passing through an agent or CLI request (docs/ONBOARDING.md).
+  @impl true
+  def daemon_credential(directory) do
+    with {:ok, key} <- Tightbeam.Credentials.read_private_key(directory, "opencode-go-api-key") do
+      {:ok, JSON.encode!(%{"opencode-go" => %{"type" => "api_key", "key" => key}})}
+    end
+  end
+
+  @impl true
+  def onboard_command_flags, do: " --api-key"
+
+  @impl true
   def credential_live?(target, home, opts) do
     PiProvider.for_id(credential_provider()).credential_live?(target, home, opts)
   end
@@ -841,6 +1022,7 @@ defmodule Tightbeam.Harness.Pi do
       home_scope: wire_name(),
       home_env: "PI_CODING_AGENT_DIR",
       credential_file: @credential_file,
+      capacity: Support.unsupported_capacity_vector(@capacity_unsupported),
       credential_live: %{
         live_fixture: Application.app_dir(:tightbeam, "priv/credential_live/codex-live.json"),
         dead_fixture: Application.app_dir(:tightbeam, "priv/credential_live/codex-dead.json")
@@ -903,6 +1085,21 @@ defmodule Tightbeam.Harness.Pi do
       cli_name: cli_binary(),
       cli_version: "0.84.1",
       probe_path: :discovered,
+      conversation_missing: %{
+        "code" => -32_602,
+        "message" => "Invalid params",
+        "data" => "Unknown sessionId: 6f1d1c0e-1111-4222-8333-944444444444"
+      },
+      account_out: %{
+        "message" =>
+          ~s(pi turn failed: 429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached. Resets in 3 days."}),
+        "data" => %{
+          "errorKind" => "pi_turn_failed",
+          "piAttempts" => 1,
+          "finalError" =>
+            ~s(429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached. Resets in 3 days."})
+        }
+      },
       auth_events: [
         %{
           case: "positive",
@@ -1108,7 +1305,7 @@ defmodule Tightbeam.Harness.Pi do
 
   defp ensure_private_home!(target, path, ssh) do
     script =
-      "umask 077; mkdir -p -- #{Support.shell_quote(path)} && chmod 700 -- #{Support.shell_quote(path)}"
+      "umask 077; mkdir -p -- #{Support.shell_quote(path)} && chmod 700 #{Support.shell_quote(path)}"
 
     Support.run!(
       target,
@@ -1132,10 +1329,57 @@ defmodule Tightbeam.Harness.Pi do
     end
   end
 
+  # What pi-acp answers for a session with no stored Pi session file.
   @impl true
-  def failure_evidence(%{"data" => %{"errorKind" => kind}}, %{origin: :turn})
-      when kind in ["pi_retry_exhausted", "pi_turn_failed"],
-      do: %{adapter_retry?: true}
+  def conversation_missing?(%{"code" => -32_602, "data" => "Unknown sessionId: " <> _}),
+    do: true
+
+  def conversation_missing?(_reason), do: false
+
+  @impl true
+  def failure_evidence(
+        %{"data" => %{"errorKind" => kind} = data} = reason,
+        %{origin: :turn} = context
+      )
+      when kind in ["pi_retry_exhausted", "pi_turn_failed"] do
+    error = data["finalError"]
+
+    cond do
+      not is_binary(error) ->
+        %{adapter_retry?: true}
+
+      Regex.match?(@plan_limit, error) ->
+        %{
+          class: "rate-limit-dead",
+          account_quota?: true,
+          adapter_retry?: true,
+          reset_at: reset_deadline(reason, context.observed_at)
+        }
+
+      true ->
+        %{adapter_retry?: true, account_wide?: String.contains?(error, "insufficient_quota")}
+    end
+  end
 
   def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
+  def reset_deadline(%{"data" => %{"finalError" => error}}, observed_at)
+      when is_binary(error) and is_integer(observed_at) do
+    with true <- Regex.match?(@plan_limit, error),
+         %{} = stated <- Regex.named_captures(@plan_reset, error) do
+      [days, hours, minutes] =
+        for unit <- ~w(days hours minutes), do: String.to_integer("0" <> stated[unit])
+
+      observed_at + ((days * 24 + hours) * 60 + minutes) * 60_000
+    else
+      _ -> nil
+    end
+  end
+
+  def reset_deadline(_reason, _observed_at), do: nil
+
+  # An OpenCode Go key belongs to a Go plan, with the plan's usage limits.
+  @impl true
+  def api_key_is_plan?, do: true
 end

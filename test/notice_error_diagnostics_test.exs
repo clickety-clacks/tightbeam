@@ -148,18 +148,6 @@ defmodule Tightbeam.NoticeErrorDiagnosticsTest do
     refute log =~ @private_input
   end
 
-  test "undeliverable marker push logs the failure class without rendering the marker" do
-    marker = %{seq: 1, content: @private_input}
-
-    {:ok, log} =
-      with_log(fn ->
-        Wakes.publish_undeliverable_notice({"wake", "recipient", "owner", marker})
-      end)
-
-    assert log =~ "undeliverable marker push failed: KeyError: key not found"
-    refute log =~ @private_input
-  end
-
   test "a raised internal consumer error stays on the retry path", %{db: db} do
     wake =
       Wakes.schedule(db, %{
@@ -351,13 +339,12 @@ defmodule Tightbeam.NoticeErrorDiagnosticsTest do
         'anthropic','fable','testhost','active',1,1);
       """)
 
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
     lane = __MODULE__.Lane
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
     proxy = start_supervised!({RefuseMissConfirmation, {db, "no such column: #{@private_input}"}})
 
     scheduler =
-      start_scheduler(proxy, delivery_opts: [conn_registry: registry, lane_manager: lane])
+      start_scheduler(proxy, delivery_opts: [lane_manager: lane])
 
     wake = schedule_due(db, "miss-confirmation", %{})
     before = SchedulerMisses.count()

@@ -9,7 +9,7 @@ defmodule Tightbeam.ClientE2ETest do
   2. The ORACLE TABLE's completeness — the duality contract says every step
      carries BOTH columns and that silence is illegal, which is a property a
      test can hold and a code review cannot.
-  3. The SIM CLIENT against a REAL gateway — a real Bandit/Router/Socket stack
+  3. The SIM CLIENT against a REAL gateway — a real Bandit/Router/change-stream stack
      over real `Tightbeam.Gateway` handlers and a real on-disk state.db,
      walking J0 end to end. Nothing here is a fake gateway; the journeys that
      need a live model are the runner script's job, against a real org.
@@ -23,7 +23,7 @@ defmodule Tightbeam.ClientE2ETest do
 
   describe "the sim client against a real gateway" do
     @tag :tmp_dir
-    test "J0 passes: the wire pairs, authenticates, seeds Main and syncs", %{tmp_dir: tmp} do
+    test "J0 passes: the wire enrolls, seeds Main, authenticates and syncs", %{tmp_dir: tmp} do
       File.write!(Path.join(tmp, "wire-case"), "0")
 
       Tightbeam.GuardRuntimeFixture.run!(

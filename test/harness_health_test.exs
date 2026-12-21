@@ -18,14 +18,11 @@ defmodule Tightbeam.HarnessHealthTest do
   # Captured, not invented: immutable process-failure provenance report
   # process-failure-provenance-recon-frozen-214ac797f19e-2026-08-09.md,
   # specimens S1/lifecycle row 221422 and S9/lifecycle row 219529.
+  # codex-acp 2.16.1's shape, which carries no data.
   @captured_codex_rate_limit %{
-    "code" => -32_603,
-    "data" => %{
-      "codexErrorInfo" => "usageLimitExceeded",
-      "message" =>
-        "You've hit your usage limit. Visit the account usage page or try again at Aug 15th, 2026 8:29 PM."
-    },
-    "message" => "Internal error"
+    "code" => -32_003,
+    "message" =>
+      "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Aug 15th, 2026 8:29 PM."
   }
   @captured_claude_rate_limit %{
     "code" => -32_603,
@@ -784,9 +781,7 @@ defmodule Tightbeam.HarnessHealthTest do
   end
 
   test "a busy other-route recipient keeps the recovery notice as a source until ready", ctx do
-    registry = :"health_batch_registry_#{System.unique_integer([:positive])}"
     lane = :"health_batch_lane_#{System.unique_integer([:positive])}"
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
     [child, parent | _] = ctx.sessions
@@ -862,10 +857,7 @@ defmodule Tightbeam.HarnessHealthTest do
     original_prompt = Wakes.get(ctx.db, expected_wake_id).prompt
 
     [carrier_id] =
-      Tightbeam.NoticeBatcher.recover(ctx.db, at + 1_000,
-        conn_registry: registry,
-        lane_manager: lane
-      )
+      Tightbeam.NoticeBatcher.recover(ctx.db, at + 1_000, lane_manager: lane)
 
     carrier = Wakes.get(ctx.db, carrier_id)
 
@@ -933,9 +925,7 @@ defmodule Tightbeam.HarnessHealthTest do
 
   for clearing <- [:resolved, :expired] do
     test "a #{clearing} incident retracts its undelivered review notice", ctx do
-      registry = :"health_clear_registry_#{System.unique_integer([:positive])}"
       lane = :"health_clear_lane_#{System.unique_integer([:positive])}"
-      start_supervised!({Tightbeam.ConnRegistry, name: registry})
       start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
       [child, parent | _] = ctx.sessions
@@ -1045,10 +1035,7 @@ defmodule Tightbeam.HarnessHealthTest do
 
       assert :ok = Ledger.finish(ctx.db, current_seq, "delivered", nil, owner_lease: lease)
 
-      Tightbeam.NoticeBatcher.recover(ctx.db, at + 2_000,
-        conn_registry: registry,
-        lane_manager: lane
-      )
+      Tightbeam.NoticeBatcher.recover(ctx.db, at + 2_000, lane_manager: lane)
 
       refute Enum.any?(
                Tightbeam.NoticeBatcher.source_refs(ctx.db, wake_id),
@@ -2058,8 +2045,7 @@ defmodule Tightbeam.HarnessHealthTest do
                ctx.db,
                "claude",
                "testhost",
-               %{"authMode" => nil, "planType" => nil},
-               conn_registry: :missing_harness_health_registry
+               %{"authMode" => nil, "planType" => nil}
              )
 
     assert {:attached, attached} =
@@ -2067,8 +2053,7 @@ defmodule Tightbeam.HarnessHealthTest do
                ctx.db,
                "claude",
                "testhost",
-               %{"authMode" => nil, "planType" => nil},
-               conn_registry: :missing_harness_health_registry
+               %{"authMode" => nil, "planType" => nil}
              )
 
     assert attached.id == auth.id
@@ -2112,8 +2097,7 @@ defmodule Tightbeam.HarnessHealthTest do
                ctx.db,
                "claude",
                quiet_host,
-               %{"authMode" => nil, "planType" => nil},
-               conn_registry: :missing_harness_health_registry
+               %{"authMode" => nil, "planType" => nil}
              )
 
     assert [marker] = Projection.list_after(ctx.db, ctx.main_session, nil, 10)
@@ -5661,53 +5645,6 @@ defmodule Tightbeam.HarnessHealthTest do
     assert {:ok, [[^wake_count_before]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
   end
 
-  test "Codex recovery CLI selection follows pin, validated PATH, then adapter bundle" do
-    # Resolve version-manager shims before running with the fixture PATH.
-    {node, 0} = System.cmd("node", ["-p", "process.execPath"])
-    node = String.trim(node)
-    assert is_binary(node)
-
-    root =
-      Path.join(
-        System.tmp_dir!(),
-        "harness-health-binary-selection-#{System.unique_integer([:positive])}"
-      )
-
-    adapter_root = Path.join(root, "adapters")
-    path_dir = Path.join(root, "path")
-    bad_path_dir = Path.join(root, "bad-path")
-    File.mkdir_p!(adapter_root)
-    File.mkdir_p!(path_dir)
-    File.mkdir_p!(bad_path_dir)
-    File.write!(Path.join(adapter_root, "package.json"), "{}")
-
-    on_exit(fn -> File.rm_rf!(root) end)
-
-    bundle = create_codex_recovery_adapter_bundle!(adapter_root)
-    cli = Path.join(path_dir, "codex")
-    bad_cli = Path.join(bad_path_dir, "codex")
-    File.write!(cli, "#!/bin/sh\necho 'fixture 1.0.0'\n")
-    File.chmod!(cli, 0o755)
-    File.write!(bad_cli, "#!/bin/sh\nexit 1\n")
-    File.chmod!(bad_cli, 0o755)
-
-    pin = Path.join(root, "pinned-codex")
-
-    assert %{"command" => [^pin], "source" => "pin"} =
-             codex_recovery_binary_selection!(node, adapter_root, path_dir, pin)
-
-    assert %{"command" => [selected_cli], "source" => "path"} =
-             codex_recovery_binary_selection!(node, adapter_root, path_dir, "")
-
-    assert same_file?(cli, selected_cli)
-
-    assert %{"command" => [selected_node, selected_bundle], "source" => "bundle"} =
-             codex_recovery_binary_selection!(node, adapter_root, bad_path_dir, "")
-
-    assert same_file?(node, selected_node)
-    assert same_file?(bundle, selected_bundle)
-  end
-
   test "resolution withdraws the hold cycle before its deadline", ctx do
     [first | _] = ctx.sessions
 
@@ -5792,53 +5729,6 @@ defmodule Tightbeam.HarnessHealthTest do
                  ]
                )
     end)
-  end
-
-  defp codex_recovery_binary_selection!(node, adapter_root, path, pin) do
-    script = RecoveryCheck.binary_selection_program("codex")
-
-    {output, 0} =
-      System.cmd(
-        node,
-        ["-e", script, adapter_root, "codex", pin],
-        env: [{"PATH", path}],
-        stderr_to_stdout: true
-      )
-
-    JSON.decode!(output)
-  end
-
-  defp create_codex_recovery_adapter_bundle!(adapter_root) do
-    adapter = Path.join(adapter_root, "node_modules/@agentclientprotocol/codex-acp")
-    codex = Path.join(adapter_root, "node_modules/@openai/codex/bin/codex.js")
-    File.mkdir_p!(adapter)
-    File.mkdir_p!(Path.dirname(codex))
-
-    File.write!(
-      Path.join(adapter, "package.json"),
-      ~s|{"name":"@agentclientprotocol/codex-acp","main":"index.js"}|
-    )
-
-    File.write!(Path.join(adapter, "index.js"), "")
-
-    File.write!(
-      Path.join(adapter_root, "node_modules/@openai/codex/package.json"),
-      ~s|{"name":"@openai/codex"}|
-    )
-
-    File.write!(codex, "process.stdout.write('fixture 1.0.0')\n")
-    codex
-  end
-
-  defp same_file?(left, right) do
-    with {:ok, left_stat} <- File.stat(left),
-         {:ok, right_stat} <- File.stat(right) do
-      left_stat.inode == right_stat.inode and
-        left_stat.major_device == right_stat.major_device and
-        left_stat.minor_device == right_stat.minor_device
-    else
-      _ -> false
-    end
   end
 
   defp seed_codex_launch!(db, launch_id, sequence, state, opts) do

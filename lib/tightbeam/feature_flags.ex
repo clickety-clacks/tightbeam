@@ -15,6 +15,8 @@ defmodule Tightbeam.FeatureFlags do
      false, :data, :boolean},
     {"TIGHTBEAM_KNOWN_MODELS_REFRESH", :known_models_refresh, "TIGHTBEAM_KNOWN_MODELS_REFRESH",
      false, :data, :boolean},
+    {"TIGHTBEAM_SIGN_IN_RENEWAL", :sign_in_renewal, "TIGHTBEAM_SIGN_IN_RENEWAL", false, :data,
+     :boolean},
     {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", :antigravity_interactive,
      "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", false, :data, :enable_only},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", :harklight_item_id_capture,
@@ -200,4 +202,17 @@ defmodule Tightbeam.FeatureFlags do
   @doc "Whether the Antigravity harness is opted in."
   @spec antigravity_interactive?() :: boolean()
   def antigravity_interactive?, do: read(:antigravity_interactive) == true
+
+  @doc "Whether harness sign-ins are renewed before they expire."
+  @spec sign_in_renewal?() :: boolean()
+  def sign_in_renewal?, do: read(:sign_in_renewal) == true
+
+  @doc """
+  Whether sign-in homes have account writers on this installation: provider
+  accounts sign in and renew through them, and so does sign-in renewal.
+  Launches then settle an interrupted writer's lease.
+  """
+  @spec account_writers?(map()) :: boolean()
+  def account_writers?(config),
+    do: Map.get(config, :provider_accounts_enabled, false) or sign_in_renewal?()
 end

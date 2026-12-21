@@ -187,6 +187,9 @@ defmodule Tightbeam.PiProvider do
     }
   end
 
+  # Pi's added accounts sign in with an OpenCode Go key.
+  defp opencode_go_onboarded?(%{sign_in: %{}}), do: true
+
   defp opencode_go_onboarded?(state) do
     credential_status(state, :opencode_go) == :onboarded
   end

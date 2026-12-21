@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Read-only Linear webhook sentinel. Python standard library only."""
+from contextlib import contextmanager
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import sqlite3
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import TCPServer
+from urllib.parse import urlsplit
+
+PREFIX = "sentinels/linear/"
+
+
+def scalar(value):
+    return "" if value is None else str(value)
+
+
+def profile_links(body):
+    # Split block containers and paragraphs before looking for inline spans.
+    # Code spans may cross soft line breaks, but never a paragraph or fence.
+    paragraphs, lines = [], []
+    fence, containers, previous_container = None, [], None
+
+    def flush():
+        if lines:
+            paragraphs.append("\n".join(lines))
+            lines.clear()
+
+    for line in body.expandtabs(4).splitlines():
+        # Continue existing containers in their original order. Quotes and lists
+        # compose both ways, so do not assume all quote markers precede lists.
+        continued = []
+        for kind, width in containers:
+            if kind == "quote":
+                marker = re.match(r"^ {0,3}> ?", line)
+                if not marker:
+                    break
+                line = line[marker.end():]
+            elif line.startswith(" " * width):
+                line = line[width:]
+            elif line.strip():
+                break
+            continued.append((kind, width))
+        containers = continued
+        if fence and tuple(containers) != fence[1]:
+            fence = None
+        if fence:
+            run, _container = fence
+            if re.fullmatch(r" {0,3}" + re.escape(run[0]) + "{" + str(len(run)) + r",} *", line):
+                fence = None
+            continue
+        item = False
+        while True:
+            quote = re.match(r"^ {0,3}> ?", line)
+            marker = re.match(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=\S)", line)
+            if quote:
+                containers.append(("quote", 0))
+                line = line[quote.end():]
+            elif marker:
+                containers.append(("list", marker.end()))
+                line = line[marker.end():]
+                item = True
+            else:
+                break
+        container = tuple(containers)
+        if item or container != previous_container:
+            flush()
+        previous_container = container
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if opening and not (opening[1][0] == "`" and "`" in opening[2]):
+            flush()
+            fence = (opening[1], container)
+        elif re.match(r"^ {0,3}(?:#{1,6}(?: +|$)|(?:[-*_] *){3,}$|(?:=+|-+) *$)", line):
+            flush()
+            paragraphs.append(line)  # Headings and block separators stand alone.
+        elif not line.strip():
+            flush()
+        else:
+            lines.append(line)
+    flush()
+    visible = []
+    for text in paragraphs:
+        # Maximal runs are indivisible inside spans. Outside spans, a backslash
+        # escapes the first backtick of a run; an unmatched opener stays literal.
+        runs = list(re.finditer(r"`+", text))
+        cursor, index = 0, 0
+        while index < len(runs):
+            opener = runs[index]
+            prefix = text[:opener.start()]
+            escaped = (len(prefix) - len(prefix.rstrip("\\"))) % 2
+            length = len(opener[0]) - escaped
+            closer = next((j for j in range(index + 1, len(runs))
+                           if len(runs[j][0]) == length), None) if length else None
+            if closer is None:
+                index += 1
+                continue
+            visible.append(text[cursor:opener.start() + escaped])
+            visible.append(" ")
+            cursor = runs[closer].end()
+            index = closer + 1
+        visible.append(text[cursor:])
+        visible.append("\n")
+    urls = set()
+    for candidate in re.findall(r"https://linear\.app/[^\s<>`\[\]()\\\"']+", "".join(visible)):
+        # Consume the whole URL before validating its path so a longer path
+        # cannot become a profile URL by truncation. Trim ordinary prose endings.
+        parsed = urlsplit(candidate.rstrip(".,;:!?"))
+        path = parsed.path.rstrip("/")
+        if re.fullmatch(r"/[^/]+/profiles/[^/]+", path):
+            urls.add("https://linear.app" + path)
+    return sorted(urls)
+
+
+def normalize(payload, ignored):
+    data = payload.get("data") or {}
+    actor = (payload.get("actor") or {}).get("id")
+    comment = payload.get("type") == "Comment"
+    if actor in ignored or (comment and data.get("userId") in ignored):
+        return []
+    issue = (data.get("issue") or {}) if comment else data
+    scope = issue.get("id") or (data.get("issueId") if comment else None)
+    if not scope:
+        return []
+    team, state = issue.get("team") or {}, issue.get("state") or {}
+    details = dict(workspace_id=payload.get("organizationId"), scope=scope,
+                   issue=issue.get("identifier"), team_id=issue.get("teamId") or team.get("id"),
+                   team=team.get("key"), title=issue.get("title"),
+                   issue_url=issue.get("url") or (payload.get("url") if not comment else None),
+                   actor_id=actor, occurred_at=payload.get("createdAt"))
+    if comment:
+        details.update(comment_id=data.get("id"), author_id=data.get("userId"),
+                       parent_id=data.get("parentId"), comment_url=payload.get("url"), body=data.get("body"))
+    else:
+        details.update(state_id=data.get("stateId") or state.get("id"), state=state.get("name"),
+                       state_type=state.get("type"), assignee_id=data.get("assigneeId"),
+                       priority=data.get("priority"), project_id=data.get("projectId"), cycle_id=data.get("cycleId"))
+    details = {key: scalar(value) for key, value in details.items()}
+    result = []
+
+    def emit(suffix, version="create", discriminator="", **extra):
+        event = PREFIX + suffix
+        identity = [details["workspace_id"], event, data["id"], version, discriminator]
+        canonical = json.dumps(identity, ensure_ascii=False, separators=(",", ":"))
+        key = "linear:" + hashlib.sha256(canonical.encode()).hexdigest()
+        result.append((key, event, dict(details, **{k: scalar(v) for k, v in extra.items()})))
+
+    action = payload.get("action")
+    if comment and action == "create":
+        emit("comment.created")
+        for url in profile_links(data.get("body") or ""):
+            emit("comment.profile_link", discriminator=url, profile_url=url)
+    elif payload.get("type") == "Issue":
+        labels = set(data.get("labelIds") or [])
+        if action == "create":
+            emit("issue.created")
+            for label in sorted(labels):
+                emit("issue.label", discriminator=[label, "initial"], label_id=label, action="initial")
+        elif action == "update":
+            previous = payload.get("updatedFrom") or {}
+            for field, suffix, prev in (("stateId", "state_changed", "prev_state_id"),
+                                        ("assigneeId", "assignee_changed", "prev_assignee_id"),
+                                        ("priority", "priority_changed", "prev_priority")):
+                if field in previous and previous[field] != data.get(field):
+                    emit("issue." + suffix, [data.get("updatedAt"), previous[field], data.get(field)],
+                         **{prev: previous[field]})
+            if "labelIds" in previous:
+                old = set(previous["labelIds"] or [])
+                version = [data.get("updatedAt"), sorted(old), sorted(labels)]
+                for action, delta in (("added", labels - old), ("removed", old - labels)):
+                    for label in sorted(delta):
+                        emit("issue.label", version, [label, action], label_id=label, action=action)
+    return result
+
+
+class Queue:
+    def __init__(self, path):
+        self.path = path
+        with self.connect() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS occurrences (key TEXT PRIMARY KEY, event TEXT NOT NULL, details TEXT NOT NULL, delivery TEXT, terminal INTEGER NOT NULL DEFAULT 0)")
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def accept(self, rows, delivery):
+        with self.connect() as db:
+            db.executemany("INSERT OR IGNORE INTO occurrences(key,event,details,delivery) VALUES(?,?,?,?)",
+                           [(key, event, json.dumps(details, ensure_ascii=False), delivery) for key, event, details in rows])
+
+    def drain(self):
+        with self.connect() as db:
+            rows = db.execute("SELECT key,event,details FROM occurrences WHERE terminal=0 ORDER BY rowid").fetchall()
+        if not rows:
+            return True
+        response = subprocess.run(["tightbeam", "sentinel", "demand", "--kind-prefix", PREFIX], capture_output=True, text=True)
+        if response.returncode:
+            raise RuntimeError("sentinel demand failed: " + response.stderr)
+        demand = json.loads(response.stdout)["demand"]
+        if not isinstance(demand, list):
+            raise ValueError("sentinel demand did not return a list")
+        success = True
+        for key, event, encoded in rows:
+            details = json.loads(encoded)
+            matches = any(entry["kind"] == event and all(details.get(name) in values
+                          for name, values in entry["filter"].items()) for entry in demand)
+            if matches:
+                argv = ["tightbeam", "sentinel", "post", "--event", event, "--key", key]
+                for name, value in details.items():
+                    argv.extend(["--detail", name + "=" + value])
+                posted = subprocess.run(argv, capture_output=True, text=True)
+                if posted.returncode:
+                    logging.error("post %s failed: %s", key, posted.stderr.strip())
+                    success = False
+                    continue
+            with self.connect() as db:
+                db.execute("UPDATE occurrences SET terminal=1 WHERE key=?", (key,))
+        return success
+
+
+def main():
+    logging.basicConfig(level=logging.INFO)
+    missing = [name for name in ("LINEAR_WEBHOOK_PORT", "LINEAR_WEBHOOK_SECRET") if not os.environ.get(name)]
+    if missing:
+        raise SystemExit("Set with tightbeam host-env-set --sentinel sentinels/linear: " + ", ".join(missing))
+    secret = os.environ["LINEAR_WEBHOOK_SECRET"].encode()
+    ignored = set(filter(None, (x.strip() for x in os.environ.get("LINEAR_IGNORE_ACTOR_IDS", "").split(","))))
+    queue = Queue("linear.sqlite3")
+    ready = threading.Event()
+
+    def worker():
+        delay = 1
+        while True:
+            ready.clear()
+            try:
+                success = queue.drain()
+            except Exception:
+                logging.exception("Linear queue drain failed")
+                success = False
+            if success:
+                delay = 1
+                ready.wait()
+            else:
+                ready.wait(delay)
+                delay = min(delay * 2, 60)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/linear":
+                self.send_error(404)
+                return
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if not hmac.compare_digest(hmac.new(secret, raw, hashlib.sha256).hexdigest(), self.headers.get("Linear-Signature", "")):
+                self.send_error(401)
+                return
+            try:
+                rows = normalize(json.loads(raw), ignored)
+                queue.accept(rows, self.headers.get("Linear-Delivery", ""))
+            except Exception:
+                logging.exception("Linear delivery could not be committed")
+                self.send_error(500)
+                return
+            self.send_response(200)
+            self.end_headers()
+            ready.set()
+
+    class Server(HTTPServer):
+        def server_bind(self):
+            # HTTPServer also reverse-resolves the bind address here to fill
+            # server_name, which only CGI handlers read. That lookup can take
+            # tens of seconds, and nothing is accepted until it returns.
+            TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = Server(("127.0.0.1", int(os.environ["LINEAR_WEBHOOK_PORT"])), Handler)
+    threading.Thread(target=worker, daemon=True).start()
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
