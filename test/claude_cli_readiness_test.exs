@@ -167,20 +167,21 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
     assert message =~ "must be reconciled to #{Claude.adapter_version()}"
   end
 
-  test "the outgoing managed bundle resolves its CLI from claude-cli.js", ctx do
-    # 0.102.0 exports its resolver only from dist/claude-cli.js.
-    write_package(ctx.manifest, "0.102.0")
+  test "outgoing managed bundles resolve their CLI from claude-cli.js", ctx do
     refute File.exists?(ctx.legacy_resolver)
-    write_cli(ctx.bundled, "2.1.321")
-
     opts = local_opts(ctx)
     bundled = ctx.bundled
 
-    assert {:ok, %{bin: ^bundled, version: "2.1.321"}} =
-             ClaudeCli.probe([{:managed_upgrade, true} | opts], "local", &run/1)
+    for {adapter_version, cli_version} <- [{"0.102.0", "2.1.321"}, {"0.115.1", "2.1.337"}] do
+      write_package(ctx.manifest, adapter_version)
+      write_cli(ctx.bundled, cli_version)
 
-    assert {:error, %{message: message}} = ClaudeCli.prepare_launch(opts, "local", &run/1)
-    assert message =~ "must be reconciled to #{Claude.adapter_version()}"
+      assert {:ok, %{bin: ^bundled, version: ^cli_version}} =
+               ClaudeCli.probe([{:managed_upgrade, true} | opts], "local", &run/1)
+
+      assert {:error, %{message: message}} = ClaudeCli.prepare_launch(opts, "local", &run/1)
+      assert message =~ "must be reconciled to #{Claude.adapter_version()}"
+    end
   end
 
   test "a JavaScript override is checked using Node like the SDK launches it", ctx do

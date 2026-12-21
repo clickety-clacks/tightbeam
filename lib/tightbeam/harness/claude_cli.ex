@@ -14,7 +14,11 @@ defmodule Tightbeam.Harness.ClaudeCli do
   @managed_upgrade_versions ~w(0.59.0 0.66.0 0.73.0 0.79.0)
   # Earlier managed pins whose bundled CLI meets the floor, mapped to the module
   # that exports their CLI resolver.
-  @previous_bundles %{"0.81.0" => "dist/acp-agent.js", "0.102.0" => "dist/claude-cli.js"}
+  @previous_bundles %{
+    "0.81.0" => "dist/acp-agent.js",
+    "0.102.0" => "dist/claude-cli.js",
+    "0.115.1" => "dist/claude-cli.js"
+  }
   @timeout_ms 10_000
   @selection_env_names ["PATH", "CLAUDE_CODE_EXECUTABLE"]
 
