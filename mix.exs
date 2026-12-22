@@ -12,6 +12,7 @@ defmodule Tightbeam.MixProject do
       deps: deps(),
       name: "Tightbeam",
       docs: [main: "Tightbeam", extras: ["docs/ARCHITECTURE.md"]],
+      package: [licenses: ["MIT"]],
       releases: releases()
     ]
   end

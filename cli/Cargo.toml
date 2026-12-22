@@ -8,6 +8,7 @@ edition = "2024"
 # package requires a newer rustc and prints the version it found. Ubuntu 24.04 LTS
 # ships 1.75, so this is the first wall a customer hits.
 rust-version = "1.85"
+license = "MIT"
 
 [dependencies]
 base64 = "0.22"
