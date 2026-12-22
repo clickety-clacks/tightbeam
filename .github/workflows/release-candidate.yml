@@ -689,12 +689,11 @@ jobs:
           merge-multiple: true
 
       # Every release should carry the newest harnesses. This reports each
-      # gated harness pin against upstream newest into the proof evidence.
-      # Set ENFORCE_HARNESS_FRESHNESS to "true" to fail the candidate when a
-      # gated pin is behind or the check cannot run.
+      # gated harness pin against upstream newest into the proof evidence and
+      # fails the candidate when a gated pin is behind or the check cannot run.
       - name: Report harness freshness against upstream newest
         env:
-          ENFORCE_HARNESS_FRESHNESS: "false"
+          ENFORCE_HARNESS_FRESHNESS: "true"
         shell: bash
         run: |
           set +e
