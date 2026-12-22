@@ -34,6 +34,10 @@ FORBIDDEN = {
     "fe05771a3d1c86c1f2849cb099d8f5377f65e461ba999dbacf8337cdd501743e",
 }
 
+# SHA-256 of the one approved line: the copyright line in the root LICENSE,
+# matched exactly. It is allowed in no other file.
+LICENSE_COPYRIGHT_SHA256 = "cfba43f2b8c5861b844f8ab341e66176176ca395cfaf3ec713443996b131e090"
+
 WORD = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 IPV4 = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])")
 SCAN_ROOTS = ("priv", "lib", "cli/src", "scripts", "packaging", "test", "docs", "config", ".github")
@@ -56,6 +60,11 @@ def digest(token: str) -> str:
 
 def findings(label: str, text: str):
     for line_number, line in enumerate(text.splitlines(), 1):
+        if (
+            label == "LICENSE"
+            and hashlib.sha256(line.encode()).hexdigest() == LICENSE_COPYRIGHT_SHA256
+        ):
+            continue
         for match in WORD.finditer(line):
             token_hash = digest(match.group())
             if token_hash in FORBIDDEN:
