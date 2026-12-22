@@ -68,3 +68,7 @@ After either install, we recommend learning [Uncle Enzo](docs/AGENTS-AND-SETTING
 - [Architecture](docs/ARCHITECTURE.md) and [adding a machine](docs/SATELLITE.md)
 - [Developing Tightbeam](docs/DEVELOPMENT.md)
 - [Provider capacity and live updates](docs/accounts-capacity.md)
+
+## License
+
+Tightbeam is licensed under the [MIT License](LICENSE).

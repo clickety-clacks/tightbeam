@@ -1,7 +1,7 @@
 {
   "name": "tightbeam",
   "description": "Tightbeam — a durable organization of AI agents. Gateway plus CLI in one package; the version handshake between them holds by construction.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "private": false,
   "bin": {
     "tightbeam": "bin/tightbeam",
