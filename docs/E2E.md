@@ -113,9 +113,13 @@ the map.
   turned on after the hold (the upgrade order) and once with them on from the
   first start, restarts the gateway during the hold, and requires the held
   message and one queued before the restart to run after the reset, the queued
-  one with exactly one answer of its own. An Antigravity agent moved to an added
-  account must keep its conversation, leave no process on the host's login and
-  not be woken when a background command it started there ends.
+  one with exactly one answer of its own. The hold must lift, and the queued
+  message start, no earlier than the reset Tightbeam recorded for the limit. An
+  Antigravity agent moved to an added account must keep its conversation and run
+  on the added account's engine, with no failed close recorded for the
+  conversation it left. A close that succeeds leaves no record there; that the
+  conversation is closed on the account it leaves is asserted on the wire in
+  `test/session_account_pin_e2e_test.exs`.
   On the Codex leg only, converse also starts the gateway on a Codex
   subscription login whose access token the account model list answers with
   401, and requires the adapter's bundled Codex to renew the login, the leg to be
@@ -167,9 +171,10 @@ the map.
   Pi has no scripted leg; the **pi-launch** area covers its turn, usage hold,
   account move and restart with provider accounts on. Antigravity is covered
   for a turn, a usage hold and a restart on the host's own login, and for a
-  move to an added account while a background command runs: the added
-  account's Google sign-in is stood in for by writing agy's placeholder token
-  into the login home the gateway's onboarding begins. None of these is
+  move to an added account: the added account's Google sign-in is stood in for
+  by writing agy's placeholder token into the login home the gateway's
+  onboarding begins. `agy` keeps the turn that starts a command open until the
+  command ends, so no background command outlives a turn to wake an old copy. None of these is
   covered for Cursor, which has no CLI or stand-in here.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against

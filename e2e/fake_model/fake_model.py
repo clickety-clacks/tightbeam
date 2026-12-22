@@ -204,6 +204,10 @@ def pieces(reply):
     return [(part, slow / len(parts)) for part in parts]
 
 
+# How Antigravity opens a notice of its own that it adds as a user item.
+AGY_NOTICE = "The following is a <SYSTEM_MESSAGE> not actually sent by the user."
+
+
 class Request:
     """What a reply decision needs from one request, for either API."""
 
@@ -283,6 +287,11 @@ class Request:
             if content.get("role") not in (None, "user"):
                 continue
             texts = [p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p and not p.get("thought")]
+            # Antigravity adds its own notice as a user item after the prompt
+            # when it resumes a conversation in a new process; the prompt is
+            # the latest user item that is not one.
+            if all(t.strip().startswith(AGY_NOTICE) for t in texts if t.strip()):
+                continue
             if any(t.strip() for t in texts):
                 user_texts.append("\n".join(texts))
                 results = []

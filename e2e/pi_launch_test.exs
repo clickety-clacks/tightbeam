@@ -720,27 +720,33 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
     for session <- sessions, do: say.(session, "QUEUED-#{names[session]}")
 
-    # At the stop: each slow message is running and each later one is queued.
-    assert await_until(fn ->
-             Enum.all?(sessions, fn session ->
-               turn?(sandbox.base, session, "running", "SLOW-#{names[session]}") and
-                 turn?(sandbox.base, session, "queued", "QUEUED-#{names[session]}")
-             end)
-           end),
-           "not one running and one queued message each at the stop: " <>
-             inspect(Enum.map(sessions, &Substrate.turns_for_session(sandbox.base, &1)))
-
-    asked =
-      for session <- sessions, kind <- ["SLOW", "QUEUED"], into: %{} do
-        marker = "#{kind}-#{names[session]}"
-        assert [message] = asked(sandbox.base, session, marker)
-        {{session, marker}, message}
+    # At the stop, each slow message is still running and each later one waits
+    # undelivered behind it, as its wake.
+    requests =
+      for session <- sessions, into: %{} do
+        name = names[session]
+        assert turn?(sandbox.base, session, "running", "SLOW-#{name}"), "SLOW-#{name} ended early"
+        assert [slow] = asked(sandbox.base, session, "SLOW-#{name}")
+        assert replies(sandbox.base, session, slow) == []
+        refute prompted?(sandbox.base, session, "QUEUED-#{name}"), "QUEUED-#{name} did not wait"
+        assert [wake] = waiting(sandbox.base, session, "QUEUED-#{name}")
+        {session, %{slow: slow, wake: wake}}
       end
 
     assert {:ok, sandbox} = Sandbox.restart(sandbox)
 
-    for {{session, marker}, message} <- asked do
-      assert await(fn -> replies(sandbox.base, session, message) != [] end, @turn_wait_ms),
+    # Each is then asked once and has one answer of its own: the slow message on
+    # its own message, the waiting one on the message its wake delivered.
+    for session <- sessions, kind <- ["SLOW", "QUEUED"] do
+      marker = "#{kind}-#{names[session]}"
+
+      assert await(
+               fn ->
+                 match?([_], asked(sandbox.base, session, marker)) and
+                   replies(sandbox.base, session, hd(asked(sandbox.base, session, marker))) != []
+               end,
+               @turn_wait_ms
+             ),
              "#{marker}, running or waiting at the restart, was not answered: " <>
                inspect(Substrate.turns_for_session(sandbox.base, session)) <>
                "\n" <> File.read!(sandbox.gateway.log_path)
@@ -748,15 +754,22 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
     Process.sleep(10_000)
 
-    for {{session, marker}, message} <- asked do
-      assert [reply] = replies(sandbox.base, session, message), "#{marker} was answered twice"
-      assert contains?(reply["content"], "DONE-#{marker}"), "#{marker}: #{inspect(reply)}"
-      assert asked(sandbox.base, session, marker) == [message], "#{marker} was asked twice"
+    for session <- sessions, kind <- ["SLOW", "QUEUED"] do
+      marker = "#{kind}-#{names[session]}"
+      %{slow: slow, wake: wake} = requests[session]
+      assert [message] = asked(sandbox.base, session, marker), "#{marker} was asked twice"
 
-      assert Enum.count(
-               Substrate.messages(sandbox.base, session),
-               &(&1["role"] == "assistant" and contains?(&1["content"], "DONE-#{marker}"))
-             ) == 1
+      if kind == "SLOW",
+        do: assert(message["id"] == slow["id"], "SLOW was asked again as a new message"),
+        else:
+          assert(
+            contains?(message["content"], "source=#{wake}"),
+            "#{marker}: #{inspect(message)}"
+          )
+
+      assert [reply] = replies(sandbox.base, session, message), "#{marker} was answered twice"
+      assert contains?(reply["content"], "DONE-#{marker}"), "#{marker} got #{inspect(reply)}"
+      assert [_] = done(sandbox.base, session, marker), "DONE-#{marker} appears twice"
     end
 
     for session <- sessions do
@@ -993,11 +1006,15 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     )
   end
 
+  # Whether any turn so far was given `marker`.
+  defp prompted?(base, session, marker),
+    do: Enum.any?(Substrate.turns_for_session(base, session), &contains?(&1["prompt"], marker))
+
   # The agent's messages that ask `marker`.
   defp asked(base, session, marker) do
     Enum.filter(
       Substrate.messages(base, session),
-      &(&1["role"] != "assistant" and contains?(&1["content"], marker))
+      &(&1["role"] == "user" and contains?(&1["content"], marker))
     )
   end
 
@@ -1006,6 +1023,24 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     Enum.filter(
       Substrate.messages(base, session),
       &(&1["role"] == "assistant" and &1["replyToMessageId"] == id)
+    )
+  end
+
+  # The undelivered wakes that ask `marker`.
+  defp waiting(base, session, marker) do
+    base
+    |> Substrate.query(
+      "SELECT wakeId FROM wakes WHERE sessionKey='#{session}' AND origin='user:#{@user}' " <>
+        "AND deliveredTurnSeq IS NULL AND prompt LIKE '%#{marker}%'"
+    )
+    |> Enum.map(& &1["wakeId"])
+  end
+
+  # The answers that carry the scripted reply to `marker`'s message.
+  defp done(base, session, marker) do
+    Enum.filter(
+      Substrate.messages(base, session),
+      &(&1["role"] == "assistant" and contains?(&1["content"], "DONE-#{marker}"))
     )
   end
 

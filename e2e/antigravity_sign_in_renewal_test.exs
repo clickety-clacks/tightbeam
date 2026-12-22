@@ -28,8 +28,6 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{Sandbox, Scripted}
 
-  @task_seconds 90
-
   @placeholder ~s({"access_token":"e2e-placeholder","refresh_token":"e2e-placeholder",) <>
                  ~s("token_type":"Bearer","expiry":"2000-01-01T00:00:00Z"})
 
@@ -270,7 +268,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
       session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
       # The provider says the limit resets 2m30s after it is met, which is after
-      # this message is sent.
+      # this message is sent, so the reset Tightbeam records is no earlier.
       reset_at = System.system_time(:millisecond) + 150_000
       cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer"])
 
@@ -292,8 +290,13 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       })
 
       cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer QUEUED-DURING-HOLD"])
-      assert [queued] = user_messages(ctx, session, "QUEUED-DURING-HOLD")
+
+      # It waits behind the hold: delivered to a queued turn, not yet run.
+      assert await(fn -> match?([_], asked(ctx, session, "QUEUED-DURING-HOLD")) end)
+      assert [queued] = asked(ctx, session, "QUEUED-DURING-HOLD")
       assert held?(ctx, machine)
+      assert turn_status(ctx, session, "QUEUED-DURING-HOLD") == ["queued"]
+      assert replies(ctx, session, queued) == []
 
       {:ok, sandbox} =
         Sandbox.restart(ctx.sandbox, fn -> :ok end, [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}])
@@ -317,11 +320,23 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       assert to_string(reply["content"]) =~ "ANSWERED-QUEUED",
              "the queued message got another message's answer: #{inspect(reply)}"
 
-      assert reply["timestamp"] >= reset_at, "the queued message ran before the reset"
-      assert user_messages(ctx, session, "QUEUED-DURING-HOLD") == [queued]
+      # The hold lifts, and the queued message runs, no earlier than the reset
+      # Tightbeam recorded for the limit.
+      assert [%{"dueAt" => due}] = reset_wakes(ctx, session)
+      assert due >= reset_at, "the recorded reset is earlier than the provider's"
 
-      assert Enum.count(messages(ctx, session), &(to_string(&1["content"]) =~ "ANSWERED-QUEUED")) ==
-               1
+      assert [%{"resetAt" => ^due, "releasedAt" => released}] = releases(ctx),
+             "the hold was not released once, at the recorded reset"
+
+      assert released >= due, "the hold lifted before the reset"
+
+      assert [_ | _] = started = turn_starts(ctx, session, "QUEUED-DURING-HOLD")
+
+      assert Enum.all?(started, &(&1 >= due)),
+             "the queued message ran before the reset: #{inspect(started)} < #{due}"
+
+      assert asked(ctx, session, "QUEUED-DURING-HOLD") == [queued]
+      assert [_] = answered(ctx, session, "ANSWERED-QUEUED")
 
       assert await(fn ->
                Enum.any?(
@@ -341,10 +356,11 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
   defp messages(ctx, session), do: Substrate.messages(ctx.base_dir, session)
 
-  defp user_messages(ctx, session, marker) do
+  # The agent's messages that ask `marker`.
+  defp asked(ctx, session, marker) do
     Enum.filter(
       messages(ctx, session),
-      &(&1["role"] != "assistant" and to_string(&1["content"]) =~ marker)
+      &(&1["role"] == "user" and to_string(&1["content"]) =~ marker)
     )
   end
 
@@ -356,17 +372,64 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     )
   end
 
+  # The wake that lifts the usage hold at the reset the provider gave.
+  defp reset_wakes(ctx, session) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT dueAt FROM wakes WHERE consumer='rate_limit_reset' AND sessionKey='#{session}'"
+    )
+  end
+
+  defp releases(ctx) do
+    for %{"detail" => detail} <-
+          Substrate.query(
+            ctx.base_dir,
+            "SELECT detail FROM lifecycle_events WHERE kind='rate_limit_hold_released'"
+          ),
+        do: JSON.decode!(detail)
+  end
+
+  defp turn_starts(ctx, session, marker) do
+    for turn <-
+          Substrate.query(
+            ctx.base_dir,
+            "SELECT prompt, startedAt FROM turns WHERE sessionKey='#{session}' " <>
+              "AND startedAt IS NOT NULL"
+          ),
+        to_string(turn["prompt"]) =~ marker,
+        do: turn["startedAt"]
+  end
+
+  defp turn_status(ctx, session, marker) do
+    for turn <- Substrate.turns_for_session(ctx.base_dir, session),
+        to_string(turn["prompt"]) =~ marker,
+        do: turn["status"]
+  end
+
+  # The answers carrying `text`, which the scripted model gives one message only.
+  defp answered(ctx, session, text) do
+    Enum.filter(
+      messages(ctx, session),
+      &(&1["role"] == "assistant" and to_string(&1["content"]) =~ text)
+    )
+  end
+
   # With provider accounts on, an Antigravity agent moved from the host's own
-  # login to an account signed in through Tightbeam keeps its conversation,
-  # leaves no process on the login it left, and a background command it started
-  # there does not wake anything when it ends. The added account's Google
-  # sign-in is stood in for: the sandbox writes agy's placeholder token into the
-  # login home the gateway's onboarding begins, then finishes the onboarding as
-  # the CLI would. The pinned agy runs every turn.
+  # login to an account signed in through Tightbeam keeps its conversation and
+  # runs on the added account's engine, and no close of the conversation it
+  # left fails. The engine it left serves the host's login, so it stays up. A
+  # close that succeeds leaves no record here; that the conversation is closed
+  # on the account it leaves is asserted on the wire in
+  # test/session_account_pin_e2e_test.exs. The added account's Google sign-in
+  # is stood in for: the sandbox writes agy's placeholder token into the login
+  # home the gateway's onboarding begins, then finishes the onboarding as the
+  # CLI would. The pinned agy runs every turn. No background command is left
+  # running across the move: agy keeps the turn that starts a command open until
+  # the command ends.
   @tag stands_in:
          "Google's sign-in, by a placeholder token in the onboarding's login home; " <>
            "Gemini's API, by the scripted model server"
-  test "with provider accounts on, an Antigravity agent moved between accounts leaves no copy",
+  test "with provider accounts on, an Antigravity agent moved between accounts keeps its conversation",
        context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
@@ -381,8 +444,6 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
     File.write!(Path.join(profile, "antigravity-oauth-token"), @placeholder)
     File.chmod!(Path.join(profile, "antigravity-oauth-token"), 0o600)
-    started = Path.join(ctx.sandbox.dir, "task-started")
-    ended = Path.join(ctx.sandbox.dir, "task-ended")
 
     ask = fn letter ->
       %{
@@ -392,17 +453,8 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       }
     end
 
-    task = %{
-      "id" => "task",
-      "when" => %{"text" => "ASK-T"},
-      "reply" => %{
-        "shell" => "echo $$ > '#{started}'; sleep #{@task_seconds}; echo $$ > '#{ended}'"
-      },
-      "then" => %{"text" => "DONE-T"}
-    }
-
     Scripted.script!(ctx.sandbox.scripted, %{
-      "rules" => [task | Enum.map(~w(A B C), ask)],
+      "rules" => Enum.map(~w(A B C), ask),
       "default" => %{"text" => "OK"}
     })
 
@@ -422,27 +474,26 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
     answered! = fn letter ->
       cli!(ctx, ["wake", "--session", agent, "--prompt", "Please answer ASK-#{letter}"])
-      assert [asked] = await_value(fn -> user_messages(ctx, agent, "ASK-#{letter}") end)
+      ask = "ASK-#{letter}"
 
-      assert await(fn -> replies(ctx, agent, asked) != [] end),
-             "ASK-#{letter} was not answered: #{inspect(turns(ctx, agent))}\n" <>
+      assert await(fn ->
+               match?([_], asked(ctx, agent, ask)) and
+                 replies(ctx, agent, hd(asked(ctx, agent, ask))) != []
+             end),
+             "#{ask} was not answered: #{inspect(turns(ctx, agent))}\n" <>
                File.read!(ctx.gateway.log_path)
 
-      assert [reply] = replies(ctx, agent, asked)
-      assert to_string(reply["content"]) =~ "DONE-#{letter}"
+      assert [message] = asked(ctx, agent, ask)
+      assert [reply] = replies(ctx, agent, message)
+      assert to_string(reply["content"]) =~ "DONE-#{letter}", "#{ask} got #{inspect(reply)}"
     end
 
     answered!.("A")
     assert [conversation] = conversations(ctx, agent)
-    shared = account_id!(ctx, "shared")
-    assert resident(ctx, agent) == shared
+    # The host's own login records no residency; an account Tightbeam signed in does.
+    assert resident(ctx, agent) in [nil, account_id!(ctx, "shared")]
     old = running(ctx)
     assert old != [], "no Antigravity process ran the agent: #{inspect(launches(ctx))}"
-
-    # A background command the agent starts on the host's own login.
-    answered!.("T")
-    assert await(fn -> File.exists?(started) end), "the background command did not start"
-    begun = File.stat!(started, time: :posix).mtime
 
     added = onboard_added!(ctx)
     cli!(ctx, ["tune", "--session", agent, "--account", added])
@@ -450,14 +501,14 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert conversations(ctx, agent) == [conversation], "the agent lost its conversation"
     assert resident(ctx, agent) == added
 
-    assert await(fn -> Enum.all?(old, &(&1 not in running(ctx))) end),
-           "the login the agent left still runs it: #{inspect(launches(ctx))}"
+    # The host's login runs one engine for every agent on it, so it stays up.
+    # A close of the conversation there that fails is recorded as
+    # runtime_cleanup_unverified, checked below.
+    assert Enum.all?(old, &(&1 in running(ctx))),
+           "the host login's engine did not stay up for the move: #{inspect(launches(ctx))}"
 
-    before = {turns(ctx, agent), length(Scripted.requests(ctx.sandbox.scripted))}
-    Process.sleep(max(0, begun + @task_seconds + 15 - System.os_time(:second)) * 1_000)
-
-    assert {turns(ctx, agent), length(Scripted.requests(ctx.sandbox.scripted))} == before,
-           "something woke after the background command ended"
+    assert Enum.any?(running(ctx), fn {key, _pid} -> key =~ added end),
+           "no engine runs the added account: #{inspect(launches(ctx))}"
 
     answered!.("C")
     assert resident(ctx, agent) == added
@@ -569,21 +620,6 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
         "AND state='running' AND resolvedAt IS NULL"
     )
     |> Enum.map(&{&1["adapterKey"], &1["osPid"]})
-  end
-
-  defp await_value(fun, deadline \\ System.monotonic_time(:millisecond) + 60_000) do
-    value = fun.()
-
-    cond do
-      value != [] -> value
-      System.monotonic_time(:millisecond) >= deadline -> value
-      true -> retry(fun, deadline)
-    end
-  end
-
-  defp retry(fun, deadline) do
-    Process.sleep(500)
-    await_value(fun, deadline)
   end
 
   # A Gemini model the pinned agy lists itself.
