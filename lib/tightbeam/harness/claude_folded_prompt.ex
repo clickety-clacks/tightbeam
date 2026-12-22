@@ -3,7 +3,7 @@ defmodule Tightbeam.Harness.ClaudeFoldedPrompt do
 
   alias Tightbeam.Harness.{AdapterPatch, Support}
 
-  @version "0.119.0"
+  @version "0.119.2"
   @package "claude-agent-acp"
   # The ACP v1 core, which Tightbeam negotiates.
   @bundle "v1/acp-agent.js"
