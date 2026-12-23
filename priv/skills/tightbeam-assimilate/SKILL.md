@@ -16,6 +16,8 @@ section is the complete procedure.
    non-interactive ssh session sees. Useful flags: --name <hostname>
    (defaults from the destination), --harness claude,codex, --dry-run
    (runs the probe for real and writes nothing, so it can and does fail).
+   Adapters are installed at the exact versions the gateway launches with,
+   so a new satellite needs no `tightbeam update-clients` afterwards.
 1b. Cross-architecture satellites. The ceremony installs the CLI by
    shipping its own running binary, gated on identical target triples: a
    satellite whose OS/CPU differs from the control node SKIPS the CLI

@@ -3,7 +3,7 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
   End to end against real satellites reached over SSH: a satellite holding stale
   ACP adapters is refused native Claude onboarding with an explanation naming the
   versions, and `tightbeam update-clients` brings its adapters to this gateway's
-  pins and reports them.
+  pins and reports them. A newly assimilated satellite holds those pins at once.
 
   Needs scratch satellites, so it runs only when `TB_E2E_SATELLITES` names them as
   comma-separated `<ssh-dest>=<absolute scratch base dir>` pairs. Each scratch base
@@ -205,6 +205,33 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
 
       assert line =~ "#{claude} #{Claude.adapter_version()}"
       assert line =~ "#{codex} #{Codex.adapter_version()}"
+    end
+  end
+
+  test "assimilate installs this gateway's exact adapter pins on a new satellite", ctx do
+    for {{dest, scratch}, index} <- Enum.with_index(@satellites, 1) do
+      base = scratch <> "-assimilated"
+      remote!(dest, "rm -rf #{Support.shell_quote(base)}")
+      on_exit(fn -> remote!(dest, "rm -rf #{Support.shell_quote(base)}") end)
+
+      {output, status} =
+        ctx.cli.(
+          ["assimilate", dest, "--name", "new-sat-#{index}", "--base-dir", base] ++
+            ["--harness", "claude,codex"],
+          []
+        )
+
+      IO.puts("\n--- assimilate (exit #{status}) ---\n#{output}")
+      assert output =~ "[assimilate] ADAPTERS... ok"
+      assert installed(dest, base) == {Claude.adapter_version(), Codex.adapter_version()}
+
+      manifest =
+        remote!(dest, "cat #{Support.shell_quote(Path.join(base, "adapters/package.json"))}")
+
+      assert JSON.decode!(manifest)["dependencies"] == %{
+               Claude.install_package() => Claude.adapter_version(),
+               Codex.install_package() => Codex.adapter_version()
+             }
     end
   end
 

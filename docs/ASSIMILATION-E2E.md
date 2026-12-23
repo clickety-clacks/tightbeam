@@ -112,8 +112,8 @@ PASS, all of:
 - exit 0
 - the host is registered — `tightbeam config` / `role-list`-adjacent listing shows
   it with the ssh destination, base dir, cli bin dir and adapter bin dir it reports
-- on the satellite, `<base_dir>/` exists with the adapter packages and a `tightbeam`
-  executable at the recorded `cli_bin`
+- on the satellite, `<base_dir>/` exists with the adapter packages, at the exact
+  versions the gateway pins, and a `tightbeam` executable at the recorded `cli_bin`
 - no credential file was created or copied. Assimilation does not carry
   credentials. Verify every existing exact harness-home credential is unchanged
   by hash, and that the satellite has no credential it did not already have.
