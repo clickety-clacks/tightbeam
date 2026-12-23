@@ -30,6 +30,11 @@ Use tightbeam-law-minting when an explicit boundary or concrete invariant may ne
 mechanical protection. Observable rows make a check possible; they do not alone
 justify enforcing it. Keep judgment in guidance and preserve supported recovery.
 
+When a role should reach only named files, network domains or credentials, declare
+them in its manifest's `[sandbox]` table rather than asking for restraint in prose.
+Grant what the job needs and nothing by habit. The gateway must have archetype
+sandboxes turned on; `docs/SANDBOX.md` has the keys and the defaults.
+
 Read the result as a fresh competent session doing the actual job. Check that the
 role can find its procedures, understand its authority, address the right owner and
 produce the promised outcome without this conversation. Review realistic scenarios

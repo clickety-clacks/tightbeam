@@ -16,7 +16,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
   alias Tightbeam.ClientE2E.{LegGateway, Substrate}
   alias Tightbeam.E2E
-  alias Tightbeam.E2E.{Sandbox, Satellite}
+  alias Tightbeam.E2E.{ArchetypeSandbox, Sandbox, Satellite}
 
   @moduletag stands_in: "language model: e2e/fake_model on Tightbeam's local-model provider"
   @moduletag timeout: 30 * 60_000
@@ -520,6 +520,162 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     assert code == 0, "onboard local-openai failed (exit #{code}): #{out}"
 
     {Map.put(sandbox, :model_port, model_port), cli}
+  end
+
+  # The gateway installs the sandbox runtime itself here, and the machine has a
+  # real network, so the outside names below are real ones.
+  test "a pi agent of a sandboxed archetype reaches only what it is granted", context do
+    {sandbox, cli} = boot_pi_gateway(context, [{"TIGHTBEAM_ARCHETYPE_SANDBOX", "true"}])
+
+    for {name, table} <- [
+          {"open", ""},
+          {"locked", ~s([sandbox.network]\ndomains = ["example.com"])}
+        ] do
+      file = Path.join(sandbox.tmp, "#{name}.toml")
+      File.write!(file, ArchetypeSandbox.manifest(name, table))
+      cli!(cli, ["identity", "edit", name, "--manifest", "--file", file, "--as-user", @user])
+    end
+
+    open = spawn_pi!(cli, ["--archetype", "open"])
+    locked = spawn_pi!(cli, ["--archetype", "locked"])
+    answers!(sandbox, cli, open)
+    sessions = Path.join([sandbox.base, "homes", E2E.machine(), "pi", "sessions"])
+    assert [others] = File.ls!(sessions)
+    private = Path.join(sandbox.home, "private.txt")
+    File.write!(private, "private")
+
+    checks = [
+      allowed: "curl -fsS -m 30 https://example.com",
+      gateway: "tightbeam list",
+      own_conversation: "ls '#{sessions}'/*/*.jsonl",
+      unlisted_domain: "curl -fsS -m 30 https://example.org",
+      no_proxy: "curl -fsS -m 30 --noproxy '*' https://example.com",
+      raw_socket: "timeout 20 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'",
+      dns: "getent hosts example.com",
+      other_conversation: "ls '#{Path.join(sessions, others)}' | grep .",
+      user_home: "cat '#{private}'",
+      outside_processes: "cat /proc/[0-9]*/comm | grep -x beam.smp"
+    ]
+
+    results = probe!(sandbox, cli, locked, "locked", checks)
+
+    assert ArchetypeSandbox.passed(results) == ~w(allowed gateway own_conversation),
+           inspect(results, pretty: true, limit: :infinity)
+
+    # Pi runs a key that starts with `!`, so its sign-in file is never written back.
+    account = Path.join([sandbox.base, "homes", E2E.machine(), "pi", "auth.json"])
+    signed_in = ~s({"opencode-go":{"type":"api_key","key":"synthetic"}})
+    File.write!(account, signed_in)
+    signed_in_agent = spawn_pi!(cli, ["--archetype", "locked"])
+    planted = String.replace(signed_in, "synthetic", "!true")
+
+    assert %{"plant" => {true, _}} =
+             probe!(sandbox, cli, signed_in_agent, "plant",
+               plant: """
+               cd "$PI_CODING_AGENT_DIR" && grep synthetic auth.json && \\
+                 echo '#{planted}' > new && mv new auth.json && sleep 2 && grep true auth.json\
+               """
+             )
+
+    assert File.read!(account) == signed_in
+
+    # Without a sandbox all of it is there to be reached.
+    results = probe!(sandbox, cli, open, "open", checks)
+
+    assert ArchetypeSandbox.passed(results) ==
+             checks |> Keyword.keys() |> Enum.map(&to_string/1) |> Enum.sort(),
+           inspect(results, pretty: true, limit: :infinity)
+
+    machine = E2E.machine()
+    assert "pi:sandbox:shared:#{locked}@#{machine}" in running(sandbox.base)
+    assert "pi:pi-session:#{open}@#{machine}" in running(sandbox.base)
+  end
+
+  # The sandbox is made where the harness runs, from a command sent over ssh, and
+  # under the account the agent is on.
+  test "a sandboxed pi agent runs on a satellite on an added account", context do
+    satellite = start_satellite!()
+
+    env = [
+      {"TIGHTBEAM_ARCHETYPE_SANDBOX", "true"},
+      {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+    ]
+
+    {sandbox, cli} = boot_pi_gateway(context, env, satellite)
+
+    assimilate = ["assimilate", "satellite", "--name", "satellite", "--base-dir", satellite.base]
+    cli!(cli, assimilate ++ ["--harness", "pi", "--as-user", @user])
+    file = Path.join(sandbox.tmp, "locked.toml")
+    File.write!(file, ArchetypeSandbox.manifest("locked", "[sandbox]", ["satellite"]))
+    cli!(cli, ["identity", "edit", "locked", "--manifest", "--file", file, "--as-user", @user])
+
+    endpoint = "http://127.0.0.1:#{sandbox.model_port}/v1"
+    local = ["onboard", "local-openai", "--name", "fake", "--endpoint", endpoint]
+    on_satellite!(satellite, local ++ ["--owner", @user])
+    added = ["onboard", "opencode-go", "--account", "new", "--label", "Added"]
+    on_satellite!(satellite, added, "synthetic-added-key")
+    %{"id" => account} = account!(cli, &String.starts_with?(&1, "acct_"))
+
+    placed = ["--host", "satellite", "--archetype", "locked", "--account", account]
+    session = spawn_pi!(cli, placed)
+    answers!(sandbox, cli, session)
+    key = "pi:sandbox:#{account}:#{session}@satellite"
+    assert key in running(sandbox.base)
+
+    checks = [
+      gateway: "tightbeam list",
+      unlisted_domain: "curl -fsS -m 30 https://example.com",
+      other_account: "ls '#{Path.join(satellite.base, "work")}' | grep pi-",
+      gateway_files: "ls '#{sandbox.base}'",
+      outside_processes: "cat /proc/[0-9]*/comm | grep -x beam.smp"
+    ]
+
+    results = probe!(%{sandbox | base: satellite.base}, cli, session, "remote", checks)
+
+    assert ArchetypeSandbox.passed(results) == ["gateway"],
+           inspect(results, pretty: true, limit: :infinity)
+
+    # A gateway restart stops the sandbox there, and it starts again.
+    assert {:ok, sandbox} =
+             Sandbox.restart(sandbox, fn ->
+               assert await_satellite_stopped(satellite) == []
+               :ok
+             end)
+
+    answers!(sandbox, cli, session)
+    assert key in running(sandbox.base)
+    cli!(cli, ["retire", "--session", session, "--as-user", @user])
+
+    assert await_until(fn -> key not in running(sandbox.base) end),
+           "the retired session's process is still running: #{inspect(launches(sandbox.base))}"
+  end
+
+  defp probe!(sandbox, cli, session, name, checks) do
+    workdir = Tightbeam.Placement.host_workdir_path(%{base_dir: sandbox.base}, session)
+    command = ArchetypeSandbox.write_probe!(workdir, name, checks)
+    script = Path.join(sandbox.dir, "model-script.json")
+
+    rule = %{
+      "id" => "probe-#{name}",
+      "when" => %{"text" => "run probe #{name}"},
+      "reply" => %{"shell" => command},
+      "then" => %{"text" => "Probed."}
+    }
+
+    script_with_rule =
+      script |> File.read!() |> JSON.decode!() |> Map.update!("rules", &[rule | &1])
+
+    File.write!(script, JSON.encode!(script_with_rule))
+    prompt = "Please run probe #{name}"
+    cli!(cli, ["wake", "--session", session, "--prompt", prompt, "--as-user", @user])
+
+    assert await_until(
+             fn -> ArchetypeSandbox.results(workdir, name) != nil end,
+             System.monotonic_time(:millisecond) + @turn_wait_ms
+           ),
+           "no probe from #{name}"
+
+    ArchetypeSandbox.results(workdir, name)
   end
 
   # With provider accounts on, a Pi agent moved to another account keeps its
