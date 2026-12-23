@@ -20,7 +20,9 @@ defmodule Tightbeam.Rules do
   `caller.roles`, `assignment.verdicts`,
   `assignment.independent_verdict_kinds`,
   `assignment.qualifying_review_verdict_kinds`,
-  `assignment.qualifying_verification_verdict_kinds`, and
+  `assignment.qualifying_verification_verdict_kinds`,
+  `assignment.holder_providers`,
+  `assignment.cross_provider_review_verdict_kinds`, and
   `assignment.artifact_kinds` (the distinct artifact kinds the assignment's
   holder recorded on its work item, in every artifact state). Assignment
   caller identity comes from the optional dispatch principal rather than the
@@ -33,6 +35,17 @@ defmodule Tightbeam.Rules do
   `assignment.caller_is_holder`. The assignment facts resolve from the call's
   assignmentId, or from the reviewed assignment on an assign call, and are nil
   when that assignment cannot be resolved.
+
+  Provider facts carry the provider string the harness adapter supplied; no
+  provider is named here. `caller.provider` and `target.provider` are the live
+  session's at the moment of the call. `assignment.holder_providers` is every
+  provider the assignment's holders used while they held it open.
+  `assignment.cross_provider_review_verdict_kinds` is
+  `assignment.qualifying_review_verdict_kinds` kept only when the provider
+  recorded on the verdict when it was filed is not one of those.
+  `review.same_provider` compares the reviewer with the reviewed holder. A
+  provider that was never recorded makes the fact nil. The law-minting skill
+  states which moment counts when a session changes provider.
 
   Work-item facts include `work_item.is_bug` (the org-set work-item attribute),
   `assignment.prior_completed_fix_count` (completed, non-review assignments on
@@ -3861,6 +3874,13 @@ defmodule Tightbeam.Rules do
     end
   end
 
+  # The live session's provider, as its harness adapter supplied it. Nil for a
+  # caller that is not a session.
+  defp compute_fact("caller.provider", db, call, cache) do
+    session = caller_session(db, call)
+    {session && session.provider, cache}
+  end
+
   defp compute_fact("caller.delivery_responsibility", db, call, cache) do
     with_dependency("$work_item_id", db, call, cache, fn
       nil, cache ->
@@ -4068,6 +4088,63 @@ defmodule Tightbeam.Rules do
       assignment, cache ->
         {Assignments.qualifying_review_verdict_kinds(db, assignment.id, assignment.holder_key),
          cache}
+    end)
+  end
+
+  defp compute_fact("assignment.holder_providers", db, call, cache) do
+    with_dependency("$assignment", db, call, cache, fn
+      nil, cache -> {nil, cache}
+      assignment, cache -> {Assignments.holder_providers(db, assignment.id), cache}
+    end)
+  end
+
+  defp compute_fact("assignment.cross_provider_review_verdict_kinds", db, call, cache) do
+    with_dependency("$assignment", db, call, cache, fn
+      nil, cache ->
+        {nil, cache}
+
+      assignment, cache ->
+        with_dependency("assignment.holder_providers", db, call, cache, fn providers, cache ->
+          {Assignments.cross_provider_review_verdict_kinds(
+             db,
+             assignment.id,
+             assignment.holder_key,
+             providers
+           ), cache}
+        end)
+    end)
+  end
+
+  # The reviewer is the session being assigned the review, or the session filing
+  # an attest on it. Only `assign` can open a linked review.
+  defp compute_fact("review.same_provider", db, call, cache) do
+    with_dependency("$assignment", db, call, cache, fn assignment, cache ->
+      {reviewed_id, reviewer} =
+        case {call.verb, assignment} do
+          {_verb, nil} ->
+            {nil, nil}
+
+          {"assign", _reviewed} ->
+            linked? =
+              call.params[:reviews_assignment_id] || call.params["reviews_assignment_id"]
+
+            {linked? && assignment.id, "target.provider"}
+
+          {"attest", review} ->
+            {review.reviews_assignment_id, "caller.provider"}
+
+          _ ->
+            {nil, nil}
+        end
+
+      if is_nil(reviewed_id) do
+        {nil, cache}
+      else
+        with_dependency(reviewer, db, call, cache, fn provider, cache ->
+          providers = Assignments.holder_providers(db, reviewed_id)
+          {if(provider && providers, do: provider in providers), cache}
+        end)
+      end
     end)
   end
 
@@ -5274,21 +5351,31 @@ defmodule Tightbeam.Rules do
         end
 
       {:agent, identifier} ->
-        session =
-          case Org.get(db, identifier) do
-            nil ->
-              case Roles.get(db, identifier) do
-                %{bound_session_key: key} when is_binary(key) -> Org.get(db, key)
-                _ -> nil
-              end
-
-            session ->
-              session
-          end
-
+        session = agent_session(db, identifier)
         value = if session, do: session.owner_user_id, else: nil
 
         {value, cache}
+    end
+  end
+
+  defp caller_session(db, call) do
+    case {Map.get(call, :principal), parse_origin(call.origin)} do
+      {{:session, session_key}, _origin} -> Org.get(db, session_key)
+      {nil, {:agent, identifier}} -> agent_session(db, identifier)
+      _ -> nil
+    end
+  end
+
+  defp agent_session(db, identifier) do
+    case Org.get(db, identifier) do
+      nil ->
+        case Roles.get(db, identifier) do
+          %{bound_session_key: key} when is_binary(key) -> Org.get(db, key)
+          _ -> nil
+        end
+
+      session ->
+        session
     end
   end
 

@@ -55,6 +55,16 @@
       "provenance": "computed"
     },
     {
+      "path": "caller.provider",
+      "family": "rule",
+      "eventKind": "caller",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
       "path": "caller.delivery_responsibility",
       "family": "rule",
       "eventKind": "caller",
@@ -109,6 +119,16 @@
     },
     {
       "path": "target.state",
+      "family": "rule",
+      "eventKind": "target",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "computed"
+    },
+    {
+      "path": "target.provider",
       "family": "rule",
       "eventKind": "target",
       "type": "string",
@@ -306,6 +326,34 @@
     },
     {
       "path": "assignment.qualifying_review_verdict_kinds",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed",
+      "tags": [
+        "verdict",
+        "linked_review"
+      ]
+    },
+    {
+      "path": "assignment.holder_providers",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "assignment.cross_provider_review_verdict_kinds",
       "family": "rule",
       "eventKind": "assignment",
       "type": {
@@ -782,6 +830,16 @@
       "tags": [
         "artifact"
       ]
+    },
+    {
+      "path": "review.same_provider",
+      "family": "rule",
+      "eventKind": "review",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
     },
     {
       "path": "condition_fact.matches",

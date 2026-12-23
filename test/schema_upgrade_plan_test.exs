@@ -785,8 +785,12 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
     assert {:ok, steps} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
 
-    assert [:harklight_account_identity, :harness_health, :harklight_briefing_multi_binding] =
-             Enum.map(steps, & &1.name)
+    assert [
+             :harklight_account_identity,
+             :harness_health,
+             :harklight_briefing_multi_binding,
+             :turn_provider
+           ] = Enum.map(steps, & &1.name)
 
     assert :ok = Schema.ensure_all(db)
 
@@ -1244,6 +1248,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
        ),
        do:
          {stamp, [column_step(:notice_batch_chat_message_format, ["chatMessageFormat"]) | steps]}
+
+  defp observe_query("ALTER TABLE turns ADD COLUMN provider TEXT", [], stamp, steps),
+    do: {stamp, [column_step(:turn_provider, ["provider"]) | steps]}
 
   defp observe_query("ALTER TABLE messages ADD COLUMN submitter TEXT", [], stamp, steps),
     do: {stamp, [column_step(:message_submitter, ["submitter"]) | steps]}
