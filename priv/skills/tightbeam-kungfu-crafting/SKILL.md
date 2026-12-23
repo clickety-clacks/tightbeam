@@ -23,6 +23,12 @@ Keep its offer and operating documents coherent:
   optional phrases. Describe purpose and phrases in the user's terms. The declared
   root is a bundle default, not an automatic migration of existing sessions or work.
 
+To share a bundle, host it in a GitHub repository, public or private, laid out like
+a shipped one: manifest.toml at the root of the repository or of a subfolder, with
+archetypes, guidance, skills, rules, rails and sentinels folders beside it. Others
+install it with `tightbeam learn owner/repo[/path][@ref]`. Qualify root_archetype as
+`<bundle>.<archetype>`; that gives the bundle its name.
+
 Keep shipped guidance independent of one organization's machines, paths, products and
 deployment choices. Those facts belong in local identity or repository instructions.
 Check actual projection and read-plane behavior before assuming a new document or

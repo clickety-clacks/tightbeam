@@ -15,7 +15,7 @@ defmodule Tightbeam.Identity do
 
   alias Tightbeam.{Archetypes, Credentials, ErrorDiagnostic, Harness}
   alias Tightbeam.Harness.Support
-  alias Tightbeam.Identity.{Provenance, Renderer}
+  alias Tightbeam.Identity.{GithubSource, Provenance, Renderer}
   alias Tightbeam.RowReactions.Plan
 
   @upstream "tightbeam/upstream"
@@ -34,6 +34,7 @@ defmodule Tightbeam.Identity do
   @product_path_overrides ["guidance/operating-manual.md"]
   @bundle_doc_paths ~w(capabilities.md intake.md preferred-models.md manifest.toml)
   @bundle_setup_path "setup.md"
+  @shared_bundle_dirs ~w(guidance skills reminders)
   @sentinel_keys ~w(name command requires events)
   @sentinel_event_keys ~w(name description details)
   @sentinel_event_detail_keys ~w(name description)
@@ -60,8 +61,8 @@ defmodule Tightbeam.Identity do
 
     installed =
       if File.dir?(Path.join(dir, ".git")) do
-        git_output!(dir, ["ls-tree", "-r", "--name-only", @live, "--", "kungfu"])
-        |> String.split("\n", trim: true)
+        git_output!(dir, ["ls-tree", "-r", "-z", "--name-only", @live, "--", "kungfu"])
+        |> String.split(<<0>>, trim: true)
         |> Enum.flat_map(fn path ->
           case String.split(path, "/") do
             ["kungfu", name, "manifest.toml"] -> [name]
@@ -865,15 +866,101 @@ defmodule Tightbeam.Identity do
     candidate_result(dir, expected_prior, fingerprint) |> Map.put(:paths, paths)
   end
 
+  @typedoc "A kungfu bundle's files on this host; `source` is nil when Tightbeam ships it."
+  @type bundle :: %{dir: String.t(), source: GithubSource.t() | nil}
+
+  @doc """
+  Learn one kungfu bundle and publish it: a shipped bundle by name, or a bundle
+  hosted on GitHub by its source (see `Tightbeam.Identity.GithubSource`).
+  Returns the bundle's name and its GitHub source, if any, with the result.
+  """
+  @spec learn_from!(String.t(), String.t(), String.t()) ::
+          {String.t(), GithubSource.t() | nil,
+           {:ok, map()} | {:noop, String.t()} | {:conflict, [String.t()]} | {:error, String.t()}}
+  def learn_from!(base_dir, name_or_source, author) do
+    if GithubSource.source?(name_or_source),
+      do: learn_github!(base_dir, GithubSource.parse!(name_or_source), author),
+      else: {name_or_source, nil, learn!(base_dir, name_or_source, author)}
+  end
+
+  defp learn_github!(base_dir, source, author) do
+    init!(base_dir)
+    dir = identity_dir(base_dir)
+
+    learned =
+      Enum.find_value(learned_bundle_names(dir), fn name ->
+        recorded = read_receipt!(dir, "main", name).source
+        if recorded && GithubSource.same_place?(recorded, source), do: {name, recorded}
+      end)
+
+    case learned do
+      {name, recorded} when source.ref in [nil, recorded.ref] ->
+        {name, recorded, {:noop, git_output!(dir, ["rev-parse", @live])}}
+
+      {name, recorded} ->
+        raise ArgumentError, already_learned_message(name, recorded, source)
+
+      nil ->
+        with_fetched_bundle(base_dir, source, fn name, bundle ->
+          case receipt_at(dir, "main", name) do
+            {:ok, receipt} ->
+              raise ArgumentError, already_learned_message(name, receipt.source, source)
+
+            :error ->
+              {name, bundle.source, learn_bundle!(dir, name, bundle, author)}
+          end
+        end)
+    end
+  end
+
+  defp already_learned_message(name, recorded, source) do
+    from = if recorded, do: GithubSource.describe(recorded), else: "this Tightbeam build"
+
+    "kungfu #{name} is already learned from #{from}; to switch it, run: " <>
+      "tightbeam identity relearn #{GithubSource.describe(source)}"
+  end
+
+  defp with_fetched_bundle(base_dir, source, fun) do
+    into = Path.join(System.tmp_dir!(), "tightbeam-kungfu-#{Tightbeam.Id.uuid4()}")
+
+    try do
+      {bundle_dir, source} = GithubSource.fetch!(source, base_dir, into)
+      fun.(fetched_bundle_name!(bundle_dir, source), %{dir: bundle_dir, source: source})
+    after
+      observe_identity_cleanup(File.rm_rf(into), "remove fetched kungfu bundle")
+    end
+  end
+
+  # A bundle's own files name its archetypes and rules `<bundle>.<name>`, so its
+  # manifest's qualified root archetype gives the name it has to be installed
+  # under, whatever its repository is called. Without one, its folder names it.
+  defp fetched_bundle_name!(bundle_dir, source) do
+    bytes = File.read!(Path.join(bundle_dir, "manifest.toml"))
+    manifest = bundle_manifest!(bytes, "#{GithubSource.describe(source)} manifest.toml")
+
+    name =
+      case String.split(manifest.root_archetype, ".", parts: 2) do
+        [name, _archetype] -> name
+        [_unqualified] -> Path.basename(source.path || source.repo)
+      end
+
+    unless Regex.match?(~r/^[A-Za-z0-9][A-Za-z0-9_-]*$/, name) do
+      raise ArgumentError,
+            "#{GithubSource.describe(source)} has no usable kungfu name: #{inspect(name)}; " <>
+              "set root_archetype to \"<bundle>.<archetype>\" in its manifest.toml"
+    end
+
+    name
+  end
+
   @doc "Learn one shipped kungfu bundle and publish it."
   @spec learn!(String.t(), String.t(), String.t()) ::
-          {:ok, String.t()}
+          {:ok, map()}
           | {:noop, String.t()}
           | {:conflict, [String.t()]}
           | {:error, String.t()}
   def learn!(base_dir, name, author) do
     init!(base_dir)
-    dir = identity_dir(base_dir)
     available = available_bundle_names()
 
     unless name in available do
@@ -881,14 +968,16 @@ defmodule Tightbeam.Identity do
             "unknown kungfu bundle #{name}; available bundles: #{Enum.join(available, ", ")}"
     end
 
-    bundle = bundle_dir(name)
+    learn_bundle!(identity_dir(base_dir), name, %{dir: bundle_dir(name), source: nil}, author)
+  end
 
+  defp learn_bundle!(dir, name, bundle, author) do
     case receipt_at(dir, "main", name) do
       {:ok, _receipt} ->
         {:noop, git_output!(dir, ["rev-parse", @live])}
 
       :error ->
-        refuse_seed_owned_bundle_paths!(name, bundle)
+        refuse_seed_owned_bundle_paths!(name, bundle.dir)
         require_clean_main!(dir)
         expected_prior = git_output!(dir, ["rev-parse", @live])
         upstream_prior = git_output!(dir, ["rev-parse", @upstream])
@@ -899,6 +988,7 @@ defmodule Tightbeam.Identity do
         import_product_snapshot!(
           dir,
           learned ++ [name],
+          if(bundle.source, do: %{name => bundle}, else: %{}),
           "learn: #{name}",
           product_base,
           expected_prior,
@@ -1372,7 +1462,7 @@ defmodule Tightbeam.Identity do
     setup_path = Path.join(["kungfu", name, @bundle_setup_path])
 
     shipped =
-      if name in available_bundle_names() do
+      if shipped_bundle?(dir, revision, name) do
         manifest_path = Path.join(bundle_dir(name), "manifest.toml")
         bundle_manifest!(File.read!(manifest_path), manifest_path).sentinels
       else
@@ -1414,10 +1504,17 @@ defmodule Tightbeam.Identity do
     end
   end
 
-  @doc "Import the current seed and learned bundle snapshots, then merge them into main."
-  @spec relearn!(String.t(), String.t()) ::
-          {:ok, String.t()} | {:conflict, [String.t()]} | {:error, String.t()}
-  def relearn!(base_dir, author) do
+  @doc """
+  Import the current seed and learned bundle snapshots, then merge them into main.
+
+  A bundle learned from GitHub is fetched again from its recorded source.
+  `new_source` moves one learned bundle to another ref or repository. A recorded
+  source that cannot be fetched keeps the files it was last imported with, and
+  `relearn_sources/2` says why.
+  """
+  @spec relearn!(String.t(), String.t(), String.t() | nil) ::
+          {:ok, map()} | {:conflict, [String.t()]} | {:error, String.t()}
+  def relearn!(base_dir, author, new_source \\ nil) do
     init!(base_dir)
     dir = identity_dir(base_dir)
 
@@ -1427,18 +1524,106 @@ defmodule Tightbeam.Identity do
     end
 
     require_clean_main!(dir)
-    expected_prior = git_output!(dir, ["rev-parse", @live])
-    upstream_prior = git_output!(dir, ["rev-parse", @upstream])
-    product_base = product_base_info(dir, upstream_prior, expected_prior)
-    learned = learned_bundle_names(dir)
-    names = ["neutral-identity" | learned]
-    message = "relearn: #{Enum.join(names, ", ")}"
-    import_product_snapshot!(dir, learned, message, product_base, expected_prior, upstream_prior)
+    new_source = new_source && GithubSource.parse!(new_source)
 
-    merge_upstream(dir, message, author, expected_prior, fn ->
-      refresh_receipts!(dir, learned)
+    with_relearn_bundles(base_dir, dir, new_source, fn fetched ->
+      expected_prior = git_output!(dir, ["rev-parse", @live])
+      upstream_prior = git_output!(dir, ["rev-parse", @upstream])
+      product_base = product_base_info(dir, upstream_prior, expected_prior)
+      learned = learned_bundle_names(dir)
+      names = ["neutral-identity" | learned]
+      message = "relearn: #{Enum.join(names, ", ")}"
+
+      import_product_snapshot!(
+        dir,
+        learned,
+        fetched,
+        message,
+        product_base,
+        expected_prior,
+        upstream_prior
+      )
+
+      merge_upstream(dir, message, author, expected_prior, fn ->
+        refresh_receipts!(dir, learned)
+      end)
     end)
   end
+
+  defp with_relearn_bundles(base_dir, dir, nil, fun),
+    do: with_recorded_bundles(base_dir, recorded_sources(dir), %{}, fun)
+
+  defp with_relearn_bundles(base_dir, dir, new_source, fun) do
+    with_fetched_bundle(base_dir, new_source, fn name, bundle ->
+      unless name in learned_bundle_names(dir) do
+        raise ArgumentError,
+              "kungfu #{name} is not learned; run: tightbeam learn #{GithubSource.describe(new_source)}"
+      end
+
+      others = Enum.reject(recorded_sources(dir), fn {other, _source} -> other == name end)
+      with_recorded_bundles(base_dir, others, %{name => bundle}, fun)
+    end)
+  end
+
+  defp recorded_sources(dir) do
+    for name <- learned_bundle_names(dir),
+        source = read_receipt!(dir, "main", name).source,
+        do: {name, source}
+  end
+
+  # Each fetched bundle's files last until `fun` returns. One that cannot be
+  # fetched is carried as its reason, so the others still update.
+  defp with_recorded_bundles(_base_dir, [], fetched, fun), do: fun.(fetched)
+
+  defp with_recorded_bundles(base_dir, [{name, source} | rest], fetched, fun) do
+    into = Path.join(System.tmp_dir!(), "tightbeam-kungfu-#{Tightbeam.Id.uuid4()}")
+
+    try do
+      bundle =
+        try do
+          {bundle_dir, fetched_source} = GithubSource.fetch!(source, base_dir, into)
+
+          case fetched_bundle_name!(bundle_dir, fetched_source) do
+            ^name -> %{dir: bundle_dir, source: fetched_source}
+            other -> %{kept: "its manifest now names it #{other}", source: source}
+          end
+        rescue
+          error -> %{kept: Exception.message(error), source: source}
+        end
+
+      with_recorded_bundles(base_dir, rest, Map.put(fetched, name, bundle), fun)
+    after
+      observe_identity_cleanup(File.rm_rf(into), "remove fetched kungfu bundle")
+    end
+  end
+
+  @doc "Where a relearn candidate's GitHub bundles came from, and why any was kept as it was."
+  @spec relearn_sources(String.t(), String.t()) :: [map()]
+  def relearn_sources(base_dir, candidate_revision) do
+    case product_snapshot_for_candidate(identity_dir(base_dir), candidate_revision) do
+      {_incoming, metadata} -> source_results(metadata)
+      nil -> []
+    end
+  end
+
+  defp source_results(metadata) do
+    metadata
+    |> Map.get("kungfu_sources", %{})
+    |> Enum.sort()
+    |> Enum.map(fn {name, recorded} ->
+      %{kungfu: name, source: public_source(recorded["source"])}
+      |> Map.merge(
+        case recorded do
+          %{"kept" => reason} -> %{state: "kept", reason: reason}
+          _ -> %{state: "fetched"}
+        end
+      )
+    end)
+  end
+
+  @doc "A GitHub source as command results show it."
+  @spec public_source(map()) :: map()
+  def public_source(source), do: Map.reject(source, fn {_key, value} -> is_nil(value) end)
 
   @doc "Abort a conflicted re-learn without moving live."
   @spec abort_relearn!(String.t()) :: :ok
@@ -1463,10 +1648,10 @@ defmodule Tightbeam.Identity do
     end
 
     refresh_receipts_for_merge!(dir, merge_subject(dir))
+    git!(dir, ["add", "-A"])
     expected_prior = git_output!(dir, ["rev-parse", @live])
     fingerprint = validate_candidate_tree!(dir, expected_prior)
 
-    git!(dir, ["add", "-A"])
     git!(dir, ["commit", "--no-edit"], author)
     candidate_result(dir, expected_prior, fingerprint)
   end
@@ -1499,7 +1684,7 @@ defmodule Tightbeam.Identity do
     revision = revision || live_revision!(base_dir)
 
     learned_bundle_names(dir, revision)
-    |> Enum.filter(&(&1 in available_bundle_names()))
+    |> Enum.filter(&shipped_bundle?(dir, revision, &1))
     |> Enum.flat_map(fn name ->
       bundle_entries(name, bundle_dir(name))
       |> Enum.flat_map(fn {path, shipped_bytes} ->
@@ -1600,6 +1785,7 @@ defmodule Tightbeam.Identity do
       {incoming, metadata} ->
         %{
           provenance_conflicts: Map.get(metadata, "provenance_conflicts", []),
+          kungfu_sources: source_results(metadata),
           path_dispositions: product_dispositions(dir, incoming, metadata, nil),
           resolution: %{
             instructions:
@@ -1749,11 +1935,43 @@ defmodule Tightbeam.Identity do
     end)
   end
 
+  # A repository holds files that are not kungfu, such as a README or a license.
+  # Only the folders every bundle shares land beside the organization's own; the
+  # rest stays under kungfu/<name>, and dotfiles are the repository's. A bundle
+  # copied out of an organization carries that organization's receipt; this one
+  # writes its own.
+  defp fetched_bundle_entries(name, bundle) do
+    _checked = bundle_sentinel_commands!(name, bundle)
+
+    for {relative, bytes} <- source_entries(bundle),
+        [top | _] = Path.split(relative),
+        not String.starts_with?(top, "."),
+        relative != "installed.toml" do
+      if top in @shared_bundle_dirs,
+        do: {relative, bytes},
+        else: {Path.join(["kungfu", name, relative]), bytes}
+    end
+  end
+
+  defp entries_of(name, %{dir: dir, source: nil}), do: bundle_entries(name, dir)
+  defp entries_of(name, %{dir: dir}), do: fetched_bundle_entries(name, dir)
+
   defp bundle_receipt(name, bundle) do
     %{
       name: name,
-      paths: bundle_entries(name, bundle) |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+      paths: entries_of(name, bundle) |> Enum.map(&elem(&1, 0)) |> Enum.sort(),
+      source: bundle.source
     }
+  end
+
+  # Whether a bundle's files come from this build: it ships one by that name, and
+  # the organization did not learn that name from GitHub.
+  defp shipped_bundle?(dir, revision, name) do
+    name in available_bundle_names() and
+      case receipt_at(dir, revision, name) do
+        {:ok, %{source: source}} -> is_nil(source)
+        :error -> true
+      end
   end
 
   defp product_base_info(dir, upstream_prior, expected_live) do
@@ -1901,8 +2119,8 @@ defmodule Tightbeam.Identity do
   end
 
   defp tree_paths(dir, revision) do
-    git_output!(dir, ["ls-tree", "-r", "--name-only", revision])
-    |> String.split("\n", trim: true)
+    git_output!(dir, ["ls-tree", "-r", "-z", "--name-only", revision])
+    |> String.split(<<0>>, trim: true)
   end
 
   defp tree_entry(dir, revision, path) do
@@ -1987,25 +2205,35 @@ defmodule Tightbeam.Identity do
   defp import_product_snapshot!(
          dir,
          bundle_names,
+         github,
          message,
          product_base,
          expected_live,
          upstream_prior
        ) do
-    {shipped, retained} = Enum.split_with(bundle_names, &(&1 in available_bundle_names()))
+    {imported, retained} =
+      Enum.split_with(bundle_names, fn name ->
+        case github do
+          %{^name => bundle} -> not Map.has_key?(bundle, :kept)
+          _ -> shipped_bundle?(dir, "main", name)
+        end
+      end)
+
+    imported =
+      Enum.map(imported, &{&1, Map.get(github, &1, %{dir: bundle_dir(&1), source: nil})})
+
     retained_files = Enum.flat_map(retained, &retained_bundle_files(dir, &1, product_base.oid))
 
     handoff_policy =
       unless path_exists_at?(dir, "main", @handoff_seed_path), do: missing_handoff_policy(dir)
 
-    # Retained files come first, so a shipped bundle's bytes win on a shared path.
+    # Retained files come first, so an imported bundle's bytes win on a shared path.
     entries =
       seed_entries(product_seed(dir, product_base)) ++
         Enum.map(retained_files, fn {relative, bytes, _executable?} -> {relative, bytes} end) ++
-        Enum.flat_map(shipped, fn name ->
-          bundle = bundle_dir(name)
-          refuse_seed_owned_bundle_paths!(name, bundle)
-          bundle_entries(name, bundle)
+        Enum.flat_map(imported, fn {name, bundle} ->
+          refuse_seed_owned_bundle_paths!(name, bundle.dir)
+          entries_of(name, bundle)
         end) ++ product_guidance_entries()
 
     executables =
@@ -2013,9 +2241,9 @@ defmodule Tightbeam.Identity do
         {relative, _bytes, true} -> [relative]
         {_relative, _bytes, false} -> []
       end) ++
-        Enum.flat_map(shipped, fn name ->
+        Enum.flat_map(imported, fn {name, bundle} ->
           name
-          |> bundle_sentinel_commands!(bundle_dir(name))
+          |> bundle_sentinel_commands!(bundle.dir)
           |> Enum.map(&Path.join(["kungfu", name, &1]))
         end)
 
@@ -2056,7 +2284,8 @@ defmodule Tightbeam.Identity do
       "handoff_policy" => handoff_policy,
       "unknown_paths" => unknown_paths,
       "product_paths" => product_paths,
-      "provenance_conflicts" => []
+      "provenance_conflicts" => [],
+      "kungfu_sources" => Map.new(github, &recorded_import/1)
     }
 
     try do
@@ -2092,14 +2321,20 @@ defmodule Tightbeam.Identity do
       product_commit_message =
         message <> "\n\n" <> @product_metadata_trailer <> ": " <> encoded_metadata
 
-      git!(dir, ["commit", "--allow-empty", "-m", product_commit_message], "tightbeam")
+      # The metadata names every product file, which can outgrow one argument.
+      message_file = Path.join([dir, ".git", "TIGHTBEAM_PRODUCT_MESSAGE"])
+      File.write!(message_file, product_commit_message)
+      git!(dir, ["commit", "--allow-empty", "-F", message_file], "tightbeam")
+      observe_identity_cleanup(File.rm(message_file), "remove product commit message")
       incoming = git_output!(dir, ["rev-parse", @product_incoming])
       git!(dir, ["switch", "main"])
       incoming
     rescue
       error ->
         if git_output!(dir, ["branch", "--show-current"]) == @product_incoming do
-          git!(dir, ["switch", "main"])
+          # Main was clean, so everything here is the unfinished import.
+          git!(dir, ["add", "-A"])
+          git!(dir, ["switch", "--discard-changes", "main"])
         end
 
         if optional_ref_oid(dir, @product_incoming),
@@ -2109,8 +2344,29 @@ defmodule Tightbeam.Identity do
     end
   end
 
-  # A learned bundle that this build no longer ships keeps the bytes it was last
-  # imported with: its receipt paths as they stand on the upstream branch. The
+  # What a later `relearn --resolve` needs to write a GitHub bundle's receipt.
+  defp recorded_import({name, %{kept: reason, source: source}}),
+    do: {name, %{"kept" => reason, "source" => source_to_strings(source)}}
+
+  defp recorded_import({name, bundle}) do
+    receipt = bundle_receipt(name, bundle)
+    {name, %{"paths" => receipt.paths, "source" => source_to_strings(receipt.source)}}
+  end
+
+  defp source_to_strings(source),
+    do: Map.new(source, fn {key, value} -> {Atom.to_string(key), value} end)
+
+  defp source_from_strings(source) do
+    %{
+      repo: Map.fetch!(source, "repo"),
+      path: source["path"],
+      ref: source["ref"],
+      commit: source["commit"]
+    }
+  end
+
+  # A learned bundle that this build no longer ships, or a GitHub bundle this
+  # import did not fetch, keeps the bytes it was last imported with: its receipt paths as they stand on the upstream branch. The
   # organization keeps the bundle until it unlearns it, and local edits on main
   # stay local edits.
   defp retained_bundle_files(_dir, _name, nil), do: []
@@ -2125,8 +2381,8 @@ defmodule Tightbeam.Identity do
   defp retained_upstream_files(dir, prior_product, paths) do
     modes =
       dir
-      |> git_output!(["ls-tree", "-r", prior_product, "--" | paths])
-      |> String.split("\n", trim: true)
+      |> git_output_bytes!(["ls-tree", "-r", "-z", prior_product, "--" | paths])
+      |> String.split(<<0>>, trim: true)
       |> Map.new(fn line ->
         [meta, path] = String.split(line, "\t", parts: 2)
         [mode | _] = String.split(meta, " ")
@@ -2271,7 +2527,6 @@ defmodule Tightbeam.Identity do
                   {_hook_output, 0} ->
                     case run_before_commit(before_commit, dir, incoming, expected_prior) do
                       {:ok, fingerprint} ->
-                        git!(dir, ["add", "-A"])
                         git!(dir, ["commit", "-m", message], author)
                         {:ok, candidate_result(dir, expected_prior, fingerprint)}
 
@@ -2313,6 +2568,9 @@ defmodule Tightbeam.Identity do
     case callback.() do
       :ok ->
         try do
+          # Aborting the merge restores only what the index holds, so stage the
+          # receipts first: a refused candidate then leaves nothing behind.
+          git!(dir, ["add", "-A"])
           {:ok, validate_candidate_tree!(dir, expected_prior)}
         rescue
           error ->
@@ -2581,8 +2839,8 @@ defmodule Tightbeam.Identity do
   end
 
   defp learned_bundle_names(dir, revision \\ "main") do
-    git_output!(dir, ["ls-tree", "-r", "--name-only", revision, "--", "kungfu"])
-    |> String.split("\n", trim: true)
+    git_output!(dir, ["ls-tree", "-r", "-z", "--name-only", revision, "--", "kungfu"])
+    |> String.split(<<0>>, trim: true)
     |> Enum.flat_map(fn path ->
       case String.split(path, "/") do
         ["kungfu", name, "installed.toml"] -> [name]
@@ -2645,7 +2903,12 @@ defmodule Tightbeam.Identity do
 
   defp parse_receipt!(bytes, path) do
     receipt = Toml.decode!(bytes)
-    %{name: Map.fetch!(receipt, "name"), paths: Map.fetch!(receipt, "paths")}
+
+    %{
+      name: Map.fetch!(receipt, "name"),
+      paths: Map.fetch!(receipt, "paths"),
+      source: receipt["source"] && source_from_strings(receipt["source"])
+    }
   rescue
     error -> raise ArgumentError, "#{path}: #{Exception.message(error)}"
   end
@@ -2655,7 +2918,23 @@ defmodule Tightbeam.Identity do
     File.mkdir_p!(Path.dirname(path))
 
     paths = Enum.map_join(receipt.paths, ",\n", &"  #{inspect(&1)}")
-    File.write!(path, "name = #{inspect(receipt.name)}\npaths = [\n#{paths}\n]\n")
+
+    File.write!(
+      path,
+      "name = #{inspect(receipt.name)}\npaths = [\n#{paths}\n]\n" <>
+        receipt_source(receipt.source)
+    )
+  end
+
+  defp receipt_source(nil), do: ""
+
+  defp receipt_source(source) do
+    lines =
+      for key <- [:repo, :path, :ref, :commit],
+          value = Map.fetch!(source, key),
+          do: "#{key} = #{inspect(value)}\n"
+
+    "\n[source]\n" <> Enum.join(lines)
   end
 
   defp refresh_receipts_for_merge!(dir, "learn: " <> name),
@@ -2667,16 +2946,35 @@ defmodule Tightbeam.Identity do
   defp refresh_receipts_for_merge!(_dir, _subject), do: :ok
 
   defp refresh_receipts!(dir, names) do
-    # A retained bundle's receipt stays as it is; there is no shipped source to compare.
+    # A retained bundle's receipt stays as it is; there is no new import to compare.
     names
-    |> Enum.filter(&(&1 in available_bundle_names()))
+    |> Enum.filter(fn name ->
+      case incoming_github_import(dir, name) do
+        nil -> shipped_bundle?(dir, "main", name)
+        incoming -> not Map.has_key?(incoming, "kept")
+      end
+    end)
     |> Enum.each(fn name ->
       write_receipt!(dir, current_bundle_receipt(dir, name))
     end)
   end
 
+  defp incoming_github_import(dir, name) do
+    dir
+    |> product_snapshot_metadata_if_present("MERGE_HEAD")
+    |> Kernel.||(%{})
+    |> get_in(["kungfu_sources", name])
+  end
+
   defp current_bundle_receipt(dir, name) do
-    shipped = bundle_receipt(name, bundle_dir(name))
+    imported =
+      case incoming_github_import(dir, name) do
+        nil ->
+          bundle_receipt(name, %{dir: bundle_dir(name), source: nil})
+
+        incoming ->
+          %{name: name, paths: incoming["paths"], source: source_from_strings(incoming["source"])}
+      end
 
     previously_owned =
       case receipt_at(dir, "main", name) do
@@ -2685,7 +2983,7 @@ defmodule Tightbeam.Identity do
       end
 
     newly_installed =
-      shipped.paths
+      imported.paths
       |> Enum.reject(&(&1 in previously_owned))
       |> Enum.filter(&index_matches_revision?(dir, "MERGE_HEAD", &1))
 
@@ -2695,7 +2993,7 @@ defmodule Tightbeam.Identity do
       |> Enum.filter(&File.regular?(Path.join(dir, &1)))
       |> Enum.sort()
 
-    %{shipped | paths: paths}
+    %{imported | paths: paths}
   end
 
   defp index_matches_revision?(dir, revision, path) do
@@ -2707,12 +3005,12 @@ defmodule Tightbeam.Identity do
   end
 
   defp path_exists_at?(dir, revision, path) do
-    case System.cmd("git", ["ls-tree", "-r", "--name-only", revision, "--", path],
+    case System.cmd("git", ["ls-tree", "-r", "-z", "--name-only", revision, "--", path],
            cd: dir,
            stderr_to_stdout: true
          ) do
       {output, 0} ->
-        output |> String.split("\n", trim: true) |> Enum.member?(path)
+        output |> String.split(<<0>>, trim: true) |> Enum.member?(path)
 
       {output, status} ->
         Logger.warning("git ls-tree failed (#{status}): #{String.trim(output)}")
@@ -2777,7 +3075,7 @@ defmodule Tightbeam.Identity do
       end)
       |> Enum.sort()
 
-    %{name: "agentic-engineering", paths: paths}
+    %{name: "agentic-engineering", paths: paths, source: nil}
   end
 
   defp history_has_subject?(dir, subject) do
@@ -2802,12 +3100,13 @@ defmodule Tightbeam.Identity do
       git_output!(dir, [
         "ls-tree",
         "-r",
+        "-z",
         "--name-only",
         revision,
         "--",
         "guidance"
       ])
-      |> String.split("\n", trim: true)
+      |> String.split(<<0>>, trim: true)
       |> Enum.filter(&String.ends_with?(&1, ".md"))
 
     paths
@@ -3003,8 +3302,8 @@ defmodule Tightbeam.Identity do
     end)
 
     dir
-    |> git_output!(["ls-tree", "-r", "--name-only", revision, "--", "archetypes", "kungfu"])
-    |> String.split("\n", trim: true)
+    |> git_output!(["ls-tree", "-r", "-z", "--name-only", revision, "--", "archetypes", "kungfu"])
+    |> String.split(<<0>>, trim: true)
     |> Enum.filter(fn path ->
       String.ends_with?(path, ".toml") and archetype_identity_path?(path)
     end)
@@ -3088,8 +3387,17 @@ defmodule Tightbeam.Identity do
   defp archetype_manifest_at!(identity_dir, revision, requested_name, create_substrate? \\ false) do
     files =
       identity_dir
-      |> git_output!(["ls-tree", "-r", "--name-only", revision, "--", "archetypes", "kungfu"])
-      |> String.split("\n", trim: true)
+      |> git_output!([
+        "ls-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        revision,
+        "--",
+        "archetypes",
+        "kungfu"
+      ])
+      |> String.split(<<0>>, trim: true)
       |> Enum.filter(&archetype_identity_path?/1)
 
     owners =
@@ -3207,8 +3515,8 @@ defmodule Tightbeam.Identity do
   end
 
   defp conflict_paths(dir) do
-    git_output!(dir, ["diff", "--name-only", "--diff-filter=U"])
-    |> String.split("\n", trim: true)
+    git_output!(dir, ["diff", "-z", "--name-only", "--diff-filter=U"])
+    |> String.split(<<0>>, trim: true)
   end
 
   @doc "Revalidate an exact candidate commit and advance live from its expected prior OID."

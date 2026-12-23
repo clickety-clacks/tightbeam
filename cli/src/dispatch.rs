@@ -2309,12 +2309,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             identity,
             idempotency_key,
             action,
+            source,
         } => Ok(request(
             identity,
             "identity-relearn",
             vec![],
             std::iter::once(string_field("idempotencyKey", idempotency_key))
                 .chain(action.as_ref().map(|value| string_field("action", value)))
+                .chain(source.as_ref().map(|value| string_field("source", value)))
                 .collect(),
         )),
         Command::IdentityRepoint {
@@ -6837,6 +6839,18 @@ mod tests {
                     "carla",
                 ][..],
                 r#"{"asUser":"carla","verb":"identity-relearn","params":{"idempotencyKey":"relearn-1","action":"resolve"}}"#,
+            ),
+            (
+                &[
+                    "identity",
+                    "relearn",
+                    "acme/kungfu/ops@v2",
+                    "--key",
+                    "relearn-2",
+                    "--as-user",
+                    "carla",
+                ][..],
+                r#"{"asUser":"carla","verb":"identity-relearn","params":{"idempotencyKey":"relearn-2","source":"acme/kungfu/ops@v2"}}"#,
             ),
         ] {
             assert_eq!(body(args), expected);
