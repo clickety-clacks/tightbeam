@@ -54,6 +54,15 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
       bundle("ops-kit", "First guidance.")
       |> Map.merge(extra)
       |> Map.put("skills/ops-kit-check/café.md", "Café.\n")
+      |> Map.put("guidance/ops-kit-café.md", "Café guidance.\n")
+      |> Map.update!("archetypes/lead.toml", fn toml ->
+        String.replace(toml, ~s('#include "ops-kit-lead.md"'), """
+        '''
+        #include "ops-kit-lead.md"
+        #include "ops-kit-café.md"
+        '''\
+        """)
+      end)
       |> Map.put("installed.toml", "name = \"elsewhere\"\npaths = []\n")
 
     v1 = commit!(repo, first, "v1")
@@ -64,6 +73,7 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     assert learned["source"] == %{"repo" => @repo, "commit" => v1}
     assert receipt(ctx, "ops-kit")["source"] == %{"repo" => @repo, "commit" => v1}
     assert served(ctx, "ops-kit.lead") =~ "First guidance."
+    assert served(ctx, "ops-kit.lead") =~ "Café guidance."
 
     # The bundle is validated and installed whole; the repository's own files
     # stay out of the organization's shared folders.
@@ -75,7 +85,7 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     refute File.exists?(Path.join(installed, "kungfu/ops-kit/.github"))
 
     # Learning it again changes nothing, even after the repository moved on.
-    second = Map.merge(first, bundle("ops-kit", "Second guidance."))
+    second = Map.put(first, "guidance/ops-kit-lead.md", "Second guidance.\n")
     v2 = commit!(repo, second, "v2")
     again = ok!(ctx, ["learn", @repo])
     assert again["state"] == "already-learned"

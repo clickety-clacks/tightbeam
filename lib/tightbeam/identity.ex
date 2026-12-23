@@ -61,8 +61,8 @@ defmodule Tightbeam.Identity do
 
     installed =
       if File.dir?(Path.join(dir, ".git")) do
-        git_output!(dir, ["ls-tree", "-r", "--name-only", @live, "--", "kungfu"])
-        |> String.split("\n", trim: true)
+        git_output!(dir, ["ls-tree", "-r", "-z", "--name-only", @live, "--", "kungfu"])
+        |> String.split(<<0>>, trim: true)
         |> Enum.flat_map(fn path ->
           case String.split(path, "/") do
             ["kungfu", name, "manifest.toml"] -> [name]
@@ -2830,8 +2830,8 @@ defmodule Tightbeam.Identity do
   end
 
   defp learned_bundle_names(dir, revision \\ "main") do
-    git_output!(dir, ["ls-tree", "-r", "--name-only", revision, "--", "kungfu"])
-    |> String.split("\n", trim: true)
+    git_output!(dir, ["ls-tree", "-r", "-z", "--name-only", revision, "--", "kungfu"])
+    |> String.split(<<0>>, trim: true)
     |> Enum.flat_map(fn path ->
       case String.split(path, "/") do
         ["kungfu", name, "installed.toml"] -> [name]
@@ -3091,12 +3091,13 @@ defmodule Tightbeam.Identity do
       git_output!(dir, [
         "ls-tree",
         "-r",
+        "-z",
         "--name-only",
         revision,
         "--",
         "guidance"
       ])
-      |> String.split("\n", trim: true)
+      |> String.split(<<0>>, trim: true)
       |> Enum.filter(&String.ends_with?(&1, ".md"))
 
     paths
@@ -3292,8 +3293,8 @@ defmodule Tightbeam.Identity do
     end)
 
     dir
-    |> git_output!(["ls-tree", "-r", "--name-only", revision, "--", "archetypes", "kungfu"])
-    |> String.split("\n", trim: true)
+    |> git_output!(["ls-tree", "-r", "-z", "--name-only", revision, "--", "archetypes", "kungfu"])
+    |> String.split(<<0>>, trim: true)
     |> Enum.filter(fn path ->
       String.ends_with?(path, ".toml") and archetype_identity_path?(path)
     end)
@@ -3377,8 +3378,8 @@ defmodule Tightbeam.Identity do
   defp archetype_manifest_at!(identity_dir, revision, requested_name, create_substrate? \\ false) do
     files =
       identity_dir
-      |> git_output!(["ls-tree", "-r", "--name-only", revision, "--", "archetypes", "kungfu"])
-      |> String.split("\n", trim: true)
+      |> git_output!(["ls-tree", "-r", "-z", "--name-only", revision, "--", "archetypes", "kungfu"])
+      |> String.split(<<0>>, trim: true)
       |> Enum.filter(&archetype_identity_path?/1)
 
     owners =
