@@ -50,6 +50,8 @@ fn setup_declines_and_dry_run_leave_the_plan_unapplied() {
             .arg("setup")
             .args(arguments)
             .env("HOME", &temporary)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
             .env("PATH", &path)
             .env("SETUP_TEST_MUTATION", &mutation)
             .env("TIGHTBEAM_BASE_DIR", &base)
