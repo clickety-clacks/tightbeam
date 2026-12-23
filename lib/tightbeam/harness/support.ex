@@ -1640,7 +1640,7 @@ defmodule Tightbeam.Harness.Support do
       private = Path.join(base, "sandboxes/vector/home")
       contents = module.sandbox_home(target, home)
 
-      for {entry, _source} <- contents.sign_in do
+      for {entry, _source, _renews} <- contents.sign_in do
         path = Path.join(private, entry)
         File.mkdir_p!(Path.dirname(path))
         File.write!(path, "vector")

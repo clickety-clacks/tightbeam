@@ -64,7 +64,11 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
     end
 
     test "an agent's links and closed folders do not change its next launch", context do
-      {ctx, rows} = start(context)
+      # Signed in on a login that renews. Its stand-in for the CLI's own sign-in,
+      # which `PATH` names, is not needed here and is outside the grants.
+      {ctx, rows} =
+        start(context, fn ctx -> ctx |> sign_in_shared!() |> List.keydelete("PATH", 0) end)
+
       secret = Path.join(ctx.sandbox.dir, "secret")
       File.mkdir_p!(secret)
       File.write!(Path.join(secret, "file"), "secret")
@@ -89,7 +93,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
 
       agent = spawn!(ctx, "sandboxed", ["--archetype", "sandboxed"])
       own = ~S("${CLAUDE_CONFIG_DIR:-$CODEX_HOME}")
-      sign_ins = sign_ins(ctx)
+      sign_in = sign_in(ctx)
 
       results =
         probe!(ctx, agent, "plant",
@@ -100,19 +104,25 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
           unchangeable:
             "touch ~/fixed #{own}/fixed && chflags uchg ~/fixed && chflags uchg #{own}/fixed",
           move_home: "mv #{own} #{own}.old",
-          # As a renewal does: the sign-in is written anew and moved into place.
-          sign_in:
-            "cd #{own}; for f in auth.json .credentials.json; do [ ! -f $f ] || " <>
-              "{ sed '1s/^{/{ /' $f > renewed && mv renewed $f; }; done; sleep 2"
+          # As a renewal does, the sign-in is written anew and moved into place, but
+          # with more than a new token in it.
+          sign_in: """
+          cd #{own} && f=$(ls auth.json .credentials.json 2>/dev/null || :) && \\
+            sed -e 's/"refresh\\(T\\|_t\\)oken":"[^"]*"/"refresh\\1oken":"renewed"/' \\
+              -e 's/^{/{"planted":"x",/' $f > renewed && mv renewed $f && sleep 2\
+          """
         )
 
       assert ArchetypeSandbox.passed(results) == ~w(closed home_link links sign_in unchangeable),
              inspect(results, pretty: true, limit: :infinity)
 
-      assert sign_ins(ctx) ==
-               Map.new(sign_ins, fn {name, text} ->
-                 {name, String.replace(text, ~r/\A{/, "{ ")}
-               end)
+      # Only the token reaches the account.
+      token =
+        if ctx.leg.harness == "codex",
+          do: ["tokens", "refresh_token"],
+          else: ["claudeAiOauth", "refreshToken"]
+
+      assert sign_in(ctx) == put_in(sign_in, token, "renewed")
 
       {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
       ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
@@ -151,21 +161,19 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
       assert_rows(ctx, rows)
     end
 
-    # The account's own sign-in files, where its other agents use them.
-    defp sign_ins(ctx) do
+    # The account's own sign-in, where its other agents use it.
+    defp sign_in(ctx) do
+      file = if ctx.leg.harness == "codex", do: "auth.json", else: ".credentials.json"
       home = Path.join([ctx.base_dir, "homes", E2E.machine(), ctx.leg.harness])
-
-      for name <- ["auth.json", ".credentials.json"],
-          {:ok, text} <- [File.read(Path.join(home, name))],
-          into: %{},
-          do: {name, text}
+      home |> Path.join(file) |> File.read!() |> JSON.decode!()
     end
 
-    defp start(context) do
+    defp start(context, prepare \\ fn _ctx -> [] end) do
       context
       |> journey_ctx(fn ctx ->
         ArchetypeSandbox.install_runtime!(ctx.base_dir)
-        [ArchetypeSandbox.flag(), {"E2E_LISTED", "listed"}, {"E2E_UNLISTED", "unlisted"}]
+        env = [ArchetypeSandbox.flag(), {"E2E_LISTED", "listed"}, {"E2E_UNLISTED", "unlisted"}]
+        env ++ prepare.(ctx)
       end)
       |> walk(["J0"])
     end
