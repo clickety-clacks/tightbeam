@@ -32,7 +32,10 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
       sandboxed = spawn!(ctx, "sandboxed", ["--archetype", "sandboxed"])
       checks = checks(ctx, outside)
 
-      results = probe!(ctx, open, "open", checks)
+      results =
+        ctx
+        |> probe!(open, "open", checks)
+        |> Map.drop(ArchetypeSandbox.without_shared_temp("shared_temp"))
 
       assert for({check, {false, output}} <- results, do: {check, output}) == []
 
@@ -249,8 +252,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
       end
 
       # The runtime's own default folder, which every program that uses it shares.
-      File.mkdir_p!("/tmp/claude")
-      on_exit(fn -> File.rmdir("/tmp/claude") end)
+      if ArchetypeSandbox.make_shared_temp(), do: on_exit(fn -> File.rmdir("/tmp/claude") end)
       File.write!(Path.join(paths.hidden, "file"), "hidden")
       File.write!(Path.join(paths.write, "sub/denied"), "hidden")
       File.write!(Path.join(ctx.sandbox.home, "file"), "hidden")

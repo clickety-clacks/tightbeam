@@ -62,6 +62,30 @@ defmodule Tightbeam.E2E.ArchetypeSandbox do
   @doc "The names of the checks that passed, sorted."
   def passed(results), do: for({check, {true, _output}} <- results, do: check) |> Enum.sort()
 
+  @shared_temp "/tmp/claude"
+
+  @doc """
+  Makes the folder all users of the sandbox runtime share, if it is missing, and
+  returns whether it did.
+  """
+  def make_shared_temp, do: File.mkdir(@shared_temp) == :ok
+
+  @doc """
+  `[check]` when the shared folder is another user's and closed to this one, or
+  `[]`. An agent without a sandbox cannot write there either, so `check` cannot be
+  compared.
+  """
+  def without_shared_temp(check) do
+    case File.stat(@shared_temp) do
+      {:ok, %{access: access}} when access in [:write, :read_write] ->
+        []
+
+      _ ->
+        IO.puts("#{check}: not compared, because this user cannot write to #{@shared_temp}")
+        [check]
+    end
+  end
+
   @doc """
   Puts the pinned sandbox runtime where the gateway keeps it. The gateway
   installs it with npm, which a scripted gateway may not use.
