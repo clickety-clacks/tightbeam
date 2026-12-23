@@ -26,7 +26,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
   alias Tightbeam.ClientE2E.Substrate
   alias Tightbeam.E2E
-  alias Tightbeam.E2E.{Sandbox, Scripted}
+  alias Tightbeam.E2E.{Antigravity, Sandbox, Scripted}
 
   @placeholder ~s({"access_token":"e2e-placeholder","refresh_token":"e2e-placeholder",) <>
                  ~s("token_type":"Bearer","expiry":"2000-01-01T00:00:00Z"})
@@ -39,7 +39,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     {ctx, rows} = walk(ctx, ["J0"])
     machine = E2E.machine()
 
-    agy = install_agy!()
+    agy = Antigravity.install!()
     native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
     profile = Path.join([native, ".gemini", "antigravity-cli"])
     token = Path.join(profile, "antigravity-oauth-token")
@@ -170,7 +170,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
 
-    agy = install_agy!()
+    agy = Antigravity.install!()
     native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
     profile = Path.join([native, ".gemini", "antigravity-cli"])
 
@@ -231,7 +231,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       {ctx, rows} = walk(ctx, ["J0"])
       machine = E2E.machine()
 
-      agy = install_agy!()
+      agy = Antigravity.install!()
       native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
       profile = Path.join([native, ".gemini", "antigravity-cli"])
 
@@ -264,7 +264,16 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
       ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
       spawn = ["spawn", "--display", "Antigravity limit", "--name", "e2e:antigravity-limit"]
-      agy_args = ["--harness", "antigravity", "--model", gemini_model(ctx), "--key", "agy-limit"]
+
+      agy_args = [
+        "--harness",
+        "antigravity",
+        "--model",
+        Antigravity.model(&cli!(ctx, &1)),
+        "--key",
+        "agy-limit"
+      ]
+
       spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
       session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
       # The provider says the limit resets 2m30s after it is met, which is after
@@ -433,7 +442,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
        context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
-    agy = install_agy!()
+    agy = Antigravity.install!()
     native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
     profile = Path.join([native, ".gemini", "antigravity-cli"])
 
@@ -468,7 +477,16 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
     spawn = ["spawn", "--display", "Antigravity move", "--name", "e2e:antigravity-move"]
-    agy_args = ["--harness", "antigravity", "--model", gemini_model(ctx), "--key", "agy-move"]
+
+    agy_args = [
+      "--harness",
+      "antigravity",
+      "--model",
+      Antigravity.model(&cli!(ctx, &1)),
+      "--key",
+      "agy-move"
+    ]
+
     spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
     agent = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
 
@@ -622,21 +640,6 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     |> Enum.map(&{&1["adapterKey"], &1["osPid"]})
   end
 
-  # A Gemini model the pinned agy lists itself.
-  defp gemini_model(ctx) do
-    find = fn ->
-      ctx
-      |> cli!(["list"])
-      |> JSON.decode!()
-      |> get_in(["models", E2E.machine(), "antigravity"])
-      |> List.wrap()
-      |> Enum.find_value(&(String.starts_with?(to_string(&1["model"]), "gemini-") && &1["model"]))
-    end
-
-    assert await(fn -> find.() != nil end), "agy listed no Gemini model: #{cli!(ctx, ["list"])}"
-    find.()
-  end
-
   defp held?(ctx, machine) do
     Substrate.query(
       ctx.base_dir,
@@ -696,78 +699,6 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       "SELECT id, state FROM terminal_credential_incidents " <>
         "WHERE harness='antigravity' AND host='#{machine}' ORDER BY id"
     )
-  end
-
-  # The pinned agy release for this platform, fetched once per run from its
-  # pinned URL (outside the sandbox) and checked against the archive's sha512
-  # and the executable's sha256 in priv/antigravity/releases.json, as the
-  # gateway's own provisioning does.
-  defp install_agy! do
-    repo = Path.expand("..", __DIR__)
-
-    releases =
-      repo |> Path.join("priv/antigravity/releases.json") |> File.read!() |> JSON.decode!()
-
-    platform = platform()
-
-    release =
-      Enum.find(releases, &(&1["platform"] == platform and Map.has_key?(&1, "url"))) ||
-        flunk("no pinned agy release with a download for #{platform}")
-
-    dir = Path.join([E2E.config().run_root, "antigravity-cli", release["version"]])
-    agy = Path.join(dir, "agy")
-
-    :global.trans({__MODULE__, :install_agy}, fn ->
-      unless File.regular?(agy) and digest(agy, :sha256) == release["sha256"] do
-        File.mkdir_p!(dir)
-        archive = Path.join(dir, "release.tar.gz")
-        curl = System.find_executable("curl") || flunk("no curl on PATH")
-
-        {out, code} =
-          System.cmd(curl, ["-fsSL", "--max-time", "600", "-o", archive, release["url"]],
-            stderr_to_stdout: true
-          )
-
-        assert code == 0, "downloading agy failed (exit #{code}): #{out}"
-        assert digest(archive, :sha512) == release["sha512"], "agy archive checksum mismatch"
-
-        extracted = Path.join(dir, "antigravity")
-        File.rm(extracted)
-
-        :ok =
-          :erl_tar.extract(String.to_charlist(archive), [
-            :compressed,
-            {:cwd, String.to_charlist(dir)},
-            {:files, [~c"antigravity"]}
-          ])
-
-        assert digest(extracted, :sha256) == release["sha256"], "agy executable checksum mismatch"
-        File.chmod!(extracted, 0o700)
-        File.rename!(extracted, agy)
-        File.rm!(archive)
-      end
-    end)
-
-    agy
-  end
-
-  defp platform do
-    cpu = :erlang.system_info(:system_architecture) |> to_string() |> String.split("-") |> hd()
-
-    case {:os.type(), cpu} do
-      {{:unix, :linux}, cpu} when cpu in ["x86_64", "amd64"] -> "linux_x86_64"
-      {{:unix, :linux}, cpu} when cpu in ["aarch64", "arm64"] -> "linux_arm64"
-      {{:unix, :darwin}, cpu} when cpu in ["aarch64", "arm64"] -> "darwin_arm64"
-      other -> flunk("no pinned agy for #{inspect(other)}")
-    end
-  end
-
-  defp digest(path, algorithm) do
-    path
-    |> File.stream!(65_536)
-    |> Enum.reduce(:crypto.hash_init(algorithm), &:crypto.hash_update(&2, &1))
-    |> :crypto.hash_final()
-    |> Base.encode16(case: :lower)
   end
 
   defp await(check, deadline \\ System.monotonic_time(:millisecond) + 180_000) do

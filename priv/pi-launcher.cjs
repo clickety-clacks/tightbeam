@@ -41,9 +41,13 @@ function main() {
   }
   // Only the baseline owned projections may resolve outside the shared home.
   // Their symlinks point at the packaged skills, not personal skill discovery.
+  // On another host they may lead nowhere. The macOS sandbox can answer EPERM for
+  // that, so a link it does not let the agent follow is skipped like a missing one.
   for (const name of ownedSkills) {
-    const root = existing(path.join(home, 'skills', name));
-    if (root) skillTree(root, root);
+    try {
+      const root = existing(path.join(home, 'skills', name));
+      if (root) skillTree(root, root);
+    } catch (error) { if (error.code !== 'EPERM') throw error; }
   }
   const visited = new Set();
   function workspace(dir) {

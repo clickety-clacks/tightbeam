@@ -541,20 +541,22 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     answers!(sandbox, cli, open)
     sessions = Path.join([sandbox.base, "homes", E2E.machine(), "pi", "sessions"])
     assert [others] = File.ls!(sessions)
+    [opens, own] = Enum.map([open, locked], &Path.basename(workdir(sandbox.base, &1)))
+    own = String.replace(others, opens, own)
     private = Path.join(sandbox.home, "private.txt")
     File.write!(private, "private")
 
     checks = [
       allowed: "curl -fsS -m 30 https://example.com",
       gateway: "tightbeam list",
-      own_conversation: "ls '#{sessions}'/*/*.jsonl",
+      own_conversation: "ls '#{Path.join(sessions, own)}'/*.jsonl",
       unlisted_domain: "curl -fsS -m 30 https://example.org",
       no_proxy: "curl -fsS -m 30 --noproxy '*' https://example.com",
-      raw_socket: "timeout 20 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'",
-      dns: "getent hosts example.com",
+      raw_socket: raw_socket(),
+      dns: dns(),
       other_conversation: "ls '#{Path.join(sessions, others)}' | grep .",
       user_home: "cat '#{private}'",
-      outside_processes: "cat /proc/[0-9]*/comm | grep -x beam.smp"
+      outside_processes: outside_processes(sandbox)
     ]
 
     results = probe!(sandbox, cli, locked, "locked", checks)
@@ -627,7 +629,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
       unlisted_domain: "curl -fsS -m 30 https://example.com",
       other_account: "ls '#{Path.join(satellite.base, "work")}' | grep pi-",
       gateway_files: "ls '#{sandbox.base}'",
-      outside_processes: "cat /proc/[0-9]*/comm | grep -x beam.smp"
+      outside_processes: outside_processes(sandbox)
     ]
 
     results = probe!(%{sandbox | base: satellite.base}, cli, session, "remote", checks)
@@ -650,8 +652,22 @@ defmodule Tightbeam.E2E.PiLaunchTest do
            "the retired session's process is still running: #{inspect(launches(sandbox.base))}"
   end
 
+  defp workdir(base, session),
+    do: Tightbeam.Placement.host_workdir_path(%{base_dir: base}, session)
+
+  if :os.type() == {:unix, :darwin} do
+    defp raw_socket, do: "bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'"
+    defp dns, do: "dscacheutil -q host -a name example.com | grep ip_address"
+    # They stay visible in the macOS sandbox, but it cannot signal them.
+    defp outside_processes(sandbox), do: "kill -0 #{sandbox.gateway.os_pid}"
+  else
+    defp raw_socket, do: "timeout 20 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'"
+    defp dns, do: "getent hosts example.com"
+    defp outside_processes(_sandbox), do: "cat /proc/[0-9]*/comm | grep -x beam.smp"
+  end
+
   defp probe!(sandbox, cli, session, name, checks) do
-    workdir = Tightbeam.Placement.host_workdir_path(%{base_dir: sandbox.base}, session)
+    workdir = workdir(sandbox.base, session)
     command = ArchetypeSandbox.write_probe!(workdir, name, checks)
     script = Path.join(sandbox.dir, "model-script.json")
 
