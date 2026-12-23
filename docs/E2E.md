@@ -291,6 +291,10 @@ the map.
   reads its own user's list without naming the user, each change shows on the
   next lookup, and the lists survive a packaged restart. It runs on the Codex
   leg only.
+- **work-item-trace**: `tightbeam work-item-trace` reads back a work item whose
+  assignments were opened by a person, an agent and a process, which records no
+  opener. Every assignment and its progress must be in the result. It runs on
+  the Claude leg only.
 - **rules**: an organization's own rule that a review must come from a
   different AI vendor than the writer's, from the examples in
   `docs/saved-rules`, against real Claude and Codex sessions. Without the rule
