@@ -209,6 +209,7 @@ paths = [
   "lib/tightbeam/account_writer.ex",
   "priv/pi-launcher.cjs",
   "e2e/pi_launch_test.exs",
+  "e2e/support/satellite.ex",
 ]
 
 [area.select-cjs]
@@ -249,7 +250,9 @@ paths = [
   "lib/tightbeam/harness/claude.ex",
   "e2e/archetype_sandbox_claude_sign_in_test.exs",
   "e2e/archetype_sandbox_macos_test.exs",
+  "e2e/archetype_sandbox_satellite_test.exs",
   "e2e/support/archetype_sandbox.ex",
+  "e2e/support/satellite.ex",
 ]
 
 [area."manual:pi"]

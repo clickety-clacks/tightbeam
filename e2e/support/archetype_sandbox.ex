@@ -84,9 +84,9 @@ defmodule Tightbeam.E2E.ArchetypeSandbox do
   Publishes an archetype with this `[sandbox]` text. `cli!` runs the packaged CLI
   with the arguments it is given.
   """
-  def publish!(ctx, name, sandbox, cli!) do
+  def publish!(ctx, name, sandbox, cli!, hosts \\ []) do
     file = Path.join(ctx.sandbox.tmp, "#{name}.toml")
-    File.write!(file, manifest(name, sandbox))
+    File.write!(file, manifest(name, sandbox, hosts))
     cli!.(["identity", "edit", name, "--manifest", "--file", file])
   end
 

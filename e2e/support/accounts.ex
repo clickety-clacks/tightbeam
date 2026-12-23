@@ -60,10 +60,13 @@ defmodule Tightbeam.E2E.Accounts do
 
   @doc "Runs `tightbeam onboard`, with the browser sign-in done on `account`."
   def onboard!(ctx, account, args \\ []) do
-    write_login!(ctx, sign_in_login(ctx), account)
+    choose_sign_in!(ctx, account)
     out = cli!(ctx, ["onboard", provider(ctx) | args], [{"PATH", sign_in_path(ctx)}])
     File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out, [:append])
   end
+
+  @doc "Has the next browser sign-in done on `account`."
+  def choose_sign_in!(ctx, account), do: write_login!(ctx, sign_in_login(ctx), account)
 
   @doc """
   Before the gateway's first start, signs the machine in on the shared

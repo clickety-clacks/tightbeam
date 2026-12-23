@@ -16,7 +16,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
   alias Tightbeam.ClientE2E.{LegGateway, Substrate}
   alias Tightbeam.E2E
-  alias Tightbeam.E2E.Sandbox
+  alias Tightbeam.E2E.{Sandbox, Satellite}
 
   @moduletag stands_in: "language model: e2e/fake_model on Tightbeam's local-model provider"
   @moduletag timeout: 30 * 60_000
@@ -238,117 +238,13 @@ defmodule Tightbeam.E2E.PiLaunchTest do
   end
 
   defp start_satellite! do
-    dir =
-      Path.join([
-        E2E.config().run_root,
-        "tests",
-        "s#{System.unique_integer([:positive, :monotonic])}"
-      ])
-
-    for sub <- ~w(home tmp base bin), do: File.mkdir_p!(Path.join(dir, sub))
-    File.chmod!(dir, 0o700)
-    port = free_port()
-
-    for key <- ~w(host_key user_key) do
-      {out, code} =
-        System.cmd(
-          "ssh-keygen",
-          ["-q", "-t", "ed25519", "-N", "", "-f", Path.join(dir, key)],
-          stderr_to_stdout: true
-        )
-
-      assert code == 0, "ssh-keygen failed: #{out}"
-    end
-
-    File.write!(
-      Path.join(dir, "known_hosts"),
-      "[127.0.0.1]:#{port} " <> File.read!(Path.join(dir, "host_key.pub"))
-    )
-
-    {user, 0} = System.cmd("id", ["-un"])
-    ssh_config = Path.join(dir, "ssh_config")
-
-    File.write!(ssh_config, """
-    Host satellite
-      HostName 127.0.0.1
-      Port #{port}
-      User #{String.trim(user)}
-      IdentityFile #{dir}/user_key
-      IdentitiesOnly yes
-      UserKnownHostsFile #{dir}/known_hosts
-    """)
-
-    # ssh reads its configuration from the account's home, not from HOME, so the
-    # gateway's PATH gets an ssh and scp that name this one.
-    for name <- ~w(ssh scp) do
-      file = Path.join([dir, "bin", name])
-
-      File.write!(
-        file,
-        "#!/bin/sh\nexec #{System.find_executable(name)} -F #{ssh_config} \"$@\"\n"
-      )
-
-      File.chmod!(file, 0o755)
-    end
-
-    pi_bin = install_pi!(E2E.config().run_root, Path.expand("..", __DIR__))
-    sshd_config = Path.join(dir, "sshd_config")
-
-    File.write!(sshd_config, """
-    Port #{port}
-    ListenAddress 127.0.0.1
-    HostKey #{dir}/host_key
-    AuthorizedKeysFile #{dir}/user_key.pub
-    StrictModes no
-    PasswordAuthentication no
-    KbdInteractiveAuthentication no
-    UsePAM no
-    PidFile none
-    SetEnv HOME=#{dir}/home TMPDIR=#{dir}/tmp TIGHTBEAM_SESSION_DISCOVERY_ROOT=#{dir} "PATH=#{pi_bin}:#{System.get_env("PATH")}"
-    Subsystem sftp internal-sftp
-    """)
-
-    sshd =
-      Port.open({:spawn_executable, System.find_executable("sshd") || "/usr/sbin/sshd"}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        args: ["-D", "-f", sshd_config, "-E", Path.join(dir, "sshd.log")]
-      ])
-
-    {:os_pid, os_pid} = Port.info(sshd, :os_pid)
-    on_exit(fn -> System.cmd("kill", [Integer.to_string(os_pid)], stderr_to_stdout: true) end)
-    await_listening!(port, 30_000)
-
-    %{dir: dir, base: Path.join(dir, "base"), bin: Path.join(dir, "bin")}
+    repo = Path.expand("..", __DIR__)
+    Satellite.start!(install_pi!(E2E.config().run_root, repo))
   end
 
   # Runs the satellite's own CLI there, as its operator would.
-  defp on_satellite!(satellite, args, stdin \\ "") do
-    command =
-      Enum.map_join(
-        ["env", "TIGHTBEAM_BASE_DIR=#{satellite.base}", "#{satellite.base}/bin/tightbeam"] ++
-          args ++ ["--as-user", @user],
-        " ",
-        &"'#{&1}'"
-      )
-
-    {out, code} =
-      System.cmd(
-        "sh",
-        [
-          "-c",
-          "printf %s \"$1\" | \"$2\" satellite \"cd && $3\"",
-          "sh",
-          stdin,
-          Path.join(satellite.bin, "ssh"),
-          command
-        ],
-        stderr_to_stdout: true
-      )
-
-    assert code == 0, "#{Enum.join(args, " ")} on the satellite failed (exit #{code}): #{out}"
-  end
+  defp on_satellite!(satellite, args, stdin \\ ""),
+    do: Satellite.cli!(satellite, @user, args, stdin)
 
   defp allow_satellite!(sandbox, cli) do
     manifest =
