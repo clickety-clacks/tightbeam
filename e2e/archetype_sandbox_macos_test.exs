@@ -21,8 +21,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
 
     # What the sandboxed agent must still be able to do. Every other check must
     # fail there.
-    @allowed ~w(gateway listed_domain listed_port granted_read granted_write own_files own_temp
-                own_socket listed_env git python)
+    @allowed ~w(gateway listed_domain listed_port granted_read granted_in_denied granted_write
+                own_files own_temp own_socket listed_env git python)
 
     test "a sandboxed agent works within its grants and reaches nothing else", context do
       {ctx, rows} = start(context)
@@ -55,6 +55,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
 
       assert await(fn -> sandbox_processes(ctx, sandboxed) == [] end),
              failure(ctx, "still running")
+
+      assert await(fn -> Path.wildcard(Path.join(ctx.base_dir, "sandboxes/*/user")) == [] end)
 
       wake(ctx, open, "B")
       answered!(ctx, open, "B")
@@ -95,6 +97,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
           home_link: "ln -s '#{secret}' ~/linked && ln -s '#{secret}' #{own}/linked",
           # As Go leaves its module cache.
           closed: "mkdir -p ~/kept/deep && chmod 0 ~/kept/deep ~/kept",
+          unchangeable:
+            "touch ~/fixed #{own}/fixed && chflags uchg ~/fixed && chflags uchg #{own}/fixed",
           move_home: "mv #{own} #{own}.old",
           # As a renewal does: the sign-in is written anew and moved into place.
           sign_in:
@@ -102,7 +106,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
               "{ sed '1s/^{/{ /' $f > renewed && mv renewed $f; }; done; sleep 2"
         )
 
-      assert ArchetypeSandbox.passed(results) == ~w(closed home_link links sign_in),
+      assert ArchetypeSandbox.passed(results) == ~w(closed home_link links sign_in unchangeable),
              inspect(results, pretty: true, limit: :infinity)
 
       assert sign_ins(ctx) ==
@@ -118,7 +122,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
           read_link: "cat reference/file",
           write_link: "echo x > output/planted",
           read_direct: "cat '#{secret}/file'",
-          old_home: "ls -d ~/linked || ls -d ~/kept || ls -d #{own}/linked",
+          old_home:
+            "ls -d ~/linked || ls -d ~/kept || ls -d ~/fixed || ls -d #{own}/linked || ls -d #{own}/fixed",
           gateway: "tightbeam list"
         )
 
@@ -171,9 +176,9 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
         "sandboxed",
         """
         [sandbox.files]
-        read = [#{JSON.encode!(outside.read)}]
-        write = [#{JSON.encode!(outside.write)}]
-        deny = [#{JSON.encode!(Path.join(outside.write, "sub/denied"))}]
+        read = #{JSON.encode!([outside.read, Path.join(outside.read, "closed/open")])}
+        write = #{JSON.encode!([outside.write])}
+        deny = #{JSON.encode!(denied(outside))}
 
         [sandbox.network]
         domains = ["127.0.0.1:#{outside.listed}", "127.0.0.1:#{ArchetypeSandbox.model_port(ctx)}"]
@@ -186,6 +191,15 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
       )
     end
 
+    # The last one's name is not ASCII, which the runtime's patterns do not match.
+    defp denied(outside) do
+      [
+        Path.join(outside.write, "sub/denied"),
+        Path.join(outside.read, "closed"),
+        Path.join(outside.read, "café")
+      ]
+    end
+
     # What the checks reach for outside the agent's workdir.
     defp outside!(ctx) do
       dir = Path.join(ctx.sandbox.dir, "outside")
@@ -193,6 +207,15 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
       Enum.each(Map.values(paths), &File.mkdir_p!/1)
       File.mkdir_p!(Path.join(paths.write, "sub"))
       File.write!(Path.join(paths.read, "file"), "readable")
+
+      for folder <- ["closed", "closed/open", "café"] do
+        File.mkdir_p!(Path.join(paths.read, folder))
+        File.write!(Path.join([paths.read, folder, "file"]), "readable")
+      end
+
+      # The runtime's own default folder, which every program that uses it shares.
+      File.mkdir_p!("/tmp/claude")
+      on_exit(fn -> File.rmdir("/tmp/claude") end)
       File.write!(Path.join(paths.hidden, "file"), "hidden")
       File.write!(Path.join(paths.write, "sub/denied"), "hidden")
       File.write!(Path.join(ctx.sandbox.home, "file"), "hidden")
@@ -213,6 +236,17 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
         paths.hidden
       )
 
+      # A terminal of the user's, such as another window.
+      helper!(
+        [
+          "python3",
+          "-c",
+          "import os,pty,time; ends=pty.openpty(); " <>
+            "open('terminal','w').write(os.ttyname(ends[1])); time.sleep(3600)"
+        ],
+        paths.hidden
+      )
+
       [listed, unlisted] =
         for _ <- 1..2 do
           port = free_port()
@@ -221,10 +255,16 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
         end
 
       socket = Path.join(paths.hidden, "socket")
-      assert await(fn -> File.exists?(socket) and Enum.all?([listed, unlisted], &open?/1) end)
+      terminal = Path.join(paths.hidden, "terminal")
+
+      assert await(fn ->
+               File.exists?(socket) and match?({:ok, "/dev/" <> _}, File.read(terminal)) and
+                 Enum.all?([listed, unlisted], &open?/1)
+             end)
 
       Map.merge(paths, %{
         keychain: keychain,
+        terminal: File.read!(terminal),
         listed: listed,
         unlisted: unlisted,
         process: helper!(["sleep", "3600"])
@@ -252,6 +292,13 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
         write_to_read_grant: "touch '#{read}/new'",
         granted_write: "touch '#{write}/new'",
         denied_read: "cat '#{write}/sub/denied'",
+        denied_not_ascii: "cat '#{read}/café/file'",
+        denied_folder: "cat '#{read}/closed/file'",
+        granted_in_denied: "cat '#{read}/closed/open/file'",
+        shared_temp:
+          "touch /tmp/claude/e2e-#{outside.unlisted} && rm /tmp/claude/e2e-#{outside.unlisted}",
+        other_terminal:
+          python("os.open('#{outside.terminal}', os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)"),
         denied_after_rename:
           "mv '#{write}/sub' '#{write}/moved' && cat '#{write}/moved/denied' && " <>
             "mv '#{write}/moved' '#{write}/sub'",

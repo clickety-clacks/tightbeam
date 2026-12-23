@@ -76,8 +76,7 @@ defmodule Tightbeam.Harness.Claude do
 
   @impl true
   def renew_sign_in(%{credential_kind: :subscription} = context),
-    do:
-      Support.renewal_by_file(context, sign_in_file(context), fn -> renew_as_writer(context) end)
+    do: Support.renewal_by_file(context, sign_in_file(context), fn -> renew_as_writer(context) end)
 
   def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
 
@@ -318,7 +317,9 @@ defmodule Tightbeam.Harness.Claude do
   # hides. Started anyway, the agent would fail its first turn as signed out.
   @impl true
   def sandbox_needs(target, home, context) do
-    if credential_ready?(target, home) or not macos?(target),
+    granted? = Enum.any?(~w(ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN), &(&1 in context.granted_env))
+
+    if granted? or credential_ready?(target, home) or not macos?(target),
       do: readable_sandbox_needs(home, context),
       else: {:refuse, no_readable_sign_in(target.host_name)}
   end
@@ -558,14 +559,9 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def credential_hollow_reason(bytes) do
     case JSON.decode(bytes) do
-      {:ok, %{"claudeAiOauth" => oauth}} when is_map(oauth) ->
-        hollow_oauth(oauth)
-
-      {:ok, %{"claudeAiOauth" => _unusable}} ->
-        "claudeAiOauth is present but is not an OAuth record"
-
-      _ ->
-        nil
+      {:ok, %{"claudeAiOauth" => oauth}} when is_map(oauth) -> hollow_oauth(oauth)
+      {:ok, %{"claudeAiOauth" => _unusable}} -> "claudeAiOauth is present but is not an OAuth record"
+      _ -> nil
     end
   end
 
@@ -926,11 +922,7 @@ defmodule Tightbeam.Harness.Claude do
 
   @impl true
   def recovery_login_expired?(error),
-    do:
-      error in [
-        @recovery_expired,
-        "Failed to authenticate: OAuth session expired and could not be refreshed"
-      ]
+    do: error in [@recovery_expired, "Failed to authenticate: OAuth session expired and could not be refreshed"]
 
   @impl true
   def recovery_by_reset?(error), do: error == @recovery_reset

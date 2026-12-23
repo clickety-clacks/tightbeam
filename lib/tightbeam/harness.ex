@@ -380,13 +380,15 @@ defmodule Tightbeam.Harness do
   Declare what this harness needs inside an archetype sandbox (`docs/SANDBOX.md`).
 
   The context has the session's `workdir`, the harness's `shared_home` on the
-  host, and `env`, the variables its launch plan sets. `{:refuse, message}` stops
-  the launch and shows the message.
+  host, `env`, the variables its launch plan sets, and `granted_env`, the names of
+  those its archetype passes through. `{:refuse, message}` stops the launch and
+  shows the message.
   """
   @callback sandbox_needs(target(), String.t(), %{
               workdir: String.t(),
               shared_home: String.t(),
-              env: %{optional(String.t()) => String.t()}
+              env: %{optional(String.t()) => String.t()},
+              granted_env: [String.t()]
             }) :: sandbox_needs() | {:refuse, String.t()}
 
   @callback materialize_skills(target(), String.t(), map()) :: map()

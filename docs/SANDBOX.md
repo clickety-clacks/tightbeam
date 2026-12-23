@@ -127,6 +127,7 @@ weaker or behave differently:
 - **Hidden files answer "Operation not permitted"**, not "No such file". Many
   programs stop at that, so `HOME` is an empty folder of the agent's own, with
   links to what is granted under the user's home. It is new at every start.
+  An archetype that grants all of `~` keeps the user's own `HOME`.
 - **Unix sockets** work only in the agent's own temporary directory.
 - **Listening on a port is refused**, so an agent cannot run a development server
   or reach one of its own on loopback. Antigravity cannot start without local
@@ -138,12 +139,15 @@ weaker or behave differently:
 - **Terminals.** A command that asks for a terminal of its own fails. Codex
   usually runs it again without one. Antigravity needs one for every command, so
   an Antigravity agent can also open that user's other terminal windows.
+- **Not proven yet.** Claude and Codex have run in this sandbox. Pi, Antigravity
+  and Cursor agents have not.
 - **Certificates.** Apple's own `curl` and `python3` cannot verify some sites'
   certificates, even when the domain is granted.
 - **The Keychain is not available**, so archetypes that sign Apple builds or need
   Keychain items have to stay unsandboxed.
 - **Claude sign-ins kept only in the Keychain do not work.** Tightbeam refuses to
-  start the agent and says why. A sign-in that Claude keeps in
+  start the agent and says why, unless the archetype passes `ANTHROPIC_API_KEY` or
+  `ANTHROPIC_AUTH_TOKEN` through. A sign-in that Claude keeps in
   `.credentials.json` works and renews. So does an API key, but it replaces that
   machine's default Claude sign-in, so agents outside the sandbox that use the
   default also move to paid API use. A second account does not help: added Claude
