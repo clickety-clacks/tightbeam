@@ -108,8 +108,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
           # with more than a new token in it.
           sign_in: """
           cd #{own} && f=$(ls auth.json .credentials.json 2>/dev/null || :) && \\
-            sed -e 's/"refresh\\(T\\|_t\\)oken":"[^"]*"/"refresh\\1oken":"renewed"/' \\
-              -e 's/^{/{"planted":"x",/' $f > renewed && mv renewed $f && sleep 2\
+            sed -E -e 's/"refresh(T|_t)oken":( *)"[^"]*"/"refresh\\1oken":\\2"renewed"/' \\
+              -e '1s/^[{]/{"planted":"x",/' $f > renewed && mv renewed $f && sleep 2\
           """
         )
 

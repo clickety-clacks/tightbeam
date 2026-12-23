@@ -36,12 +36,17 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
       {ctx, rows} = walk(ctx, ["J0"])
       script!(ctx, [])
 
+      over_ssh = [{"PATH", satellite.bin <> ":" <> System.get_env("PATH")}]
+
       cli!(
         ctx,
         ["assimilate", "satellite", "--name", "satellite", "--base-dir", satellite.base] ++
           ["--harness", "claude"],
-        [{"PATH", satellite.bin <> ":" <> System.get_env("PATH")}]
+        over_ssh
       )
+
+      # Assimilation installs the newest adapter, this the one the gateway needs.
+      cli!(ctx, ["update-clients"], over_ssh)
 
       choose_sign_in!(ctx, shared())
       Satellite.cli!(satellite, ctx.client.user_id, ["onboard", "anthropic"])
