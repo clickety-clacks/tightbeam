@@ -87,7 +87,7 @@ defmodule SignInCancelRuntime do
     assert is_integer(result["exit"]) and result["exit"] != 0,
            "Ctrl-C did not end #{provider} (#{route}): #{result["screen"]}"
 
-    if link, do: assert_delivered!(result, link)
+    if link, do: assert_delivered!(ctx, result, link)
     assert_program_gone!(ctx)
 
     assert {:ok, [[0]]} =
@@ -116,7 +116,7 @@ defmodule SignInCancelRuntime do
 
     assert result["exit"] == 0, result["screen"]
     assert result["screen"] =~ ~s("status": "onboarded")
-    assert_delivered!(result, {"url", @claude_url})
+    assert_delivered!(ctx, result, {"url", @claude_url})
 
     assert {:ok, [["signed_in"]]} =
              DB.query(ctx.db, "SELECT loginState FROM provider_accounts WHERE label=?1", [
@@ -124,16 +124,26 @@ defmodule SignInCancelRuntime do
              ])
   end
 
-  # The structured line is how the link leaves the terminal for the operator.
-  defp assert_delivered!(%{"screen" => screen}, {field, value}) do
-    line =
-      screen
-      |> String.split(["\r\n", "\n"])
-      |> Enum.find(&String.contains?(&1, "onboardingDelivery"))
+  # The private file is how the link leaves the terminal for the operator. The
+  # person at the terminal sees the vendor's own text, with no JSON in it, and
+  # nothing is left in the folder they ran the sign-in from.
+  defp assert_delivered!(ctx, %{"screen" => screen}, {field, value}) do
+    refute screen =~ "onboardingDelivery"
+    assert File.ls!(Path.join(ctx.base, "operator")) == []
 
-    assert line, "no link was delivered: #{screen}"
-    [_, json] = Regex.run(~r/(\{"onboardingDelivery".*\})/, line)
-    assert JSON.decode!(json)["onboardingDelivery"][field] == value
+    files = Path.wildcard(Path.join(ctx.base, "onboarding/onboard-delivery-*.json"))
+    assert files != [], "no link was delivered: #{screen}"
+
+    newest =
+      Enum.max_by(
+        files,
+        &(Regex.run(~r/-(\d+)\.json$/, &1) |> List.last() |> String.to_integer())
+      )
+
+    assert newest |> File.read!() |> JSON.decode!() |> get_in(["onboardingDelivery", field]) ==
+             value
+
+    assert Bitwise.band(File.stat!(newest).mode, 0o777) == 0o600
   end
 
   defp assert_program_gone!(ctx) do
