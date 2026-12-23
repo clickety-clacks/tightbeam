@@ -171,6 +171,36 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
       assert_rows(ctx, rows)
     end
 
+    test "an agent enters and leaves its sandbox when its archetype changes", context do
+      {ctx, rows} = start(context)
+      private = Path.join(ctx.sandbox.dir, "private")
+      File.write!(private, "private")
+      publish = &ArchetypeSandbox.publish!(ctx, "changing", &1, fn args -> cli!(ctx, args) end)
+      publish.("")
+      agent = spawn!(ctx, "changing", ["--archetype", "changing"])
+      checks = [private: "cat '#{private}'", gateway: "tightbeam list"]
+
+      assert ArchetypeSandbox.passed(probe!(ctx, agent, "before", checks)) == ~w(gateway private)
+      before = conversations(ctx, agent)
+
+      publish.("""
+      [sandbox.network]
+      domains = ["127.0.0.1:#{ArchetypeSandbox.model_port(ctx)}"]
+
+      [sandbox.credentials]
+      env = ["FAKE_MODEL_API_KEY"]
+      """)
+
+      assert ArchetypeSandbox.passed(probe!(ctx, agent, "inside", checks)) == ["gateway"]
+      inside = conversations(ctx, agent)
+      ArchetypeSandbox.moved!(ctx, before, inside)
+
+      publish.("")
+      assert ArchetypeSandbox.passed(probe!(ctx, agent, "after", checks)) == ~w(gateway private)
+      ArchetypeSandbox.moved!(ctx, inside, conversations(ctx, agent))
+      assert_rows(ctx, rows)
+    end
+
     # Nothing falls back to running without the sandbox.
     test "a host without the sandbox runtime refuses the agent by name", context do
       {ctx, rows} = start(context)

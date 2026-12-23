@@ -114,6 +114,22 @@ defmodule Tightbeam.E2E.ArchetypeSandbox do
     cli!.(["identity", "edit", name, "--manifest", "--file", file])
   end
 
+  @doc """
+  Asserts what an agent's conversations are after it entered or left its sandbox.
+  Codex files all conversations together, so a sandboxed Codex agent has its own
+  apart, and starts a fresh one each way (docs/SANDBOX.md), which is handed the
+  history. Claude goes on with the one it has.
+  """
+  def moved!(%{leg: %{harness: "codex"}} = ctx, before, now) do
+    assert [id] = now -- before
+    rollout = "codex/sessions/**/rollout-*-#{id}.jsonl"
+    homes = ["homes/*", "sandboxes/*/home"]
+    assert [file] = Enum.flat_map(homes, &Path.wildcard("#{ctx.base_dir}/#{&1}/#{rollout}"))
+    assert File.read!(file) =~ "Historical working context"
+  end
+
+  def moved!(_ctx, before, now), do: assert(now == before, "the agent lost its conversation")
+
   @doc "The port of the test's scripted model server."
   def model_port(ctx) do
     config = File.read!(Path.join([ctx.base_dir, "homes", E2E.machine(), "codex/config.toml"]))

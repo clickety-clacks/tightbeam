@@ -336,26 +336,11 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
       assert ArchetypeSandbox.passed(probe!(ctx, agent, "inside", checks)) == []
       inside = conversations(ctx, agent)
 
-      # Codex files all conversations together, so a sandboxed Codex agent has its
-      # own apart, and starts a fresh one each way (docs/SANDBOX.md), which is handed
-      # the history.
-      moved = fn before, now ->
-        if ctx.leg.harness == "codex" do
-          assert [id] = now -- before
-          rollout = "codex/sessions/**/rollout-*-#{id}.jsonl"
-          homes = ["homes/*", "sandboxes/*/home"]
-          assert [file] = Enum.flat_map(homes, &Path.wildcard("#{ctx.base_dir}/#{&1}/#{rollout}"))
-          assert File.read!(file) =~ "Historical working context"
-        else
-          assert now == before, "the agent lost its conversation"
-        end
-      end
-
-      moved.(before, inside)
+      ArchetypeSandbox.moved!(ctx, before, inside)
 
       publish!(ctx, "changing", "")
       assert ArchetypeSandbox.passed(probe!(ctx, agent, "after", checks)) == ["outside_processes"]
-      moved.(inside, conversations(ctx, agent))
+      ArchetypeSandbox.moved!(ctx, inside, conversations(ctx, agent))
       assert_rows(ctx, rows)
     end
 
