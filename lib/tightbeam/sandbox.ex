@@ -310,6 +310,7 @@ defmodule Tightbeam.Sandbox do
           {:ok, String.t()} | {:refuse, String.t()}
   def spec(config, launch, module, target, home, plan) do
     launch_env = launch_env(plan)
+
     context = %{
       workdir: launch.workdir,
       shared_home: launch.shared_home,
