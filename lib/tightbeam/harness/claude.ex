@@ -115,7 +115,10 @@ defmodule Tightbeam.Harness.Claude do
   # sign-in. Other systems have no `/usr/bin/security`.
   defp keychain_saved_at(context, home) do
     hash = :crypto.hash(:sha256, home) |> Base.encode16(case: :lower) |> binary_part(0, 8)
-    script = "/usr/bin/security find-generic-password -s 'Claude Code-credentials-#{hash}' 2>/dev/null"
+
+    script =
+      "/usr/bin/security find-generic-password -s 'Claude Code-credentials-#{hash}' 2>/dev/null"
+
     %{sh: sh, host_config: %{ssh: ssh}} = Support.sign_in_target(context)
 
     with {output, 0} <- sh.(Support.catalog_probe_argv(ssh, script)),
