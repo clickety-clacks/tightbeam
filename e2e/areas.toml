@@ -245,6 +245,17 @@ paths = [
   "e2e/user_accounts_test.exs",
 ]
 
+[area.rules]
+# Facts that organization-written rules read, on real sessions through the
+# packaged CLI (e2e/vendor_rules_test.exs).
+paths = [
+  "lib/tightbeam/rules.ex",
+  "lib/tightbeam/rule_fact_catalog.ex",
+  "priv/rule_facts.json",
+  "docs/saved-rules/cross-vendor-review-*.toml",
+  "e2e/vendor_rules_test.exs",
+]
+
 [area."manual:pi"]
 manual = true
 # The banner fires only when a change touches Pi's own adapter code, pins,
