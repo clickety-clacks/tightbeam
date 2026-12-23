@@ -373,10 +373,8 @@ defmodule Tightbeam.WorkspaceCleanup do
   end
 
   defp sandbox_history(config, machine, key) do
-    if Tightbeam.FeatureFlags.archetype_sandbox?() do
-      {:ok, target} = Tightbeam.Placement.account_target(config, machine)
-      Tightbeam.Sandbox.history(target, key)
-    end
+    if Tightbeam.FeatureFlags.archetype_sandbox?(),
+      do: Tightbeam.Placement.sandbox_history(config, machine, key)
   end
 
   def archive_destination(host, key),

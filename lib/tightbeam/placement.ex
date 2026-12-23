@@ -605,7 +605,7 @@ defmodule Tightbeam.Placement do
 
       ensure_opts = [
         base_dir: config.base_dir,
-        sandboxed: Tightbeam.Sandbox.sandboxed?(holder_session)
+        sandboxed: Archetypes.sandboxed?(holder_session)
       ]
 
       ensure_opts =
@@ -630,7 +630,7 @@ defmodule Tightbeam.Placement do
   end
 
   defp unlink_workdir(config, host, session, path, names) do
-    if Tightbeam.Sandbox.sandboxed?(session) do
+    if Archetypes.sandboxed?(session) do
       target = %{host_config: host, sh: Map.get(config, :sh, &system_cmd/1)}
       Tightbeam.Sandbox.unlink(target, path, names)
     end
@@ -680,7 +680,7 @@ defmodule Tightbeam.Placement do
 
       # A sandbox hides the host's /tmp, so its turns run in the session's own.
       temp_root =
-        if Tightbeam.Sandbox.sandboxed?(session) do
+        if Archetypes.sandboxed?(session) do
           root = Tightbeam.Sandbox.temp_dir(host, session.session_key)
           run.(["mkdir", "-p", root])
           root
@@ -729,7 +729,7 @@ defmodule Tightbeam.Placement do
         path,
         Rails.session_scope_content(session.archetype),
         base_dir: config.base_dir,
-        sandboxed: Tightbeam.Sandbox.sandboxed?(session),
+        sandboxed: Archetypes.sandboxed?(session),
         sh: sh,
         sh_out: sh_out
       )
@@ -769,7 +769,7 @@ defmodule Tightbeam.Placement do
         host_config: host,
         host_name: session.host,
         session_key: session.session_key,
-        sandboxed: Tightbeam.Sandbox.sandboxed?(session),
+        sandboxed: Archetypes.sandboxed?(session),
         sh: sh
       },
       cwd,
@@ -1551,7 +1551,7 @@ defmodule Tightbeam.Placement do
         module,
         launch_opts,
         host_config,
-        Tightbeam.Sandbox.harness_identity(module, identity_name, host)
+        sandbox_harness_identity(module, identity_name, host)
       )
 
     process_identity_dir =
@@ -1611,11 +1611,76 @@ defmodule Tightbeam.Placement do
 
     with {:ok, plan} <- Harness.prepare_launch(module, target, home, launch_opts),
          {:ok, plan} <-
-           Tightbeam.Sandbox.prepare(config, key, module, target, home, plan, %{
+           sandbox_launch(config, key, module, target, home, plan, %{
              account_home: projected_home,
              log: stderr_path
            }) do
       {:ok, Keyword.merge(base, plan)}
+    end
+  end
+
+  # Turn a harness's launch plan into the sandboxed launch for this key. Other keys
+  # return the plan as it is.
+  defp sandbox_launch(config, {_harness, identity, host}, module, target, home, plan, launch) do
+    case Tightbeam.Sandbox.parse_identity(identity) do
+      nil ->
+        {:ok, plan}
+
+      {_slot, session_key} ->
+        with {:ok, grants} <- sandbox_grants(config, session_key),
+             {:ok, runtime} <- Tightbeam.Spinup.ensure_sandbox_runtime(target) do
+          # The parent adapter ran the permission probe in this home.
+          plan = Keyword.drop(plan, [:probe_cwd, :probe_model])
+
+          launch =
+            Map.merge(launch, %{
+              session_key: session_key,
+              grants: grants,
+              runtime: runtime,
+              workdir: host_workdir_path(target.host_config, session_key),
+              shared_home: Homes.home_path(target.host_config.base_dir, host, module.id())
+            })
+
+          case Tightbeam.Sandbox.spec(config, launch, module, target, home, plan) do
+            {:ok, spec} -> {:ok, Keyword.put(plan, :sandbox_spec, spec)}
+            {:refuse, message} -> sandbox_refusal("sandbox_refused", message)
+          end
+        end
+    end
+  end
+
+  defp sandbox_grants(config, session_key) do
+    with %{archetype: archetype} <- Org.get(Map.get(config, :db, DB), session_key),
+         {:ok, grants} <- Archetypes.sandbox(archetype) do
+      {:ok, grants}
+    else
+      {:refused, message} ->
+        sandbox_refusal(
+          "archetype_sandbox_refused",
+          "This session's archetype is sandboxed: #{message}"
+        )
+
+      # Launching without grants would run outside the sandbox this key names.
+      nil ->
+        sandbox_refusal(
+          "archetype_sandbox_changed",
+          "This session's archetype no longer declares [sandbox]. Retry the turn."
+        )
+    end
+  end
+
+  defp sandbox_refusal(code, message), do: {:error, %{code: code, message: message}}
+
+  # The identity the harness itself would use for this adapter unsandboxed.
+  defp sandbox_harness_identity(module, identity, host) do
+    case Tightbeam.Sandbox.parse_identity(identity) do
+      nil ->
+        identity
+
+      {slot, session_key} ->
+        if Harness.session_adapter_scope?(module),
+          do: module.session_adapter_key(session_key, host) |> elem(1),
+          else: slot
     end
   end
 
@@ -2262,6 +2327,23 @@ defmodule Tightbeam.Placement do
         else: Tightbeam.Sandbox.home_dir(target.host_config, session_key, module.id())
 
     {home, %{desired | default_model: model || desired.default_model}}
+  end
+
+  @doc """
+  What of a session's sandbox on a host outlives it, for
+  `Tightbeam.WorkspaceCleanup`: its `root`, and as `{harness, path}` what each
+  harness's private home keeps.
+  """
+  def sandbox_history(config, host, session_key) do
+    {:ok, target} = account_target(config, host)
+
+    kept =
+      for module <- Harness.all(),
+          home = Tightbeam.Sandbox.home_dir(target.host_config, session_key, module.id()),
+          path <- module.sandbox_home(target, home).keep,
+          do: {to_string(module.id()), path}
+
+    %{root: Tightbeam.Sandbox.root(target.host_config, session_key), kept: kept}
   end
 
   defp effective_identity_fingerprint(effective) do

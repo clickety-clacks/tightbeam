@@ -1052,7 +1052,7 @@ defmodule Tightbeam.Harness do
   """
   def session_slot_adapter_key(module, session, slot) do
     cond do
-      Tightbeam.Sandbox.sandboxed?(session) ->
+      Tightbeam.Archetypes.sandboxed?(session) ->
         Tightbeam.Sandbox.adapter_key(module, slot, session.session_key, session.host)
 
       slot == "shared" and session_adapter_scope?(module) ->
