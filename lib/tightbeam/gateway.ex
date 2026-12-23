@@ -6110,7 +6110,7 @@ defmodule Tightbeam.Gateway do
   end
 
   defp identity_relearn_result(config, db, call) do
-    case Identity.relearn!(config.base_dir, call.origin) do
+    case Identity.relearn!(config.base_dir, call.origin, call.params[:source]) do
       {:ok, candidate} ->
         publish_relearn(config, db, call, candidate)
 
@@ -6134,10 +6134,12 @@ defmodule Tightbeam.Gateway do
 
   defp publish_relearn(config, db, call, candidate) do
     dispositions = Identity.relearn_dispositions(config.base_dir, candidate.candidate_revision)
+    sources = Identity.relearn_sources(config.base_dir, candidate.candidate_revision)
 
     publish_identity_candidate(config, db, call, candidate, %{
       state: "published",
-      path_dispositions: dispositions
+      path_dispositions: dispositions,
+      kungfu_sources: sources
     })
     |> with_relearn_setup(config, db)
   end
@@ -6302,8 +6304,7 @@ defmodule Tightbeam.Gateway do
   defp identity_learn_result(config, db, call) do
     case learn_result(config, db, call) do
       %{state: state} = result when state in ["published", "already-learned"] ->
-        setup =
-          Sentinels.setup(config.base_dir, db, Placement.local_host_name(), call.params.name)
+        setup = Sentinels.setup(config.base_dir, db, Placement.local_host_name(), result.kungfu)
 
         Map.put(result, :setup, Map.delete(setup, :learned))
 
@@ -6313,25 +6314,35 @@ defmodule Tightbeam.Gateway do
   end
 
   defp learn_result(config, db, call) do
-    case Identity.learn!(config.base_dir, call.params.name, call.origin) do
+    {name, source, outcome} =
+      Identity.learn_from!(config.base_dir, call.params.name, call.origin)
+
+    learned =
+      if source,
+        do: %{kungfu: name, source: Identity.public_source(source)},
+        else: %{kungfu: name}
+
+    case outcome do
       {:ok, candidate} ->
-        publish_identity_candidate(config, db, call, candidate, %{
-          state: "published",
-          kungfu: call.params.name
-        })
+        publish_identity_candidate(
+          config,
+          db,
+          call,
+          candidate,
+          Map.put(learned, :state, "published")
+        )
 
       {:noop, revision} ->
         load_law!(config)
-        %{state: "already-learned", kungfu: call.params.name, live_revision: revision}
+        Map.merge(learned, %{state: "already-learned", live_revision: revision})
 
       {:conflict, paths} ->
-        %{
+        Map.merge(learned, %{
           state: "relearn-conflicted",
-          kungfu: call.params.name,
           conflicting_paths: paths,
           provenance_conflicts: Identity.provenance_conflicts(config.base_dir),
           live_revision: Identity.live_revision!(config.base_dir)
-        }
+        })
 
       {:error, message} ->
         %{
@@ -14215,7 +14226,7 @@ defmodule Tightbeam.Gateway do
       if Tightbeam.FeatureFlags.archetype_sandbox?() do
         for %{session: session} <- retired do
           close_sandbox_workers(coordinator, db, session.session_key)
-          Placement.remove_sandbox(config, session)
+          Tightbeam.Sandbox.unpin_model(session.session_key)
         end
       end
 

@@ -349,6 +349,9 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   @token_file Path.join([".gemini", "antigravity-cli", "antigravity-oauth-token"])
+  # The CLI keeps every session's conversations side by side in here, so a
+  # sandboxed session has a folder of its own.
+  @conversations Enum.map(["conversations", "brain"], &Path.join([".gemini", "antigravity-cli", &1]))
 
   defp signed_in?(target, home),
     do: Tightbeam.Homes.credential_ready?(target, home, [@token_file])
@@ -361,12 +364,11 @@ defmodule Tightbeam.Harness.Antigravity do
     |> Map.fetch!(:home)
     |> Support.sandbox_home(
       sign_in: [{@token_file, ~w(id_token access_token refresh_token expiry)}],
-      copy: [Path.join([".gemini", "antigravity-cli", "settings.json"])]
+      copy: [Path.join([".gemini", "antigravity-cli", "settings.json"])],
+      keep: @conversations
     )
   end
 
-  # The CLI keeps every session's conversations side by side in one profile, so a
-  # sandbox cannot hide the other sessions of the same account.
   @impl true
   def sandbox_needs(target, _home, context) do
     config = target_configuration(target)
@@ -383,7 +385,6 @@ defmodule Tightbeam.Harness.Antigravity do
             "oauth2.googleapis.com",
             "www.googleapis.com"
           ],
-      write: Enum.map(account_shared_entries(target, target.host_name), &elem(&1, 1)),
       executables: List.wrap(config.binary),
       switches: ["allowLocalBinding", "allowPty", "enableWeakerNetworkIsolation"]
     )
@@ -395,10 +396,7 @@ defmodule Tightbeam.Harness.Antigravity do
   def account_shared_entries(target, _machine) do
     native = target_configuration(target).home
 
-    for entry <- ["conversations", "brain"] do
-      relative = Path.join([".gemini", "antigravity-cli", entry])
-      {relative, Path.join(native, relative)}
-    end
+    Enum.map(@conversations, &{&1, Path.join(native, &1)})
   end
 
   # Antigravity's own Google sign-in (`agy --login`) in a private profile at

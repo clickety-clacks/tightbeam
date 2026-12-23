@@ -603,7 +603,10 @@ defmodule Tightbeam.Placement do
           sessionKey: holder_session.session_key
         })
 
-      ensure_opts = [base_dir: config.base_dir]
+      ensure_opts = [
+        base_dir: config.base_dir,
+        sandboxed: Archetypes.sandboxed?(holder_session)
+      ]
 
       ensure_opts =
         if config[:sh], do: Keyword.put(ensure_opts, :sh, config.sh), else: ensure_opts
@@ -612,13 +615,6 @@ defmodule Tightbeam.Placement do
         if config[:sh_out],
           do: Keyword.put(ensure_opts, :sh_out, config.sh_out),
           else: ensure_opts
-
-      unlink_workdir(config, host, holder_session, path, [
-        ".tightbeam-session",
-        Rails.session_scope_filename(),
-        ".git/info",
-        ".git/info/exclude"
-      ])
 
       ensure_workdir(host, path, content, ensure_opts)
 
@@ -650,7 +646,7 @@ defmodule Tightbeam.Placement do
     unlink_workdir(config, host, holder_session, workdir, [".tightbeam", ".tightbeam/attachments"])
 
     with {:ok, source_hash} <- file_sha256(source_path),
-         :ok <- deliver_attachment_file(config, host, source_path, destination),
+         :ok <- deliver_attachment_file(config, host, source_path, workdir, relative_path),
          {:ok, destination_hash} <- holder_file_sha256(config, host, destination),
          true <- source_hash == destination_hash do
       {:ok, destination, source_hash}
@@ -733,6 +729,7 @@ defmodule Tightbeam.Placement do
         path,
         Rails.session_scope_content(session.archetype),
         base_dir: config.base_dir,
+        sandboxed: Archetypes.sandboxed?(session),
         sh: sh,
         sh_out: sh_out
       )
@@ -1064,19 +1061,17 @@ defmodule Tightbeam.Placement do
 
   @doc "Ensure a session workdir and its converged credential file."
   @spec ensure_workdir(host_config(), String.t(), String.t(), keyword()) :: :ok
-  def ensure_workdir(%{ssh: nil}, path, content, _opts) do
+  def ensure_workdir(%{ssh: nil}, path, content, opts) do
     File.mkdir_p!(path)
     file = Path.join(path, ".tightbeam-session")
 
     current = if File.exists?(file), do: File.read!(file), else: nil
     mode = if File.exists?(file), do: File.stat!(file).mode &&& 0o777, else: nil
 
-    if current != content or mode != 0o600 do
-      File.write!(file, content)
-      File.chmod!(file, 0o600)
-    end
+    if current != content or mode != 0o600,
+      do: Tightbeam.Harness.Support.replace_file!(path, ".tightbeam-session", content, 0o600)
 
-    heal_git_exclude(path)
+    unless opts[:sandboxed], do: heal_git_exclude(path)
     :ok
   end
 
@@ -1087,11 +1082,15 @@ defmodule Tightbeam.Placement do
 
     script =
       "mkdir -p #{path} && " <>
-        "{ find #{file} -maxdepth 0 -perm 600 -print 2>/dev/null | grep -q . && cat #{file} 2>/dev/null; true; } && " <>
-        "if [ -d #{path}/.git/info ]; then " <>
-        "for entry in .tightbeam-session #{Rails.session_scope_filename()}; do " <>
-        "grep -qxF \"$entry\" #{path}/.git/info/exclude 2>/dev/null || " <>
-        "printf '\\n%s\\n' \"$entry\" >> #{path}/.git/info/exclude; done; fi"
+        "{ find #{file} -maxdepth 0 -perm 600 -print 2>/dev/null | grep -q . && cat #{file} 2>/dev/null; true; }" <>
+        if(opts[:sandboxed],
+          do: "",
+          else:
+            " && if [ -d #{path}/.git/info ]; then " <>
+              "for entry in .tightbeam-session #{Rails.session_scope_filename()}; do " <>
+              "grep -qxF \"$entry\" #{path}/.git/info/exclude 2>/dev/null || " <>
+              "printf '\\n%s\\n' \"$entry\" >> #{path}/.git/info/exclude; done; fi"
+        )
 
     {current, code} =
       sh_out.(["ssh" | @ssh_opts] ++ [dest, "sh", "-c", shell_quote(script)])
@@ -1147,18 +1146,22 @@ defmodule Tightbeam.Placement do
     end
   end
 
-  defp ensure_session_rail_scope(%{ssh: nil}, path, content, _opts) do
+  defp ensure_session_rail_scope(%{ssh: nil}, path, content, opts) do
     File.mkdir_p!(path)
     file = Path.join(path, Rails.session_scope_filename())
     current = if File.exists?(file), do: File.read!(file), else: nil
     mode = if File.exists?(file), do: File.stat!(file).mode &&& 0o777, else: nil
 
-    if current != content or mode != 0o644 do
-      File.write!(file, content)
-      File.chmod!(file, 0o644)
-    end
+    if current != content or mode != 0o644,
+      do:
+        Tightbeam.Harness.Support.replace_file!(
+          path,
+          Rails.session_scope_filename(),
+          content,
+          0o644
+        )
 
-    heal_git_exclude(path)
+    unless opts[:sandboxed], do: heal_git_exclude(path)
     :ok
   end
 
@@ -1200,7 +1203,8 @@ defmodule Tightbeam.Placement do
         end
     end
 
-    run!(sh, ["ssh" | @ssh_opts] ++ [dest, "chmod", "644", file])
+    # `rsync` has set it, and this would follow a link.
+    unless opts[:sandboxed], do: run!(sh, ["ssh" | @ssh_opts] ++ [dest, "chmod", "644", file])
 
     :ok
   end
@@ -2320,15 +2324,26 @@ defmodule Tightbeam.Placement do
     home =
       if Keyword.get(opts, :launch, false),
         do: Tightbeam.Sandbox.reset_home(target, module, account_home, session_key),
-        else: Tightbeam.Sandbox.home_dir(target.host_config, session_key)
+        else: Tightbeam.Sandbox.home_dir(target.host_config, session_key, module.id())
 
     {home, %{desired | default_model: model || desired.default_model}}
   end
 
-  @doc "Remove a retired session's sandbox directory from its host."
-  def remove_sandbox(config, session) do
-    with {:ok, target} <- account_target(config, session.host),
-         do: Tightbeam.Sandbox.remove(target, session)
+  @doc """
+  What of a session's sandbox on a host outlives it, for
+  `Tightbeam.WorkspaceCleanup`: its `root`, and as `{harness, path}` what each
+  harness's private home keeps.
+  """
+  def sandbox_history(config, host, session_key) do
+    {:ok, target} = account_target(config, host)
+
+    kept =
+      for module <- Harness.all(),
+          home = Tightbeam.Sandbox.home_dir(target.host_config, session_key, module.id()),
+          path <- module.sandbox_home(target, home).keep,
+          do: {to_string(module.id()), path}
+
+    %{root: Tightbeam.Sandbox.root(target.host_config, session_key), kept: kept}
   end
 
   defp effective_identity_fingerprint(effective) do
@@ -2439,13 +2454,14 @@ defmodule Tightbeam.Placement do
     end
   end
 
-  defp deliver_attachment_file(_config, %{ssh: nil}, source_path, destination) do
-    File.mkdir_p!(Path.dirname(destination))
-    File.cp!(source_path, destination)
-    :ok
+  defp deliver_attachment_file(_config, %{ssh: nil}, source_path, workdir, name) do
+    File.mkdir_p!(workdir |> Path.join(name) |> Path.dirname())
+    mode = File.stat!(source_path).mode &&& 0o777
+    Tightbeam.Harness.Support.replace_file!(workdir, name, File.read!(source_path), mode)
   end
 
-  defp deliver_attachment_file(config, %{ssh: host}, source_path, destination) do
+  defp deliver_attachment_file(config, %{ssh: host}, source_path, workdir, name) do
+    destination = Path.join(workdir, name)
     sh = Map.get(config, :sh, &system_cmd/1)
     parent = Path.dirname(destination)
     remote_script = "mkdir -p -- #{shell_quote(parent)}"

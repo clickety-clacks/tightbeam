@@ -44,6 +44,8 @@ archetype without `[sandbox]` runs as it always has.
 - Links you make outside the folders an agent can write work as usual. A link
   inside one could be the agent's own, so a grant that leads through it is
   skipped too.
+- Do not let one archetype write a folder that another may only read part of. The
+  first can put a link there, and the other's next launch grants what it names.
 - Think before granting `write` on a folder that programs outside the sandbox run
   from or read settings in, such as a folder on your `PATH`.
 - `network.domains` takes `host`, `*.host` and `host:port`.
@@ -54,17 +56,15 @@ archetype without `[sandbox]` runs as it always has.
 
 A change takes effect when the agent's harness next starts. Publishing a
 manifest that adds or removes `[sandbox]` moves the archetype's agents in or out
-at their next turn. They keep their conversations, with two exceptions. A Codex
-agent entering a sandbox starts a fresh one, because the Codex process it leaves
-goes on holding the old one until it is idle or restarts. A Cursor agent starts a
-fresh one both ways.
+at their next turn. Claude and Pi agents keep their conversations. Codex,
+Antigravity and Cursor agents start a fresh one each way.
 
 ## What a sandboxed agent has without any grant
 
 - **Files.** It reads the operating system and its toolchain (`/usr`, `/bin`,
   `/sbin`, `/lib*`, `/etc`, `/nix/store`), Node, the harness and the Tightbeam
   CLI. It reads and writes its own workdir, a harness home of its own, a private
-  temporary directory and its harness's conversation folder. The user's home,
+  temporary directory and its own conversations. The user's home,
   the account's shared harness home, other agents' workdirs, `/run`, `/var` and
   the host's `/tmp` are hidden. The one exception is `/tmp/claude`, where other
   users of the sandbox runtime keep temporary files: a sandboxed agent on Linux
@@ -168,7 +168,7 @@ weaker or behave differently:
 
 Agents without a sandbox share their account's harness home, with its settings,
 hooks, skills and tool servers. A sandboxed agent has a private home instead, in
-`sandboxes/<session>/home` in the base directory, so it can change none of
+`sandboxes/<session>/home/<harness>` in the base directory, so it can change none of
 those. Tightbeam makes the home afresh at every launch with the account's
 sign-in, Tightbeam's own hooks and skills, and for Codex, Pi and Antigravity a
 copy of the account's settings file. Anything else you added to the account's
@@ -180,16 +180,20 @@ token values do. An agent can therefore read its account's sign-in, and could
 write tokens that do not work or belong to another account, for every agent on
 the account. Pi's sign-in and Cursor's key are never written back.
 
-Conversations stay in the account's shared folder, so an agent keeps its own when
-it enters or leaves a sandbox:
+A sandboxed agent sees none of the account's other conversations, and keeps its own
+when it restarts:
 
-| Harness | Other agents' conversations on the same account |
-| --- | --- |
-| Claude, Pi | Hidden. |
-| Codex, Antigravity | Visible and writable: the harness files them together. |
-| Cursor | Hidden. A Cursor agent starts a fresh conversation when it enters or leaves a sandbox. |
+| Harness | Where a sandboxed agent's conversations are | On entering or leaving a sandbox |
+| --- | --- | --- |
+| Claude, Pi | In the account's folder, with only its own visible | It keeps its conversation. |
+| Codex, Antigravity, Cursor | In its private home | It starts a fresh one. |
 
-Give an agent an account of its own where that matters.
+When the agent retires, its conversations move into its
+workspace archive like any other agent's, and then its private home is removed.
+
+Tightbeam writes a few files of its own in an agent's workdir, such as its session
+file. It first removes a link the agent left on the way to them; an agent that puts
+one there in the instant between can make one of those files land elsewhere.
 
 Cursor runs as its own user through its installed launcher, so sandboxed Cursor
 agents need the launcher reinstalled from this version, and that user must be

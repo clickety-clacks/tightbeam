@@ -31,6 +31,7 @@ core Tightbeam.FeatureFlags
 core Tightbeam.FileHandleWatch
 core Tightbeam.FirstRunTour
 core Tightbeam.Gateway
+core Tightbeam.GithubAuth
 core Tightbeam.HarnessSwitchContext
 core Tightbeam.Identity
 core Tightbeam.Identity.IncludeError
@@ -216,7 +217,6 @@ edges Tightbeam.Firehose.Hub
 edges Tightbeam.Firehose.Publisher
 edges Tightbeam.Firehose.Rebuild
 edges Tightbeam.Firehose.Registry
-edges Tightbeam.GithubAuth
 edges Tightbeam.HarklightAccounts
 edges Tightbeam.HarklightAgent
 edges Tightbeam.HarklightAgentActions

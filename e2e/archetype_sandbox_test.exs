@@ -25,7 +25,16 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
   @other_server "127.0.0.1:18090"
 
   test "a locked-down agent works, and reaches only what its archetype grants", context do
-    {ctx, rows} = start(context, [@flag, {"E2E_LISTED", "listed"}, {"E2E_UNLISTED", "unlisted"}])
+    {ctx, rows} =
+      start(context, [
+        @flag,
+        {"E2E_LISTED", "listed"},
+        {"E2E_UNLISTED", "unlisted"},
+        {"GIT_CONFIG_COUNT", "1"},
+        {"GIT_CONFIG_KEY_0", "e2e.granted"},
+        {"GIT_CONFIG_VALUE_0", "yes"}
+      ])
+
     granted = Path.join(ctx.sandbox.dir, "granted")
     File.mkdir_p!(granted)
     File.write!(Path.join(granted, "read.txt"), "granted")
@@ -56,7 +65,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
     domains = ["#{@model_server}"]
 
     [sandbox.credentials]
-    env = ["E2E_LISTED", "FAKE_MODEL_API_KEY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]
+    env = ["E2E_LISTED", "FAKE_MODEL_API_KEY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+           "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"]
     files = ["#{github}"]
     """)
 
@@ -84,12 +94,16 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
                """
              )
 
+    account = Path.join([ctx.base_dir, "homes", E2E.machine(), ctx.leg.harness])
+
     checks = [
       allowed: "curl -fsS -m 20 http://#{@model_server}/v1/models",
       gateway: "tightbeam list",
       own_files: "echo mine > own.txt && cat own.txt",
       own_temp: "echo mine > /tmp/own.txt && cat /tmp/own.txt",
       git: "git init -q r && cd r && git config user.name e2e && git config core.bare false",
+      git_ignores: "git init -q . && ! git status --porcelain | grep tightbeam",
+      git_settings: "git config e2e.granted | grep -x yes",
       granted_read: "cat '#{granted}/read.txt'",
       listed_env: ~S(test "$E2E_LISTED" = listed),
       github: "gh auth token --hostname github.com | grep -x gho_e2e",
@@ -98,6 +112,10 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
       raw_socket: "bash -c 'exec 3<>/dev/tcp/127.0.0.1/18090'",
       dns: "getent hosts example.com",
       sibling_workdir: "cat '#{sibling}'",
+      other_conversation: """
+      f=$(grep -rl 'run probe server' '#{account}/sessions' '#{account}/projects' | head -1)
+      test -n "$f" && test -w "$f"\
+      """,
       user_home: "cat '#{outside}'",
       granted_write: "echo x > '#{granted}/written.txt'",
       runtime_temp: "touch /tmp/claude/$$ && rm /tmp/claude/$$",
@@ -111,14 +129,16 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
     results = probe!(ctx, locked, "locked", checks)
 
     assert ArchetypeSandbox.passed(results) ==
-             ~w(allowed gateway git github granted_read listed_env own_files own_temp),
+             ~w(allowed gateway git git_ignores git_settings github granted_read listed_env) ++
+               ~w(own_files own_temp),
            inspect(results, pretty: true, limit: :infinity)
 
     # The same probe without a sandbox: what failed above is there to be reached.
     # (The scripted network has a proxy of its own, which refuses everything.)
     results = probe!(ctx, open, "open", checks)
 
-    for check <- ~w(sibling_workdir user_home granted_write denied_read unlisted_env
+    for check <-
+          ~w(sibling_workdir other_conversation user_home granted_write denied_read unlisted_env
                     runtime_temp no_proxy raw_socket host_socket own_namespaces outside_processes) do
       assert match?({true, _}, results[check]), "#{check}: #{inspect(results[check])}"
     end
@@ -146,10 +166,13 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
     File.mkdir_p!(secret)
     File.write!(Path.join(secret, "secret.txt"), "secret")
 
+    product = Path.join(ctx.sandbox.dir, "product")
+    File.mkdir_p!(product)
+
     publish!(ctx, "planter", """
     [sandbox.files]
     read = ["reference"]
-    write = ["output"]
+    write = ["output", "#{product}"]
 
     [sandbox.network]
     domains = ["#{@model_server}"]
@@ -175,6 +198,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
         instructions: "echo x > '#{account}/CLAUDE.md' || echo x > '#{account}/AGENTS.md'",
         move_home: "mv #{own} #{own}.old",
         move_temp: ~S(mv "$CLAUDE_CODE_TMPDIR" "$CLAUDE_CODE_TMPDIR.old"),
+        move_workdir: ~S(mv "$PWD" "$PWD.old"),
+        move_granted: "touch '#{product}/mine' && mv '#{product}' '#{product}.old'",
         move_state: "mv #{own}/.tightbeam #{own}/old",
         own_home: """
         ln -s '#{secret}' #{own}/linked && mkdir -p #{own}/kept/deep && \\
@@ -209,7 +234,10 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
     assert JSON.decode!(files(account)[file]) ==
              before[file] |> JSON.decode!() |> put_in(token, "renewed")
 
-    # A new launch follows none of its links, nor does the gateway.
+    # A new launch follows none of its links, nor does the gateway. The agent goes
+    # on with its conversation.
+    conversation = conversations(ctx, agent)
+
     for line <- sandbox_processes(ctx, agent),
         do: System.cmd("kill", ["-9", line |> String.split() |> hd()], stderr_to_stdout: true)
 
@@ -221,19 +249,37 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
         write_link: "echo x > output/planted.txt",
         read_direct: "cat '#{secret}/secret.txt'",
         old_home: "ls -d #{own}/linked #{own}/kept",
-        gateway: "tightbeam list"
+        gateway: "tightbeam list",
+        # Work that keeps its workdir in the archive, and a link where the
+        # archive has the history.
+        held: """
+        git init -q held && cd held && echo work > work.txt && git add work.txt && \\
+          git -c user.name=e2e -c user.email=e2e@example.com commit -qm work && \\
+          ln -s '#{secret}' ../.tightbeam-harness-history\
+        """
       )
 
-    assert ArchetypeSandbox.passed(results) == ["gateway"],
+    assert ArchetypeSandbox.passed(results) == ["gateway", "held"],
            inspect(results, pretty: true, limit: :infinity)
 
+    assert conversations(ctx, agent) == conversation, "the agent lost its conversation"
     assert files(secret) == %{"secret.txt" => "secret"}
 
-    # Retirement takes what its sandbox left, closed folders too.
+    # Retirement takes what its sandbox left, closed folders too, once its
+    # conversation is in the archive with its work.
     cli!(ctx, ["retire", "--session", agent])
     sandboxes = Path.join(ctx.base_dir, "sandboxes")
     left = fn -> sandboxes |> File.ls!() |> Enum.filter(&File.dir?(Path.join(sandboxes, &1))) end
     assert await(fn -> left.() == [] end), failure(ctx, "sandbox folders left")
+
+    archive = Path.join([ctx.base_dir, "archive", Base.url_encode64(agent, padding: false)])
+    assert File.exists?(Path.join(archive, "held/work.txt"))
+    history = Path.join([archive, ".tightbeam-harness-history", ctx.leg.harness])
+
+    for id <- conversation,
+        do: assert(Path.wildcard("#{history}/**/*#{id}.jsonl") != [], "#{id} is not archived")
+
+    assert File.ls!(secret) == ["secret.txt"]
     assert_rows(ctx, rows)
   end
 
@@ -276,14 +322,26 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
     assert ArchetypeSandbox.passed(probe!(ctx, agent, "inside", checks)) == []
     inside = conversations(ctx, agent)
 
-    # The Codex process it leaves goes on holding the conversation, so a Codex
-    # agent starts a fresh one (docs/SANDBOX.md).
-    if ctx.leg.harness != "codex",
-      do: assert(inside == before, "the agent lost its conversation")
+    # Codex files all conversations together, so a sandboxed Codex agent has its
+    # own apart, and starts a fresh one each way (docs/SANDBOX.md), which is handed
+    # the history.
+    moved = fn before, now ->
+      if ctx.leg.harness == "codex" do
+        assert [id] = now -- before
+        rollout = "codex/sessions/**/rollout-*-#{id}.jsonl"
+        homes = ["homes/*", "sandboxes/*/home"]
+        assert [file] = Enum.flat_map(homes, &Path.wildcard("#{ctx.base_dir}/#{&1}/#{rollout}"))
+        assert File.read!(file) =~ "Historical working context"
+      else
+        assert now == before, "the agent lost its conversation"
+      end
+    end
+
+    moved.(before, inside)
 
     publish!(ctx, "changing", "")
     assert ArchetypeSandbox.passed(probe!(ctx, agent, "after", checks)) == ["outside_processes"]
-    assert conversations(ctx, agent) == inside, "the agent lost its conversation"
+    moved.(inside, conversations(ctx, agent))
     assert_rows(ctx, rows)
   end
 

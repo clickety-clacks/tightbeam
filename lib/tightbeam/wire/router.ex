@@ -5420,7 +5420,7 @@ defmodule Tightbeam.Wire.Router do
     "identity-apply" => ~w(all cursor limit session_key)a,
     "identity-edit" =>
       ~w(archetype content expected_revision guidance idempotency_key manifest name operating_manual path remove skill)a,
-    "identity-relearn" => ~w(action idempotency_key)a,
+    "identity-relearn" => ~w(action idempotency_key source)a,
     "identity-repoint" => ~w(archetype name path session_key)a,
     "identity-status" => ~w(archetype)a,
     "inspect" => ~w(batch_id)a,

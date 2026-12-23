@@ -148,11 +148,21 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
           granted: "test -f '#{through_link}/kept' && rm '#{shared}/kept'",
           old_home:
             "ls -d ~/linked || ls -d ~/kept || ls -d ~/fixed || ls -d #{own}/linked || ls -d #{own}/fixed",
-          gateway: "tightbeam list"
+          gateway: "tightbeam list",
+          unchangeable:
+            "touch ~/fixed #{own}/fixed && chflags uappnd ~/fixed && chflags uchg #{own}/fixed"
         )
 
-      assert ArchetypeSandbox.passed(results) == ~w(gateway granted),
+      assert ArchetypeSandbox.passed(results) == ~w(gateway granted unchangeable),
              inspect(results, pretty: true, limit: :infinity)
+
+      # Retiring it removes what its sandbox left, those files too.
+      cli!(ctx, ["retire", "--session", agent])
+
+      assert await(fn ->
+               Path.wildcard(Path.join(ctx.base_dir, "sandboxes/*/{user,home}")) == []
+             end),
+             failure(ctx, "sandbox folders left")
 
       assert File.ls!(secret) == ["file"]
       assert_rows(ctx, rows)

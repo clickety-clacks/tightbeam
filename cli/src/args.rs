@@ -831,6 +831,7 @@ pub enum Command {
         identity: Identity,
         idempotency_key: String,
         action: Option<String>,
+        source: Option<String>,
     },
     IdentityRepoint {
         identity: Identity,
@@ -1779,14 +1780,21 @@ COMMANDS:
       is the whole manual, not a fragment. To reverse an edit, publish the
       previous text the same way. `identity status <archetype>` shows the
       guidance each archetype is now served.
-  identity relearn [--abort | --resolve] [--key <idempotencyKey>]
+  identity relearn [<github-source> | --abort | --resolve] [--key <idempotencyKey>]
       Re-import and merge the neutral seed plus every learned kungfu bundle;
-      resolve or abort a conflict.
+      resolve or abort a conflict. A bundle learned from GitHub is fetched again
+      at its recorded ref; name a <github-source> to move that bundle to a new
+      ref or repository. kungfuSources in the result lists each GitHub bundle's
+      commit, and why any could not be fetched and was kept as it was.
   identity repoint <retired-session> <archetype>
       Repoint a retired session row to an installed archetype.
-  learn <bundle> [--key <idempotencyKey>]
-      Install a shipped kungfu bundle. Available bundles ship with Tightbeam
-      under priv/kungfu/; learning an installed bundle is a no-op.
+  learn <bundle | github-source> [--key <idempotencyKey>]
+      Install a kungfu bundle: one shipped with Tightbeam under priv/kungfu/, by
+      name, or one hosted on GitHub, public or private. A <github-source> is
+      owner/repo, owner/repo/path for a bundle in a subfolder, or the same as an
+      https://github.com/ URL, with an optional @tag, @branch or @commit. The
+      gateway's host fetches it with its own GitHub sign-in (see onboard github).
+      Learning an installed bundle is a no-op.
   unlearn <bundle> [--key <idempotencyKey>]
       Remove a learned kungfu bundle by its committed receipt, with its
       sentinels' state and settings.
@@ -5797,10 +5805,12 @@ fn parse_flags(
         "sentinel" => parse_sentinel(&parsed, flags),
         "learn" | "unlearn" => {
             if parsed.positional.len() != 2 {
-                return Err(format!(
-                    "usage: tightbeam {} <bundle> [--key <idempotencyKey>]",
-                    parsed.positional[0]
-                ));
+                return Err(if parsed.positional[0] == "learn" {
+                    "usage: tightbeam learn <bundle | github-source> [--key <idempotencyKey>]"
+                        .to_owned()
+                } else {
+                    "usage: tightbeam unlearn <bundle> [--key <idempotencyKey>]".to_owned()
+                });
             }
             let name = parsed.positional[1].clone();
             let identity = identity(flags)?;
@@ -6498,7 +6508,7 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
             identity: identity(flags)?,
             archetype: parsed.positional.get(2).cloned(),
         }),
-        Some("relearn") if parsed.positional.len() == 2 => {
+        Some("relearn") if parsed.positional.len() <= 3 => {
             let actions = ["abort", "resolve"]
                 .into_iter()
                 .filter(|name| flags.contains_key(*name))
@@ -6506,10 +6516,18 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
             if actions.len() > 1 {
                 return Err("--abort and --resolve are mutually exclusive".to_owned());
             }
+            let source = parsed.positional.get(2).cloned();
+            if source.is_some() && !actions.is_empty() {
+                return Err(
+                    "usage: tightbeam identity relearn [<github-source> | --abort | --resolve] [--key <idempotencyKey>]"
+                        .to_owned(),
+                );
+            }
             Ok(Command::IdentityRelearn {
                 identity: identity(flags)?,
                 idempotency_key: nonempty(flags, "key").unwrap_or_else(generated_key),
                 action: actions.first().map(|value| (*value).to_owned()),
+                source,
             })
         }
         Some("repoint") if parsed.positional.len() == 4 => Ok(Command::IdentityRepoint {
