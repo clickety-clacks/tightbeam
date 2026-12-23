@@ -1,12 +1,54 @@
 //! Archetype sandboxes on macOS.
+//!
+//! sandbox-runtime turns its settings into a Seatbelt profile and starts the
+//! command under `/usr/bin/sandbox-exec`. Seatbelt has no mounts: a hidden path
+//! is still named, and opening it fails with "Operation not permitted".
 
-use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::ffi::{CStr, OsStr, OsString};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Map, Value, json};
 
 use super::{Environment, Launch};
-use serde_json::{Map, Value};
 
-pub const SYSTEM_READ_PATHS: &[&str] = &[];
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+pub const SYSTEM_READ_PATHS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/dev",
+    "/private/etc",
+    "/private/var/select",
+    "/private/var/db/timezone",
+    "/private/var/db/xcode_select_link",
+    "/Library/Apple",
+    "/Library/Developer",
+    "/Library/Perl",
+    "/Library/Ruby",
+    "/Library/Preferences/.GlobalPreferences.plist",
+    // Whether the Xcode licence is accepted: Apple's git and clang ask.
+    "/Library/Preferences/com.apple.dt.Xcode.plist",
+    // Homebrew's programs, without the data its services keep in `var`.
+    "/opt/homebrew/Cellar",
+    "/opt/homebrew/Frameworks",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/etc",
+    "/opt/homebrew/include",
+    "/opt/homebrew/lib",
+    "/opt/homebrew/opt",
+    "/opt/homebrew/sbin",
+    "/opt/homebrew/share",
+];
+
+/// The links at the root, as patterns. A plain `/var` would open everything
+/// under `/private/var`.
+const ROOT_LINKS: [&str; 3] = ["/va[r]", "/tm[p]", "/et[c]"];
 
 /// Whether the sandbox has a loopback apart from the host's, so that a granted
 /// loopback port has to be brought inside.
@@ -15,21 +57,154 @@ pub const OWN_LOOPBACK: bool = false;
 pub struct Host;
 
 pub fn check(_search: Option<&OsStr>) -> Result<Host, String> {
-    Err("sandboxed archetypes are not supported on macOS yet".into())
+    // A process that is already in a sandbox cannot start another one.
+    let output = Command::new(SANDBOX_EXEC)
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .output()
+        .map_err(|error| format!("{SANDBOX_EXEC} could not run: {error}"))?;
+    if output.status.success() {
+        Ok(Host)
+    } else {
+        Err(format!(
+            "macOS did not start a sandbox here: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 impl Host {
     pub fn read_paths(&self) -> Vec<PathBuf> {
-        Vec::new()
+        // Where Apple's git, clang and python3 remember the real tools' paths.
+        // Each run is slow and prints errors without it.
+        let cache = user_temp_directory().map(|directory| directory.join("xcrun_db"));
+        [cache, xcode()].into_iter().flatten().collect()
     }
 
     /// Finish the settings, and change the environment, for this system.
     pub fn configure(
         &self,
-        _settings: &mut Map<String, Value>,
-        _environment: &mut Environment,
-        _launch: &Launch,
+        settings: &mut Map<String, Value>,
+        environment: &mut Environment,
+        launch: &Launch,
     ) -> Result<(), String> {
+        // No socket works by default, not even one the agent makes itself.
+        settings["network"]["allowUnixSockets"] = json!([launch.temp]);
+        for switch in launch.switches {
+            match switch.as_str() {
+                "allowPty" | "enableWeakerNetworkIsolation" => {
+                    settings.insert(switch.clone(), true.into());
+                }
+                _ => settings["network"][switch.as_str()] = true.into(),
+            }
+        }
+        if let Some(home) = private_home(environment, launch)? {
+            for list in ["allowRead", "allowWrite"] {
+                if let Some(paths) = settings["filesystem"][list].as_array_mut() {
+                    paths.push(home.clone().into());
+                }
+            }
+        }
+
+        // Programs connect to a loopback address directly whatever proxy is set.
+        let network = &mut settings["network"];
+        let ports = granted_loopback_ports(&network["allowedDomains"]);
+        network["allowLocalPorts"] = ports.into();
+
+        let filesystem = &mut settings["filesystem"];
+        if let Some(read) = filesystem["allowRead"].as_array_mut() {
+            read.extend(ROOT_LINKS.map(Value::from));
+        }
+        // The runtime applies a plain path hidden inside a readable one last, so
+        // it also hides what is granted beneath it. A pattern leaves that out.
+        if let Some(hidden) = filesystem["denyRead"].as_array_mut() {
+            for path in hidden {
+                if let Some(pattern) = path.as_str().and_then(as_pattern) {
+                    *path = pattern.into();
+                }
+            }
+        }
         Ok(())
     }
+}
+
+fn granted_loopback_ports(domains: &Value) -> Vec<u16> {
+    let entries = domains.as_array().into_iter().flatten();
+    entries
+        .filter_map(|entry| entry.as_str()?.rsplit_once(':'))
+        .filter(|(host, _)| ["127.0.0.1", "localhost", "[::1]"].contains(host))
+        .filter_map(|(_, port)| port.parse().ok())
+        .collect()
+}
+
+/// Give the agent a home of its own, with links to what is granted in the
+/// user's. Programs stop when a file in their home is hidden: opening one fails
+/// as forbidden, not as missing, and git for one then refuses to run.
+fn private_home(environment: &mut Environment, launch: &Launch) -> Result<Option<String>, String> {
+    let granted = |home: &OsString| {
+        launch
+            .write
+            .iter()
+            .any(|path| Path::new(home).starts_with(path))
+    };
+    if environment.get(OsStr::new("HOME")).is_some_and(granted) {
+        return Ok(None);
+    }
+    let home = launch.state.join("home");
+    let failed = |error| format!("could not prepare {}: {error}", home.display());
+    fs::create_dir(&home).map_err(failed)?;
+
+    // Sorted, so that a folder comes before what it holds.
+    let mut paths = launch.granted.to_vec();
+    paths.sort();
+    for path in paths {
+        let Ok(relative) = path.strip_prefix(launch.home) else {
+            continue;
+        };
+        let link = home.join(relative);
+        if relative.as_os_str().is_empty() || link.exists() {
+            continue;
+        }
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent).map_err(failed)?;
+        }
+        symlink(&path, &link).map_err(failed)?;
+    }
+    let shown = home.to_string_lossy().into_owned();
+    environment.insert("HOME".into(), home.into());
+    Ok(Some(shown))
+}
+
+/// A pattern that matches only this path: `/a/bc` as `/a/b[c]`.
+fn as_pattern(path: &str) -> Option<String> {
+    let last = path.chars().last().filter(|last| last.is_alphanumeric())?;
+    let rest = &path[..path.len() - last.len_utf8()];
+    Some(format!("{rest}[{last}]"))
+}
+
+/// The user's own folder under `/var/folders`.
+fn user_temp_directory() -> Option<PathBuf> {
+    let mut buffer = [0_u8; libc::PATH_MAX as usize];
+    let length = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    let path = CStr::from_bytes_until_nul(&buffer).ok()?;
+    (length > 0).then(|| PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+}
+
+/// The Xcode whose tools `/usr/bin/git` and the others run, when it is not the
+/// command line tools in `/Library/Developer`.
+fn xcode() -> Option<PathBuf> {
+    let output = Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .output()
+        .ok()?;
+    let directory = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim_end());
+    directory
+        .ancestors()
+        .find(|path| path.extension() == Some(OsStr::new("app")))
+        .map(Path::to_owned)
 }

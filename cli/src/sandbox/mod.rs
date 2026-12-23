@@ -194,7 +194,7 @@ fn create_directory(path: &Path) -> Result<(), String> {
 }
 
 /// What the per-OS settings are made from.
-#[allow(dead_code)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub struct Launch<'a> {
     /// The session's private temporary folder.
     pub temp: &'a Path,
@@ -493,6 +493,22 @@ impl Node {
     }
 }
 
+/// Remove a folder an agent may have closed parts of: Go's module cache, for one,
+/// is read-only. Neither step follows links.
+fn remove(root: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Command::new("find")
+                .arg(root)
+                .args(["-type", "d", "!", "-perm", "-700"])
+                .args(["-exec", "chmod", "u+rwx", "{}", ";"])
+                .output()?;
+            fs::remove_dir_all(root)
+        }
+        result => result,
+    }
+}
+
 /// Files for one launch, outside every path the agent can reach: the settings,
 /// the runtime's sockets and the empty directory it starts in. The name is short
 /// because a unix socket path is limited to about 100 bytes, and fixed for one
@@ -514,7 +530,7 @@ impl State {
             .collect();
         let root = PathBuf::from("/tmp").join(format!("tightbeam-sandbox-{name}"));
 
-        match fs::remove_dir_all(&root) {
+        match remove(&root) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("could not replace {}: {error}", root.display())),

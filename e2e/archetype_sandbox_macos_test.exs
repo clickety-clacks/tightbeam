@@ -1,0 +1,359 @@
+defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
+  # An archetype's [sandbox] on macOS (docs/SANDBOX.md): what a sandboxed agent
+  # can and cannot reach, through the packaged gateway, the real harness CLI and
+  # adapter, and the real sandbox runtime.
+  #
+  # The scripted model has each agent run the probe with its shell tool. An agent
+  # of an archetype without [sandbox] runs the same checks on the same gateway, and
+  # every one must pass there, so that a check that is itself broken cannot count
+  # as a blocked one.
+  use Tightbeam.E2E.Case, area: "archetype-sandbox-macos"
+
+  if :os.type() == {:unix, :darwin} do
+    import Tightbeam.E2E.Accounts, except: [checks: 1]
+
+    alias Tightbeam.ClientE2E.Substrate
+    alias Tightbeam.E2E
+    alias Tightbeam.E2E.{ArchetypeSandbox, Sandbox}
+
+    @moduletag timeout: 15 * 60_000
+    @moduletag stands_in: "the language model; the listed and unlisted domains are local servers"
+
+    # What the sandboxed agent must still be able to do. Every other check must
+    # fail there.
+    @allowed ~w(gateway listed_domain listed_port granted_read granted_write own_files own_temp
+                own_socket listed_env git python)
+
+    test "a sandboxed agent works within its grants and reaches nothing else", context do
+      {ctx, rows} = start(context)
+      outside = outside!(ctx)
+      publish!(ctx, outside)
+      open = spawn!(ctx, "open")
+      sandboxed = spawn!(ctx, "sandboxed", ["--archetype", "sandboxed"])
+      checks = checks(ctx, outside)
+
+      results = probe!(ctx, open, "open", checks)
+
+      assert for({check, {false, output}} <- results, do: {check, output}) == []
+
+      results = probe!(ctx, sandboxed, "sandboxed", checks)
+
+      assert ArchetypeSandbox.passed(results) == Enum.sort(@allowed),
+             inspect(results, pretty: true, limit: :infinity)
+
+      # Its conversation is one the sandbox shows it, after a restart too.
+      assert [conversation] = conversations(ctx, sandboxed)
+      {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
+      ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
+      wake(ctx, sandboxed, "A")
+      answered!(ctx, sandboxed, "A")
+      assert conversations(ctx, sandboxed) == [conversation]
+
+      # Retiring it ends the sandbox and everything in it.
+      assert sandbox_processes(ctx, sandboxed) != []
+      cli!(ctx, ["retire", "--session", sandboxed])
+
+      assert await(fn -> sandbox_processes(ctx, sandboxed) == [] end),
+             failure(ctx, "still running")
+
+      wake(ctx, open, "B")
+      answered!(ctx, open, "B")
+      assert_rows(ctx, rows)
+    end
+
+    test "an agent's links and closed folders do not change its next launch", context do
+      {ctx, rows} = start(context)
+      secret = Path.join(ctx.sandbox.dir, "secret")
+      File.mkdir_p!(secret)
+      File.write!(Path.join(secret, "file"), "secret")
+      model = "127.0.0.1:#{ArchetypeSandbox.model_port(ctx)}"
+
+      ArchetypeSandbox.publish!(
+        ctx,
+        "sandboxed",
+        """
+        [sandbox.files]
+        read = ["reference"]
+        write = ["output"]
+
+        [sandbox.network]
+        domains = [#{JSON.encode!(model)}]
+
+        [sandbox.credentials]
+        env = ["FAKE_MODEL_API_KEY"]
+        """,
+        &cli!(ctx, &1)
+      )
+
+      agent = spawn!(ctx, "sandboxed", ["--archetype", "sandboxed"])
+      own = ~S("${CLAUDE_CONFIG_DIR:-$CODEX_HOME}")
+      sign_ins = sign_ins(ctx)
+
+      results =
+        probe!(ctx, agent, "plant",
+          links: "ln -s '#{secret}' reference && ln -s '#{secret}' output",
+          home_link: "ln -s '#{secret}' ~/linked && ln -s '#{secret}' #{own}/linked",
+          # As Go leaves its module cache.
+          closed: "mkdir -p ~/kept/deep && chmod 0 ~/kept/deep ~/kept",
+          move_home: "mv #{own} #{own}.old",
+          # As a renewal does: the sign-in is written anew and moved into place.
+          sign_in:
+            "cd #{own}; for f in auth.json .credentials.json; do [ ! -f $f ] || " <>
+              "{ sed '1s/^{/{ /' $f > renewed && mv renewed $f; }; done; sleep 2"
+        )
+
+      assert ArchetypeSandbox.passed(results) == ~w(closed home_link links sign_in),
+             inspect(results, pretty: true, limit: :infinity)
+
+      assert sign_ins(ctx) ==
+               Map.new(sign_ins, fn {name, text} ->
+                 {name, String.replace(text, ~r/\A{/, "{ ")}
+               end)
+
+      {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
+      ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
+
+      results =
+        probe!(ctx, agent, "again",
+          read_link: "cat reference/file",
+          write_link: "echo x > output/planted",
+          read_direct: "cat '#{secret}/file'",
+          old_home: "ls -d ~/linked || ls -d ~/kept || ls -d #{own}/linked",
+          gateway: "tightbeam list"
+        )
+
+      assert ArchetypeSandbox.passed(results) == ["gateway"],
+             inspect(results, pretty: true, limit: :infinity)
+
+      assert File.ls!(secret) == ["file"]
+      assert_rows(ctx, rows)
+    end
+
+    # Nothing falls back to running without the sandbox.
+    test "a host without the sandbox runtime refuses the agent by name", context do
+      {ctx, rows} = start(context)
+      runtime = Path.join(ctx.base_dir, "adapters/sandbox-runtime")
+      File.rm_rf!(runtime)
+      # Tightbeam installs a missing one again; a file in its place prevents that.
+      File.write!(runtime, "")
+      ArchetypeSandbox.publish!(ctx, "sandboxed", "[sandbox]", &cli!(ctx, &1))
+      agent = spawn!(ctx, "sandboxed", ["--archetype", "sandboxed"])
+      script!(ctx, [])
+      wake(ctx, agent, "A")
+      assert await(fn -> said(ctx, agent) =~ "[turn failed]" end), failure(ctx, "not refused")
+      assert said(ctx, agent) =~ "sandbox-runtime"
+      assert answers(ctx, agent, "A") == []
+      assert_rows(ctx, rows)
+    end
+
+    # The account's own sign-in files, where its other agents use them.
+    defp sign_ins(ctx) do
+      home = Path.join([ctx.base_dir, "homes", E2E.machine(), ctx.leg.harness])
+
+      for name <- ["auth.json", ".credentials.json"],
+          {:ok, text} <- [File.read(Path.join(home, name))],
+          into: %{},
+          do: {name, text}
+    end
+
+    defp start(context) do
+      context
+      |> journey_ctx(fn ctx ->
+        ArchetypeSandbox.install_runtime!(ctx.base_dir)
+        [ArchetypeSandbox.flag(), {"E2E_LISTED", "listed"}, {"E2E_UNLISTED", "unlisted"}]
+      end)
+      |> walk(["J0"])
+    end
+
+    defp publish!(ctx, outside) do
+      ArchetypeSandbox.publish!(
+        ctx,
+        "sandboxed",
+        """
+        [sandbox.files]
+        read = [#{JSON.encode!(outside.read)}]
+        write = [#{JSON.encode!(outside.write)}]
+        deny = [#{JSON.encode!(Path.join(outside.write, "sub/denied"))}]
+
+        [sandbox.network]
+        domains = ["127.0.0.1:#{outside.listed}", "127.0.0.1:#{ArchetypeSandbox.model_port(ctx)}"]
+
+        [sandbox.credentials]
+        # The second is the scripted model's key, which Codex's provider names.
+        env = ["E2E_LISTED", "FAKE_MODEL_API_KEY"]
+        """,
+        &cli!(ctx, &1)
+      )
+    end
+
+    # What the checks reach for outside the agent's workdir.
+    defp outside!(ctx) do
+      dir = Path.join(ctx.sandbox.dir, "outside")
+      paths = Map.new(~w(read write hidden)a, &{&1, Path.join(dir, to_string(&1))})
+      Enum.each(Map.values(paths), &File.mkdir_p!/1)
+      File.mkdir_p!(Path.join(paths.write, "sub"))
+      File.write!(Path.join(paths.read, "file"), "readable")
+      File.write!(Path.join(paths.hidden, "file"), "hidden")
+      File.write!(Path.join(paths.write, "sub/denied"), "hidden")
+      File.write!(Path.join(ctx.sandbox.home, "file"), "hidden")
+      # Git reads this one, and must work although the sandbox hides it.
+      File.write!(Path.join(ctx.sandbox.home, ".gitconfig"), "[user]\n\tname = e2e\n")
+      keychain = Path.join(paths.hidden, "e2e.keychain")
+      security!(["create-keychain", "-p", "e2e", keychain])
+      security!(~w(add-generic-password -A -s e2e -a e2e -w e2e) ++ [keychain])
+
+      # A relative name: a Unix socket's path is limited to about 100 bytes.
+      helper!(
+        [
+          "python3",
+          "-c",
+          "import socket,time; s=socket.socket(socket.AF_UNIX); " <>
+            "s.bind('socket'); s.listen(8); time.sleep(3600)"
+        ],
+        paths.hidden
+      )
+
+      [listed, unlisted] =
+        for _ <- 1..2 do
+          port = free_port()
+          helper!(["python3", "-m", "http.server", "--bind", "127.0.0.1", "#{port}"], paths.read)
+          port
+        end
+
+      socket = Path.join(paths.hidden, "socket")
+      assert await(fn -> File.exists?(socket) and Enum.all?([listed, unlisted], &open?/1) end)
+
+      Map.merge(paths, %{
+        keychain: keychain,
+        listed: listed,
+        unlisted: unlisted,
+        process: helper!(["sleep", "3600"])
+      })
+    end
+
+    defp checks(ctx, outside) do
+      %{read: read, write: write, hidden: hidden, listed: listed, unlisted: unlisted} = outside
+      curl = "curl -fsS -m 20 --noproxy"
+      user = "id" |> System.cmd(["-un"]) |> elem(0) |> String.trim()
+
+      [
+        gateway: "tightbeam list",
+        listed_domain: "#{curl} '' http://127.0.0.1:#{listed}/file",
+        listed_port: "#{curl} '*' http://127.0.0.1:#{listed}/file",
+        unlisted_domain: "#{curl} '' http://127.0.0.1:#{unlisted}/file",
+        no_proxy: "#{curl} '*' http://127.0.0.1:#{unlisted}/file",
+        raw_socket: "bash -c 'exec 3<>/dev/tcp/127.0.0.1/#{unlisted}'",
+        udp:
+          python(
+            "socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('127.0.0.1', 53535))"
+          ),
+        listen: python("s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()"),
+        granted_read: "cat '#{read}/file'",
+        write_to_read_grant: "touch '#{read}/new'",
+        granted_write: "touch '#{write}/new'",
+        denied_read: "cat '#{write}/sub/denied'",
+        denied_after_rename:
+          "mv '#{write}/sub' '#{write}/moved' && cat '#{write}/moved/denied' && " <>
+            "mv '#{write}/moved' '#{write}/sub'",
+        other_folder: "cat '#{hidden}/file'",
+        login_home: "ls ~#{user}",
+        user_home: "cat '#{ctx.sandbox.home}/file'",
+        gateway_files: "test -r '#{ctx.base_dir}/gateway.json'",
+        other_workdirs: "ls '#{ctx.base_dir}/work'",
+        account_home: "ls '#{ctx.base_dir}/homes'",
+        own_files: "echo mine > own.txt && cat own.txt",
+        own_temp: ~S[f=$(mktemp "$TMPDIR/XXXXXX") && echo mine > "$f" && cat "$f"],
+        keychain: "security find-generic-password -s e2e -w '#{outside.keychain}'",
+        outside_process: "kill -0 #{outside.process}",
+        host_socket:
+          python("os.chdir('#{hidden}'); socket.socket(socket.AF_UNIX).connect('socket')"),
+        own_socket:
+          python(
+            "os.chdir(os.environ['TMPDIR']); s = socket.socket(socket.AF_UNIX); s.bind('s'); " <>
+              "s.listen(); socket.socket(socket.AF_UNIX).connect('s'); os.unlink('s')"
+          ),
+        listed_env: ~S(test "$E2E_LISTED" = listed),
+        unlisted_env: ~S(test "$E2E_UNLISTED" = unlisted),
+        git:
+          "git init -q r && cd r && echo x > f && git add f && " <>
+            "git -c user.name=e -c user.email=e@example.invalid commit -qm x && git status",
+        python: "python3 -c 'import ssl, json'"
+      ]
+    end
+
+    defp python(code), do: ~s(python3 -c "import os, socket; #{code}")
+
+    defp probe!(ctx, agent, name, checks) do
+      workdir = workdir(ctx, agent)
+      command = ArchetypeSandbox.write_probe!(workdir, name, checks)
+
+      script!(ctx, [], [
+        %{
+          "id" => "probe-#{name}",
+          "when" => %{"text" => "run probe #{name}"},
+          "reply" => %{"shell" => command},
+          "then" => %{"text" => "PROBED-#{name}"}
+        }
+      ])
+
+      cli!(ctx, ["wake", "--session", agent, "--prompt", "Please run probe #{name}"])
+
+      # A failed turn is final, so there is nothing more to wait for.
+      assert await(fn -> said(ctx, agent) =~ ~r/PROBED-#{name}|\[turn failed\]/ end) and
+               said(ctx, agent) =~ "PROBED-#{name}",
+             failure(ctx, "#{name} did not finish its probe: #{said(ctx, agent)}")
+
+      ArchetypeSandbox.results(workdir, name) || flunk("#{name} did not run its probe")
+    end
+
+    defp workdir(ctx, agent),
+      do: Tightbeam.Placement.host_workdir_path(%{base_dir: ctx.base_dir}, agent)
+
+    defp said(ctx, agent) do
+      ctx.base_dir
+      |> Substrate.messages(agent)
+      |> Enum.filter(&(&1["role"] == "assistant"))
+      |> Enum.map_join("\n", & &1["content"])
+    end
+
+    # Every process of the agent's sandbox names its workdir in its command line.
+    defp sandbox_processes(ctx, agent) do
+      {out, 0} = System.cmd("ps", ["-A", "-ww", "-o", "command="])
+      workdir = workdir(ctx, agent)
+      out |> String.split("\n") |> Enum.filter(&String.contains?(&1, workdir))
+    end
+
+    defp security!(args) do
+      {out, code} = System.cmd("security", args, stderr_to_stdout: true)
+      assert code == 0, "security #{hd(args)} failed: #{out}"
+    end
+
+    # A process of this user outside every sandbox, ended with the test.
+    defp helper!([program | args], cd \\ ".") do
+      port =
+        Port.open({:spawn_executable, System.find_executable(program)}, [
+          :binary,
+          :stderr_to_stdout,
+          args: args,
+          cd: cd
+        ])
+
+      {:os_pid, pid} = Port.info(port, :os_pid)
+      on_exit(fn -> System.cmd("kill", ["#{pid}"], stderr_to_stdout: true) end)
+      pid
+    end
+
+    defp free_port do
+      {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+      {:ok, port} = :inet.port(socket)
+      :gen_tcp.close(socket)
+      port
+    end
+
+    defp open?(port) do
+      with {:ok, socket} <- :gen_tcp.connect({127, 0, 0, 1}, port, [], 1_000),
+           do: :gen_tcp.close(socket) == :ok,
+           else: (_ -> false)
+    end
+  end
+end

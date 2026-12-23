@@ -1573,8 +1573,7 @@ defmodule Tightbeam.Harness.Support do
     recheck =
       if module.rechecks_credential?(),
         do: :rechecks,
-        else:
-          module.recheck_credential(%{}, "/vector/base/homes/vector/home", :subscription, [])
+        else: module.recheck_credential(%{}, "/vector/base/homes/vector/home", :subscription, [])
 
     holds? =
       (is_nil(file) or (is_binary(file) and Path.type(file) == :relative)) and
@@ -1639,6 +1638,12 @@ defmodule Tightbeam.Harness.Support do
 
       private = Path.join(base, "sandboxes/vector/home")
       contents = module.sandbox_home(target, home)
+
+      for {entry, _source} <- contents.sign_in do
+        path = Path.join(private, entry)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, "vector")
+      end
 
       needs =
         module.sandbox_needs(target, private, %{

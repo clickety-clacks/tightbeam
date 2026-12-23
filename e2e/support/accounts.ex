@@ -16,11 +16,11 @@ defmodule Tightbeam.E2E.Accounts do
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{Case, Scripted}
   alias Tightbeam.Harness
-  alias Tightbeam.Harness.Support
 
   @shared "e2e-account"
   @second "e2e-second"
   @wait_ms 300_000
+  @keychain_login ".e2e-keychain-login"
 
   @doc "The shared login's account, as the scripted server knows it."
   def shared, do: @shared
@@ -118,8 +118,16 @@ defmodule Tightbeam.E2E.Accounts do
 
   @doc false
   def shared_claude_keychain_only!(%{leg: %{harness: "claude"}} = ctx) do
-    File.write!(Path.join(ctx.sandbox.dir, "shared-keychain-login"), "")
-    File.rm!(Path.join(shared_home(ctx), login_file(ctx)))
+    claude_keychain_only!(Path.join(shared_home(ctx), login_file(ctx)), @shared)
+  end
+
+  @doc """
+  Leaves a Claude sign-in as macOS may: no login file, which `sign_in_script`
+  then stands in for as the Keychain does, by the folder Claude is given.
+  """
+  def claude_keychain_only!(login, account) do
+    File.write!(Path.join(Path.dirname(login), @keychain_login), account)
+    File.rm!(login)
   end
 
   # The sandbox's Codex config names the scripted server on every leg.
@@ -439,9 +447,8 @@ defmodule Tightbeam.E2E.Accounts do
       printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","configDirectory":"%s"}\\n' "$CLAUDE_CONFIG_DIR"
       exit 0
     fi
-    if [ "$CLAUDE_CONFIG_DIR" = #{Support.shell_quote(shared_home(ctx))} ] &&
-       [ -f #{Support.shell_quote(Path.join(ctx.sandbox.dir, "shared-keychain-login"))} ]; then
-      export CLAUDE_CODE_OAUTH_TOKEN=#{Support.shell_quote(@shared)}
+    if [ -f "$CLAUDE_CONFIG_DIR/#{@keychain_login}" ]; then
+      export CLAUDE_CODE_OAUTH_TOKEN="$(cat "$CLAUDE_CONFIG_DIR/#{@keychain_login}")"
     fi
     export ANTHROPIC_BASE_URL='#{fake_url(ctx)}'
     export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1

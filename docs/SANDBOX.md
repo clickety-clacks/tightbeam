@@ -10,9 +10,8 @@ The feature is off by default. Start the gateway with
 manifest with `[sandbox]` is refused, and an agent whose archetype already has
 one does not start.
 
-Enforcement is not in place on any operating system yet: until it is, an agent of
-a sandboxed archetype is refused on every host. This page describes what the
-manifest means and how the pieces fit.
+macOS hosts enforce it ([On macOS](#on-macos)). Linux hosts do not yet: until they
+do, an agent of a sandboxed archetype is refused there.
 
 ## The manifest
 
@@ -70,6 +69,10 @@ fresh one both ways.
   the host's `/tmp` are hidden. The one exception is `/tmp/claude`, where other
   users of the sandbox runtime keep temporary files: a sandboxed agent on Linux
   can read it if it exists.
+  On macOS the operating system is
+  `/usr`, `/bin`, `/sbin`, `/System`, `/etc`, Apple's developer tools (the
+  selected Xcode or `/Library/Developer`) and Homebrew in `/opt/homebrew`,
+  without its `var`.
 - **Network.** It reaches the Tightbeam gateway and the endpoints its harness
   needs. Programs reach them through a proxy named in `HTTP_PROXY` and
   `HTTPS_PROXY`. There is no other network and no name lookup, so a program that
@@ -108,6 +111,44 @@ sandboxed agent starts there. It needs Node.js 22.12 or newer.
 The host is checked at every launch, in place, as the user the harness runs as.
 If anything is missing the agent does not start, and the error names it. It
 never runs without its sandbox.
+
+## On macOS
+
+The sandbox runtime uses macOS's own sandbox, `sandbox-exec`, which needs no
+installation. It has no separate view of files or processes, so some limits are
+weaker or behave differently:
+
+- **Other processes are visible.** This is an exception to "It sees only its own
+  processes". An agent cannot signal processes outside its sandbox, but it can
+  list the same user's processes and read their arguments and **environment
+  variables**, including an API key passed that way. `launchctl print` also shows
+  that user's background jobs. If that matters, do not run sandboxed agents as a
+  macOS user whose other processes hold secrets in their environment.
+- **Hidden files answer "Operation not permitted"**, not "No such file". Many
+  programs stop at that, so `HOME` is an empty folder of the agent's own, with
+  links to what is granted under the user's home. It is new at every start.
+- **Unix sockets** work only in the agent's own temporary directory.
+- **Listening on a port is refused**, so an agent cannot run a development server
+  or reach one of its own on loopback. Antigravity cannot start without local
+  ports: an Antigravity agent can listen, and can also reach every service on
+  that Mac's loopback.
+- **Watching files for changes fails**, with "too many open files" from Node.js.
+  A tool that rebuilds on change needs its polling mode, and Claude does not
+  notice a changed settings file until it starts again.
+- **Terminals.** A command that asks for a terminal of its own fails. Codex
+  usually runs it again without one. Antigravity needs one for every command, so
+  an Antigravity agent can also open that user's other terminal windows.
+- **Certificates.** Apple's own `curl` and `python3` cannot verify some sites'
+  certificates, even when the domain is granted.
+- **The Keychain is not available**, so archetypes that sign Apple builds or need
+  Keychain items have to stay unsandboxed.
+- **Claude sign-ins kept only in the Keychain do not work.** Tightbeam refuses to
+  start the agent and says why. A sign-in that Claude keeps in
+  `.credentials.json` works and renews. So does an API key, but it replaces that
+  machine's default Claude sign-in, so agents outside the sandbox that use the
+  default also move to paid API use. A second account does not help: added Claude
+  accounts take only a subscription sign-in, which macOS may again keep in the
+  Keychain.
 
 ## Agents that share an account
 
