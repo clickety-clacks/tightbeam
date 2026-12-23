@@ -125,6 +125,8 @@ defmodule Tightbeam.JobTrace do
     Enum.map(rows, &hd/1)
   end
 
+  # An assignment opened by a process records neither opener.
+  defp opener_ref(nil, nil), do: nil
   defp opener_ref(user, nil), do: "user:" <> user
   defp opener_ref(nil, session), do: "session:" <> session
 
