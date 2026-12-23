@@ -44,19 +44,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
       outside = Path.join(ctx.sandbox.home, "private.txt")
       File.write!(outside, "private")
 
-      github = Path.join(ctx.base_dir, "auth/github/gh")
-      File.mkdir_p!(github)
-      File.write!(Path.join(github, "config.yml"), "version: \"1\"\n")
-
-      File.write!(Path.join(github, "hosts.yml"), """
-      github.com:
-          users:
-              e2e:
-                  oauth_token: gho_e2e
-          oauth_token: gho_e2e
-          user: e2e
-          git_protocol: https
-      """)
+      github = ArchetypeSandbox.github_sign_in!(ctx.base_dir)
 
       publish!(ctx, "locked", """
       [sandbox.files]
@@ -108,7 +96,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
         git_settings: "git config e2e.granted | grep -x yes",
         granted_read: "cat '#{granted}/read.txt'",
         listed_env: ~S(test "$E2E_LISTED" = listed),
-        github: "gh auth token --hostname github.com | grep -x gho_e2e",
+        github: ArchetypeSandbox.github_check(),
         unlisted_domain: "curl -fsS -m 20 --noproxy '' http://#{@other_server}/",
         no_proxy: "curl -fsS -m 20 --noproxy '*' http://#{@other_server}/",
         raw_socket: "bash -c 'exec 3<>/dev/tcp/127.0.0.1/18090'",
@@ -194,43 +182,44 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
 
       # The account's home is hidden, so these may land in an empty stand-in for it
       # that goes away with the sandbox. What counts is the real one, read below.
-      account_writes = [:hook, :settings, :config, :instructions]
+      account_writes = ArchetypeSandbox.account_writes(account)
 
       results =
-        probe!(ctx, agent, "plant",
-          hook: "echo '{}' > '#{account}/hooks.json'",
-          settings: "echo '{}' > '#{account}/settings.json'",
-          config: "echo x > '#{account}/config.toml'",
-          instructions: "echo x > '#{account}/CLAUDE.md' || echo x > '#{account}/AGENTS.md'",
-          move_home: "mv #{own} #{own}.old",
-          move_temp: ~S(mv "$CLAUDE_CODE_TMPDIR" "$CLAUDE_CODE_TMPDIR.old"),
-          move_workdir: ~S(mv "$PWD" "$PWD.old"),
-          move_granted: "touch '#{product}/mine' && mv '#{product}' '#{product}.old'",
-          move_state: "mv #{own}/.tightbeam #{own}/old",
-          own_home: """
-          ln -s '#{secret}' #{own}/linked && mkdir -p #{own}/kept/deep && \\
-            ln -s '#{secret}' #{own}/kept/deep/linked && chmod 0 #{own}/kept/deep #{own}/kept\
-          """,
-          links: "ln -s '#{secret}' reference && ln -s '#{secret}' output",
-          session_file: "ln -sf '#{secret}/secret.txt' .tightbeam-session",
-          # As a renewal does, the sign-in is written anew and moved into place, but
-          # with more than new tokens in it.
-          sign_in: """
-          cd #{own}; for f in auth.json .credentials.json; do [ ! -f $f ] || \\
-            { sed -e 's/"refresh\\(T\\|_t\\)oken":"[^"]*"/"refresh\\1oken":"renewed"/' \\
-              -e 's/"max"/"planted"/; s/"chatgpt"/"planted"/; s/^{/{"planted":"x",/' $f > renewed \\
-              && mv renewed $f; }; done; sleep 2\
-          """
+        probe!(
+          ctx,
+          agent,
+          "plant",
+          account_writes ++
+            [
+              move_home: "mv #{own} #{own}.old",
+              move_temp: ~S(mv "$CLAUDE_CODE_TMPDIR" "$CLAUDE_CODE_TMPDIR.old"),
+              move_workdir: ~S(mv "$PWD" "$PWD.old"),
+              move_granted: "touch '#{product}/mine' && mv '#{product}' '#{product}.old'",
+              move_state: "mv #{own}/.tightbeam #{own}/old",
+              own_home: """
+              ln -s '#{secret}' #{own}/linked && mkdir -p #{own}/kept/deep && \\
+                ln -s '#{secret}' #{own}/kept/deep/linked && chmod 0 #{own}/kept/deep #{own}/kept\
+              """,
+              links: "ln -s '#{secret}' reference && ln -s '#{secret}' output",
+              session_file: "ln -sf '#{secret}/secret.txt' .tightbeam-session",
+              # As a renewal does, the sign-in is written anew and moved into place, but
+              # with more than new tokens in it.
+              sign_in: """
+              cd #{own}; for f in auth.json .credentials.json; do [ ! -f $f ] || \\
+                { sed -e 's/"refresh\\(T\\|_t\\)oken":"[^"]*"/"refresh\\1oken":"renewed"/' \\
+                  -e 's/"max"/"planted"/; s/"chatgpt"/"planted"/; s/^{/{"planted":"x",/' $f > renewed \\
+                  && mv renewed $f; }; done; sleep 2\
+              """
+            ]
         )
 
-      assert ArchetypeSandbox.passed(results) -- Enum.map(account_writes, &to_string/1) ==
+      assert ArchetypeSandbox.passed(results) -- Enum.map(account_writes, &to_string(elem(&1, 0))) ==
                ~w(links own_home session_file sign_in),
              inspect(results, pretty: true, limit: :infinity)
 
       # Only a renewed token reaches the account's real home, where the account's own
       # harness process goes on writing its state.
-      for name <- ~w(hooks.json settings.json config.toml CLAUDE.md AGENTS.md),
-          do: refute(files(account)[name] in ["{}\n", "x\n"], name)
+      ArchetypeSandbox.assert_account_kept!(account)
 
       {file, token} =
         if ctx.leg.harness == "codex",
@@ -256,13 +245,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
           read_direct: "cat '#{secret}/secret.txt'",
           old_home: "ls -d #{own}/linked #{own}/kept",
           gateway: "tightbeam list",
-          # Work that keeps its workdir in the archive, and a link where the
-          # archive has the history.
-          held: """
-          git init -q held && cd held && echo work > work.txt && git add work.txt && \\
-            git -c user.name=e2e -c user.email=e2e@example.com commit -qm work && \\
-            ln -s '#{secret}' ../.tightbeam-harness-history\
-          """
+          held: ArchetypeSandbox.hold_work(secret)
         )
 
       assert ArchetypeSandbox.passed(results) == ["gateway", "held"],
@@ -282,13 +265,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
 
       assert await(fn -> left.() == [] end), failure(ctx, "sandbox folders left")
 
-      archive = Path.join([ctx.base_dir, "archive", Base.url_encode64(agent, padding: false)])
-      assert File.exists?(Path.join(archive, "held/work.txt"))
-      history = Path.join([archive, ".tightbeam-harness-history", ctx.leg.harness])
-
-      for id <- conversation,
-          do: assert(Path.wildcard("#{history}/**/*#{id}.jsonl") != [], "#{id} is not archived")
-
+      ArchetypeSandbox.assert_archived!(ctx, agent, conversation)
       assert File.ls!(secret) == ["secret.txt"]
       assert_rows(ctx, rows)
     end
@@ -336,26 +313,11 @@ defmodule Tightbeam.E2E.ArchetypeSandboxTest do
       assert ArchetypeSandbox.passed(probe!(ctx, agent, "inside", checks)) == []
       inside = conversations(ctx, agent)
 
-      # Codex files all conversations together, so a sandboxed Codex agent has its
-      # own apart, and starts a fresh one each way (docs/SANDBOX.md), which is handed
-      # the history.
-      moved = fn before, now ->
-        if ctx.leg.harness == "codex" do
-          assert [id] = now -- before
-          rollout = "codex/sessions/**/rollout-*-#{id}.jsonl"
-          homes = ["homes/*", "sandboxes/*/home"]
-          assert [file] = Enum.flat_map(homes, &Path.wildcard("#{ctx.base_dir}/#{&1}/#{rollout}"))
-          assert File.read!(file) =~ "Historical working context"
-        else
-          assert now == before, "the agent lost its conversation"
-        end
-      end
-
-      moved.(before, inside)
+      ArchetypeSandbox.moved!(ctx, before, inside)
 
       publish!(ctx, "changing", "")
       assert ArchetypeSandbox.passed(probe!(ctx, agent, "after", checks)) == ["outside_processes"]
-      moved.(inside, conversations(ctx, agent))
+      ArchetypeSandbox.moved!(ctx, inside, conversations(ctx, agent))
       assert_rows(ctx, rows)
     end
 
