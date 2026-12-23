@@ -241,6 +241,15 @@ the map.
   reads its own user's list without naming the user, each change shows on the
   next lookup, and the lists survive a packaged restart. It runs on the Codex
   leg only.
+- **rules**: an organization's own rule that a review must come from a
+  different AI vendor than the writer's, from the examples in
+  `docs/saved-rules`, against real Claude and Codex sessions. Without the rule
+  nothing is refused. With it, a same-vendor review is refused at completion
+  and a cross-vendor one passes. A writer moved to the other vendor, and back,
+  is refused with a reviewer on either. A reviewer asked to move during the
+  turn it files in keeps the vendor it filed on. Turns outside the time the
+  assignment was open do not count, and a verdict with no recorded vendor is
+  not refused. It runs on the Codex leg only and uses both harnesses.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to

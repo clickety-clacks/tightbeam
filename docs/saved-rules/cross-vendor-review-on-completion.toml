@@ -1,0 +1,18 @@
+# Example rule. Nothing loads it by default; an organization that wants it
+# copies it into its identity's rules/ directory, commits it and restarts the
+# gateway. `archetypes = ["*"]` applies it to every agent.
+# A code assignment completes only when its latest independent review is
+# reviewed-clean and was filed on a different AI vendor (provider) from every
+# one the holder used while the assignment was open. A vendor Tightbeam never
+# recorded is unknown, and the rule does not refuse on it.
+[[rule]]
+name = "cross-vendor-review-on-completion"
+archetypes = ["*"]
+verb = "attest"
+external_producer = true
+text = "This work needs a reviewed-clean verdict from a reviewer on a different AI vendor from every one its holder used while the assignment was open."
+deny_when = [
+  { fact = "attest.kind", op = "eq", value = "completion" },
+  { fact = "assignment.effect_kind", op = "eq", value = "code" },
+  { fact = "assignment.cross_provider_review_verdict_kinds", op = "not_in", value = ["reviewed-clean"] },
+]

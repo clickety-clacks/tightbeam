@@ -1245,6 +1245,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
        do:
          {stamp, [column_step(:notice_batch_chat_message_format, ["chatMessageFormat"]) | steps]}
 
+  defp observe_query("ALTER TABLE turns ADD COLUMN provider TEXT", [], stamp, steps),
+    do: {stamp, [column_step(:turn_provider, ["provider"]) | steps]}
+
   defp observe_query("ALTER TABLE messages ADD COLUMN submitter TEXT", [], stamp, steps),
     do: {stamp, [column_step(:message_submitter, ["submitter"]) | steps]}
 

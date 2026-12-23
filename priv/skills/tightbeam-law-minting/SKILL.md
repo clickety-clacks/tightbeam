@@ -40,3 +40,40 @@ fulfillment. Reuse existing dependency and completion mechanisms before proposin
 markers or gates.
 
 Hooks on decision requests: filing a decision request commits the `decision-request-filed` condition fact (edge `row-commit`); a rule with verb `condition` may react to it. The request itself is already a proper ask, so a rule built on the hook may add a briefing but never makes a missing or refused briefing a failure that blocks the ask.
+
+## Facts about the AI vendor a session runs on
+
+A rule can read which vendor (provider) a session really runs on. The value is the
+provider string the harness adapter supplies, such as the one `tightbeam list` shows,
+never something the session says about itself. Tightbeam ships no rule that uses these
+facts; an organization that wants one writes it.
+
+| Fact | Type | Value |
+|---|---|---|
+| `caller.provider` | text | The calling session's provider now. Nil when a user or process calls. |
+| `target.provider` | text | The target session's provider now. |
+| `assignment.holder_providers` | list | Every provider the holder used while the assignment was open. |
+| `assignment.cross_provider_review_verdict_kinds` | list | `assignment.qualifying_review_verdict_kinds`, kept only when the winning review was filed on a provider not in `assignment.holder_providers`. Otherwise empty. |
+| `review.same_provider` | true/false | Whether the reviewer's provider is one the reviewed holder used. The reviewer is the target when a linked review is assigned (`assign --reviews`), and the caller when an attest is filed on a review assignment. Nil on every other call. |
+
+Which moment counts when a session changes provider during the work:
+- The reviewer counts by the provider recorded when the verdict was filed. Moving the
+  reviewer afterwards changes nothing.
+- The holder counts by every provider: the one recorded when the assignment opened, and
+  each one the holder ran a turn on while it was open. A holder that starts on one
+  provider and moves to another has used both, so a reviewer on either is not
+  cross-provider. Turns the holder ran before the assignment opened, or while it was
+  closed before a reopen, do not count.
+- `caller.provider` and `target.provider` are the live session at the moment of the call.
+- A harness change asked for during a turn waits until that turn ends, so a verdict filed
+  in a turn carries the provider that ran it.
+
+An unknown provider makes the fact nil, and nil never matches any operator, so a rule
+cannot refuse on missing data. This applies to a verdict or an assignment stored without
+a provider. Turns that ran before Tightbeam recorded a provider on each turn are left
+out; the provider recorded at opening still counts.
+
+`docs/saved-rules/cross-vendor-review-on-completion.toml` and
+`cross-vendor-review-on-assign.toml` in the Tightbeam repository are examples to copy.
+A rule that compares `assignment.cross_provider_review_verdict_kinds` with `not_in` must
+set `external_producer = true` or carry a remedy, as for any verdict fact.
