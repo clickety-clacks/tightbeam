@@ -67,7 +67,9 @@ fresh one both ways.
   CLI. It reads and writes its own workdir, a harness home of its own, a private
   temporary directory and its harness's conversation folder. The user's home,
   the account's shared harness home, other agents' workdirs, `/run`, `/var` and
-  the host's `/tmp` are hidden.
+  the host's `/tmp` are hidden. The one exception is `/tmp/claude`, where other
+  users of the sandbox runtime keep temporary files: a sandboxed agent on Linux
+  can read it if it exists.
 - **Network.** It reaches the Tightbeam gateway and the endpoints its harness
   needs. Programs reach them through a proxy named in `HTTP_PROXY` and
   `HTTPS_PROXY`. There is no other network and no name lookup, so a program that

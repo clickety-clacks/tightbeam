@@ -35,6 +35,8 @@ mod host;
 
 const USAGE: &str = "usage: tightbeam sandbox-exec <spec> -- <command> [args...]";
 const SPEC_VERSION: u64 = 1;
+/// Where the runtime lets every sandbox write (`getDefaultWritePaths`).
+const RUNTIME_TEMP: [&str; 2] = ["/tmp/claude", "/private/tmp/claude"];
 /// The oldest Node release the pinned sandbox-runtime supports.
 const MINIMUM_NODE: (u64, u64) = (22, 12);
 
@@ -501,7 +503,11 @@ struct State {
 
 impl State {
     fn create(workdir: &Path) -> Result<Self, String> {
-        let name: String = Sha256::digest(workdir.as_os_str().as_bytes())
+        // Cursor runs as a user of its own, who could not replace the folder an
+        // agent left when it ran another harness.
+        let mut owned = workdir.as_os_str().as_bytes().to_vec();
+        owned.extend(unsafe { libc::getuid() }.to_le_bytes());
+        let name: String = Sha256::digest(&owned)
             .iter()
             .take(8)
             .map(|byte| format!("{byte:02x}"))
@@ -532,6 +538,11 @@ fn settings(spec: &Spec, files: &Files, state: &State) -> Result<Map<String, Val
 
     let mut deny = vec![PathBuf::from("/")];
     deny.extend(files.deny.iter().cloned());
+    // The runtime lets every sandbox write its default temporary folder, which
+    // the host's other sandboxes share. Ours have one of their own.
+    // Reading it cannot be denied: the runtime puts it back over that.
+    let mut deny_write = files.protect.clone();
+    deny_write.extend(RUNTIME_TEMP.iter().map(PathBuf::from));
 
     let mut settings = Map::new();
     settings.insert(
@@ -544,7 +555,7 @@ fn settings(spec: &Spec, files: &Files, state: &State) -> Result<Map<String, Val
             "denyRead": strings(&deny)?,
             "allowRead": strings(&read)?,
             "allowWrite": strings(&files.write)?,
-            "denyWrite": strings(&files.protect)?,
+            "denyWrite": strings(&deny_write)?,
         }),
     );
     Ok(settings)
