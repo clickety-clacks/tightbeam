@@ -1195,6 +1195,34 @@ defmodule Tightbeam.Assignments do
   @spec qualifying_review_verdict_kinds(DB.server(), String.t(), String.t(), list() | nil) ::
           [String.t()]
   def qualifying_review_verdict_kinds(db, assignment_id, assignment_holder_key, _commit_refs) do
+    case qualifying_review_provider(db, assignment_id, assignment_holder_key) do
+      {:ok, _provider} -> ["reviewed-clean"]
+      :none -> []
+    end
+  end
+
+  @doc """
+  Return the qualifying review conclusions, as `qualifying_review_verdict_kinds/3`
+  selects them, whose provider the holder did not use. `providers` is what
+  `holder_providers/1` returned. The provider is the one recorded when the
+  verdict was filed. Returns nil when a provider needed to answer is unknown.
+  """
+  @spec cross_provider_review_verdict_kinds(
+          DB.server(),
+          String.t(),
+          String.t(),
+          [String.t()] | nil
+        ) :: [String.t()] | nil
+  def cross_provider_review_verdict_kinds(db, assignment_id, assignment_holder_key, providers) do
+    case qualifying_review_provider(db, assignment_id, assignment_holder_key) do
+      :none -> []
+      {:ok, provider} when is_nil(provider) or is_nil(providers) -> nil
+      {:ok, provider} -> if provider in providers, do: [], else: ["reviewed-clean"]
+    end
+  end
+
+  # The provider recorded on the one winning clean verdict.
+  defp qualifying_review_provider(db, assignment_id, assignment_holder_key) do
     {:ok, rows} =
       DB.query(
         db,
@@ -1203,7 +1231,7 @@ defmodule Tightbeam.Assignments do
           SELECT
             r.holderKey AS reviewHolderKey,
             v.verdictKind AS verdictKind,
-            v.commitRefs AS commitRefs
+            v.byProvider AS byProvider
           FROM attests AS v
           JOIN assignments AS r
             ON r.id = v.assignmentId
@@ -1228,7 +1256,7 @@ defmodule Tightbeam.Assignments do
             v.ts DESC, v.rowid DESC
           LIMIT 1
         )
-        SELECT reviewHolderKey, verdictKind
+        SELECT byProvider
         FROM winning_verdict
         WHERE reviewHolderKey != ?2
           AND verdictKind = 'reviewed-clean'
@@ -1237,9 +1265,66 @@ defmodule Tightbeam.Assignments do
       )
 
     case rows do
-      [[_review_holder, "reviewed-clean"]] -> ["reviewed-clean"]
-      _ -> []
+      [[provider]] -> {:ok, provider}
+      [] -> :none
     end
+  end
+
+  @doc """
+  Return every provider used to hold the assignment while it was open: the one
+  stamped when it opened, and the one stamped on each turn a holder ran while it
+  held the assignment. A custody transfer ends one holder's period and starts
+  the next one's. A turn that ran wholly between a close and a reopen is left
+  out, and so is a turn from before turns recorded a provider. Returns nil when
+  the assignment has no opening stamp.
+  """
+  @spec holder_providers(DB.server(), String.t()) :: [String.t()] | nil
+  def holder_providers(db, assignment_id) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        WITH moves AS (
+          SELECT e.id, e.ts, json_extract(b.value,'$.holderKey') AS fromHolder
+          FROM lifecycle_events e,
+               json_each(e.detail,'$.before.assignments') b,
+               json_each(e.detail,'$.after.assignments') n
+          WHERE e.kind='session_custody_transferred'
+            AND json_extract(b.value,'$.id') = ?1
+            AND json_extract(n.value,'$.id') = ?1
+            AND json_extract(b.value,'$.holderKey') != json_extract(n.value,'$.holderKey')
+        ),
+        periods AS (
+          SELECT m.fromHolder AS holder,
+                 COALESCE(LAG(m.ts) OVER (ORDER BY m.id), a.openedAt) AS startsAt,
+                 m.ts AS endsAt
+          FROM moves m JOIN assignments a ON a.id = ?1
+          UNION ALL
+          SELECT a.holderKey, COALESCE((SELECT MAX(ts) FROM moves), a.openedAt), a.closedAt
+          FROM assignments a WHERE a.id = ?1
+        )
+        SELECT a.holderProvider FROM assignments a WHERE a.id = ?1
+        UNION
+        SELECT t.provider
+        FROM periods p
+        JOIN turns t ON t.sessionKey = p.holder
+        WHERE t.provider IS NOT NULL
+          AND t.startedAt IS NOT NULL
+          AND (t.endedAt IS NULL OR t.endedAt >= p.startsAt)
+          AND (p.endsAt IS NULL OR t.startedAt <= p.endsAt)
+          AND NOT EXISTS (
+            SELECT 1 FROM assignment_reopenings r
+            WHERE r.assignmentId = ?1
+              AND t.startedAt > r.priorClosedAt
+              AND t.endedAt < r.ts
+          )
+        ORDER BY 1
+        """,
+        [assignment_id]
+      )
+
+    providers = List.flatten(rows)
+    if nil in providers, do: nil, else: providers
   end
 
   @doc "Return the current producer verification for a submitted result."
