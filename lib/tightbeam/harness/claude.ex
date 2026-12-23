@@ -114,12 +114,12 @@ defmodule Tightbeam.Harness.Claude do
 
   # Claude names a config directory's Keychain entry after the directory's hash.
   # Without `-w` or `-g`, `security` prints the entry's attributes and never the
-  # sign-in. Other systems have no `/usr/bin/security`.
+  # sign-in. It is found on PATH, as Claude finds it. Other systems have none.
   defp keychain_saved_at(target, home) do
     hash = :crypto.hash(:sha256, home) |> Base.encode16(case: :lower) |> binary_part(0, 8)
 
     script =
-      "/usr/bin/security find-generic-password -s 'Claude Code-credentials-#{hash}' 2>/dev/null"
+      "security find-generic-password -s 'Claude Code-credentials-#{hash}' 2>/dev/null"
 
     sh = Map.get(target, :sh) || (&Support.system_cmd_out/1)
 

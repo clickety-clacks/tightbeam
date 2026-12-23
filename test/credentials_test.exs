@@ -2614,7 +2614,13 @@ defmodule Tightbeam.CredentialsTest do
     end
 
     test "no credential is its own state, not a kind", ctx do
-      {:ok, server} = start_credentials(name: nil, base_dir: ctx.base, machine: "lab1")
+      # No Claude sign-in in the Keychain.
+      no_keychain_entry = fn
+        ["sh", "-c", "security find-generic-password " <> _] -> {"", 44}
+      end
+
+      {:ok, server} =
+        start_credentials(name: nil, base_dir: ctx.base, machine: "lab1", sh: no_keychain_entry)
 
       assert Credentials.kind(:anthropic, server) == :none
       assert Credentials.kind(:openai, server) == :none

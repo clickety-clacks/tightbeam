@@ -16,9 +16,10 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
   # On macOS Claude saves its login in the Keychain when it can, and in a file
   # when it cannot. The file tests give Claude a `security` that answers as a
   # locked Keychain does, because the real one waits on a dialog in a home with
-  # no Keychain when someone is logged in to the desktop. The Keychain test uses
-  # the real one, with a Keychain of its own in the sandbox's home. No test
-  # touches the user's Keychain.
+  # no Keychain when someone is logged in to the desktop. The Keychain tests give
+  # Claude and Tightbeam the real one, pointed at a Keychain file of the
+  # sandbox's own: a run started by a background service has no user session, so
+  # it has no default Keychain. No test touches the user's Keychain.
   use Tightbeam.E2E.Case, area: "converse", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.Substrate
@@ -62,7 +63,6 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
 
   defp renew_idle_sign_in(context, accounts?, answer \\ :renewed, signed_in \\ :login_home) do
     ctx = journey_ctx(context)
-    if answer == :renewed_to_keychain, do: create_keychain!(ctx)
     {ctx, rows} = walk(ctx, ["J0"])
     user = ctx.client.user_id
     claude_home = Path.join([ctx.base_dir, "homes", E2E.machine(), "claude"])
@@ -70,6 +70,7 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     real = System.find_executable("claude") || flunk("no claude CLI on PATH")
     stand_in_dir = Path.join(ctx.sandbox.dir, "claude-stand-in")
     wrapper = write_stand_in!(stand_in_dir, real, answer)
+    if answer == :renewed_to_keychain, do: create_keychain!(stand_in_dir)
     path = stand_in_dir <> ":" <> System.get_env("PATH", "")
 
     # A fresh Claude sign-in, with renewal on. One in the shared home is there
@@ -237,23 +238,32 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     end
   end
 
-  # The home's own default Keychain, as a Mac user has one. It holds only the
-  # placeholder login and goes with the sandbox.
-  defp create_keychain!(ctx) do
-    keychain = Path.join(ctx.sandbox.home, "Library/Keychains/login.keychain-db")
-    File.mkdir_p!(Path.dirname(keychain))
-    File.mkdir_p!(Path.join(ctx.sandbox.home, "Library/Preferences"))
+  # A real Keychain holding only the placeholder login, which goes with the
+  # sandbox, and a `security` that runs each command on it. Claude saves a login
+  # with `security -i`, which reads its command from stdin.
+  defp create_keychain!(dir) do
+    keychain = Path.join(dir, "e2e.keychain-db")
 
     for args <- [
           ["create-keychain", "-p", "e2e", keychain],
-          ["set-keychain-settings", keychain],
-          ["default-keychain", "-s", keychain]
+          ["set-keychain-settings", keychain]
         ] do
-      {out, code} =
-        System.cmd("security", args, env: [{"HOME", ctx.sandbox.home}], stderr_to_stdout: true)
-
+      {out, code} = System.cmd("/usr/bin/security", args, stderr_to_stdout: true)
       assert code == 0, "security #{hd(args)} failed: #{out}"
     end
+
+    security = Path.join(dir, "security")
+
+    File.write!(security, """
+    #!/bin/sh
+    if [ "$1" = -i ]; then
+      sed '/^add-generic-password/ s#$# "#{keychain}"#' | /usr/bin/security -i
+      exit
+    fi
+    exec /usr/bin/security "$@" '#{keychain}'
+    """)
+
+    File.chmod!(security, 0o755)
   end
 
   defp renewed_line, do: "sign-in for claude on #{E2E.machine()} renewed before it expired"

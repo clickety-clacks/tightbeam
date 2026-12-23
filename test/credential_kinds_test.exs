@@ -32,10 +32,15 @@ defmodule Tightbeam.CredentialKindsTest do
         :claude
       )
 
-    synthetic_warm = fn argv ->
-      assert ["env", config_home, _binary, "-p", "ok", "--model", "sonnet"] = argv
-      assert config_home == "CLAUDE_CONFIG_DIR=#{home}"
-      {"", 0}
+    synthetic_warm = fn
+      # No Claude sign-in in the Keychain.
+      ["sh", "-c", "security find-generic-password " <> _] ->
+        {"", 44}
+
+      argv ->
+        assert ["env", config_home, _binary, "-p", "ok", "--model", "sonnet"] = argv
+        assert config_home == "CLAUDE_CONFIG_DIR=#{home}"
+        {"", 0}
     end
 
     Keyword.put_new(opts, :sh, synthetic_warm)
