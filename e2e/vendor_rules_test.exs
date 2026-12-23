@@ -92,6 +92,28 @@ defmodule Tightbeam.E2E.VendorRulesTest do
     turn!(ctx, mover)
     complete!(ctx, writer, kept)
 
+    # Custody moves to another session. What the earlier holder used still
+    # counts, though the new holder never used it.
+    successor = session!(ctx, "successor", "codex")
+    given = assign!(ctx, writer, "Given")
+    move!(ctx, writer, "claude")
+    turn!(ctx, writer)
+    transfer!(ctx, writer, successor, given)
+    turn!(ctx, successor)
+    review!(ctx, anthropic, given)
+    refused!(ctx, successor, given)
+
+    # What the new holder used before it took over does not count, though the
+    # assignment was already open.
+    move!(ctx, writer, "codex")
+    taken = assign!(ctx, writer, "Taken")
+    late = session!(ctx, "late-successor", "claude")
+    move!(ctx, late, "codex")
+    transfer!(ctx, writer, late, taken)
+    turn!(ctx, late)
+    review!(ctx, anthropic, taken)
+    complete!(ctx, late, taken)
+
     # A verdict stored without a vendor is unknown, and is not refused.
     unknown = assign!(ctx, writer, "Unknown")
     unknown_verdict = review!(ctx, openai, unknown)
@@ -150,6 +172,14 @@ defmodule Tightbeam.E2E.VendorRulesTest do
 
   defp tune!(ctx, session, harness),
     do: JSON.decode!(cli!(ctx, ["tune", "--session", session] ++ engine(ctx, harness)))
+
+  defp transfer!(ctx, from, to, assignment) do
+    args = ["--from", from, "--to", to, "--key", "transfer-#{assignment}"]
+    cli!(ctx, ["session-custody-transfer" | args])
+
+    assert [%{"holderKey" => ^to}] =
+             query(ctx, "SELECT holderKey FROM assignments WHERE id='#{assignment}'")
+  end
 
   defp assign!(ctx, holder, subject) do
     args = ["assign", "--session", holder, "--subject", subject, "--effect-kind", "code"]

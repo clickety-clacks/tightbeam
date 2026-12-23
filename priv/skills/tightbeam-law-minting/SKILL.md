@@ -41,18 +41,24 @@ markers or gates.
 
 Hooks on decision requests: filing a decision request commits the `decision-request-filed` condition fact (edge `row-commit`); a rule with verb `condition` may react to it. The request itself is already a proper ask, so a rule built on the hook may add a briefing but never makes a missing or refused briefing a failure that blocks the ask.
 
-## Facts about the AI vendor a session runs on
+## Facts about a session's AI vendor (provider)
 
-A rule can read which vendor (provider) a session really runs on. The value is the
-provider string the harness adapter supplies, such as the one `tightbeam list` shows,
-never something the session says about itself. Tightbeam ships no rule that uses these
-facts; an organization that wants one writes it.
+A rule can read the provider the harness adapter reports for a session. It is never
+something the session says about itself. Tightbeam ships no rule that uses these facts;
+an organization that wants one writes it.
+
+The provider is the service the harness signs in to, not always the maker of the model.
+On a harness that reaches models through another service, such as Pi, it names that
+service: a session there can run a model from the same maker as a Codex or Claude
+session and still count as a different provider. All the endpoints an operator names
+on Pi report one value, so two different vendors there count as the same provider.
+Take this into account when a rule must keep model makers apart.
 
 | Fact | Type | Value |
 |---|---|---|
 | `caller.provider` | text | The calling session's provider now. Nil when a user or process calls. |
 | `target.provider` | text | The target session's provider now. |
-| `assignment.holder_providers` | list | Every provider the holder used while the assignment was open. |
+| `assignment.holder_providers` | list | Every provider the holder used while the assignment was open, including earlier holders'. |
 | `assignment.cross_provider_review_verdict_kinds` | list | `assignment.qualifying_review_verdict_kinds`, kept only when the winning review was filed on a provider not in `assignment.holder_providers`. Otherwise empty. |
 | `review.same_provider` | true/false | Whether the reviewer's provider is one the reviewed holder used. The reviewer is the target when a linked review is assigned (`assign --reviews`), and the caller when an attest is filed on a review assignment. Nil on every other call. |
 
@@ -64,6 +70,9 @@ Which moment counts when a session changes provider during the work:
   provider and moves to another has used both, so a reviewer on either is not
   cross-provider. Turns the holder ran before the assignment opened, or while it was
   closed before a reopen, do not count.
+- When custody of an open assignment moves to another session, each holder counts for
+  the time it held the assignment: the earlier holder's providers still count, and the
+  new holder's turns from before the move do not.
 - `caller.provider` and `target.provider` are the live session at the moment of the call.
 - A harness change asked for during a turn waits until that turn ends, so a verdict filed
   in a turn carries the provider that ran it.

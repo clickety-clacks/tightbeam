@@ -39,7 +39,7 @@ defmodule Tightbeam.Rules do
   Provider facts carry the provider string the harness adapter supplied; no
   provider is named here. `caller.provider` and `target.provider` are the live
   session's at the moment of the call. `assignment.holder_providers` is every
-  provider the holder used while the assignment was open.
+  provider the assignment's holders used while they held it open.
   `assignment.cross_provider_review_verdict_kinds` is
   `assignment.qualifying_review_verdict_kinds` kept only when the provider
   recorded on the verdict when it was filed is not one of those.

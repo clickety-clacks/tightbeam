@@ -247,7 +247,9 @@ the map.
   nothing is refused. With it, a same-vendor review is refused at completion
   and a cross-vendor one passes. A writer moved to the other vendor, and back,
   is refused with a reviewer on either. A reviewer asked to move during the
-  turn it files in keeps the vendor it filed on. Turns outside the time the
+  turn it files in keeps the vendor it filed on. When custody moves to another
+  session, the earlier holder's vendor still counts and the new holder's
+  earlier turns do not. Turns outside the time the
   assignment was open do not count, and a verdict with no recorded vendor is
   not refused. It runs on the Codex leg only and uses both harnesses.
 - **guidance**: needs no harness leg. It fails when the run's

@@ -4,7 +4,9 @@
 # A code assignment completes only when its latest independent review is
 # reviewed-clean and was filed on a different AI vendor (provider) from every
 # one the holder used while the assignment was open. A vendor Tightbeam never
-# recorded is unknown, and the rule does not refuse on it.
+# recorded is unknown, and the rule does not refuse on it. The vendor is the
+# provider the harness reports; on Pi that is the service it reaches models
+# through, not the model's maker.
 [[rule]]
 name = "cross-vendor-review-on-completion"
 archetypes = ["*"]
