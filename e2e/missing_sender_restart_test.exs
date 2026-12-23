@@ -26,11 +26,9 @@ defmodule Tightbeam.E2E.MissingSenderRestartTest do
     assert senders(ctx) == senders
     refute gateway_log(ctx) =~ "stored human message sender repair"
 
-    plan =
-      Enum.map_join(
-        Substrate.query(ctx.base_dir, "EXPLAIN QUERY PLAN " <> @missing),
-        & &1["detail"]
-      )
+    # sqlite3 prints a query plan as text, also with -json.
+    {plan, 0} =
+      System.cmd("sqlite3", [db, "EXPLAIN QUERY PLAN " <> @missing], stderr_to_stdout: true)
 
     assert plan =~ "messages_missing_human_sender", plan
 
