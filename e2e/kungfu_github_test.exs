@@ -44,7 +44,19 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
   test "learn, relearn and unlearn a bundle at the root of a repository",
        %{ctx: ctx, rows: rows, remotes: remotes} do
     repo = Path.join(remotes, "acme/team-kungfu.git")
-    v1 = commit!(repo, bundle("ops-kit", "First guidance."), "v1")
+
+    # More files than one command argument can name, a name Git would quote, and
+    # the receipt of the organization this bundle was copied from.
+    extra =
+      for n <- 1..1500, into: %{}, do: {"skills/ops-kit-check/reference/topic-#{n}.md", "#{n}\n"}
+
+    first =
+      bundle("ops-kit", "First guidance.")
+      |> Map.merge(extra)
+      |> Map.put("skills/ops-kit-check/café.md", "Café.\n")
+      |> Map.put("installed.toml", "name = \"elsewhere\"\npaths = []\n")
+
+    v1 = commit!(repo, first, "v1")
 
     learned = ok!(ctx, ["learn", "acme/team-kungfu"])
     assert learned["state"] == "published"
@@ -63,7 +75,8 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     refute File.exists?(Path.join(installed, "kungfu/ops-kit/.github"))
 
     # Learning it again changes nothing, even after the repository moved on.
-    v2 = commit!(repo, bundle("ops-kit", "Second guidance."), "v2")
+    second = Map.merge(first, bundle("ops-kit", "Second guidance."))
+    v2 = commit!(repo, second, "v2")
     again = ok!(ctx, ["learn", @repo])
     assert again["state"] == "already-learned"
     assert again["source"]["commit"] == v1
@@ -72,6 +85,8 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     # Learning another bundle keeps this one as it is.
     assert ok!(ctx, ["learn", "sentinels"])["state"] == "published"
     assert receipt(ctx, "ops-kit")["source"]["commit"] == v1
+    assert File.regular?(Path.join(installed, "skills/ops-kit-check/café.md"))
+    assert File.regular?(Path.join(installed, "skills/ops-kit-check/reference/topic-1500.md"))
 
     relearned = ok!(ctx, ["identity", "relearn"])
     assert relearned["state"] == "published"
@@ -138,6 +153,7 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     refute File.exists?(Path.join(installed, "kungfu/ops-kit"))
     refute File.exists?(Path.join(installed, "skills/ops-kit-check"))
     refute File.exists?(guidance)
+    assert git!(installed, ["status", "--porcelain"]) == ""
 
     # After a relearn, as for a shipped bundle, it can be learned again.
     assert ok!(ctx, ["identity", "relearn"])["kungfuSources"] == []

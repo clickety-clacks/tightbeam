@@ -1928,13 +1928,16 @@ defmodule Tightbeam.Identity do
 
   # A repository holds files that are not kungfu, such as a README or a license.
   # Only the folders every bundle shares land beside the organization's own; the
-  # rest stays under kungfu/<name>, and dotfiles are the repository's.
+  # rest stays under kungfu/<name>, and dotfiles are the repository's. A bundle
+  # copied out of an organization carries that organization's receipt; this one
+  # writes its own.
   defp fetched_bundle_entries(name, bundle) do
     _checked = bundle_sentinel_commands!(name, bundle)
 
     for {relative, bytes} <- source_entries(bundle),
         [top | _] = Path.split(relative),
-        not String.starts_with?(top, ".") do
+        not String.starts_with?(top, "."),
+        relative != "installed.toml" do
       if top in @shared_bundle_dirs,
         do: {relative, bytes},
         else: {Path.join(["kungfu", name, relative]), bytes}
@@ -2107,8 +2110,8 @@ defmodule Tightbeam.Identity do
   end
 
   defp tree_paths(dir, revision) do
-    git_output!(dir, ["ls-tree", "-r", "--name-only", revision])
-    |> String.split("\n", trim: true)
+    git_output!(dir, ["ls-tree", "-r", "-z", "--name-only", revision])
+    |> String.split(<<0>>, trim: true)
   end
 
   defp tree_entry(dir, revision, path) do
@@ -2309,14 +2312,20 @@ defmodule Tightbeam.Identity do
       product_commit_message =
         message <> "\n\n" <> @product_metadata_trailer <> ": " <> encoded_metadata
 
-      git!(dir, ["commit", "--allow-empty", "-m", product_commit_message], "tightbeam")
+      # The metadata names every product file, which can outgrow one argument.
+      message_file = Path.join([dir, ".git", "TIGHTBEAM_PRODUCT_MESSAGE"])
+      File.write!(message_file, product_commit_message)
+      git!(dir, ["commit", "--allow-empty", "-F", message_file], "tightbeam")
+      observe_identity_cleanup(File.rm(message_file), "remove product commit message")
       incoming = git_output!(dir, ["rev-parse", @product_incoming])
       git!(dir, ["switch", "main"])
       incoming
     rescue
       error ->
         if git_output!(dir, ["branch", "--show-current"]) == @product_incoming do
-          git!(dir, ["switch", "main"])
+          # Main was clean, so everything here is the unfinished import.
+          git!(dir, ["add", "-A"])
+          git!(dir, ["switch", "--discard-changes", "main"])
         end
 
         if optional_ref_oid(dir, @product_incoming),
@@ -2363,8 +2372,8 @@ defmodule Tightbeam.Identity do
   defp retained_upstream_files(dir, prior_product, paths) do
     modes =
       dir
-      |> git_output!(["ls-tree", "-r", prior_product, "--" | paths])
-      |> String.split("\n", trim: true)
+      |> git_output_bytes!(["ls-tree", "-r", "-z", prior_product, "--" | paths])
+      |> String.split(<<0>>, trim: true)
       |> Map.new(fn line ->
         [meta, path] = String.split(line, "\t", parts: 2)
         [mode | _] = String.split(meta, " ")
@@ -2987,12 +2996,12 @@ defmodule Tightbeam.Identity do
   end
 
   defp path_exists_at?(dir, revision, path) do
-    case System.cmd("git", ["ls-tree", "-r", "--name-only", revision, "--", path],
+    case System.cmd("git", ["ls-tree", "-r", "-z", "--name-only", revision, "--", path],
            cd: dir,
            stderr_to_stdout: true
          ) do
       {output, 0} ->
-        output |> String.split("\n", trim: true) |> Enum.member?(path)
+        output |> String.split(<<0>>, trim: true) |> Enum.member?(path)
 
       {output, status} ->
         Logger.warning("git ls-tree failed (#{status}): #{String.trim(output)}")
@@ -3487,8 +3496,8 @@ defmodule Tightbeam.Identity do
   end
 
   defp conflict_paths(dir) do
-    git_output!(dir, ["diff", "--name-only", "--diff-filter=U"])
-    |> String.split("\n", trim: true)
+    git_output!(dir, ["diff", "-z", "--name-only", "--diff-filter=U"])
+    |> String.split(<<0>>, trim: true)
   end
 
   @doc "Revalidate an exact candidate commit and advance live from its expected prior OID."
