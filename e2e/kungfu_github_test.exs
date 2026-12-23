@@ -97,7 +97,10 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     File.rename!(repo, repo <> ".gone")
     kept = ok!(ctx, ["identity", "relearn"])
     assert kept["state"] == "published"
-    assert [%{"kungfu" => "ops-kit", "state" => "kept", "reason" => reason}] = kept["kungfuSources"]
+
+    assert [%{"kungfu" => "ops-kit", "state" => "kept", "reason" => reason}] =
+             kept["kungfuSources"]
+
     assert reason =~ "could not fetch acme/team-kungfu@v1"
     assert served(ctx, "ops-kit.lead") =~ "First guidance."
     File.rename!(repo <> ".gone", repo)
@@ -157,7 +160,13 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     assert served(ctx, "beta.lead") =~ "Beta one."
     assert served(ctx, "alpha.lead") =~ "Alpha one."
 
-    private = commit!(Path.join(remotes, "private/closed/kit.git"), bundle("closed-kit", "Private."), "v1")
+    private =
+      commit!(
+        Path.join(remotes, "private/closed/kit.git"),
+        bundle("closed-kit", "Private."),
+        "v1"
+      )
+
     closed = ok!(ctx, ["learn", "closed/kit"])
     assert closed["source"] == %{"repo" => "https://github.com/closed/kit", "commit" => private}
     assert served(ctx, "closed-kit.lead") =~ "Private."
@@ -168,8 +177,13 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     before = live(ctx)
     assert refused(ctx, ["learn", "acme/broken"]) =~ "broken-lead.md"
     assert refused(ctx, ["learn", "acme/several"]) =~ "is not a kungfu bundle"
-    assert refused(ctx, ["learn", "acme/several/bundles/beta@nope"]) =~ "no tag, branch or commit nope"
-    assert refused(ctx, ["learn", "acme/several/bundles/beta@two"]) =~ "identity relearn acme/several/bundles/beta@two"
+
+    assert refused(ctx, ["learn", "acme/several/bundles/beta@nope"]) =~
+             "no tag, branch or commit nope"
+
+    assert refused(ctx, ["learn", "acme/several/bundles/beta@two"]) =~
+             "identity relearn acme/several/bundles/beta@two"
+
     assert live(ctx) == before
     refute File.exists?(Path.join(ctx.base_dir, "identity/kungfu/broken"))
 
@@ -201,7 +215,8 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     }
   end
 
-  defp nest(folder, files), do: Map.new(files, fn {path, body} -> {Path.join(folder, path), body} end)
+  defp nest(folder, files),
+    do: Map.new(files, fn {path, body} -> {Path.join(folder, path), body} end)
 
   # Replaces the repository's files with `files` as one tagged commit.
   defp commit!(bare, files, tag) do
