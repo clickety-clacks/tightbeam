@@ -59,10 +59,10 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def capacity_renewal_diagnostics, do: @claude_renewal_diagnostics
 
-  # Claude rewrites `.credentials.json` each time it renews, and `claude plugin
-  # list` (run by `capacity-probe --renew-claude`) renews only an access token
-  # that has expired, which takes hours. Asking once the file is eight
-  # hours old renews as soon as Claude will, and keeps the renewal token in use
+  # Claude saves its sign-in each time it renews, and `claude plugin list` (run
+  # by `capacity-probe --renew-claude`) renews only an access token that has
+  # expired, which takes hours. Asking once the sign-in was saved eight hours
+  # ago renews as soon as Claude will, and keeps the renewal token in use
   # on a host where Claude is idle. The command runs only as the home's account
   # writer, which is refused while a Claude runs in that home.
   @sign_in_renew_after_ms :timer.hours(8)
@@ -70,13 +70,21 @@ defmodule Tightbeam.Harness.Claude do
 
   @impl true
   def sign_in_renewal_due(%{credential_kind: :subscription} = context),
-    do: Support.renewal_due_by_file(context, sign_in_file(context), @sign_in_renew_after_ms)
+    do:
+      Support.renewal_due_by_saved_at(
+        sign_in_saved_at(context),
+        sign_in_file(context),
+        @sign_in_renew_after_ms
+      )
 
   def sign_in_renewal_due(_context), do: {:no_renewal, @api_key_no_renewal}
 
   @impl true
   def renew_sign_in(%{credential_kind: :subscription} = context),
-    do: Support.renewal_by_file(context, sign_in_file(context), fn -> renew_as_writer(context) end)
+    do:
+      Support.renewal_by_saved_at(fn -> sign_in_saved_at(context) end, fn ->
+        renew_as_writer(context)
+      end)
 
   def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
 
@@ -87,6 +95,38 @@ defmodule Tightbeam.Harness.Claude do
     context
     |> Support.sign_in_home(id())
     |> Tightbeam.Credentials.credential_path(credential_provider())
+  end
+
+  # When Claude last saved this sign-in. On macOS Claude keeps it in the Keychain
+  # when it can: the first renewal moves it there and removes the file, and a
+  # file left beside a Keychain sign-in is never rewritten. So the newer counts.
+  defp sign_in_saved_at(context) do
+    file = sign_in_file(context)
+
+    case {Support.file_modified_at(context, file), keychain_saved_at(context, Path.dirname(file))} do
+      {{:ok, in_file}, {:ok, in_keychain}} -> {:ok, max(in_file, in_keychain)}
+      {:missing, in_keychain} -> in_keychain
+      {in_file, :missing} -> in_file
+    end
+  end
+
+  # Claude names a config directory's Keychain entry after the directory's hash.
+  # Without `-w` or `-g`, `security` prints the entry's attributes and never the
+  # sign-in. Other systems have no `/usr/bin/security`.
+  defp keychain_saved_at(context, home) do
+    hash = :crypto.hash(:sha256, home) |> Base.encode16(case: :lower) |> binary_part(0, 8)
+    script = "/usr/bin/security find-generic-password -s 'Claude Code-credentials-#{hash}' 2>/dev/null"
+    %{sh: sh, host_config: %{ssh: ssh}} = Support.sign_in_target(context)
+
+    with {output, 0} <- sh.(Support.catalog_probe_argv(ssh, script)),
+         [_, year, month, day, hour, minute, second] <-
+           Regex.run(~r/"mdat"<timedate>=.*"(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z/, output),
+         {:ok, saved_at, 0} <-
+           DateTime.from_iso8601("#{year}-#{month}-#{day}T#{hour}:#{minute}:#{second}Z") do
+      {:ok, DateTime.to_unix(saved_at, :millisecond)}
+    else
+      _ -> :missing
+    end
   end
 
   defp renew_as_writer(%{options: %{account_writer_config: config}, sign_in: sign_in})

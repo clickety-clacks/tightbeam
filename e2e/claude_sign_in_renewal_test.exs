@@ -12,6 +12,13 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
   # writing a placeholder login, and runs the commands Tightbeam uses to check
   # and renew a login next to `sandbox/claude_sign_in_service.py`, which answers
   # as Claude's sign-in service. The sandbox cannot reach claude.ai.
+  #
+  # On macOS Claude saves its login in the Keychain when it can, and in a file
+  # when it cannot. The file tests give Claude a `security` that answers as a
+  # locked Keychain does, because the real one waits on a dialog in a home with
+  # no Keychain when someone is logged in to the desktop. The Keychain test uses
+  # the real one, with a Keychain of its own in the sandbox's home. No test
+  # touches the user's Keychain.
   use Tightbeam.E2E.Case, area: "converse", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.Substrate
@@ -37,8 +44,17 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     renew_idle_sign_in(context, true, :refused)
   end
 
+  if :os.type() == {:unix, :darwin} do
+    # The renewal moves the login into the Keychain and removes its file.
+    @tag stands_in: "claude.ai (its browser sign-in and the service that renews a login)"
+    test "an idle Claude sign-in renewed into the Keychain counts as renewed", context do
+      renew_idle_sign_in(context, true, :renewed_to_keychain)
+    end
+  end
+
   defp renew_idle_sign_in(context, accounts?, answer \\ :renewed) do
     ctx = journey_ctx(context)
+    if answer == :renewed_to_keychain, do: create_keychain!(ctx)
     {ctx, rows} = walk(ctx, ["J0"])
     user = ctx.client.user_id
     claude_home = Path.join([ctx.base_dir, "homes", E2E.machine(), "claude"])
@@ -114,7 +130,7 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     assert File.read!(Path.join(stand_in_dir, "requests.log")) =~ "POST /v1/oauth/token"
 
     # The writer lease was settled, so Claude starts in the same home.
-    if answer == :renewed do
+    if answer in [:renewed, :renewed_to_keychain] do
       cli(ctx, [
         "spawn",
         "--display",
@@ -134,16 +150,27 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
   end
 
   defp assert_outcome(ctx, login, accounts?, :renewed) do
-    assert await(fn -> File.read!(ctx.gateway.log_path) =~ renewed_line() end),
-           "Claude's sign-in was not renewed:\n" <> File.read!(ctx.gateway.log_path)
+    assert_renewed(ctx, accounts?)
 
     assert %{"claudeAiOauth" => %{"accessToken" => "e2e-renewed"}} =
              login |> File.read!() |> JSON.decode!()
+  end
 
-    if accounts? do
-      assert await(fn -> login_state(ctx) == ["signed_in", "ok"] end),
-             "the rejected mark was not cleared: #{inspect(login_state(ctx))}"
+  defp assert_outcome(ctx, login, accounts?, :renewed_to_keychain) do
+    assert_renewed(ctx, accounts?)
+    refute File.exists?(login)
+
+    # A restarted gateway still knows when the login is next due.
+    set_log_aside = fn ->
+      File.rename!(ctx.gateway.log_path, ctx.gateway.log_path <> ".renewal")
+      :ok
     end
+
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, set_log_aside)
+    log = sandbox.gateway.log_path
+
+    assert await(fn -> File.read!(log) =~ "sign-in renewal for pi on #{E2E.machine()}" end)
+    refute File.read!(log) =~ "sign-in renewal for claude on #{E2E.machine()}"
   end
 
   defp assert_outcome(ctx, _login, _accounts?, :refused) do
@@ -158,6 +185,35 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     assert log =~ "Claude renewal: signed out"
     refute log =~ renewed_line()
     assert login_state(ctx) == ["needs_sign_in", "rejected_by_provider"]
+  end
+
+  defp assert_renewed(ctx, accounts?) do
+    assert await(fn -> File.read!(ctx.gateway.log_path) =~ renewed_line() end),
+           "Claude's sign-in was not renewed:\n" <> File.read!(ctx.gateway.log_path)
+
+    if accounts? do
+      assert await(fn -> login_state(ctx) == ["signed_in", "ok"] end),
+             "the rejected mark was not cleared: #{inspect(login_state(ctx))}"
+    end
+  end
+
+  # The home's own default Keychain, as a Mac user has one. It holds only the
+  # placeholder login and goes with the sandbox.
+  defp create_keychain!(ctx) do
+    keychain = Path.join(ctx.sandbox.home, "Library/Keychains/login.keychain-db")
+    File.mkdir_p!(Path.dirname(keychain))
+    File.mkdir_p!(Path.join(ctx.sandbox.home, "Library/Preferences"))
+
+    for args <- [
+          ["create-keychain", "-p", "e2e", keychain],
+          ["set-keychain-settings", keychain],
+          ["default-keychain", "-s", keychain]
+        ] do
+      {out, code} =
+        System.cmd("security", args, env: [{"HOME", ctx.sandbox.home}], stderr_to_stdout: true)
+
+      assert code == 0, "security #{hd(args)} failed: #{out}"
+    end
   end
 
   defp renewed_line, do: "sign-in for claude on #{E2E.machine()} renewed before it expired"
@@ -214,6 +270,13 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
       placeholder_login(System.os_time(:second) + 28_800)
     )
 
+    # Claude finds `security` on PATH. It exits 36 for a locked Keychain.
+    if answer != :renewed_to_keychain do
+      security = Path.join(dir, "security")
+      File.write!(security, "#!/bin/sh\nexit 36\n")
+      File.chmod!(security, 0o755)
+    end
+
     File.write!(path, """
     #!/bin/sh
     if [ "$1" = auth ] && [ "$2" = login ]; then
@@ -231,6 +294,7 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     case " $* " in
       *stream-json*) exec '#{real}' "$@" ;;
     esac
+    export PATH='#{dir}':"$PATH"
     exec python3 -I '#{service}' --log '#{dir}/requests.log' #{refuse} -- '#{real}' "$@"
     """)
 
