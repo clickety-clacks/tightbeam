@@ -357,7 +357,7 @@ defmodule Tightbeam.Sandbox do
           ] ++
             List.wrap(host_config[:cli_bin]) ++
             Map.get(host_config, :toolchain_dirs, []) ++
-            [shipped_skills()] ++ log ++ needs.read
+            shipped_skills(target) ++ log ++ needs.read
         ),
       switches: needs.switches,
       executables: needs.executables,
@@ -372,10 +372,12 @@ defmodule Tightbeam.Sandbox do
     }
   end
 
-  # Homes on every host link the skills Tightbeam ships at this path. A host without
-  # it has dangling links, which harnesses skip. One that has it must show it: Pi
-  # stops at a link it may not follow.
-  defp shipped_skills, do: Application.app_dir(:tightbeam, "priv/skills")
+  # Homes link the skills Tightbeam ships from the installed release.
+  defp shipped_skills(target) do
+    if target.host_config.ssh == nil,
+      do: [Application.app_dir(:tightbeam, "priv/skills")],
+      else: []
+  end
 
   # The address `Placement.holder_workdir/2` writes for the session's CLI.
   defp gateway(config, %{ssh: nil}), do: "127.0.0.1:#{config.port}"

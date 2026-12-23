@@ -174,6 +174,10 @@ sign-in, Tightbeam's own hooks and skills, and for Codex, Pi and Antigravity a
 copy of the account's settings file. Anything else you added to the account's
 home, such as your own hooks or skills, is not there.
 
+On a satellite, the skills Tightbeam ships are links to the gateway's own install
+path, which the sandbox does not show. A sandboxed agent there, Pi included, starts
+without them.
+
 A sign-in the harness renews is kept in step while the agent runs: Claude, Codex
 and Antigravity. A renewal inside reaches the account's own file, but only the
 token values do. An agent can therefore read its account's sign-in, and could
