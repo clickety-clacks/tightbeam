@@ -189,8 +189,12 @@ defmodule Tightbeam.E2E.ArchetypeSandbox do
     github
   end
 
-  @doc "The check that an agent can use that sign-in."
-  def github_check, do: "gh auth token --hostname github.com | grep -x gho_e2e"
+  @doc """
+  The check that an agent can use that sign-in. A token in the environment, as a CI
+  job has, would be used instead, and an agent without a sandbox may see one.
+  """
+  def github_check,
+    do: "env -u GH_TOKEN -u GITHUB_TOKEN gh auth token --hostname github.com | grep -x gho_e2e"
 
   @doc "The port of the test's scripted model server."
   def model_port(ctx) do
