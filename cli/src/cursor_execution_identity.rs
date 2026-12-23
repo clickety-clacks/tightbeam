@@ -8,7 +8,7 @@ use std::process::Command;
 
 pub const ACCOUNT: &str = "tightbeam-cursor";
 pub const LAUNCHER: &str = "/usr/local/libexec/tightbeam-cursor-launcher";
-const CURSOR_VERSION: &str = "2026.12.15-99da7c2";
+const CURSOR_VERSION: &str = "2026.12.23-045d656";
 
 /// The pinned Cursor operand is obtainable: Cursor publishes every agent-cli
 /// version at this URL shape (the same one its installer script downloads
