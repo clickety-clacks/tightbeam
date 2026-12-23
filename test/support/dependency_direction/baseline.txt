@@ -108,7 +108,6 @@ Tightbeam.Gateway -> Tightbeam.DiagnosticExpiry
 Tightbeam.Gateway -> Tightbeam.Dispatch
 Tightbeam.Gateway -> Tightbeam.Escalation
 Tightbeam.Gateway -> Tightbeam.FactProducers
-Tightbeam.Gateway -> Tightbeam.FeatureFlags
 Tightbeam.Gateway -> Tightbeam.FilingRemedy
 Tightbeam.Gateway -> Tightbeam.Firehose.Hub
 Tightbeam.Gateway -> Tightbeam.Firehose.Publisher
@@ -405,7 +404,6 @@ Tightbeam.WaitLinks -> Tightbeam.StateVisibility
 Tightbeam.Wakes -> Tightbeam.Assignments
 Tightbeam.Wakes -> Tightbeam.CronWake
 Tightbeam.Wakes -> Tightbeam.Escalation
-Tightbeam.Wakes -> Tightbeam.FeatureFlags
 Tightbeam.Wakes -> Tightbeam.Firehose.Publisher
 Tightbeam.Wakes -> Tightbeam.Harness.FailureEvidence
 Tightbeam.Wakes -> Tightbeam.HarnessRecoveryNotice

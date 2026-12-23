@@ -995,7 +995,7 @@ defmodule Tightbeam.HarnessHealth do
   # A sandboxed session's harness process serves nobody else. One that does not
   # start, or was refused, says nothing about the harness on this host.
   defp own_process_failure(%{class: "adapter_unavailable"} = assessment, session) do
-    if Tightbeam.Sandbox.sandboxed?(session),
+    if Tightbeam.Archetypes.sandboxed?(session),
       do: %{assessment | class: nil, replay_class: assessment.replay_class && "unclassified"},
       else: assessment
   end
