@@ -10,7 +10,7 @@ defmodule Tightbeam.HarnessProcess do
   identity file until the launch resolves to a terminal state.
   """
 
-  alias Tightbeam.{DB, ErrorDiagnostic, EventLog, Id, Keyset}
+  alias Tightbeam.{DB, ErrorDiagnostic, EventLog, Id, Keyset, Sandbox}
 
   require Logger
 
@@ -281,7 +281,8 @@ defmodule Tightbeam.HarnessProcess do
         launch_id,
         root,
         Keyword.get(opts, :cursor_rails_sha256),
-        writer_lock
+        writer_lock,
+        Keyword.get(opts, :sandbox_spec)
       )
     )
     |> Keyword.put(:harness_process_launch_id, launch_id)
@@ -298,7 +299,14 @@ defmodule Tightbeam.HarnessProcess do
          %{harness: ^harness, ssh: nil, state: "launching", resolved_at: nil} <- row,
          true <- row.helper_path == opts[:process_helper],
          command =
-           direct_command(row.helper_path, row.identity_path, id, expected, opts[:account_writer_lock]),
+           direct_command(
+             row.helper_path,
+             row.identity_path,
+             id,
+             expected,
+             opts[:account_writer_lock],
+             opts[:sandbox_spec]
+           ),
          true <- command == opts[:cmd] do
       {:ok, command}
     else
@@ -324,7 +332,8 @@ defmodule Tightbeam.HarnessProcess do
              id,
              nil,
              nil,
-             opts[:account_writer_lock]
+             opts[:account_writer_lock],
+             opts[:sandbox_spec]
            ),
          true <- command == opts[:cmd] do
       {:ok, command}
@@ -1877,7 +1886,8 @@ defmodule Tightbeam.HarnessProcess do
          _launch_id,
          _root,
          _rails_sha256,
-         _writer_lock
+         _writer_lock,
+         _sandbox_spec
        )
        when not is_nil(destination) do
     raise ArgumentError, "Cursor execution identity is local-only; SSH hosts are unsupported"
@@ -1892,7 +1902,8 @@ defmodule Tightbeam.HarnessProcess do
          launch_id,
          _root,
          rails_sha256,
-         _writer_lock
+         _writer_lock,
+         sandbox_spec
        ) do
     [
       "/usr/bin/sudo"
@@ -1908,10 +1919,9 @@ defmodule Tightbeam.HarnessProcess do
             rails_sha256,
             "--",
             identity_path,
-            launch_id,
-            "--"
-            | cmd
-          ]
+            launch_id
+          ] ++
+          if(sandbox_spec, do: ["--sandbox", sandbox_spec], else: []) ++ ["--" | cmd]
     ]
   end
 
@@ -1924,9 +1934,10 @@ defmodule Tightbeam.HarnessProcess do
          launch_id,
          _root,
          _rails_sha256,
-         writer_lock
+         writer_lock,
+         sandbox_spec
        ) do
-    direct_command(helper_path, identity_path, launch_id, cmd, writer_lock)
+    direct_command(helper_path, identity_path, launch_id, cmd, writer_lock, sandbox_spec)
   end
 
   # `ssh` is the bare name, or the absolute path Pi resolves it to.
@@ -1939,13 +1950,15 @@ defmodule Tightbeam.HarnessProcess do
          launch_id,
          _root,
          _rails_sha256,
-         writer_lock
+         writer_lock,
+         sandbox_spec
        ) do
     {prefix, remote} = Enum.split_while(rest, &(&1 != destination))
 
     case remote do
       [^destination | remote_cmd] ->
         remote_cmd = if List.first(remote_cmd) == "exec", do: tl(remote_cmd), else: remote_cmd
+        remote_cmd = Sandbox.wrap_command(remote_cmd, helper_path, sandbox_spec, &shell_quote/1)
 
         [ssh | prefix] ++
           [
@@ -1962,9 +1975,10 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
-  defp direct_command(helper_path, identity_path, launch_id, cmd, writer_lock) do
+  defp direct_command(helper_path, identity_path, launch_id, cmd, writer_lock, sandbox_spec) do
     [helper_path, "harness-exec", identity_path, launch_id] ++
-      writer_lock_args(writer_lock) ++ ["--" | cmd]
+      writer_lock_args(writer_lock) ++
+      ["--" | Sandbox.wrap_command(cmd, helper_path, sandbox_spec)]
   end
 
   defp writer_lock_args(nil), do: []

@@ -339,6 +339,35 @@ defmodule Tightbeam.Harness.Codex do
   def owned_home_entries,
     do: Support.owned_home_entries("hooks.json")
 
+  # Codex indexes every rollout it finds in databases beside them, which takes a
+  # while where there are many.
+  @impl true
+  def sandbox_home(_target, account_home) do
+    Support.sandbox_home(account_home,
+      sign_in: [{"auth.json", ~w(id_token access_token refresh_token last_refresh)}],
+      copy: ["config.toml"],
+      keep: ["*.sqlite*"]
+    )
+  end
+
+  # Codex files every session's rollouts by date, so a sandbox cannot hide the
+  # other sessions of the same account.
+  @impl true
+  def sandbox_needs(_target, home, context) do
+    openai =
+      ["https://api.openai.com", "https://chatgpt.com"]
+      |> Enum.map(&Tightbeam.ProviderEndpoints.url/1)
+      |> Enum.map(&Tightbeam.Sandbox.url_domain/1)
+
+    Support.sandbox_needs(
+      domains: Enum.uniq(["auth.openai.com" | openai]),
+      write: [Path.join(context.shared_home, "sessions")],
+      protect: Enum.map(~w(hooks.json config.toml), &Path.join(home, &1)),
+      executables: ["$CODEX_PATH"],
+      env: ["CODEX_PATH"]
+    )
+  end
+
   @impl true
   def account_shared_entries(target, machine),
     do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["sessions"])

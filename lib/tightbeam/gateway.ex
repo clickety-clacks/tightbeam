@@ -2621,7 +2621,7 @@ defmodule Tightbeam.Gateway do
         :ok ->
           if incident.failure_class == "rate-limit-dead" do
             # The fence is the route's, whichever account's engine restarted.
-            :ok = HarnessProcess.complete_park(db, adapter_key(session))
+            :ok = HarnessProcess.complete_park(db, fence_key(adapter_key(session)))
           end
 
           rerun_latest(db, call, assignment, incident)
@@ -4839,44 +4839,34 @@ defmodule Tightbeam.Gateway do
   defp turn_failure_context({failed_stage, reason}, fallback),
     do: {failed_stage, reason, fallback}
 
-  defp placement_adapter_key(session),
-    do: {Harness.parse!(session.harness).id(), "shared", session.host}
-
   @doc false
-  def adapter_key(%{harness: harness} = session) do
-    Harness.session_adapter_key(Harness.parse!(harness), session)
+  def adapter_key(%{harness: harness} = session, slot \\ "shared") do
+    Harness.session_slot_adapter_key(Harness.parse!(harness), session, slot)
   end
 
-  defp route_adapter_key(session, %{account_slot: "acct_" <> _ = slot}),
-    do: {Harness.parse!(session.harness).id(), slot, session.host}
-
-  defp route_adapter_key(session, _route), do: adapter_key(session)
+  defp route_adapter_key(session, route), do: adapter_key(session, route_slot(route))
 
   defp route_slot(route), do: Map.get(route, :account_slot, "shared")
 
-  defp adapter_for_route(coordinator, session, %{account_slot: "acct_" <> _} = route, turn?) do
-    key = route_adapter_key(session, route)
-
-    if turn?,
-      do: AdapterCoordinator.adapter_for_turn(coordinator, key),
-      else: AdapterCoordinator.adapter_for(coordinator, key)
+  # A sandboxed session's account is parked under the adapter it runs under.
+  defp fence_key({_harness, identity, _host} = key) do
+    if Tightbeam.Sandbox.parse_identity(identity),
+      do: Placement.placement_adapter_key(key),
+      else: key
   end
 
-  defp adapter_for_route(coordinator, session, _route, turn?),
-    do: adapter_for_session(coordinator, session, turn?)
-
-  defp adapter_for_session(coordinator, session, turn?) do
+  defp adapter_for_route(coordinator, session, route, turn?) do
     fetch = fn key ->
       if turn?,
         do: AdapterCoordinator.adapter_for_turn(coordinator, key),
         else: AdapterCoordinator.adapter_for(coordinator, key)
     end
 
-    key = adapter_key(session)
+    key = route_adapter_key(session, route)
 
-    if Harness.session_adapter_scope?(Harness.parse!(session.harness)) do
-      with {:ok, _readiness_adapter, _readiness_generation} <-
-             fetch.(placement_adapter_key(session)) do
+    # A session's own worker starts only once the adapter it runs under is ready.
+    if match?({:session, _}, Harness.adapter_key_scope(key)) do
+      with {:ok, _parent, _parent_generation} <- fetch.(Placement.placement_adapter_key(key)) do
         fetch.(key)
       end
     else
@@ -5824,6 +5814,7 @@ defmodule Tightbeam.Gateway do
   # moves. A close that fails does not stop the move; close_runtime/8 records
   # what may still be open.
   defp leave_engine(config, db, session, pointer, route) do
+    close_other_sandbox_side(config, db, session, pointer, route)
     left = resident_route(db, session)
     source = %{session | host: pointer.machine}
     key = route_adapter_key(source, left)
@@ -5855,12 +5846,61 @@ defmodule Tightbeam.Gateway do
     moves?
   end
 
+  # An archetype that gained or lost `[sandbox]`, or changed account, leaves a
+  # process or an open conversation on the engine its session ran on before.
+  defp close_other_sandbox_side(config, db, session, pointer, route) do
+    coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
+    close_sandbox_workers(coordinator, db, session.session_key, route_adapter_key(session, route))
+
+    if Tightbeam.Archetypes.sandboxed?(session) do
+      open = %{session | archetype: nil}
+      open_route = resident_route(db, session)
+
+      with {:ok, adapter} <-
+             AdapterCoordinator.running_adapter(coordinator, route_adapter_key(open, open_route)),
+           true <- Adapter.knows_session?(adapter, pointer.harness_session_id) do
+        close_runtime(
+          config,
+          db,
+          open,
+          open_route,
+          adapter,
+          pointer.harness_session_id,
+          :superseded,
+          "process:tightbeam"
+        )
+      end
+    end
+
+    :ok
+  end
+
+  # Close a session's sandboxed processes, except the one it is about to use.
+  defp close_sandbox_workers(coordinator, db, session_key, keep \\ nil) do
+    if Tightbeam.FeatureFlags.archetype_sandbox?() do
+      for key <- AdapterCoordinator.sandbox_keys(coordinator, session_key), key != keep do
+        with {:error, reason} <- AdapterCoordinator.close_adapter(coordinator, key),
+             do: EventLog.lifecycle(db, "adapter_park_failed", session_key, inspect(reason))
+      end
+    end
+
+    :ok
+  end
+
+  # The home a session's conversation is served from: the account's, or a
+  # sandboxed session's own.
+  defp pinned_home_key(session, harness, slot) do
+    if Tightbeam.Archetypes.sandboxed?(session),
+      do: Harness.session_slot_adapter_key(Harness.module!(harness), session, slot),
+      else: {harness, slot, session.host}
+  end
+
   defp pin_home_to_session_model(config, session, harness, slot) do
     deliver_opts = if config[:sh], do: [sh: config.sh], else: []
 
     Placement.deliver_home(
       config,
-      {harness, slot, session.host},
+      pinned_home_key(session, harness, slot),
       Keyword.put(deliver_opts, :model, session.model)
     )
   end
@@ -6607,7 +6647,10 @@ defmodule Tightbeam.Gateway do
     if pointer do
       if session_engine?(session, resident_route(db, session)) do
         coordinator = config[:adapter_coordinator] || AdapterCoordinator
-        AdapterCoordinator.close_adapter(coordinator, adapter_key(session))
+        AdapterCoordinator.close_adapter(
+          coordinator,
+          route_adapter_key(session, resident_route(db, session))
+        )
       else
         close_resident_main_session(config, db, session, pointer)
       end
@@ -10865,6 +10908,9 @@ defmodule Tightbeam.Gateway do
   end
 
   defp reap_old_session_worker(config, db, session) do
+    coordinator = Map.get(config, :adapter_coordinator, Tightbeam.AdapterCoordinator)
+    close_sandbox_workers(coordinator, db, session.session_key)
+
     if session_worker?(session), do: close_old_session_worker(config, db, session), else: :ok
   end
 
@@ -11435,7 +11481,7 @@ defmodule Tightbeam.Gateway do
       with_home_pin_lock(harness_atom, session.host, slot, fn ->
         Placement.deliver_home(
           config,
-          {harness_atom, slot, session.host},
+          pinned_home_key(destination, harness_atom, slot),
           Keyword.put(deliver_opts, :model, model)
         )
 
@@ -14143,7 +14189,7 @@ defmodule Tightbeam.Gateway do
 
             session ->
               pointer = Org.current_pointer(db, session_key)
-              placement_key = placement_adapter_key(session)
+              placement_key = {Harness.parse!(session.harness).id(), "shared", session.host}
 
               [
                 %{
@@ -14176,6 +14222,13 @@ defmodule Tightbeam.Gateway do
           Enum.map(sessions, &Map.take(&1, [:session_key, :sid]))
         )
       end)
+
+      if Tightbeam.FeatureFlags.archetype_sandbox?() do
+        for %{session: session} <- retired do
+          close_sandbox_workers(coordinator, db, session.session_key)
+          Placement.remove_sandbox(config, session)
+        end
+      end
 
       worker_sessions
       |> Enum.group_by(& &1.placement_key)

@@ -209,6 +209,7 @@ paths = [
   "lib/tightbeam/account_writer.ex",
   "priv/pi-launcher.cjs",
   "e2e/pi_launch_test.exs",
+  "e2e/support/satellite.ex",
 ]
 
 [area.select-cjs]
@@ -238,6 +239,20 @@ paths = [
   "priv/rule_facts.json",
   "docs/saved-rules/cross-vendor-review-*.toml",
   "e2e/vendor_rules_test.exs",
+]
+
+[area.archetype-sandbox-macos]
+# A sandboxed archetype's agents on macOS. The modules have no tests on another
+# platform.
+paths = [
+  "cli/src/sandbox/**",
+  "lib/tightbeam/sandbox.ex",
+  "lib/tightbeam/harness/claude.ex",
+  "e2e/archetype_sandbox_claude_sign_in_test.exs",
+  "e2e/archetype_sandbox_macos_test.exs",
+  "e2e/archetype_sandbox_satellite_test.exs",
+  "e2e/support/archetype_sandbox.ex",
+  "e2e/support/satellite.ex",
 ]
 
 [area."manual:pi"]

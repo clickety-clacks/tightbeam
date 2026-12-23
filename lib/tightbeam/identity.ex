@@ -687,6 +687,11 @@ defmodule Tightbeam.Identity do
 
   @doc false
   def materialize_for_harness!(target, snapshot, cwd, relative_skills) do
+    if target[:sandboxed] do
+      names = relative_skills |> Path.split() |> Enum.scan(&Path.join(&2, &1))
+      Tightbeam.Sandbox.unlink(target, cwd, names)
+    end
+
     if Support.local?(target) do
       materialize_local!(snapshot, cwd, relative_skills)
     else

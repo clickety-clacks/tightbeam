@@ -10,6 +10,8 @@ An archetype supplies guidance and skills for an agent's job. A kungfu bundle ca
 
 Main starts with a neutral identity. We recommend Uncle Enzo, the primary shipped kungfu. Ask Main to learn Uncle Enzo after setup. It uses a mostly flat delivery structure. An executive holds your intent and talks to you, deliverators each own delivery of a feature or concern, and generic agents do the work with briefs tailored to their assignments. Use `tightbeam kungfu list` to see the bundles available in your version. Learning or unlearning a bundle does not transfer responsibility for existing assignments or change provider credentials.
 
+An archetype can also run its agents in an operating system sandbox that reaches only the files, network domains and credentials its manifest grants. See [archetype sandboxes](SANDBOX.md).
+
 ### Kungfu hosted on GitHub
 
 `tightbeam learn` also installs a bundle from a GitHub repository, public or private:

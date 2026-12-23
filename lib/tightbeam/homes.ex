@@ -143,7 +143,9 @@ defmodule Tightbeam.Homes do
   end
 
   defp reconcile_remote(target, remote_home, desired, mechanics) do
-    stage_base = Path.join([target.base_dir, "staging", target.host_name])
+    # Sandboxed sessions of one account can be delivered at the same time.
+    own = if sandbox_home?(remote_home), do: [Path.basename(Path.dirname(remote_home))], else: []
+    stage_base = Path.join([target.base_dir, "staging", target.host_name | own])
 
     staged_home =
       home_path(stage_base, desired.machine, desired.harness, Map.get(desired, :slot, "shared"))
@@ -243,6 +245,16 @@ defmodule Tightbeam.Homes do
   end
 
   def login_home?(_path), do: false
+
+  @doc "Whether a path is a sandboxed session's private home (`Tightbeam.Sandbox.home_dir/2`)."
+  def sandbox_home?(path) when is_binary(path) do
+    match?(["home", _session, "sandboxes" | _], path |> Path.split() |> Enum.reverse())
+  end
+
+  def sandbox_home?(_path), do: false
+
+  @doc "Whether a harness runs from this home alone, not from its native profile."
+  def own_profile?(path), do: login_home?(path) or sandbox_home?(path)
 
   @doc "Shared entries under the harness's shared home on a host."
   def shared_entries(target, machine, harness, entries) do
@@ -1331,8 +1343,13 @@ defmodule Tightbeam.Homes do
 
   defp write_rails(home, filename, content) do
     path = Path.join(home, filename)
+    staged = Path.join([home, ".tightbeam", "rails.staged"])
     File.mkdir_p!(Path.dirname(path))
-    File.write!(path, content)
+    File.mkdir_p!(Path.dirname(staged))
+    # Renamed into place: in a running sandbox's home, a link found at this name
+    # is the agent's, and is replaced rather than followed.
+    File.write!(staged, content)
+    File.rename!(staged, path)
   end
 
   defp project_baseline_skills(home) do

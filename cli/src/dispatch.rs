@@ -3457,6 +3457,9 @@ pub(crate) fn gateway_request_with_budget(
     // after identity-bearing headers have been attached, so leave them to the
     // caller as an ordinary HTTP response.
     let mut builder = ureq::AgentBuilder::new().redirects(0);
+    if let Some(proxy) = crate::sandbox::proxy::http() {
+        builder = builder.proxy(proxy);
+    }
     if let Some(timeout) = budget.request() {
         let connect_timeout = budget.connect();
         let lookup_deadline = Instant::now() + connect_timeout;
@@ -3477,11 +3480,14 @@ pub(crate) fn gateway_request_with_budget(
                 })
             });
     }
-    let request = builder
+    let mut request = builder
         .build()
         .request(method, &format!("{}{path}", endpoint.base))
         .set("authorization", &format!("Bearer {}", endpoint.token))
         .set("x-tightbeam-cli-version", env!("CARGO_PKG_VERSION"));
+    if let Some(credentials) = crate::sandbox::proxy::http_authorization(&endpoint.base) {
+        request = request.set("proxy-authorization", &credentials);
+    }
     if path == "/agent/terminal" {
         request.set("x-tightbeam-terminal-version", "1")
     } else {
