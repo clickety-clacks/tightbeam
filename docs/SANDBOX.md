@@ -68,11 +68,9 @@ fresh one both ways.
   the account's shared harness home, other agents' workdirs, `/run`, `/var` and
   the host's `/tmp` are hidden. The one exception is `/tmp/claude`, where other
   users of the sandbox runtime keep temporary files: a sandboxed agent on Linux
-  can read it if it exists.
-  On macOS the operating system is
-  `/usr`, `/bin`, `/sbin`, `/System`, `/etc`, Apple's developer tools (the
-  selected Xcode or `/Library/Developer`) and Homebrew in `/opt/homebrew`,
-  without its `var`.
+  can read it if it exists. On macOS the operating system is `/usr`, `/bin`,
+  `/sbin`, `/System`, `/etc`, Apple's developer tools (the selected Xcode or
+  `/Library/Developer`) and Homebrew in `/opt/homebrew`, without its `var`.
 - **Network.** It reaches the Tightbeam gateway and the endpoints its harness
   needs. Programs reach them through a proxy named in `HTTP_PROXY` and
   `HTTPS_PROXY`. There is no other network and no name lookup, so a program that

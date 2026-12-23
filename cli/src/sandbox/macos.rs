@@ -66,9 +66,6 @@ const LINKS: [&str; 4] = [
     "/private/var/db/xcode_select_lin[k]",
 ];
 
-/// Where other users of the runtime keep temporary files.
-const SHARED_TEMP: [&str; 2] = ["/tmp/claude", "/private/tmp/claude"];
-
 /// Whether the sandbox has a loopback apart from the host's, so that a granted
 /// loopback port has to be brought inside.
 pub const OWN_LOOPBACK: bool = false;
@@ -123,15 +120,12 @@ impl Host {
         }
 
         let filesystem = &mut settings["filesystem"];
-        // The runtime lets every sandbox write in this folder, which others share.
-        let mut protect = SHARED_TEMP.map(String::from).to_vec();
         if let Some(home) = PrivateHome::create(environment, launch)? {
             also_read.push(home.path.clone());
             extend(&mut filesystem["allowWrite"], vec![home.path]);
-            protect.extend(home.protect);
+            extend(&mut filesystem["denyWrite"], home.protect);
         }
         extend(&mut filesystem["allowRead"], also_read);
-        extend(&mut filesystem["denyWrite"], protect);
         // The runtime applies a plain path hidden inside a readable one last, so
         // it also hides what is granted beneath it. A pattern leaves that out.
         if let Some(hidden) = filesystem["denyRead"].as_array_mut() {
