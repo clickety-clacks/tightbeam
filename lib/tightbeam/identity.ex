@@ -1571,10 +1571,10 @@ defmodule Tightbeam.Identity do
     try do
       bundle =
         try do
-          {bundle_dir, source} = GithubSource.fetch!(source, base_dir, into)
+          {bundle_dir, fetched_source} = GithubSource.fetch!(source, base_dir, into)
 
-          case fetched_bundle_name!(bundle_dir, source) do
-            ^name -> %{dir: bundle_dir, source: source}
+          case fetched_bundle_name!(bundle_dir, fetched_source) do
+            ^name -> %{dir: bundle_dir, source: fetched_source}
             other -> %{kept: "its manifest now names it #{other}", source: source}
           end
         rescue
