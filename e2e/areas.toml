@@ -264,6 +264,7 @@ paths = [
 paths = [
   "cli/src/sandbox/**",
   "lib/tightbeam/sandbox.ex",
+  "lib/tightbeam/workspace_cleanup.ex",
   "lib/tightbeam/harness/claude.ex",
   "e2e/archetype_sandbox_claude_sign_in_test.exs",
   "e2e/archetype_sandbox_macos_test.exs",

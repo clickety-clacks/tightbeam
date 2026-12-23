@@ -2047,9 +2047,14 @@ defmodule Tightbeam.WorkspaceCleanup do
 
     # The conversation folders in a sandboxed session's private homes. The agent
     # could write there and in the workspace now archived, so its links go first,
-    # and folders it closed are opened.
+    # and folders it closed are opened. On macOS it can also mark a file
+    # unchangeable.
     move_sandbox_history() {
-      find "$history_sandbox" "$archive/$history_dir" -type d ! -perm -700 -exec chmod u+rwx {} \\; 2>/dev/null
+      if command -v chflags >/dev/null; then
+        find "$history_sandbox" "$archive/$history_dir" \\( -flags +uchg,uappnd -exec chflags -h nouchg,nouappnd {} \\; -o -true \\) -type d ! -perm -700 -exec chmod u+rwx {} \\; 2>/dev/null
+      else
+        find "$history_sandbox" "$archive/$history_dir" -type d ! -perm -700 -exec chmod u+rwx {} \\; 2>/dev/null
+      fi
       find "$history_sandbox/home" "$archive/$history_dir" -type l -exec rm -f {} + 2>/dev/null
       for history_entry in $history_kept; do
         history_harness=${history_entry%% *}
