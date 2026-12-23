@@ -25,6 +25,8 @@ brew install clickety-clacks/tap/tightbeam
 tightbeam setup --mode quick
 ```
 
+Setup shows its plan, asks you to confirm it, and then asks you to sign in to your model provider. Tightbeam keeps its own sign-in, separate from any login your harness CLI already has. When setup finishes, it opens Tightbeam Chat in your browser at `http://127.0.0.1:4178`. If setup stops partway, run the same command again and it continues from where it stopped.
+
 ## Full install
 
 Use full mode for a permanent installation. Switching from quick to full mode on the same release keeps your data. If you’re also updating to a newer release, run quick setup on that release before switching to full mode.
@@ -42,7 +44,7 @@ brew install clickety-clacks/tap/tightbeam
 tightbeam setup --mode full
 ```
 
-Setup shows its plan and asks for confirmation before proceeding. If your coding agent is installing for you, stay available to confirm the plan and authorize administrator access when prompted.
+Setup shows its plan and asks for confirmation before proceeding. If your coding agent is installing for you, stay available to confirm the plan and authorize administrator access when prompted. Signing in with a subscription needs a terminal: if your agent runs setup without one, run the same setup command again yourself in a terminal, or give setup an API key in `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`.
 
 For releases without `tightbeam setup`, follow the [install instructions for your release](https://github.com/clickety-clacks/tightbeam/blob/v0.1.16%2B4304/README.md#from-a-release-package).
 
