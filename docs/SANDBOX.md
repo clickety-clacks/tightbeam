@@ -149,8 +149,8 @@ weaker or behave differently:
 - **Terminals.** A command that asks for a terminal of its own fails. Codex
   usually runs it again without one. Antigravity needs one for every command, so
   an Antigravity agent can also open that user's other terminal windows.
-- **Not proven yet.** Claude, Codex and Antigravity have run in this sandbox. Pi
-  and Cursor agents have not.
+- **Not proven yet.** Claude, Codex, Antigravity and Pi have run in this sandbox,
+  against stand-in models. Cursor agents have not.
 - **Certificates.** Apple's own `curl` and `python3` cannot verify some sites'
   certificates, even when the domain is granted.
 - **The Keychain is not available**, so archetypes that sign Apple builds or need

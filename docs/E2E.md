@@ -256,7 +256,8 @@ the map.
   by an address that is not loopback, come back after a gateway restart, and be
   refused only once the satellite itself has no sign-in file. The same leg runs a
   sandboxed Antigravity agent, on the pinned `agy` with a placeholder key. The
-  modules have no tests on Linux. Pi and Cursor are not covered.
+  modules have no tests on Linux. **pi-launch** covers Pi, on macOS too. Cursor is
+  not covered.
 - **pi-launch**: needs no harness leg. The packaged gateway boots with its
   base directory under a package.json that says `"type": "module"`, and a Pi
   agent spawned there answers a turn. Its model is the e2e fake model on
