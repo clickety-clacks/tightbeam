@@ -218,8 +218,8 @@ the map.
   on, a Claude and a Codex agent of an archetype with `[sandbox]` run a probe
   with their shell tool. They must reach what the archetype grants, the gateway
   through the `tightbeam` CLI and their own files, and nothing else: not an
-  unlisted domain, a direct connection, a raw socket, another agent's workdir,
-  the user's home, a denied or read-only path, an unlisted variable or a process
+  unlisted domain, a direct connection, a raw socket, another agent's workdir or
+  conversation, the user's home, a denied or read-only path, an unlisted variable or a process
   outside, a host's socket or a namespace of their own. The same probe from an
   agent without a sandbox must reach those, except the unlisted domain and DNS,
   which the scripted network has not got.
@@ -227,10 +227,13 @@ the map.
   its grants lead and moves its own folders must change nothing outside and gain
   nothing at its next launch, while a renewed token still reaches the account.
   Agents of a sandboxed archetype that is renamed must not run.
-  Retiring the agent must end every process of its sandbox. An agent keeps its
-  conversation when its archetype gains or loses `[sandbox]`, except a Codex
-  agent gaining one, which starts a fresh one. A host whose
-  `bwrap` cannot make a sandbox or is too old (stood in for) refuses the agent and says why, without holding up other agents on the host,
+  Retiring the agent must end every process of its sandbox, and archive its
+  conversation before its private home goes. An agent keeps its
+  conversation when it restarts and, except on Codex, when its archetype gains
+  or loses `[sandbox]`; there the new conversation is handed the
+  history. A host whose `bwrap` cannot make a sandbox or is too old
+  (stood in for) refuses the agent and says why, without holding up other agents
+  on the host,
   and with the flag off the manifest is refused. The host needs `bwrap` and
   `socat`. **pi-launch** runs the same kind of probe from a Pi agent over a
   real network, with the sandbox runtime installed by the gateway,

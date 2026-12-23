@@ -246,9 +246,9 @@ defmodule Tightbeam.Homes do
 
   def login_home?(_path), do: false
 
-  @doc "Whether a path is a sandboxed session's private home (`Tightbeam.Sandbox.home_dir/2`)."
+  @doc "Whether a path is a sandboxed session's private home (`Tightbeam.Sandbox.home_dir/3`)."
   def sandbox_home?(path) when is_binary(path) do
-    match?(["home", _session, "sandboxes" | _], path |> Path.split() |> Enum.reverse())
+    match?([_harness, "home", _session, "sandboxes" | _], path |> Path.split() |> Enum.reverse())
   end
 
   def sandbox_home?(_path), do: false
@@ -277,7 +277,10 @@ defmodule Tightbeam.Homes do
 
   @doc false
   def link_account_conversations(target, machine, harness, home) do
+    own = if sandbox_home?(home), do: harness.sandbox_home(target, home).keep, else: []
+
     for {entry, shared} <- harness.account_shared_entries(target, machine),
+        entry not in own,
         Path.join(home, entry) != shared do
       link_conversations(target, home, entry, shared)
     end

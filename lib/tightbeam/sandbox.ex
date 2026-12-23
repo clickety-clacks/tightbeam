@@ -169,8 +169,9 @@ defmodule Tightbeam.Sandbox do
     Path.join([host_config.base_dir, "sandboxes", binary_part(digest, 0, 16)])
   end
 
-  @doc "The session's private harness home."
-  def home_dir(host_config, session_key), do: Path.join(root(host_config, session_key), "home")
+  @doc "The session's private home for one harness."
+  def home_dir(host_config, session_key, harness),
+    do: Path.join([root(host_config, session_key), "home", to_string(harness)])
 
   @doc "Where the session's private temporary files live."
   def temp_dir(host_config, session_key), do: Path.join(root(host_config, session_key), "tmp")
@@ -187,11 +188,21 @@ defmodule Tightbeam.Sandbox do
   @spec reset_home(map(), module(), String.t(), String.t()) :: String.t()
   def reset_home(target, module, account_home, session_key) do
     root = root(target.host_config, session_key)
-    home = Path.join(root, "home")
+    home = home_dir(target.host_config, session_key, module.id())
     contents = module.sandbox_home(target, account_home)
     q = &shell_quote/1
 
-    kept = Enum.map_join(contents.keep, " ", &"! -name #{q.(&1)}")
+    # What is kept, and the real folders it is in, stay where they are.
+    kept = Enum.map_join(contents.keep, " ", &"-path #{q.("./" <> &1)} -prune -o")
+
+    above =
+      contents.keep
+      |> Enum.flat_map(fn path ->
+        path |> Path.dirname() |> Path.split() |> Enum.scan(&Path.join(&2, &1))
+      end)
+      |> Enum.reject(&(&1 == "."))
+      |> Enum.uniq()
+      |> Enum.map_join(" ", &"-type d -path #{q.("./" <> &1)} -o")
 
     copies =
       for {entry, source} <- copies(contents) do
@@ -205,10 +216,14 @@ defmodule Tightbeam.Sandbox do
     cleared =
       contents
       |> copies()
-      |> Enum.map(fn {entry, _source} -> Path.join(home, entry |> Path.split() |> hd()) end)
+      |> Enum.flat_map(fn {entry, _source} ->
+        [name | above] = entry |> Path.split() |> Enum.scan(&Path.join(&2, &1)) |> Enum.reverse()
+        [{"-e", name} | Enum.map([name | above], &{"-L", &1})]
+      end)
       |> Enum.uniq()
-      |> Enum.map_join("\n", fn path ->
-        "if [ -e #{q.(path)} ] || [ -L #{q.(path)} ]; then echo #{q.("cannot clear #{path}")}; exit 1; fi"
+      |> Enum.map_join("\n", fn {test, name} ->
+        path = Path.join(home, name)
+        "if [ #{test} #{q.(path)} ]; then echo #{q.("cannot clear #{path}")}; exit 1; fi"
       end)
 
     script = """
@@ -217,8 +232,10 @@ defmodule Tightbeam.Sandbox do
     chmod 700 #{q.(home)} 2>/dev/null || :
     chmod 1777 #{q.(Path.join(root, "tmp"))}
     #{open_folders(home)}
-    find #{q.(home)} -mindepth 1 -maxdepth 1 #{kept} -exec rm -rf -- {} + 2>/dev/null || :
+    (cd #{q.(home)} && find . -mindepth 1 #{kept} #{above} -prune -exec rm -rf -- {} +) 2>/dev/null || :
     #{cleared}
+    # Antigravity refuses a profile that others can read.
+    umask 077
     #{copies}
     """
 
@@ -249,9 +266,10 @@ defmodule Tightbeam.Sandbox do
   end
 
   @doc """
-  Remove links a sandboxed agent made at names Tightbeam writes in its workdir.
-  Tightbeam writes from outside the sandbox and would follow them. Name a folder
-  before what is in it.
+  Remove links a sandboxed agent made at folders Tightbeam writes in, in its
+  workdir. Tightbeam writes from outside the sandbox and would follow them. The
+  files themselves go in by a rename (`Harness.Support.replace_file!/4`), which
+  follows none. Name a folder before what is in it.
   """
   @spec unlink(map(), String.t(), [String.t()]) :: :ok
   def unlink(target, directory, names) do
@@ -266,22 +284,6 @@ defmodule Tightbeam.Sandbox do
     :ok
   end
 
-  @doc "Remove what a retired session's sandbox left on its host."
-  @spec remove(map(), map()) :: :ok
-  def remove(target, session) do
-    :persistent_term.erase({__MODULE__, :model, session.session_key})
-    root = root(target.host_config, session.session_key)
-
-    script = open_folders(root) <> "\nrm -rf -- #{shell_quote(root)}"
-
-    case target.sh.(host_script(target, script)) do
-      {_output, 0} -> :ok
-      {output, status} -> Logger.warning("could not remove #{root} (exit #{status}): #{output}")
-    end
-
-    :ok
-  end
-
   defp host_script(%{host_config: %{ssh: nil}}, script), do: ["/bin/sh", "-c", script]
 
   defp host_script(%{host_config: %{ssh: ssh}}, script),
@@ -291,6 +293,9 @@ defmodule Tightbeam.Sandbox do
 
   @doc "The model a session's private home was last pinned to, for its next launch."
   def pinned_model(session_key), do: :persistent_term.get({__MODULE__, :model, session_key}, nil)
+
+  @doc "Forget a retired session's model."
+  def unpin_model(session_key), do: :persistent_term.erase({__MODULE__, :model, session_key})
 
   def pin_model(session_key, model) do
     if pinned_model(session_key) != model,

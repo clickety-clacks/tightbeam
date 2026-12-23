@@ -123,9 +123,9 @@ The full proof table lives in `harness-support.md`.
   harness needs inside through `sandbox_needs/3`, and what the session's private
   harness home starts with through `sandbox_home/2`. Hooks, skills and tool
   servers added to the account's own home do not apply inside. Other agents'
-  conversations on the same account are hidden on Claude, Pi and Cursor, and stay
-  visible on Codex and Antigravity, which store them together. No live sandboxed Cursor or
-  Antigravity turn has run yet. See `docs/SANDBOX.md`.
+  conversations on the same account are hidden. Codex, Antigravity and Cursor
+  agents start a fresh conversation when they enter or leave a sandbox. No live
+  sandboxed Cursor or Antigravity turn has run yet. See `docs/SANDBOX.md`.
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 

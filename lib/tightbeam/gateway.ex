@@ -14215,7 +14215,7 @@ defmodule Tightbeam.Gateway do
       if Tightbeam.FeatureFlags.archetype_sandbox?() do
         for %{session: session} <- retired do
           close_sandbox_workers(coordinator, db, session.session_key)
-          Placement.remove_sandbox(config, session)
+          Tightbeam.Sandbox.unpin_model(session.session_key)
         end
       end
 

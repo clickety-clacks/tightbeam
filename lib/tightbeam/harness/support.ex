@@ -495,6 +495,20 @@ defmodule Tightbeam.Harness.Support do
     )
   end
 
+  @doc """
+  Write the file `name` in `directory` by a rename, so a link already at its name
+  is replaced and never followed. It is made beside the directory, not in it: an
+  agent whose directory it is sees only the finished file.
+  """
+  @spec replace_file!(String.t(), String.t(), iodata(), non_neg_integer()) :: :ok
+  def replace_file!(directory, name, content, mode) do
+    staged = "#{directory}.#{System.unique_integer([:positive])}.new"
+    File.rm_rf!(staged)
+    File.write!(staged, content, [:exclusive])
+    File.chmod!(staged, mode)
+    File.rename!(staged, Path.join(directory, name))
+  end
+
   @doc "A private sandbox home that starts with these entries of the account's home."
   @spec sandbox_home(String.t(), keyword()) :: map()
   def sandbox_home(account_home, contents) do
@@ -1637,7 +1651,7 @@ defmodule Tightbeam.Harness.Support do
         sh: fn _argv -> {"", 127} end
       }
 
-      private = Path.join(base, "sandboxes/vector/home")
+      private = Path.join(base, "sandboxes/vector/home/#{module.id()}")
       contents = module.sandbox_home(target, home)
 
       for {entry, _source, _renews} <- contents.sign_in do

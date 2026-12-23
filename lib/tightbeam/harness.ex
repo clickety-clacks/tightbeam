@@ -368,7 +368,8 @@ defmodule Tightbeam.Harness do
       harness would run, look up or connect to.
     * `copy` - settings the harness needs, and a sign-in it does not renew,
       copied afresh at every launch.
-    * `keep` - names (with `*`) at the top of the home that outlive a launch.
+    * `keep` - paths (with `*`) in the home that outlive a launch, such as
+      conversations that must not be shared with the account's other sessions.
   """
   @callback sandbox_home(target(), String.t()) :: %{
               sign_in: [{String.t(), String.t(), [String.t()]}],
