@@ -236,11 +236,16 @@ defmodule Tightbeam.Sandbox do
       Enum.map(contents.sign_in, fn {entry, source, _renews} -> {entry, source} end) ++
         contents.copy
 
-  # An agent can close a folder of its own, and `rm` needs it open. This follows
-  # no link, so it changes nothing outside.
+  # An agent can close a folder of its own, and `rm` needs it open. On macOS it can
+  # also mark a file unchangeable. This follows no link, so it changes nothing
+  # outside.
   defp open_folders(directory) do
-    "find #{shell_quote(directory)} -type d ! -perm -700 " <>
-      "-exec chmod u+rwx {} \\; 2>/dev/null || :"
+    path = shell_quote(directory)
+
+    "changeable=\n" <>
+      "if command -v chflags >/dev/null; then " <>
+      "changeable='( -flags +uchg,uappnd -exec chflags -h nouchg,nouappnd {} ; -o -true )'; fi\n" <>
+      "find #{path} $changeable -type d ! -perm -700 -exec chmod u+rwx {} \\; 2>/dev/null || :"
   end
 
   @doc """
@@ -305,7 +310,13 @@ defmodule Tightbeam.Sandbox do
           {:ok, String.t()} | {:refuse, String.t()}
   def spec(config, launch, module, target, home, plan) do
     launch_env = launch_env(plan)
-    context = %{workdir: launch.workdir, shared_home: launch.shared_home, env: launch_env}
+
+    context = %{
+      workdir: launch.workdir,
+      shared_home: launch.shared_home,
+      env: launch_env,
+      granted_env: launch.grants.credential_env
+    }
 
     with %{} = needs <- module.sandbox_needs(target, home, context),
          do: {:ok, JSON.encode!(spec(config, launch, module, target, home, launch_env, needs))}

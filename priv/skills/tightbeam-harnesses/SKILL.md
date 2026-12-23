@@ -119,7 +119,7 @@ The full proof table lives in `harness-support.md`.
   `docs/provider-accounts.md`.
 - CAP-021 archetype sandbox: with `TIGHTBEAM_ARCHETYPE_SANDBOX` on (off by
   default), an archetype's `[sandbox]` runs its agents in an operating system
-  sandbox on Linux hosts; macOS refuses them. Every adapter declares what its
+  sandbox on Linux and macOS hosts. Every adapter declares what its
   harness needs inside through `sandbox_needs/3`, and what the session's private
   harness home starts with through `sandbox_home/2`. Hooks, skills and tool
   servers added to the account's own home do not apply inside. Other agents'
