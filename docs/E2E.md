@@ -214,6 +214,24 @@ the map.
   are brought forward on upgrade. An archive record from before the archive
   directory was configured is settled once, and `workspace-cleanup status`
   and `doctor` answer promptly over thousands of cleanup rows.
+- **archetype-sandbox-macos**: an archetype's `[sandbox]` on macOS
+  ([SANDBOX.md](SANDBOX.md)), on both legs. An agent of an ordinary archetype
+  and one of a sandboxed archetype run the same script of checks on one gateway.
+  Everything must work for the first. For the second, only its grants, its workdir
+  and temporary files, the gateway, git and Python may: not other domains, ports
+  or files, the Keychain, other processes, host sockets or undeclared variables.
+  Its conversation must survive a gateway restart, and retiring it must end every
+  process of its sandbox. Links the agent plants, folders it closes and folders it
+  tries to swap for links must neither grant it anything at its next launch nor
+  prevent that launch, and a sign-in renewed inside must reach the account. A host
+  whose sandbox runtime cannot be installed must refuse the agent by name. On the
+  Claude leg, sandboxed agents whose sign-in is only in the Keychain must be
+  refused with the reason, open no incident, and leave an ordinary Claude agent
+  answering. A sandboxed Claude agent also runs on a satellite, a second base
+  directory behind its own `sshd` on the same machine: it must reach the gateway
+  by an address that is not loopback, come back after a gateway restart, and be
+  refused only once the satellite itself has no sign-in file. The modules have
+  no tests on Linux. Pi, Antigravity and Cursor are not covered.
 - **pi-launch**: needs no harness leg. The packaged gateway boots with its
   base directory under a package.json that says `"type": "module"`, and a Pi
   agent spawned there answers a turn. Its model is the e2e fake model on

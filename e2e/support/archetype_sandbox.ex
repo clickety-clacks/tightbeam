@@ -1,0 +1,99 @@
+defmodule Tightbeam.E2E.ArchetypeSandbox do
+  @moduledoc """
+  A probe an agent runs with its shell tool to show what its archetype's sandbox
+  lets it reach. Each check prints `<name>=<exit status>` and its output goes to
+  a file of that name; the results are written in the agent's own workdir.
+  """
+
+  import ExUnit.Assertions
+
+  alias Tightbeam.E2E
+
+  @doc "The gateway environment that turns archetype sandboxes on."
+  def flag, do: {"TIGHTBEAM_ARCHETYPE_SANDBOX", "true"}
+
+  @doc "A manifest for an archetype with this `[sandbox]` text, placeable on `hosts`."
+  def manifest(name, sandbox, hosts \\ []) do
+    where = if hosts == [], do: "", else: "where = #{inspect(hosts)}"
+
+    """
+    name = "#{name}"
+    #{where}
+    skills = []
+
+    [guidance]
+    text = "Do what the message asks."
+
+    #{sandbox}
+    """
+  end
+
+  @doc "Writes the checks into the workdir, and returns the command that runs them."
+  def write_probe!(workdir, name, checks) do
+    File.mkdir_p!(workdir)
+
+    lines =
+      for {check, command} <- checks do
+        "( #{command} ) > #{name}.#{check} 2>&1; echo \"#{check}=$?\" >> #{name}.partial\n"
+      end
+
+    File.write!(
+      Path.join(workdir, "#{name}.sh"),
+      "cd '#{workdir}' && rm -f #{name}.partial\n#{lines}mv #{name}.partial #{name}.results\n"
+    )
+
+    "sh '#{Path.join(workdir, name <> ".sh")}'"
+  end
+
+  @doc "`%{check => {passed?, output}}`, or nil while the probe has not finished."
+  def results(workdir, name) do
+    case File.read(Path.join(workdir, "#{name}.results")) do
+      {:ok, text} ->
+        for line <- String.split(text, "\n", trim: true), into: %{} do
+          [check, status] = String.split(line, "=")
+          {check, {status == "0", File.read!(Path.join(workdir, "#{name}.#{check}"))}}
+        end
+
+      {:error, :enoent} ->
+        nil
+    end
+  end
+
+  @doc "The names of the checks that passed, sorted."
+  def passed(results), do: for({check, {true, _output}} <- results, do: check) |> Enum.sort()
+
+  @doc """
+  Puts the pinned sandbox runtime where the gateway keeps it. The gateway
+  installs it with npm, which a scripted gateway may not use.
+  """
+  def install_runtime!(base_dir) do
+    package = "#{Tightbeam.Sandbox.package()}@#{Tightbeam.Sandbox.version()}"
+    target = Path.join(base_dir, "adapters/sandbox-runtime")
+
+    {out, code} =
+      System.cmd("npm", ["install", "--prefix", target, "--no-save", package],
+        env: [{"npm_config_cache", Path.join(E2E.config().run_root, "npm-cache")}],
+        stderr_to_stdout: true
+      )
+
+    assert code == 0, "installing #{package} failed: #{out}"
+    :ok
+  end
+
+  @doc """
+  Publishes an archetype with this `[sandbox]` text. `cli!` runs the packaged CLI
+  with the arguments it is given.
+  """
+  def publish!(ctx, name, sandbox, cli!, hosts \\ []) do
+    file = Path.join(ctx.sandbox.tmp, "#{name}.toml")
+    File.write!(file, manifest(name, sandbox, hosts))
+    cli!.(["identity", "edit", name, "--manifest", "--file", file])
+  end
+
+  @doc "The port of the test's scripted model server."
+  def model_port(ctx) do
+    config = File.read!(Path.join([ctx.base_dir, "homes", E2E.machine(), "codex/config.toml"]))
+    [_, port] = Regex.run(~r{http://127\.0\.0\.1:(\d+)}, config)
+    String.to_integer(port)
+  end
+end

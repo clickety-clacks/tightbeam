@@ -313,9 +313,36 @@ defmodule Tightbeam.Harness.Claude do
         ]
       )
 
-  # Claude files each conversation under a directory named for its cwd.
+  # On macOS Claude may keep a sign-in only in the Keychain, which a sandbox
+  # hides. Started anyway, the agent would fail its first turn as signed out.
   @impl true
-  def sandbox_needs(_target, home, context) do
+  def sandbox_needs(target, home, context) do
+    granted? = Enum.any?(~w(ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN), &(&1 in context.granted_env))
+
+    if granted? or credential_ready?(target, home) or not macos?(target),
+      do: readable_sandbox_needs(home, context),
+      else: {:refuse, no_readable_sign_in(target.host_name)}
+  end
+
+  defp no_readable_sign_in(host) do
+    "Claude can't start in this archetype's sandbox on #{host}: no sign-in file or API key " <>
+      "was found. If Claude is signed in there, the sign-in is probably in the macOS " <>
+      "Keychain, which sandboxed agents can't read. To keep that sign-in, remove [sandbox] " <>
+      "from the archetype. Or, on #{host}, add an API key: printenv ANTHROPIC_API_KEY | " <>
+      "tightbeam onboard anthropic --api-key --as-user <userId>. The key replaces this " <>
+      "machine's default Claude sign-in, so sessions outside the sandbox that use it will " <>
+      "also move to paid API use. If this session uses an added account, also move it to the " <>
+      "default login: tightbeam tune --session <key> --account <defaultAccountId>."
+  end
+
+  defp macos?(%{host_config: %{ssh: nil}}), do: :os.type() == {:unix, :darwin}
+
+  defp macos?(%{host_config: %{ssh: ssh}} = target),
+    do:
+      match?({"Darwin" <> _, 0}, target.sh.(["ssh" | Support.ssh_opts()] ++ [ssh, "uname", "-s"]))
+
+  # Claude files each conversation under a directory named for its cwd.
+  defp readable_sandbox_needs(home, context) do
     projects = Path.join(context.shared_home, "projects")
     own = Path.join(projects, String.replace(context.workdir, ~r/[^a-zA-Z0-9]/, "-"))
     base_url = Map.get(context.env, "ANTHROPIC_BASE_URL", "https://api.anthropic.com")
