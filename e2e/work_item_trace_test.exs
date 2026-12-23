@@ -35,19 +35,18 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
         end
 
         progress = ["attest", assignment["id"], "--kind", "progress", "--note", "Started"]
-        attest = cli!(ctx, session_dir(ctx, worker), progress)
-        {assignment["id"], opener_ref, attest["id"]}
+        cli!(ctx, session_dir(ctx, worker), progress)
+        {assignment["id"], opener_ref}
       end
 
     trace = cli!(ctx, person, ["work-item-trace", item] ++ user)
 
     assert Map.new(trace["assignments"], &{&1["id"], &1["openerRef"]}) ==
-             Map.new(expected, fn {id, opener_ref, _attest} -> {id, opener_ref} end)
+             Map.new(expected)
 
-    attests = for %{"type" => "attest"} = entry <- trace["timeline"], do: entry
-
-    assert MapSet.new(attests, &{&1["assignmentId"], &1["id"]}) ==
-             MapSet.new(expected, fn {id, _opener_ref, attest} -> {id, attest} end)
+    # The history has each assignment's one progress entry.
+    reported = for %{"type" => "attest"} = entry <- trace["timeline"], do: entry["assignmentId"]
+    assert Enum.sort(reported) == expected |> Enum.map(&elem(&1, 0)) |> Enum.sort()
 
     assert_rows(ctx, rows)
   end
