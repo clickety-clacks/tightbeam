@@ -119,14 +119,16 @@ protects. It emits the deliverable three ways:
 
 - a **wake** to the owner user, carrying the URL and code. This is the durable
   record and the notification in one.
-- a **0600 delivery file** in the working directory
-  (`onboard-delivery-<provider>-<ms>.json`). This is a local copy a courier can read.
-- a **structured line** on stdout (`{"onboardingDelivery": …}`) for a relay to parse.
+- a **0600 delivery file**, `<base_dir>/onboarding/onboard-delivery-<provider>-<ms>.json`.
+  This is a local copy a courier can read.
+- a **structured line** on stdout (`{"onboardingDelivery": …}`) for a relay to parse,
+  when stdout is not a terminal. On a terminal, a relay reads the vendor's own link and
+  code from the screen, or the delivery file.
 
 The one-time code is not a credential. It is a short-lived pairing code that expires
 in minutes. If the gateway does not name the owner (an older gateway, or a caller
-with no owner), the ceremony still writes the file and the structured line, and it
-records that no wake was sent. It degrades loudly, never silently.
+with no owner), the ceremony still writes the file and, when stdout is not a
+terminal, the structured line, and it records that no wake was sent. It degrades loudly, never silently.
 
 ## Running an interactive ceremony
 

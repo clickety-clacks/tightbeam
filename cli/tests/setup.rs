@@ -50,6 +50,8 @@ fn setup_declines_and_dry_run_leave_the_plan_unapplied() {
             .arg("setup")
             .args(arguments)
             .env("HOME", &temporary)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
             .env("PATH", &path)
             .env("SETUP_TEST_MUTATION", &mutation)
             .env("TIGHTBEAM_BASE_DIR", &base)
@@ -76,8 +78,53 @@ fn setup_declines_and_dry_run_leave_the_plan_unapplied() {
                 .lines()
                 .any(|line| line.starts_with("- ") && line.contains("lighter isolation"))
         );
-        assert_eq!(stdout.lines().last() == Some("Install yes or no"), prompt);
+        assert_eq!(
+            stdout.lines().any(|line| line == "Install yes or no"),
+            prompt
+        );
+        // Declining says so, and says how to go ahead.
+        assert_eq!(
+            stdout.lines().last().is_some_and(|line| line
+                .starts_with("Setup stopped without changing anything.")),
+            prompt,
+            "{stdout}"
+        );
+        // Without a terminal, a subscription user is told how to sign in.
+        assert!(
+            stdout.contains("run setup again in a terminal to sign in, or provide OPENAI_API_KEY"),
+            "{stdout}"
+        );
         assert!(!base.exists());
+        assert!(!mutation.exists());
+    }
+
+    // "y" agrees to the plan. The packaged release is absent here, so setup
+    // stops at the next step rather than at the question.
+    for answer in ["y\n", "Y\n", "yes\n"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+            .args(["setup", "--mode", "quick"])
+            .env("HOME", &temporary)
+            .env("PATH", &path)
+            .env("SETUP_TEST_MUTATION", &mutation)
+            .env("TIGHTBEAM_BASE_DIR", &base)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(answer.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{answer:?}: {stderr}");
+        assert!(
+            stderr.contains("Setup needs the complete, verified Tightbeam release package."),
+            "{answer:?}: {stderr}"
+        );
         assert!(!mutation.exists());
     }
 

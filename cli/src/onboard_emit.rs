@@ -5,7 +5,7 @@
 //! of interactive onboarding"). When the ceremony runs inside a session the operator cannot
 //! see -- an agent-run install over a private pty -- printing the URL+code to that terminal
 //! delivers them to no one. This module turns the deliverable into three things a relay CAN
-//! read: a structured stdout line, and the material for a durable substrate row plus an
+//! read: a structured line when stdout is not a terminal, and the material for a durable substrate row plus an
 //! operator wake (both driven by `ceremonies`, which holds the wire).
 //!
 //! The functions here are PURE -- extraction, ansi stripping, and json/prose shaping -- so

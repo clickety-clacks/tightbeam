@@ -103,6 +103,8 @@ struct Ceremony<'a> {
     provider: &'a str,
     machine: Option<&'a str>,
     owner_user_id: Option<String>,
+    // Where the sign-in delivery file goes: Tightbeam's own directory.
+    delivery_dir: PathBuf,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -269,6 +271,7 @@ where
         provider,
         machine,
         owner_user_id: ready.as_ref().and_then(owner_user_id),
+        delivery_dir: crate::base_dir::resolve().join("onboarding"),
     };
     let ready = match ready {
         Some(ready) => ready,
@@ -1658,7 +1661,7 @@ fn wake_id_of(reply: &serde_json::Value) -> Option<String> {
 /// Surface a sign-in deliverable the operator cannot see on the ceremony's terminal, through
 /// three delivery channels: the operator WAKE (the durable substrate
 /// row AND the notification, in one), a 0600 local delivery FILE, and a machine-readable
-/// STRUCTURED line on stdout. Every channel is best-effort and LOUD on failure -- a delivery
+/// STRUCTURED line on stdout when that is not a terminal. Every channel is best-effort and LOUD on failure -- a delivery
 /// that cannot be waked or filed says so rather than vanishing.
 fn emit_delivery(ceremony: &Ceremony<'_>, deliverable: &Deliverable, ttl: Option<Duration>) {
     let machine = ceremony
@@ -1680,9 +1683,19 @@ fn emit_delivery(ceremony: &Ceremony<'_>, deliverable: &Deliverable, ttl: Option
         expires,
         &notified,
     );
-    let file_path = write_delivery_file(ceremony.provider, minted, &file_json);
+    let file_path = write_delivery_file(
+        &ceremony.delivery_dir,
+        ceremony.provider,
+        minted,
+        &file_json,
+    );
 
-    // 3. Structured stdout: the machine-readable line, pointing at the wake and the file.
+    // 3. Structured stdout: the machine-readable line, pointing at the wake and the file. It is
+    // for a program reading the output. At a terminal a person is reading, and the vendor's own
+    // text above already shows them the link.
+    if unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1 {
+        return;
+    }
     let wake_id = match &notified {
         Notified::Waked { wake_id, .. } => wake_id.as_deref(),
         Notified::NotNotified { .. } => None,
@@ -1705,8 +1718,8 @@ fn notify_operator(ceremony: &Ceremony<'_>, deliverable: &Deliverable, machine: 
     let Some(owner) = ceremony.owner_user_id.as_deref() else {
         eprintln!(
             "onboarding delivery: no owner to notify -- the gateway did not name an ownerUserId \
-             (an older gateway, or a caller with no owner). The URL+code are in the delivery file \
-             and structured output below."
+             (an older gateway, or a caller with no owner). The URL+code are in a delivery file in {}.",
+            ceremony.delivery_dir.display()
         );
         return Notified::NotNotified {
             reason: "gateway did not supply ownerUserId".to_owned(),
@@ -1719,7 +1732,7 @@ fn notify_operator(ceremony: &Ceremony<'_>, deliverable: &Deliverable, machine: 
     // emit_delivery, reached from tee_pump mid-poll: an unbounded send to a hung gateway would
     // outlive the ceremony deadline -- the notification defeating the very lease the watchdog
     // enforces. Some(deadline) routes through send_to_with_deadline's lease::until, so a hang
-    // expires loudly here and falls through to the still-written file + stdout channels below.
+    // expires loudly here and falls through to the still-written file below.
     match (ceremony.send)(ceremony.endpoint, &request, Some(ceremony.deadline)) {
         Ok(reply) => Notified::Waked {
             user_id: owner.to_owned(),
@@ -1728,7 +1741,8 @@ fn notify_operator(ceremony: &Ceremony<'_>, deliverable: &Deliverable, machine: 
         Err(error) => {
             eprintln!(
                 "onboarding delivery: could NOT wake the operator ({owner}): {error}. The \
-                 URL+code are in the delivery file and structured output below."
+                 URL+code are in a delivery file in {}.",
+                ceremony.delivery_dir.display()
             );
             Notified::NotNotified {
                 reason: format!("wake failed: {error}"),
@@ -1737,26 +1751,30 @@ fn notify_operator(ceremony: &Ceremony<'_>, deliverable: &Deliverable, machine: 
     }
 }
 
-/// Write the 0600 delivery file into the CURRENT DIRECTORY -- the session workdir for an
-/// agent-run ceremony (durable artifact space), the invoker's directory for a user run.
-/// Never /tmp, never home by construction: it lands where the operator invoked onboard.
-/// Best-effort: a write failure is loud but does not fail the ceremony, since the wake and
-/// stdout still carry the deliverable. Returns the path written, for the structured line.
-fn write_delivery_file(provider: &str, minted_ms: i64, contents: &str) -> Option<String> {
+/// Write the 0600 delivery file into `dir`, Tightbeam's `<base_dir>/onboarding`, so a sign-in
+/// leaves nothing in the directory the operator ran it from.
+/// Best-effort: a write failure is loud but does not fail the ceremony, since the wake
+/// and the vendor's own output still carry the deliverable. Returns the path written, for the structured line.
+fn write_delivery_file(
+    dir: &Path,
+    provider: &str,
+    minted_ms: i64,
+    contents: &str,
+) -> Option<String> {
     let name = format!("onboard-delivery-{provider}-{minted_ms}.json");
-    let path = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(&name);
+    let path = dir.join(&name);
     // create_new (O_CREAT|O_EXCL): on Unix the mode argument is honored ONLY when the file is
     // created, so a create+truncate of an existing name would keep that file's old, possibly
     // world-readable mode. Refusing to reuse a name makes a non-0600 delivery file
     // unrepresentable -- a name collision (two deliveries in the same millisecond into one cwd)
     // becomes the loud named failure below, never a silent 0644.
-    let open = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path);
+    let open = fs::create_dir_all(dir).and_then(|()| {
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+    });
     match open.and_then(|mut file| file.write_all(contents.as_bytes())) {
         Ok(()) => Some(path.to_string_lossy().into_owned()),
         Err(error) => {
@@ -4204,7 +4222,7 @@ mod tests {
         assert_eq!(error, "dedicated Cursor identity is absent");
     }
 
-    /// Serializes the tests that drive `emit_delivery`, because `write_delivery_file` writes into
+    /// Serializes the tests that drive `emit_delivery`, because each points `delivery_dir` at
     /// the process-wide current directory (the shared crate root under `cargo test`) and each such
     /// test globs + deletes `onboard-delivery-openai-*.json` to clean up. Without this lock two of
     /// them running in parallel delete each other's file mid-run. Poison is ignored: a panicking
@@ -4913,7 +4931,7 @@ mod tests {
 
     /// The `onboard-delivery-openai-*.json` files present in `dir` right now.
     ///
-    /// `emit_delivery` writes a 0600 delivery file into the current directory (the crate root
+    /// `emit_delivery` writes a 0600 delivery file into the tests' `delivery_dir` (the crate root
     /// under `cargo test`). A test that drives `emit_delivery` snapshots this set before and after
     /// so it removes only what it created, never a neighbour test's artifact.
     fn openai_delivery_files(dir: &std::path::Path) -> std::collections::HashSet<PathBuf> {
@@ -5034,6 +5052,7 @@ mod tests {
             provider: "openai",
             machine: Some("node-c"),
             owner_user_id: Some("nora".to_owned()),
+            delivery_dir: std::env::current_dir().unwrap(),
         };
 
         let _cwd_guard = DELIVERY_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5142,6 +5161,7 @@ mod tests {
             provider: "openai",
             machine: Some("node-c"),
             owner_user_id: Some("nora".to_owned()),
+            delivery_dir: std::env::current_dir().unwrap(),
         };
 
         let mut emitted = false;
@@ -5210,7 +5230,7 @@ mod tests {
         fs::write(&path, "PRIOR").unwrap();
         fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        let written = write_delivery_file("openai", minted, "{\"secret\":\"VG6S-L35ON\"}");
+        let written = write_delivery_file(&cwd, "openai", minted, "{\"secret\":\"VG6S-L35ON\"}");
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         let contents = fs::read_to_string(&path).unwrap();
@@ -5302,6 +5322,7 @@ mod tests {
             provider: "openai",
             machine: Some("node-c"),
             owner_user_id: Some("nora".to_owned()),
+            delivery_dir: std::env::current_dir().unwrap(),
         };
 
         let _cwd_guard = DELIVERY_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5383,6 +5404,7 @@ mod tests {
             provider: "openai",
             machine: Some("node-c"),
             owner_user_id: Some("nora".to_owned()),
+            delivery_dir: std::env::current_dir().unwrap(),
         };
 
         let mut emitted = false;
@@ -5446,6 +5468,7 @@ mod tests {
             provider: "openai",
             machine: Some("node-c"),
             owner_user_id: None,
+            delivery_dir: std::env::current_dir().unwrap(),
         };
         let deliverable = Deliverable::SignInUrl {
             url: "https://claude.ai/oauth/authorize".to_owned(),
