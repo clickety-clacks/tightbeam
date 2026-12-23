@@ -21,6 +21,7 @@ use std::process::Command;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+mod inside;
 pub mod proxy;
 
 #[cfg(target_os = "linux")]
@@ -74,7 +75,11 @@ impl Spec {
 }
 
 pub fn run(args: &[String]) -> Result<i32, String> {
-    launch(args).map_err(|error| format!("sandbox refused: {error}"))
+    let result = match args.first() {
+        Some(flag) if flag == inside::FLAG => inside::run(&args[1..]),
+        _ => launch(args),
+    };
+    result.map_err(|error| format!("sandbox refused: {error}"))
 }
 
 fn launch(args: &[String]) -> Result<i32, String> {
@@ -105,7 +110,10 @@ fn launch(args: &[String]) -> Result<i32, String> {
         create_directory(directory)?;
     }
 
-    let files = files(&spec, &host, &node, &environment, &workdir, &temp)?;
+    let this =
+        std::env::current_exe().map_err(|error| format!("could not find this program: {error}"))?;
+    let mut files = files(&spec, &host, &node, &environment, &workdir, &temp)?;
+    files.read.extend(existing(vec![this.clone()]));
     let state = State::create(&workdir, &files.write)?;
     let settings = settings(&spec, &host, files, &state)?;
     let settings_path = state.root.join("settings.json");
@@ -115,18 +123,20 @@ fn launch(args: &[String]) -> Result<i32, String> {
     // sandbox-runtime protects the project files of the directory it starts in,
     // such as .git/config and .mcp.json. A session owns its workdir, so start it
     // in an empty directory and enter the workdir inside the sandbox.
+    let loopback = if host::OWN_LOOPBACK {
+        inside::loopback_ports(&spec.list("/domains")?)
+    } else {
+        String::new()
+    };
     let error = Command::new(&node.executable)
         .arg(&runtime)
         .arg("--settings")
         .arg(&settings_path)
-        .args([
-            "--",
-            "/bin/sh",
-            "-c",
-            r#"cd "$1" && shift && exec "$@""#,
-            "sh",
-        ])
+        .arg("--")
+        .arg(&this)
+        .args(["sandbox-exec", inside::FLAG])
         .arg(&workdir)
+        .args([loopback.as_str(), "--"])
         .args(command)
         .current_dir(state.root.join("cwd"))
         .env_clear()

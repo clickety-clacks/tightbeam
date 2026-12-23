@@ -21,6 +21,13 @@ struct Proxy {
     password: String,
 }
 
+impl Proxy {
+    fn authorization(&self) -> String {
+        let credentials = format!("{}:{}", self.user, self.password);
+        format!("Basic {}", BASE64_STANDARD.encode(credentials))
+    }
+}
+
 fn sandbox_proxy() -> Option<Proxy> {
     if std::env::var("SANDBOX_RUNTIME").ok()? != "1" {
         return None;
@@ -53,12 +60,26 @@ pub fn http() -> Option<ureq::Proxy> {
     .ok()
 }
 
+/// What the proxy needs on a plain HTTP request to this address. ureq gives a
+/// proxy its credentials only when it opens a tunnel, as it does for HTTPS.
+pub fn http_authorization(base: &str) -> Option<String> {
+    let proxy = sandbox_proxy()?;
+    base.starts_with("http://").then(|| proxy.authorization())
+}
+
 /// Open a gateway WebSocket, through the sandbox's proxy when there is one.
 pub fn connect(url: &str) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, Response), Error> {
     let Some(proxy) = sandbox_proxy() else {
         return tungstenite::connect(url);
     };
-    let stream = tunnel(&proxy, url)?;
+    let target = Url::parse(url).ok();
+    let target = target.as_ref().and_then(|url| {
+        let port = url.port_or_known_default()?;
+        Some(format!("{}:{port}", url.host_str()?))
+    });
+    let target =
+        target.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid gateway url"))?;
+    let stream = connect_through(&proxy, &target)?;
     tungstenite::client_tls(url, stream).map_err(|error| match error {
         tungstenite::HandshakeError::Failure(error) => error,
         tungstenite::HandshakeError::Interrupted(_) => {
@@ -67,21 +88,23 @@ pub fn connect(url: &str) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, Respo
     })
 }
 
-fn tunnel(proxy: &Proxy, url: &str) -> io::Result<TcpStream> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid gateway url");
-    let target = Url::parse(url).map_err(|_| invalid())?;
-    let host = target.host_str().ok_or_else(invalid)?;
-    let port = target.port_or_known_default().ok_or_else(invalid)?;
-    let credentials = BASE64_STANDARD.encode(format!("{}:{}", proxy.user, proxy.password));
+/// Open a connection to `host:port` through the sandbox's proxy.
+pub fn tunnel(target: &str) -> io::Result<TcpStream> {
+    let proxy = sandbox_proxy().ok_or(io::ErrorKind::NotConnected)?;
+    connect_through(&proxy, target)
+}
+
+fn connect_through(proxy: &Proxy, target: &str) -> io::Result<TcpStream> {
+    let credentials = proxy.authorization();
 
     let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))?;
     write!(
         stream,
-        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\
-         Proxy-Authorization: Basic {credentials}\r\n\r\n"
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\
+         Proxy-Authorization: {credentials}\r\n\r\n"
     )?;
 
-    // Byte by byte: what follows the reply belongs to the gateway.
+    // Byte by byte: what follows the reply belongs to the target.
     let mut reply = Vec::new();
     let mut byte = [0_u8; 1];
     while !reply.ends_with(b"\r\n\r\n") && reply.len() < 8_192 {
@@ -94,7 +117,7 @@ fn tunnel(proxy: &Proxy, url: &str) -> io::Result<TcpStream> {
         Ok(stream)
     } else {
         Err(io::Error::other(format!(
-            "the sandbox proxy refused the gateway connection: {status}"
+            "the sandbox proxy refused {target}: {status}"
         )))
     }
 }

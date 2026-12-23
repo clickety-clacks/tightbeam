@@ -47,7 +47,9 @@ archetype without `[sandbox]` runs as it always has.
 
 A change takes effect when the agent's harness next starts. Publishing a
 manifest that adds or removes `[sandbox]` moves the archetype's agents in or out
-at their next turn; they keep their conversations.
+at their next turn. They keep their conversations, except that a Codex agent
+entering a sandbox starts a fresh one: the Codex process it leaves goes on
+holding the old conversation until it is idle or restarts.
 
 ## What a sandboxed agent has without any grant
 
@@ -59,7 +61,9 @@ at their next turn; they keep their conversations.
 - **Network.** It reaches the Tightbeam gateway and the endpoints its harness
   needs. Programs reach them through a proxy named in `HTTP_PROXY` and
   `HTTPS_PROXY`. There is no other network and no name lookup, so a program that
-  ignores those variables cannot connect. The `tightbeam` CLI uses the proxy.
+  ignores those variables cannot connect. The exception is a granted port on the
+  host's own loopback, such as `127.0.0.1:11434` for a local model: it answers at
+  the same address inside. The agent's own servers on loopback work as usual.
 - **Processes.** It sees only its own processes.
 - **Environment.** It gets `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, the
   language, time zone and terminal variables, what Tightbeam sets, and what the
@@ -86,7 +90,9 @@ never runs without its sandbox.
 
 Agents on one account share a harness home, so a sandboxed agent can read and
 change what the harness keeps there, including the account's sign-in. Where the
-harness files conversations separately, the others are hidden:
+harness files conversations separately, the others are hidden. Codex agents can
+also read and change each other's Tightbeam instructions, which Codex reads from
+one directory (`codex-context`).
 
 | Harness | Other agents' conversations on the same account |
 | --- | --- |
@@ -96,8 +102,9 @@ harness files conversations separately, the others are hidden:
 | Antigravity | Visible: conversations share one profile. |
 | Cursor | Visible: conversations share one home. |
 
-To keep a Codex, Antigravity or Cursor agent away from other conversations, give
-it an account of its own.
+A harness home also holds settings and hooks that other agents on the account
+load, so a sandboxed agent that must not influence them needs an account of its
+own.
 
 Cursor runs as its own user through its installed launcher, so sandboxed Cursor
 agents need the launcher reinstalled from this version, and that user must be

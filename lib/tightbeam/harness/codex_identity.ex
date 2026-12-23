@@ -6,6 +6,9 @@ defmodule Tightbeam.Harness.CodexIdentity do
   @relative_dir "codex-context"
   @max_bytes 1_048_576
 
+  @doc "Where every session's snapshot is on the host. The hook marks its own as read there."
+  def directory(base_dir), do: Path.join(base_dir, @relative_dir)
+
   @doc "The stock Codex SessionStart hook reads a snapshot by its engine thread ID."
   def hook_settings(rails) do
     hooks =
