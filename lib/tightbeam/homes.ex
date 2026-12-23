@@ -246,9 +246,9 @@ defmodule Tightbeam.Homes do
 
   def login_home?(_path), do: false
 
-  @doc "Whether a path is a sandboxed session's private home (`Tightbeam.Sandbox.home_dir/2`)."
+  @doc "Whether a path is a sandboxed session's private home (`Tightbeam.Sandbox.home_dir/3`)."
   def sandbox_home?(path) when is_binary(path) do
-    match?(["home", _session, "sandboxes" | _], path |> Path.split() |> Enum.reverse())
+    match?([_harness, "home", _session, "sandboxes" | _], path |> Path.split() |> Enum.reverse())
   end
 
   def sandbox_home?(_path), do: false

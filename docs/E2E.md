@@ -227,9 +227,11 @@ the map.
   its grants lead and moves its own folders must change nothing outside and gain
   nothing at its next launch, while a renewed token still reaches the account.
   Agents of a sandboxed archetype that is renamed must not run.
-  Retiring the agent must end every process of its sandbox. An agent keeps its
+  Retiring the agent must end every process of its sandbox, and archive its
+  conversation before its private home goes. An agent keeps its
   conversation when it restarts and, except on Codex, when its archetype gains
-  or loses `[sandbox]`. A host whose `bwrap` cannot make a sandbox or is too old
+  or loses `[sandbox]`; there the new conversation is handed the
+  history. A host whose `bwrap` cannot make a sandbox or is too old
   (stood in for) refuses the agent and says why, without holding up other agents
   on the host,
   and with the flag off the manifest is refused. The host needs `bwrap` and

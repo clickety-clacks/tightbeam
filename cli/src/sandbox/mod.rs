@@ -197,9 +197,16 @@ fn exclude_from_git(state: &State, environment: &mut Environment) -> Result<(), 
     let names = ".tightbeam-session\n.tightbeam-rail-scope.json\ntightbeam__*\n";
     fs::write(&path, names)
         .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-    environment.insert("GIT_CONFIG_COUNT".into(), "1".into());
-    environment.insert("GIT_CONFIG_KEY_0".into(), "core.excludesFile".into());
-    environment.insert("GIT_CONFIG_VALUE_0".into(), path.into());
+    // After any settings the archetype grants the same way.
+    let count = OsString::from("GIT_CONFIG_COUNT");
+    let granted = environment.get(&count).and_then(|value| value.to_str());
+    let next: usize = granted.and_then(|value| value.parse().ok()).unwrap_or(0);
+    environment.insert(count, (next + 1).to_string().into());
+    environment.insert(
+        format!("GIT_CONFIG_KEY_{next}").into(),
+        "core.excludesFile".into(),
+    );
+    environment.insert(format!("GIT_CONFIG_VALUE_{next}").into(), path.into());
     Ok(())
 }
 

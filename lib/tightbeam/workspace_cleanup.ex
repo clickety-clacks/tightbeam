@@ -341,8 +341,9 @@ defmodule Tightbeam.WorkspaceCleanup do
 
   # The Codex and Claude threads this retired session ran on its workspace's
   # host, less any thread a session that is not retired also points at: a
-  # live session may still resume those.
-  defp harness_history(db, key, machine, host) do
+  # live session may still resume those. A sandboxed session's own conversations
+  # are in its sandbox, which goes once they are safe in the archive.
+  defp harness_history(config, db, key, machine, host) do
     {:ok, rows} =
       DB.query(
         db,
@@ -360,6 +361,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     # Each harness keeps its home at <base>/homes/<machine>/<harness>.
     %{
       homes: Path.join([host.base_dir, "homes", machine]),
+      sandbox: sandbox_history(config, machine, key),
       entries:
         for(
           [harness, id] <- rows,
@@ -368,6 +370,13 @@ defmodule Tightbeam.WorkspaceCleanup do
           do: {harness, id}
         )
     }
+  end
+
+  defp sandbox_history(config, machine, key) do
+    if Tightbeam.FeatureFlags.archetype_sandbox?() do
+      {:ok, target} = Tightbeam.Placement.account_target(config, machine)
+      Tightbeam.Sandbox.history(target, key)
+    end
   end
 
   def archive_destination(host, key),
@@ -486,7 +495,7 @@ defmodule Tightbeam.WorkspaceCleanup do
           archive_path: destination,
           acknowledged_losses: acknowledged,
           archive_limits: archive_limits(config),
-          harness_history: harness_history(db, key, session.host, host),
+          harness_history: harness_history(config, db, key, session.host, host),
           held_archive: previous["held_archive"] == true,
           runner: Map.get(config, :workspace_cleanup_runner),
           runner_timeout_ms:
@@ -602,10 +611,10 @@ defmodule Tightbeam.WorkspaceCleanup do
     session = Tightbeam.Org.get(db, key)
     host = Map.fetch!(Tightbeam.Placement.hosts(config.base_dir, db), session.host)
     archive = path || archive_destination(host, key)
-    history = harness_history(db, key, session.host, host)
+    history = harness_history(config, db, key, session.host, host)
 
     result =
-      if history.entries == [] do
+      if history.entries == [] and history.sandbox == nil do
         {:ok, false}
       else
         script = history_script(archive, history)
@@ -2005,9 +2014,14 @@ defmodule Tightbeam.WorkspaceCleanup do
       |> Map.get(:entries, [])
       |> Enum.map_join("\n", fn {harness, id} -> harness <> " " <> id end)
 
+    sandbox = history[:sandbox] || %{root: "", kept: []}
+    kept = Enum.map_join(sandbox.kept, "\n", fn {harness, path} -> harness <> " " <> path end)
+
     """
     history_homes=#{shell_quote(Map.get(history, :homes, ""))}
     history_list=#{shell_quote(entries)}
+    history_sandbox=#{shell_quote(sandbox.root)}
+    history_kept=#{shell_quote(kept)}
     history_dir=.tightbeam-harness-history
     history_moved=0
     history_failed=0
@@ -2016,12 +2030,46 @@ defmodule Tightbeam.WorkspaceCleanup do
 
   defp history_functions do
     """
+    move_history_path() {
+      history_rel=$history_harness/${history_path#"$history_home"/}
+      history_target=$archive/$history_dir/$history_rel
+      if [ -d "$history_path" ] && [ -d "$history_target" ]; then
+        cp -a "$history_path/." "$history_target/" && rm -rf "$history_path"
+      else
+        mkdir -p "${history_target%/*}" && mv "$history_path" "$history_target"
+      fi
+      if [ "$?" -eq 0 ]; then
+        history_moved=1
+      else
+        emit_error harness_history_move_failed "$history_rel"
+        history_failed=1
+        had_error=1
+      fi
+    }
+
+    # The conversation folders in a sandboxed session's private homes. The agent
+    # could write there and in the workspace now archived, so its links go first,
+    # and folders it closed are opened.
+    move_sandbox_history() {
+      find "$history_sandbox" "$archive/$history_dir" -type d ! -perm -700 -exec chmod u+rwx {} \\; 2>/dev/null
+      find "$history_sandbox/home" "$archive/$history_dir" -type l -exec rm -f {} + 2>/dev/null
+      for history_entry in $history_kept; do
+        history_harness=${history_entry%% *}
+        history_home=$history_sandbox/home/$history_harness
+        found=$(find "$history_home" -path "$history_home/${history_entry#* }" -type d -prune 2>/dev/null)
+        for history_path in $found; do
+          move_history_path
+        done
+      done
+    }
+
     # Moves a retired session's harness history (Codex rollouts and Claude
     # transcripts of the threads only retired sessions point at) into its
     # archive. Each file moves on its own; a failed one is reported and the
     # rest still move, and the next pass retries it.
     move_history() {
-      if [ -z "$history_list" ] || [ -z "$archive" ]; then
+      [ -d "$history_sandbox" ] || history_sandbox=
+      if [ -z "$archive" ] || [ -z "$history_list$history_sandbox" ]; then
         printf 'M\n'
         return 0
       fi
@@ -2029,6 +2077,7 @@ defmodule Tightbeam.WorkspaceCleanup do
       IFS='
     '
       set -f
+      [ -z "$history_sandbox" ] || move_sandbox_history
       for history_entry in $history_list; do
         history_harness=${history_entry%% *}
         history_id=${history_entry#* }
@@ -2041,22 +2090,14 @@ defmodule Tightbeam.WorkspaceCleanup do
           find "$history_home/projects" -mindepth 2 -maxdepth 2 \\( -name "$history_id.jsonl" -o -name "$history_id" \\)
         } 2>/dev/null)
         for history_path in $found; do
-          history_rel=$history_harness/${history_path#"$history_home"/}
-          history_target=$archive/$history_dir/$history_rel
-          if [ -d "$history_path" ] && [ -d "$history_target" ]; then
-            cp -a "$history_path/." "$history_target/" && rm -rf "$history_path"
-          else
-            mkdir -p "${history_target%/*}" && mv "$history_path" "$history_target"
-          fi
-          if [ "$?" -eq 0 ]; then
-            history_moved=1
-          else
-            emit_error harness_history_move_failed "$history_rel"
-            history_failed=1
-            had_error=1
-          fi
+          move_history_path
         done
       done
+      if [ -n "$history_sandbox" ] && [ "$history_failed" -eq 0 ] && ! rm -rf "$history_sandbox"; then
+        emit_error sandbox_remove_failed "$history_sandbox"
+        history_failed=1
+        had_error=1
+      fi
       set +f
       IFS=$saved_ifs
       [ "$history_moved" -eq 0 ] || printf 'A\n'

@@ -205,6 +205,7 @@ guidance = [
 paths = [
   "lib/tightbeam/sandbox.ex",
   "lib/tightbeam/archetypes.ex",
+  "lib/tightbeam/workspace_cleanup.ex",
   "lib/tightbeam/harness_process.ex",
   "lib/tightbeam/harness/**",
   "cli/src/sandbox/**",

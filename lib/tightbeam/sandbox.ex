@@ -187,8 +187,27 @@ defmodule Tightbeam.Sandbox do
     Path.join([host_config.base_dir, "sandboxes", binary_part(digest, 0, 16)])
   end
 
-  @doc "The session's private harness home."
-  def home_dir(host_config, session_key), do: Path.join(root(host_config, session_key), "home")
+  @doc "The session's private home for one harness."
+  def home_dir(host_config, session_key, harness),
+    do: Path.join([root(host_config, session_key), "home", to_string(harness)])
+
+  @doc """
+  What of a session's sandbox outlives it, for `Tightbeam.WorkspaceCleanup`: its
+  `root`, and as `{harness, path}` what each harness's private home keeps.
+  """
+  @spec history(map(), String.t()) :: %{root: String.t(), kept: [{String.t(), String.t()}]}
+  def history(target, session_key) do
+    %{
+      root: root(target.host_config, session_key),
+      kept:
+        for(
+          module <- Harness.all(),
+          path <-
+            module.sandbox_home(target, home_dir(target.host_config, session_key, module.id())).keep,
+          do: {to_string(module.id()), path}
+        )
+    }
+  end
 
   @doc "Where the session's private temporary files live."
   def temp_dir(host_config, session_key), do: Path.join(root(host_config, session_key), "tmp")
@@ -205,7 +224,7 @@ defmodule Tightbeam.Sandbox do
   @spec reset_home(map(), module(), String.t(), String.t()) :: String.t()
   def reset_home(target, module, account_home, session_key) do
     root = root(target.host_config, session_key)
-    home = Path.join(root, "home")
+    home = home_dir(target.host_config, session_key, module.id())
     contents = module.sandbox_home(target, account_home)
     q = &Support.shell_quote/1
 
@@ -251,6 +270,8 @@ defmodule Tightbeam.Sandbox do
     #{open_folders(home)}
     (cd #{q.(home)} && find . -mindepth 1 #{kept} #{above} -prune -exec rm -rf -- {} +) 2>/dev/null || :
     #{cleared}
+    # Antigravity refuses a profile that others can read.
+    umask 077
     #{copies}
     """
 
@@ -278,7 +299,7 @@ defmodule Tightbeam.Sandbox do
   @doc """
   Remove links a sandboxed agent made at folders Tightbeam writes in, in its
   workdir. Tightbeam writes from outside the sandbox and would follow them. The
-  files themselves go in by a rename (`Harness.Support.replace_file!/3`), which
+  files themselves go in by a rename (`Harness.Support.replace_file!/4`), which
   follows none. Name a folder before what is in it.
   """
   @spec unlink(map(), String.t(), [String.t()]) :: :ok
@@ -294,22 +315,6 @@ defmodule Tightbeam.Sandbox do
     :ok
   end
 
-  @doc "Remove what a retired session's sandbox left on its host."
-  @spec remove(map(), map()) :: :ok
-  def remove(target, session) do
-    :persistent_term.erase({__MODULE__, :model, session.session_key})
-    root = root(target.host_config, session.session_key)
-
-    script = open_folders(root) <> "\nrm -rf -- #{Support.shell_quote(root)}"
-
-    case target.sh.(host_script(target, script)) do
-      {_output, 0} -> :ok
-      {output, status} -> Logger.warning("could not remove #{root} (exit #{status}): #{output}")
-    end
-
-    :ok
-  end
-
   defp host_script(%{host_config: %{ssh: nil}}, script), do: ["/bin/sh", "-c", script]
 
   defp host_script(%{host_config: %{ssh: ssh}}, script),
@@ -317,6 +322,9 @@ defmodule Tightbeam.Sandbox do
 
   @doc "The model a session's private home was last pinned to, for its next launch."
   def pinned_model(session_key), do: :persistent_term.get({__MODULE__, :model, session_key}, nil)
+
+  @doc "Forget a retired session's model."
+  def unpin_model(session_key), do: :persistent_term.erase({__MODULE__, :model, session_key})
 
   def pin_model(session_key, model) do
     if pinned_model(session_key) != model,

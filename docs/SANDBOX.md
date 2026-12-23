@@ -117,7 +117,7 @@ start and the error names what is missing. It never runs without its sandbox.
 
 Agents without a sandbox share their account's harness home, with its settings,
 hooks, skills and tool servers. A sandboxed agent has a private home instead, in
-`sandboxes/<session>/home` in the base directory, so it can change none of
+`sandboxes/<session>/home/<harness>` in the base directory, so it can change none of
 those. Tightbeam makes the home afresh at every launch with the account's
 sign-in, Tightbeam's own hooks and skills, and for Codex, Pi and Antigravity a
 copy of the account's settings file. Anything else you added to the account's
@@ -136,6 +136,13 @@ when it restarts:
 | --- | --- | --- |
 | Claude, Pi | In the account's folder, with only its own visible | It keeps its conversation. |
 | Codex, Antigravity, Cursor | In its private home | It starts a fresh one. |
+
+When the agent retires, its conversations move into its
+workspace archive like any other agent's, and then its private home is removed.
+
+Tightbeam writes a few files of its own in an agent's workdir, such as its session
+file. It first removes a link the agent left on the way to them; an agent that puts
+one there in the instant between can make one of those files land elsewhere.
 
 Cursor runs as its own user through its installed launcher, so sandboxed Cursor
 agents need the launcher reinstalled from this version, and that user must be
