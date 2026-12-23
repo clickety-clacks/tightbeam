@@ -242,7 +242,6 @@ Tightbeam.PathNotes -> Tightbeam.Placement
 Tightbeam.Placement -> Tightbeam.AdminProjection
 Tightbeam.Placement -> Tightbeam.Credentials
 Tightbeam.Placement -> Tightbeam.Firehose.Publisher
-Tightbeam.Placement -> Tightbeam.GithubAuth
 Tightbeam.Placement -> Tightbeam.Harness
 Tightbeam.Placement -> Tightbeam.Harness.Support
 Tightbeam.Placement -> Tightbeam.Homes

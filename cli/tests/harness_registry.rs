@@ -119,6 +119,107 @@ fn assimilation_requires_live_satellite_capability_before_ssh() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A new satellite gets every selected adapter at the gateway's exact pin, never a
+/// bare package name that npm would resolve to the newest release. `ssh` runs its
+/// script on this host, and `npm` records the arguments it was given.
+#[test]
+fn assimilate_installs_every_adapter_at_the_gateways_pin() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "tightbeam-assimilate-pins-{}-{unique}",
+        std::process::id()
+    ));
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let npm_log = root.join("npm-args");
+    let program = |name: &str, script: &str| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program("ssh", "for script; do :; done\nexec /bin/sh -c \"$script\"");
+    program(
+        "scp",
+        "for to; do from=$last; last=$to; done\nexec cp \"$from\" \"${to#*:}\"",
+    );
+    program("npm", "printf '%s\\n' \"$@\" > \"$TIGHTBEAM_TEST_NPM_LOG\"");
+    for name in ["node", "rsync", "one-cli", "two-cli"] {
+        program(name, "exit 0");
+    }
+
+    let harness = |name: &str, package: &str| {
+        serde_json::json!({
+            "id": name, "wire_name": name, "install_package": package,
+            "cli_binary": format!("{name}-cli"), "process_markers": [format!("{name}-marker")]
+        })
+    };
+    let live = serde_json::json!([harness("one", "@scope/one-acp"), harness("two", "two-acp")]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&stream, "GET /harnesses");
+        respond(&mut stream, "200 OK", &live.to_string());
+        drop(stream);
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let body = read_request(&stream, "POST /agent/dispatch");
+        assert_eq!(body["verb"], "update-clients");
+        let reply = serde_json::json!({"result": {"hosts": [], "adapters": [
+            {"package": "two-acp", "version": "2.0.1"},
+            {"package": "unselected-acp", "version": "9.9.9"},
+            {"package": "@scope/one-acp", "version": "0.119.0"}
+        ]}});
+        respond(&mut stream, "200 OK", &reply.to_string());
+        drop(stream);
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let body = read_request(&stream, "POST /agent/dispatch");
+        assert_eq!(body["verb"], "register-host");
+        respond(&mut stream, "200 OK", r#"{"result":{}}"#);
+    });
+
+    let satellite = root.join("satellite");
+    let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+        .args(["assimilate", "satellite.invalid", "--base-dir"])
+        .arg(&satellite)
+        .args(["--as-user", "tester"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("TIGHTBEAM_BASE_DIR", &root)
+        .env("TIGHTBEAM_URL", &url)
+        .env("TIGHTBEAM_TOKEN", "fixture-token")
+        .env("TIGHTBEAM_TEST_NPM_LOG", &npm_log)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+
+    let adapters = satellite.join("adapters");
+    let npm_args = fs::read_to_string(&npm_log).unwrap();
+    assert_eq!(
+        npm_args.lines().collect::<Vec<_>>(),
+        [
+            "install",
+            "--prefix",
+            adapters.to_str().unwrap(),
+            "--save-exact",
+            "@scope/one-acp@0.119.0",
+            "two-acp@2.0.1",
+        ]
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// The gateway's begin reply names the vendor sign-in; the CLI runs it from this
 /// host's search path, checks the file the adapter expects, and finishes.
 #[test]

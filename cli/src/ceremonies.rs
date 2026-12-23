@@ -2702,6 +2702,27 @@ struct AdapterPin {
     version: String,
 }
 
+impl AdapterPin {
+    fn spec(&self) -> String {
+        format!("{}@{}", self.package, self.version)
+    }
+}
+
+/// Install adapter packages into a satellite's adapters directory. `--save-exact`
+/// records the pin itself in the adapters manifest, so a later plain `npm install`
+/// in that directory cannot float the packages again.
+fn install_adapters_command(adapters_dir: &str, packages: &[String]) -> String {
+    format!(
+        "npm install --prefix {} --save-exact {}",
+        remote_path(adapters_dir),
+        packages
+            .iter()
+            .map(|package| shell_quote(package))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
 pub fn update_clients(identity: &Identity) -> Result<(), String> {
     let mut io = SystemIo;
     update_clients_with(&mut io, identity)
@@ -2943,16 +2964,8 @@ fn update_client_adapters(
         return true;
     }
 
-    // `--save-exact` records the pin itself in the adapters manifest, so a later
-    // plain `npm install` in that directory cannot float the packages again.
-    let install = format!(
-        "npm install --prefix {} --save-exact {}",
-        remote_path(&adapters_dir),
-        pins.iter()
-            .map(|pin| shell_quote(&format!("{}@{}", pin.package, pin.version)))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    let packages = pins.iter().map(AdapterPin::spec).collect::<Vec<_>>();
+    let install = install_adapters_command(&adapters_dir, &packages);
     let installed = ssh(io, false, &host.ssh, &install);
     let after = installed_adapter_versions(io, host, &adapters_dir, pins);
     match (installed, after) {
@@ -3250,27 +3263,42 @@ fn assimilate_with_asset_fetcher(
     })?;
 
     step(io, "ADAPTERS", command_failure, |io| {
+        // The same pins `update-clients` applies. Reading them writes nothing, so a
+        // dry run prints the versions the real run would install.
+        let request = dispatch::build_update_clients_request(&args.identity);
+        let pins = io
+            .dispatch(&request)
+            .and_then(|response| adapter_pins(response.as_ref()))
+            .map_err(|message| ExecFailure {
+                message,
+                stdout: String::new(),
+                stderr: String::new(),
+                status: None,
+                timed_out: false,
+            })?;
+        let packages = args
+            .harnesses
+            .iter()
+            .map(|name| {
+                let package = &catalog
+                    .harnesses
+                    .iter()
+                    .find(|harness| harness.wire_name == *name)
+                    .expect("harnesses were validated")
+                    .install_package;
+                // The gateway pins every npm adapter it launches; a package it does
+                // not pin has no version to hold.
+                match pins.iter().find(|pin| pin.package == *package) {
+                    Some(pin) => pin.spec(),
+                    None => package.clone(),
+                }
+            })
+            .collect::<Vec<_>>();
         ssh(
             io,
             dry_run,
             &args.ssh_dest,
-            &format!(
-                "cd {} && npm install --prefix adapters {}",
-                remote_path(&resolved_base),
-                args.harnesses
-                    .iter()
-                    .map(|name| {
-                        catalog
-                            .harnesses
-                            .iter()
-                            .find(|harness| harness.wire_name == *name)
-                            .expect("harnesses were validated")
-                            .install_package
-                            .as_str()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
+            &install_adapters_command(&format!("{resolved_base}/adapters"), &packages),
         )
         .map(|_| ())
     })?;
@@ -6963,6 +6991,7 @@ mod tests {
         assert_eq!(
             io.dispatched,
             vec![
+                r#"{"asUser":"carla","verb":"update-clients","params":{}}"#,
                 r#"{"asUser":"carla","verb":"register-host","params":{"name":"work-1.local","ssh":"carla@work-1.local","baseDir":"/Users/remote/.tightbeam","cliBin":"/Users/remote/.tightbeam/bin","adapterBinDir":"/Users/remote/.tightbeam/adapters/node_modules/.bin"}}"#
             ]
         );
@@ -6990,7 +7019,11 @@ mod tests {
             io.logs
                 .contains(&"[assimilate] REGISTER... skipped (--dry-run)".to_owned())
         );
-        assert!(io.dispatched.is_empty());
+        assert_eq!(
+            io.dispatched,
+            vec![r#"{"asUser":"carla","verb":"update-clients","params":{}}"#],
+            "a dry run only reads the adapter pins"
+        );
     }
 
     /// #73: the probe is the one step a dry run performs rather than prints, and it

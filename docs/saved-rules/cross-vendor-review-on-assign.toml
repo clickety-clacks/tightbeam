@@ -1,0 +1,13 @@
+# Example rule. Nothing loads it by default; see
+# cross-vendor-review-on-completion.toml for how to use one. This one refuses
+# early, when a review is assigned to a session on a vendor the reviewed holder
+# has already used. The completion rule is still needed: either session can
+# change vendor afterwards.
+[[rule]]
+name = "cross-vendor-review-on-assign"
+archetypes = ["*"]
+verb = "assign"
+text = "Pick a reviewer on a different AI vendor from every one the reviewed holder has used on this assignment."
+deny_when = [
+  { fact = "review.same_provider", op = "eq", value = true },
+]

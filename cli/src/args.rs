@@ -1981,9 +1981,9 @@ COMMANDS:
              [--dry-run]
       Prepare a machine to run agent harnesses and register it as a host
       (admin). Probes ssh, node, npm, rsync and the CLI of every harness
-      being enabled, creates the base dir, installs the ACP adapters and
-      this CLI, and records the host. --dry-run runs that probe for real
-      and writes nothing else.
+      being enabled, creates the base dir, installs the ACP adapters at the
+      exact versions this gateway launches with and this CLI, and records
+      the host. --dry-run runs that probe for real and writes nothing else.
       HARNESS CLIs ARE YOURS TO INSTALL. Tight Beam installs its own
       plumbing on a satellite — adapters, CLI, base dir — never the
       vendors' software, and --harness <h> means "enable h here", which
