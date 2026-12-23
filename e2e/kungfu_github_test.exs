@@ -16,7 +16,13 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
         remotes = Path.join(sandbox.dir, "remotes")
         ssh = Path.join(sandbox.dir, "ssh")
         File.mkdir_p!(sandbox.home)
-        File.write!(ssh, "#!/bin/sh\nfor last; do :; done\ncd '#{remotes}/private' && exec sh -c \"$last\"\n")
+
+        File.write!(ssh, """
+        #!/bin/sh
+        for last; do :; done
+        cd '#{remotes}/private' && exec sh -c "$last"
+        """)
+
         File.chmod!(ssh, 0o755)
 
         File.write!(Path.join(sandbox.home, ".gitconfig"), """
@@ -92,6 +98,15 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
              "ref" => "v1",
              "commit" => v1
            }
+
+    # An update the validator refuses changes nothing, and the next one works.
+    broken = Map.delete(bundle("ops-kit", "Broken."), "guidance/ops-kit-lead.md")
+    commit!(repo, broken, "broken")
+    before = live(ctx)
+    assert refused(ctx, ["identity", "relearn", "acme/team-kungfu@broken"]) =~ "ops-kit-lead.md"
+    assert live(ctx) == before
+    assert receipt(ctx, "ops-kit")["source"]["commit"] == v1
+    assert git!(installed, ["status", "--porcelain"]) == ""
 
     # A repository that cannot be read does not cost the organization its bundle.
     File.rename!(repo, repo <> ".gone")
@@ -187,6 +202,7 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
 
     assert live(ctx) == before
     refute File.exists?(Path.join(ctx.base_dir, "identity/kungfu/broken"))
+    assert ok!(ctx, ["learn", "sentinels"])["state"] == "published"
 
     assert_rows(ctx, rows)
   end

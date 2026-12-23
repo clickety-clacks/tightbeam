@@ -1639,10 +1639,10 @@ defmodule Tightbeam.Identity do
     end
 
     refresh_receipts_for_merge!(dir, merge_subject(dir))
+    git!(dir, ["add", "-A"])
     expected_prior = git_output!(dir, ["rev-parse", @live])
     fingerprint = validate_candidate_tree!(dir, expected_prior)
 
-    git!(dir, ["add", "-A"])
     git!(dir, ["commit", "--no-edit"], author)
     candidate_result(dir, expected_prior, fingerprint)
   end
@@ -2509,7 +2509,6 @@ defmodule Tightbeam.Identity do
                   {_hook_output, 0} ->
                     case run_before_commit(before_commit, dir, incoming, expected_prior) do
                       {:ok, fingerprint} ->
-                        git!(dir, ["add", "-A"])
                         git!(dir, ["commit", "-m", message], author)
                         {:ok, candidate_result(dir, expected_prior, fingerprint)}
 
@@ -2551,6 +2550,9 @@ defmodule Tightbeam.Identity do
     case callback.() do
       :ok ->
         try do
+          # Aborting the merge restores only what the index holds, so stage the
+          # receipts first: a refused candidate then leaves nothing behind.
+          git!(dir, ["add", "-A"])
           {:ok, validate_candidate_tree!(dir, expected_prior)}
         rescue
           error ->
