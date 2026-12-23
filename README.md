@@ -25,7 +25,7 @@ brew install clickety-clacks/tap/tightbeam
 tightbeam setup --mode quick
 ```
 
-Setup shows its plan, asks you to confirm it, and then asks you to sign in to your model provider. Tightbeam keeps its own sign-in, separate from any login your harness CLI already has. When setup finishes, it opens Tightbeam Chat in your browser at `http://127.0.0.1:4178`. If setup stops partway, run the same command again and it continues from where it stopped.
+Setup shows its plan, asks you to confirm it, and then asks you to sign in to your model provider. Tightbeam keeps its own sign-in, separate from any login your harness CLI already has. When setup finishes, it prints a link to Tightbeam Chat, which runs on that machine at `http://127.0.0.1:4178`. From a terminal on your desktop, it also opens Chat in your browser. If setup stops partway, run the same command again and it continues from where it stopped.
 
 ## Full install
 

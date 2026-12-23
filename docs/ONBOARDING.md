@@ -127,8 +127,8 @@ protects. It emits the deliverable three ways:
 
 The one-time code is not a credential. It is a short-lived pairing code that expires
 in minutes. If the gateway does not name the owner (an older gateway, or a caller
-with no owner), the ceremony still writes the file and the structured line, and it
-records that no wake was sent. It degrades loudly, never silently.
+with no owner), the ceremony still writes the file and, when stdout is not a
+terminal, the structured line, and it records that no wake was sent. It degrades loudly, never silently.
 
 ## Running an interactive ceremony
 

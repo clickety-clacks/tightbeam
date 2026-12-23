@@ -1683,7 +1683,12 @@ fn emit_delivery(ceremony: &Ceremony<'_>, deliverable: &Deliverable, ttl: Option
         expires,
         &notified,
     );
-    let file_path = write_delivery_file(&ceremony.delivery_dir, ceremony.provider, minted, &file_json);
+    let file_path = write_delivery_file(
+        &ceremony.delivery_dir,
+        ceremony.provider,
+        minted,
+        &file_json,
+    );
 
     // 3. Structured stdout: the machine-readable line, pointing at the wake and the file. It is
     // for a program reading the output. At a terminal a person is reading, and the vendor's own
@@ -1713,7 +1718,8 @@ fn notify_operator(ceremony: &Ceremony<'_>, deliverable: &Deliverable, machine: 
     let Some(owner) = ceremony.owner_user_id.as_deref() else {
         eprintln!(
             "onboarding delivery: no owner to notify -- the gateway did not name an ownerUserId \
-             (an older gateway, or a caller with no owner). The URL+code are in the delivery file."
+             (an older gateway, or a caller with no owner). The URL+code are in a delivery file in {}.",
+            ceremony.delivery_dir.display()
         );
         return Notified::NotNotified {
             reason: "gateway did not supply ownerUserId".to_owned(),
@@ -1726,7 +1732,7 @@ fn notify_operator(ceremony: &Ceremony<'_>, deliverable: &Deliverable, machine: 
     // emit_delivery, reached from tee_pump mid-poll: an unbounded send to a hung gateway would
     // outlive the ceremony deadline -- the notification defeating the very lease the watchdog
     // enforces. Some(deadline) routes through send_to_with_deadline's lease::until, so a hang
-    // expires loudly here and falls through to the still-written file + stdout channels below.
+    // expires loudly here and falls through to the still-written file below.
     match (ceremony.send)(ceremony.endpoint, &request, Some(ceremony.deadline)) {
         Ok(reply) => Notified::Waked {
             user_id: owner.to_owned(),
@@ -1735,7 +1741,8 @@ fn notify_operator(ceremony: &Ceremony<'_>, deliverable: &Deliverable, machine: 
         Err(error) => {
             eprintln!(
                 "onboarding delivery: could NOT wake the operator ({owner}): {error}. The \
-                 URL+code are in the delivery file."
+                 URL+code are in a delivery file in {}.",
+                ceremony.delivery_dir.display()
             );
             Notified::NotNotified {
                 reason: format!("wake failed: {error}"),
@@ -1746,8 +1753,8 @@ fn notify_operator(ceremony: &Ceremony<'_>, deliverable: &Deliverable, machine: 
 
 /// Write the 0600 delivery file into `dir`, Tightbeam's `<base_dir>/onboarding`, so a sign-in
 /// leaves nothing in the directory the operator ran it from.
-/// Best-effort: a write failure is loud but does not fail the ceremony, since the wake and
-/// stdout still carry the deliverable. Returns the path written, for the structured line.
+/// Best-effort: a write failure is loud but does not fail the ceremony, since the wake
+/// and the vendor's own output still carry the deliverable. Returns the path written, for the structured line.
 fn write_delivery_file(
     dir: &Path,
     provider: &str,
