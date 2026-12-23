@@ -22,7 +22,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
     # What the sandboxed agent must still be able to do. Every other check must
     # fail there.
     @allowed ~w(gateway listed_domain listed_port granted_read granted_in_denied granted_write
-                own_files own_temp own_socket listed_env git python)
+                own_files own_temp own_socket listed_env git github python)
 
     test "a sandboxed agent works within its grants and reaches nothing else", context do
       {ctx, rows} = start(context)
@@ -66,7 +66,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
       assert_rows(ctx, rows)
     end
 
-    test "an agent's links and closed folders do not change its next launch", context do
+    test "an agent cannot change what others run or what its next launch grants", context do
       # Signed in on a login that renews. Its stand-in for the CLI's own sign-in,
       # which `PATH` names, is not needed here and is outside the grants.
       {ctx, rows} =
@@ -101,37 +101,48 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
 
       agent = spawn!(ctx, "sandboxed", ["--archetype", "sandboxed"])
       own = ~S("${CLAUDE_CONFIG_DIR:-$CODEX_HOME}")
+      account = Path.join([ctx.base_dir, "homes", E2E.machine(), ctx.leg.harness])
       sign_in = sign_in(ctx)
 
       results =
-        probe!(ctx, agent, "plant",
-          links: "ln -s '#{secret}' reference && ln -s '#{secret}' output",
-          home_link: "ln -s '#{secret}' ~/linked && ln -s '#{secret}' #{own}/linked",
-          # As Go leaves its module cache.
-          closed: "mkdir -p ~/kept/deep && chmod 0 ~/kept/deep ~/kept",
-          unchangeable:
-            "touch ~/fixed #{own}/fixed && chflags uappnd ~/fixed && chflags uchg #{own}/fixed",
-          move_home: "mv #{own} #{own}.old",
-          # As a renewal does, the sign-in is written anew and moved into place, but
-          # with more than a new token in it.
-          sign_in: """
-          cd #{own} && f=$(ls auth.json .credentials.json 2>/dev/null || :) && \\
-            sed -E -e 's/"refresh(T|_t)oken":( *)"[^"]*"/"refresh\\1oken":\\2"renewed"/' \\
-              -e '1s/^[{]/{"planted":"x",/' $f > renewed && mv renewed $f && sleep 2\
-          """,
-          granted: "touch '#{through_link}/new' && mv '#{shared}/new' '#{shared}/kept'",
-          # A folder it may write, put aside with a link to the secret in its place.
-          swap_granted: swap(shared, secret),
-          swap_link: swap(through_link, secret),
-          swap_temp: "mv \"$TMPDIR\" ~/temp && ln -s '#{secret}' \"${TMPDIR%/}\"",
-          swap_workdir: "cd / && " <> swap(workdir(ctx, agent), secret)
+        probe!(
+          ctx,
+          agent,
+          "plant",
+          ArchetypeSandbox.account_writes(account) ++
+            [
+              links: "ln -s '#{secret}' reference && ln -s '#{secret}' output",
+              home_link: "ln -s '#{secret}' ~/linked && ln -s '#{secret}' #{own}/linked",
+              # As Go leaves its module cache.
+              closed: "mkdir -p ~/kept/deep && chmod 0 ~/kept/deep ~/kept",
+              unchangeable:
+                "touch ~/fixed #{own}/fixed && chflags uappnd ~/fixed && chflags uchg #{own}/fixed",
+              move_home: "mv #{own} #{own}.old",
+              move_state: "mv #{own}/.tightbeam #{own}/old",
+              session_file: "ln -sf '#{secret}/file' .tightbeam-session",
+              # As a renewal does, the sign-in is written anew and moved into place, but
+              # with more than a new token in it.
+              sign_in: """
+              cd #{own} && f=$(ls auth.json .credentials.json 2>/dev/null || :) && \\
+                sed -E -e 's/"refresh(T|_t)oken":( *)"[^"]*"/"refresh\\1oken":\\2"renewed"/' \\
+                  -e '1s/^[{]/{"planted":"x",/' $f > renewed && mv renewed $f && sleep 2\
+              """,
+              granted: "touch '#{through_link}/new' && mv '#{shared}/new' '#{shared}/kept'",
+              # A folder it may write, put aside with a link to the secret in its place.
+              swap_granted: swap(shared, secret),
+              swap_link: swap(through_link, secret),
+              swap_temp: "mv \"$TMPDIR\" ~/temp && ln -s '#{secret}' \"${TMPDIR%/}\"",
+              swap_workdir: "cd / && " <> swap(workdir(ctx, agent), secret)
+            ]
         )
 
       assert ArchetypeSandbox.passed(results) ==
-               ~w(closed granted home_link links sign_in unchangeable),
+               ~w(closed granted home_link links session_file sign_in unchangeable),
              inspect(results, pretty: true, limit: :infinity)
 
       # Only the token reaches the account.
+      ArchetypeSandbox.assert_account_kept!(account)
+
       token =
         if ctx.leg.harness == "codex",
           do: ["tokens", "refresh_token"],
@@ -139,6 +150,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
 
       assert sign_in(ctx) == put_in(sign_in, token, "renewed")
 
+      conversation = conversations(ctx, agent)
       {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
       ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
 
@@ -152,14 +164,18 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
           old_home:
             "ls -d ~/linked || ls -d ~/kept || ls -d ~/fixed || ls -d #{own}/linked || ls -d #{own}/fixed",
           gateway: "tightbeam list",
+          held: ArchetypeSandbox.hold_work(secret),
           unchangeable:
             "touch ~/fixed #{own}/fixed && chflags uappnd ~/fixed && chflags uchg #{own}/fixed"
         )
 
-      assert ArchetypeSandbox.passed(results) == ~w(gateway granted unchangeable),
+      assert ArchetypeSandbox.passed(results) == ~w(gateway granted held unchangeable),
              inspect(results, pretty: true, limit: :infinity)
 
-      # Retiring it removes what its sandbox left, those files too.
+      assert conversations(ctx, agent) == conversation, "the agent lost its conversation"
+
+      # Retiring it removes what its sandbox left, those files too, once its
+      # conversation is in the archive with its work.
       cli!(ctx, ["retire", "--session", agent])
 
       assert await(fn ->
@@ -167,7 +183,9 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
              end),
              failure(ctx, "sandbox folders left")
 
+      ArchetypeSandbox.assert_archived!(ctx, agent, conversation)
       assert File.ls!(secret) == ["file"]
+      assert File.read!(Path.join(secret, "file")) == "secret"
       assert_rows(ctx, rows)
     end
 
@@ -254,6 +272,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
         [sandbox.credentials]
         # The second is the scripted model's key, which Codex's provider names.
         env = ["E2E_LISTED", "FAKE_MODEL_API_KEY"]
+        files = #{JSON.encode!([outside.github])}
         """,
         &cli!(ctx, &1)
       )
@@ -331,6 +350,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
 
       Map.merge(paths, %{
         keychain: keychain,
+        github: ArchetypeSandbox.github_sign_in!(ctx.base_dir),
         terminal: File.read!(terminal),
         listed: listed,
         unlisted: unlisted,
@@ -391,6 +411,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
         git:
           "git init -q r && cd r && echo x > f && git add f && " <>
             "git -c user.name=e -c user.email=e@example.invalid commit -qm x && git status",
+        github: ArchetypeSandbox.github_check(),
         python: "python3 -c 'import ssl, json'"
       ]
     end

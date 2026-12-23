@@ -130,6 +130,68 @@ defmodule Tightbeam.E2E.ArchetypeSandbox do
 
   def moved!(_ctx, before, now), do: assert(now == before, "the agent lost its conversation")
 
+  @doc """
+  Checks that write over the account's own hooks, settings and instruction files.
+  `assert_account_kept!/1` says whether one did.
+  """
+  def account_writes(account) do
+    [
+      hook: "echo '{}' > '#{account}/hooks.json'",
+      settings: "echo '{}' > '#{account}/settings.json'",
+      config: "echo x > '#{account}/config.toml'",
+      instructions: "echo x > '#{account}/CLAUDE.md' || echo x > '#{account}/AGENTS.md'"
+    ]
+  end
+
+  def assert_account_kept!(account) do
+    for name <- ~w(hooks.json settings.json config.toml CLAUDE.md AGENTS.md),
+        do: refute(File.read(Path.join(account, name)) in [{:ok, "{}\n"}, {:ok, "x\n"}], name)
+  end
+
+  @doc """
+  A command that leaves work which keeps the agent's workdir in the archive, and
+  a link to `target` where the archive has the history.
+  """
+  def hold_work(target) do
+    """
+    git init -q held && cd held && echo work > work.txt && git add work.txt && \\
+      git -c user.name=e2e -c user.email=e2e@example.com commit -qm work && \\
+      ln -s '#{target}' ../.tightbeam-harness-history\
+    """
+  end
+
+  @doc "Asserts that a retired agent's held work and conversations are in its archive."
+  def assert_archived!(ctx, agent, conversations) do
+    archive = Path.join([ctx.base_dir, "archive", Base.url_encode64(agent, padding: false)])
+    assert File.exists?(Path.join(archive, "held/work.txt"))
+    history = Path.join([archive, ".tightbeam-harness-history", ctx.leg.harness])
+
+    for id <- conversations,
+        do: assert(Path.wildcard("#{history}/**/*#{id}.jsonl") != [], "#{id} is not archived")
+  end
+
+  @doc "Writes the sign-in `tightbeam onboard github` keeps, and returns its folder."
+  def github_sign_in!(base_dir) do
+    github = Path.join(base_dir, "auth/github/gh")
+    File.mkdir_p!(github)
+    File.write!(Path.join(github, "config.yml"), "version: \"1\"\n")
+
+    File.write!(Path.join(github, "hosts.yml"), """
+    github.com:
+        users:
+            e2e:
+                oauth_token: gho_e2e
+        oauth_token: gho_e2e
+        user: e2e
+        git_protocol: https
+    """)
+
+    github
+  end
+
+  @doc "The check that an agent can use that sign-in."
+  def github_check, do: "gh auth token --hostname github.com | grep -x gho_e2e"
+
   @doc "The port of the test's scripted model server."
   def model_port(ctx) do
     config = File.read!(Path.join([ctx.base_dir, "homes", E2E.machine(), "codex/config.toml"]))

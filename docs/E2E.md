@@ -249,12 +249,17 @@ the map.
   ([SANDBOX.md](SANDBOX.md)), on both legs. An agent of an ordinary archetype
   and one of a sandboxed archetype run the same script of checks on one gateway.
   Everything must work for the first. For the second, only its grants, its workdir
-  and temporary files, the gateway, git and Python may: not other domains, ports
+  and temporary files, the gateway, git and Python may, and a granted GitHub sign-in
+  must work: not other domains, ports
   or files, the Keychain, other processes, host sockets or undeclared variables.
   Its conversation must survive a gateway restart, and retiring it must end every
   process of its sandbox. Links the agent plants, folders it closes and folders it
   tries to swap for links must neither grant it anything at its next launch nor
-  prevent that launch, and a sign-in renewed inside must reach the account. A host
+  prevent that launch, and a sign-in renewed inside must reach the account, whose
+  own hooks, settings and instruction files must stay as they were. Retiring the
+  agent must archive its held work and conversation. An agent whose archetype gains
+  and then loses `[sandbox]` must enter and leave it, on Claude in the same
+  conversation and on Codex in a fresh one handed the history. A host
   whose sandbox runtime cannot be installed must refuse the agent by name. On the
   Claude leg, sandboxed agents whose sign-in is only in the Keychain must be
   refused with the reason, open no incident, and leave an ordinary Claude agent
