@@ -926,10 +926,11 @@ defmodule Tightbeam.Identity do
   # manifest's qualified root archetype gives the name it has to be installed
   # under, whatever its repository is called. Without one, its folder names it.
   defp fetched_bundle_name!(bundle_dir, source) do
-    path = Path.join(bundle_dir, "manifest.toml")
+    bytes = File.read!(Path.join(bundle_dir, "manifest.toml"))
+    manifest = bundle_manifest!(bytes, "#{GithubSource.describe(source)} manifest.toml")
 
     name =
-      case String.split(bundle_manifest!(File.read!(path), path).root_archetype, ".", parts: 2) do
+      case String.split(manifest.root_archetype, ".", parts: 2) do
         [name, _archetype] -> name
         [_unqualified] -> Path.basename(source.path || source.repo)
       end

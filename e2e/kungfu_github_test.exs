@@ -199,6 +199,7 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
       [[sentinels]]
       name = "watch"
       command = "sentinels/watch"
+      requires = []
       """,
       "archetypes/lead.toml" => """
       name = "lead"
