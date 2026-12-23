@@ -36,7 +36,6 @@ pub const SYSTEM_READ_PATHS: &[&str] = &[
     "/private/etc",
     "/private/var/select",
     "/private/var/db/timezone",
-    "/private/var/db/xcode_select_link",
     "/Library/Apple",
     "/Library/Developer",
     "/Library/Perl",
@@ -57,9 +56,15 @@ pub const SYSTEM_READ_PATHS: &[&str] = &[
     "/opt/homebrew/share",
 ];
 
-/// The links at the root, as patterns. A plain `/var` would open everything
-/// under `/private/var`.
-const ROOT_LINKS: [&str; 3] = ["/va[r]", "/tm[p]", "/et[c]"];
+/// Links that programs read as links, as patterns: the runtime grants what a plain
+/// path leads to instead, and `/var` would open everything under `/private/var`.
+/// Apple's git, clang and python3 find the selected Xcode by the last one.
+const LINKS: [&str; 4] = [
+    "/va[r]",
+    "/tm[p]",
+    "/et[c]",
+    "/private/var/db/xcode_select_lin[k]",
+];
 
 /// Where other users of the runtime keep temporary files.
 const SHARED_TEMP: [&str; 2] = ["/tmp/claude", "/private/tmp/claude"];
@@ -103,7 +108,7 @@ impl Host {
     ) -> Result<(), String> {
         // No socket works by default, not even one the agent makes itself.
         settings["network"]["allowUnixSockets"] = json!([launch.temp]);
-        let mut also_read = ROOT_LINKS.map(String::from).to_vec();
+        let mut also_read = LINKS.map(String::from).to_vec();
         for switch in launch.switches {
             match switch.as_str() {
                 "allowPty" => {
