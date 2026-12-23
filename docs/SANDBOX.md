@@ -126,6 +126,11 @@ weaker or behave differently:
   programs stop at that, so `HOME` is an empty folder of the agent's own, with
   links to what is granted under the user's home. It is new at every start.
   An archetype that grants all of `~` keeps the user's own `HOME`.
+- **A granted folder stays where it is.** An agent can change everything in a
+  folder it may write, but cannot rename, delete or replace the folder itself, nor
+  a file granted by name.
+- **`mktemp` needs a template**, such as `mktemp "$TMPDIR/XXXXXX"`. Without one it
+  uses the user's own temporary folder, which is hidden.
 - **Unix sockets** work only in the agent's own temporary directory.
 - **Listening on a port is refused**, so an agent cannot run a development server
   or reach one of its own on loopback. Antigravity cannot start without local
@@ -137,7 +142,7 @@ weaker or behave differently:
 - **Terminals.** A command that asks for a terminal of its own fails. Codex
   usually runs it again without one. Antigravity needs one for every command, so
   an Antigravity agent can also open that user's other terminal windows.
-- **Not proven yet.** Claude and Codex have run in this sandbox. Pi, Antigravity
+- **Not proven yet.** Claude, Codex and Antigravity have run in this sandbox. Pi
   and Cursor agents have not.
 - **Certificates.** Apple's own `curl` and `python3` cannot verify some sites'
   certificates, even when the domain is granted.

@@ -244,7 +244,7 @@ defmodule Tightbeam.Sandbox do
 
     "changeable=\n" <>
       "if command -v chflags >/dev/null; then " <>
-      "changeable='( -flags +uchg -exec chflags -h nouchg {} ; -o -true )'; fi\n" <>
+      "changeable='( -flags +uchg,uappnd -exec chflags -h nouchg,nouappnd {} ; -o -true )'; fi\n" <>
       "find #{path} $changeable -type d ! -perm -700 -exec chmod u+rwx {} \\; 2>/dev/null || :"
   end
 

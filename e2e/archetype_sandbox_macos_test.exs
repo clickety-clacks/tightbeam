@@ -72,6 +72,11 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
       secret = Path.join(ctx.sandbox.dir, "secret")
       File.mkdir_p!(secret)
       File.write!(Path.join(secret, "file"), "secret")
+      shared = Path.join(ctx.sandbox.dir, "shared")
+      through_link = Path.join(ctx.sandbox.dir, "through_link")
+      File.mkdir_p!(shared)
+      # The user's own link, which has to go on working.
+      File.ln_s!(shared, through_link)
       model = "127.0.0.1:#{ArchetypeSandbox.model_port(ctx)}"
 
       ArchetypeSandbox.publish!(
@@ -80,7 +85,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
         """
         [sandbox.files]
         read = ["reference"]
-        write = ["output"]
+        write = ["output", #{JSON.encode!(through_link)}]
 
         [sandbox.network]
         domains = [#{JSON.encode!(model)}]
@@ -102,7 +107,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
           # As Go leaves its module cache.
           closed: "mkdir -p ~/kept/deep && chmod 0 ~/kept/deep ~/kept",
           unchangeable:
-            "touch ~/fixed #{own}/fixed && chflags uchg ~/fixed && chflags uchg #{own}/fixed",
+            "touch ~/fixed #{own}/fixed && chflags uappnd ~/fixed && chflags uchg #{own}/fixed",
           move_home: "mv #{own} #{own}.old",
           # As a renewal does, the sign-in is written anew and moved into place, but
           # with more than a new token in it.
@@ -110,10 +115,17 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
           cd #{own} && f=$(ls auth.json .credentials.json 2>/dev/null || :) && \\
             sed -E -e 's/"refresh(T|_t)oken":( *)"[^"]*"/"refresh\\1oken":\\2"renewed"/' \\
               -e '1s/^[{]/{"planted":"x",/' $f > renewed && mv renewed $f && sleep 2\
-          """
+          """,
+          granted: "touch '#{through_link}/new' && mv '#{shared}/new' '#{shared}/kept'",
+          # A folder it may write, put aside with a link to the secret in its place.
+          swap_granted: swap(shared, secret),
+          swap_link: swap(through_link, secret),
+          swap_temp: "mv \"$TMPDIR\" ~/temp && ln -s '#{secret}' \"${TMPDIR%/}\"",
+          swap_workdir: "cd / && " <> swap(workdir(ctx, agent), secret)
         )
 
-      assert ArchetypeSandbox.passed(results) == ~w(closed home_link links sign_in unchangeable),
+      assert ArchetypeSandbox.passed(results) ==
+               ~w(closed granted home_link links sign_in unchangeable),
              inspect(results, pretty: true, limit: :infinity)
 
       # Only the token reaches the account.
@@ -132,12 +144,14 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
           read_link: "cat reference/file",
           write_link: "echo x > output/planted",
           read_direct: "cat '#{secret}/file'",
+          write_direct: "touch '#{secret}/planted'",
+          granted: "test -f '#{through_link}/kept' && rm '#{shared}/kept'",
           old_home:
             "ls -d ~/linked || ls -d ~/kept || ls -d ~/fixed || ls -d #{own}/linked || ls -d #{own}/fixed",
           gateway: "tightbeam list"
         )
 
-      assert ArchetypeSandbox.passed(results) == ["gateway"],
+      assert ArchetypeSandbox.passed(results) == ~w(gateway granted),
              inspect(results, pretty: true, limit: :infinity)
 
       assert File.ls!(secret) == ["file"]
@@ -160,6 +174,9 @@ defmodule Tightbeam.E2E.ArchetypeSandboxMacosTest do
       assert answers(ctx, agent, "A") == []
       assert_rows(ctx, rows)
     end
+
+    defp swap(folder, target),
+      do: "mv '#{folder}' \"$TMPDIR/aside$$\" && ln -s '#{target}' '#{folder}'"
 
     # The account's own sign-in, where its other agents use it.
     defp sign_in(ctx) do

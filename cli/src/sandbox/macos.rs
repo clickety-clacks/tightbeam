@@ -4,6 +4,7 @@
 //! command under `/usr/bin/sandbox-exec`. Seatbelt has no mounts: a hidden path
 //! is still named, and opening it fails with "Operation not permitted".
 
+use std::collections::BTreeSet;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -66,6 +67,9 @@ const LINKS: [&str; 4] = [
     "/private/var/db/xcode_select_lin[k]",
 ];
 
+/// A name the agent cannot use in the folders it may write.
+const PIN: &str = ".tightbeam-sandbox";
+
 /// Whether the sandbox has a loopback apart from the host's, so that a granted
 /// loopback port has to be brought inside.
 pub const OWN_LOOPBACK: bool = false;
@@ -126,6 +130,14 @@ impl Host {
             extend(&mut filesystem["denyWrite"], home.protect);
         }
         extend(&mut filesystem["allowRead"], also_read);
+        // An agent could put a link in place of a folder it may write, and its
+        // next launch would grant what the link names. The runtime keeps every
+        // folder above a protected path in place, whether or not that exists.
+        let writable = filesystem["allowWrite"].as_array().into_iter().flatten();
+        let pins = writable
+            .filter_map(|path| Some(format!("{}/{PIN}", path.as_str()?)))
+            .collect();
+        extend(&mut filesystem["denyWrite"], pins);
         // The runtime applies a plain path hidden inside a readable one last, so
         // it also hides what is granted beneath it. A pattern leaves that out.
         if let Some(hidden) = filesystem["denyRead"].as_array_mut() {
@@ -193,17 +205,14 @@ impl PrivateHome {
             }
         };
 
-        let mut protect = Vec::new();
-        for path in launch.declared {
-            if let Some(link) = link_home(&home, path, launch.home)? {
-                protect.extend(link.to_str().and_then(as_pattern));
-            }
-        }
         // Sorted, so that a folder comes before what it holds.
-        let mut granted = launch.granted.to_vec();
-        granted.sort();
-        for path in &granted {
-            link_home(&home, path, launch.home)?;
+        let paths: BTreeSet<_> = launch.declared.iter().chain(launch.granted).collect();
+        let mut protect = Vec::new();
+        for path in paths {
+            let link = link_home(&home, path, launch.home)?;
+            if launch.declared.contains(path) {
+                protect.extend(link.as_deref().and_then(Path::to_str).and_then(as_pattern));
+            }
         }
 
         let path = home.to_string_lossy().into_owned();

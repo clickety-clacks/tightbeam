@@ -503,7 +503,18 @@ impl Node {
 fn remove(root: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     const CHANGEABLE: &[&str] = &[
-        "(", "-flags", "+uchg", "-exec", "chflags", "-h", "nouchg", "{}", ";", "-o", "-true", ")",
+        "(",
+        "-flags",
+        "+uchg,uappnd",
+        "-exec",
+        "chflags",
+        "-h",
+        "nouchg,nouappnd",
+        "{}",
+        ";",
+        "-o",
+        "-true",
+        ")",
     ];
     #[cfg(not(target_os = "macos"))]
     const CHANGEABLE: &[&str] = &[];
