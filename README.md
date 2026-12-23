@@ -1,5 +1,7 @@
 # Tightbeam
 
+Open source agent orchestration, with deterministic rules for non-deterministic agents.
+
 Tightbeam is like a machined part for running models in their own harness and taking care of everything else they need to function as an organization. The native harnesses are already great at orchestrating subagents, so Tightbeam leaves that to them. You can install Tightbeam by pointing your coding agent at this README.
 
 Just want to try it? [Use the quick install](#quick-install).
