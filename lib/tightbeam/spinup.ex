@@ -111,12 +111,15 @@ defmodule Tightbeam.Spinup do
     if status == 0 and sandbox_runtime_installed?(target, package) do
       {:ok, Path.join(package, "dist/cli.js")}
     else
+      # npm quotes registry replies, which read like a provider's in an error.
+      Logger.warning("installing #{pinned} on #{target.host_name} failed: #{String.trim(output)}")
+
       {:error,
        %{
          code: "sandbox_unavailable",
          message:
-           "host #{target.host_name} cannot run sandboxed archetypes: installing #{pinned} " <>
-             "into #{install_dir} failed: #{String.trim(output)}"
+           "host #{target.host_name} cannot run sandboxed archetypes: npm could not install " <>
+             "#{pinned} into #{install_dir} (exit #{status}); the gateway log has its output"
        }}
     end
   end

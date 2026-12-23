@@ -75,7 +75,7 @@
     {
       "id": "HB-15-SANDBOX",
       "title": "Archetype sandbox needs",
-      "description": "Implement sandbox_needs/3: the model API and sign-in renewal hosts, the extra paths, programs and environment names the harness needs inside an archetype sandbox, and where its home keeps other sessions' conversations so they can be hidden. State in docs/SANDBOX.md what a sandboxed session can still see of them. The core applies the answer without knowing the harness."
+      "description": "Implement sandbox_needs/3 and sandbox_home/2: the model API and sign-in renewal hosts, the extra paths, programs and environment names the harness needs inside an archetype sandbox, and which sign-in, settings and lasting files the session's private home has. Never ask to write the home other sessions use, apart from its conversation folder. State in docs/SANDBOX.md what a sandboxed session can still see of other sessions. The core applies the answer without knowing the harness."
     }
   ],
   "constant_accessor_callbacks": [
@@ -242,11 +242,11 @@
       ],
       "oracle": "on a host with no sign-in and a vendor command that fails, the harness says plainly that nothing is due for renewal, and asking it to renew is refused with a reason or reported as not renewed, never as renewed"
     },
-    "sandbox_needs": {
+    "sandbox_needs/sandbox_home": {
       "required_cases": [
         "declared"
       ],
-      "oracle": "domains are hosts without a scheme or path, environment entries are variable names, every path is absolute, and a harness that hides other sessions' conversations keeps this session's own writable beneath"
+      "oracle": "domains are hosts without a scheme or path, environment entries are variable names, every path is absolute, the private home names its sign-in, and no harness asks to write the home other sessions use"
     }
   },
   "wire_projection_fields": [

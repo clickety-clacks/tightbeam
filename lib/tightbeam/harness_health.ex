@@ -989,7 +989,18 @@ defmodule Tightbeam.HarnessHealth do
       :typed_account_auth?,
       typed_account_auth_rejection?(ErrorDiagnostic.classified(reason))
     )
+    |> own_process_failure(session)
   end
+
+  # A sandboxed session's harness process serves nobody else. One that does not
+  # start, or was refused, says nothing about the harness on this host.
+  defp own_process_failure(%{class: "adapter_unavailable"} = assessment, session) do
+    if Tightbeam.Sandbox.sandboxed?(session),
+      do: %{assessment | class: nil, replay_class: assessment.replay_class && "unclassified"},
+      else: assessment
+  end
+
+  defp own_process_failure(assessment, _session), do: assessment
 
   def typed_account_auth_rejection?({:http_status, 401}), do: true
 

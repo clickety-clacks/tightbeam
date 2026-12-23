@@ -128,6 +128,13 @@ defmodule Tightbeam.Harness.Cursor do
   @impl true
   def home_projected(home, %{config: config} = context) do
     prepare_projection_runtime!(home)
+
+    # The execution account reaches its homes through the workspace group.
+    with true <- Tightbeam.Homes.sandbox_home?(home), {:ok, gid} <- workspace_gid() do
+      :ok = :file.change_group(home, gid)
+      File.chmod!(home, 0o2770)
+    end
+
     grant_bank_access!(context.base_dir, Map.get(config, :cursor_execution_home))
 
     sha256 =
@@ -489,8 +496,14 @@ defmodule Tightbeam.Harness.Cursor do
 
   def harvest_credential(_target, _home), do: nil
 
-  # Cursor keeps its conversations side by side in one home, so a sandbox cannot
-  # hide the other sessions there. It runs as its own user, from that user's home.
+  # Cursor takes its key from the environment and keeps its conversations in its
+  # home, so a sandboxed session's are in its private one.
+  @impl true
+  def sandbox_home(_target, account_home),
+    do: Support.sandbox_home(account_home, keep: ["acp-sessions", "chats", "projects"])
+
+  # Cursor runs as its own user, from that user's home. What it writes there is
+  # the sandbox's own and goes with it.
   @impl true
   def sandbox_needs(_target, _home, _context) do
     execution = execution_home(nil)
@@ -500,8 +513,7 @@ defmodule Tightbeam.Harness.Cursor do
       read: [
         Path.join(execution, ".local/share/cursor-agent"),
         Path.join(execution, ".cursor/hooks.json")
-      ],
-      write: [Path.join(execution, ".config/cursor"), Path.join(execution, ".cache")]
+      ]
     )
   end
 

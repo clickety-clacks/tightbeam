@@ -29,7 +29,7 @@ impl Proxy {
 }
 
 fn sandbox_proxy() -> Option<Proxy> {
-    if std::env::var("SANDBOX_RUNTIME").ok()? != "1" {
+    if std::env::var(super::MARKER).ok()? != "1" {
         return None;
     }
     let url = Url::parse(&std::env::var("HTTP_PROXY").ok()?).ok()?;

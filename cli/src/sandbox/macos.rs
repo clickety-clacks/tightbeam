@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
+use super::{Environment, Launch};
 use serde_json::{Map, Value};
 
 pub const SYSTEM_READ_PATHS: &[&str] = &[];
@@ -22,5 +23,13 @@ impl Host {
         Vec::new()
     }
 
-    pub fn configure(&self, _settings: &mut Map<String, Value>) {}
+    /// Finish the settings, and change the environment, for this system.
+    pub fn configure(
+        &self,
+        _settings: &mut Map<String, Value>,
+        _environment: &mut Environment,
+        _launch: &Launch,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }

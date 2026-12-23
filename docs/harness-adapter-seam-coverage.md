@@ -137,11 +137,14 @@ credential provider from `credential_provider/0` and
 
 ## Sandbox seam
 
-`sandbox_needs/3` is required: each harness names the domains, paths, programs
-and environment variables it needs inside an archetype's sandbox, and the paths
-in its home that belong to other sessions. The shared conformance suite checks
-the `sandbox_needs` vector for every registered harness. `Tightbeam.Sandbox`
-builds the launch from that answer and never matches on a harness.
+`sandbox_needs/3` and `sandbox_home/2` are required. The first names the domains,
+paths, programs and environment variables a harness needs inside an archetype's
+sandbox, or refuses the launch. The second says what a sandboxed session's
+private home starts with: the account's sign-in, settings to copy, and what
+outlives a launch. The shared conformance suite checks both for every registered
+harness, and that no harness asks to write the home other sessions use.
+`Tightbeam.Sandbox` builds the launch from the answers and never matches on a
+harness.
 
 ## Findings
 

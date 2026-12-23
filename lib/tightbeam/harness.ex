@@ -332,39 +332,59 @@ defmodule Tightbeam.Harness do
   @callback renews_as_account_writer?() :: boolean()
 
   @typedoc """
-  What a harness needs inside an archetype sandbox, beyond its home, the workdir
-  and the pinned adapters, which every sandboxed session gets.
+  What a harness needs inside an archetype sandbox, beyond its private home, the
+  workdir and the pinned adapters, which every sandboxed session gets.
 
     * `domains` - its model API and sign-in renewal endpoints: `host`, `*.host`,
       optionally with `:port`.
     * `read`, `write` - absolute paths it reads or writes while running. A write
-      path is created when it is missing.
-    * `hide` - paths inside its home that hold other sessions' conversations.
-      A `write` path under one stays visible.
+      path is created when it is missing. Never name one that holds something
+      another session runs or takes as instructions.
+    * `protect` - paths inside its home that Tightbeam writes, read-only here.
     * `executables` - programs it starts from outside the system directories: a
       name on `PATH`, an absolute path, or `$NAME` for a path in a variable.
     * `env` - host variables it reads that its launch plan does not set.
+    * `switches` - sandbox-runtime settings it cannot run without on macOS, such
+      as `allowPty`. Linux ignores them.
   """
   @type sandbox_needs :: %{
           domains: [String.t()],
           read: [String.t()],
           write: [String.t()],
-          hide: [String.t()],
+          protect: [String.t()],
           executables: [String.t()],
-          env: [String.t()]
+          env: [String.t()],
+          switches: [String.t()]
         }
+
+  @doc """
+  What a sandboxed session's private home starts with, taken from the home the
+  account's other sessions use. Each entry is its path in the home and the file
+  it comes from.
+
+    * `sign_in` - the account's sign-in. It is kept in step both ways while the
+      session runs, so a renewal on either side reaches the other.
+    * `copy` - settings the harness needs, copied afresh at every launch.
+    * `keep` - names (with `*`) at the top of the home that outlive a launch.
+  """
+  @callback sandbox_home(target(), String.t()) :: %{
+              sign_in: [{String.t(), String.t()}],
+              copy: [{String.t(), String.t()}],
+              keep: [String.t()]
+            }
 
   @doc """
   Declare what this harness needs inside an archetype sandbox (`docs/SANDBOX.md`).
 
   The context has the session's `workdir`, the harness's `shared_home` on the
-  host, and `env`, the variables its launch plan sets.
+  host, and `env`, the variables its launch plan sets. `{:refuse, message}` stops
+  the launch and shows the message.
   """
   @callback sandbox_needs(target(), String.t(), %{
               workdir: String.t(),
               shared_home: String.t(),
               env: %{optional(String.t()) => String.t()}
-            }) :: sandbox_needs()
+            }) :: sandbox_needs() | {:refuse, String.t()}
 
   @callback materialize_skills(target(), String.t(), map()) :: map()
   @callback credential_ready?(target(), String.t()) :: boolean()

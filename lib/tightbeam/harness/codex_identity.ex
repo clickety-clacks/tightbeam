@@ -6,8 +6,12 @@ defmodule Tightbeam.Harness.CodexIdentity do
   @relative_dir "codex-context"
   @max_bytes 1_048_576
 
-  @doc "Where every session's snapshot is on the host. The hook marks its own as read there."
-  def directory(base_dir), do: Path.join(base_dir, @relative_dir)
+  # Sessions share one directory on a host, except that a sandboxed one has its
+  # own: the hook marks the snapshot as read beside it. The agent can write there,
+  # so files are staged outside it and renamed in.
+  defp directory(target) do
+    target[:session_identity_dir] || Path.join(target.host_config.base_dir, @relative_dir)
+  end
 
   @doc "The stock Codex SessionStart hook reads a snapshot by its engine thread ID."
   def hook_settings(rails) do
@@ -35,7 +39,7 @@ defmodule Tightbeam.Harness.CodexIdentity do
     with :ok <- valid_session_id(session_id),
          :ok <- valid_guidance(snapshot) do
       if Support.local?(target) do
-        project_local(target.host_config.base_dir, session_id, snapshot)
+        project_local(directory(target), session_id, snapshot)
       else
         project_remote(target, session_id, snapshot)
       end
@@ -64,7 +68,7 @@ defmodule Tightbeam.Harness.CodexIdentity do
   @doc "The adapter gate must observe the hook, not just a successful model turn."
   def verify_hook(target, session_id) do
     if Support.local?(target) do
-      base = Path.join(target.host_config.base_dir, @relative_dir)
+      base = directory(target)
 
       with {:ok, guidance} <- File.read(Path.join(base, session_id)),
            {:ok, seen} <- File.read(Path.join(base, session_id <> ".seen")),
@@ -92,11 +96,10 @@ defmodule Tightbeam.Harness.CodexIdentity do
          {:codex_identity_projection_failed, "Codex guidance exceeds #{@max_bytes} bytes"}}
   end
 
-  defp project_local(base_dir, session_id, guidance) do
-    directory = Path.join(base_dir, @relative_dir)
+  defp project_local(directory, session_id, guidance) do
     File.mkdir_p!(directory)
     path = Path.join(directory, session_id)
-    temporary = path <> ".#{System.unique_integer([:positive])}.tmp"
+    temporary = "#{directory}.#{session_id}.#{System.unique_integer([:positive])}.tmp"
 
     try do
       File.write!(temporary, guidance)
@@ -109,12 +112,12 @@ defmodule Tightbeam.Harness.CodexIdentity do
   end
 
   defp project_remote(target, session_id, guidance) do
-    remote_dir = Path.join(target.host_config.base_dir, @relative_dir)
+    remote_dir = directory(target)
     staging = Path.join([target.base_dir, "staging", target.host_name, @relative_dir])
     File.mkdir_p!(staging)
     name = "#{session_id}.#{System.unique_integer([:positive])}.tmp"
     local_path = Path.join(staging, name)
-    remote_path = Path.join(remote_dir, name)
+    remote_path = "#{remote_dir}.#{name}"
 
     try do
       File.write!(local_path, guidance)
@@ -150,7 +153,7 @@ defmodule Tightbeam.Harness.CodexIdentity do
   end
 
   defp verify_remote_hook(target, session_id) do
-    base = Path.join(target.host_config.base_dir, @relative_dir)
+    base = directory(target)
 
     script =
       "const f=require('node:fs'),c=require('node:crypto'),p=require('node:path');" <>
@@ -195,13 +198,14 @@ defmodule Tightbeam.Harness.CodexIdentity do
     };
     (async()=>{try {
       const event=JSON.parse(fs.readFileSync(0,"utf8"));
-      const sid=event.session_id,base=process.env.TIGHTBEAM_HOME;
+      const sid=event.session_id,home=process.env.TIGHTBEAM_HOME;
+      const base=process.env.TIGHTBEAM_SESSION_IDENTITY_DIR||(home&&path.join(home,"#{@relative_dir}"));
       if(typeof sid!=="string"||! /^[A-Za-z0-9_-]{1,128}$/.test(sid)||!base) fail("invalid session or home");
       else {
-        const bytes=fs.readFileSync(path.join(base,"#{@relative_dir}",sid));
+        const bytes=fs.readFileSync(path.join(base,sid));
         if(bytes.length>#{@max_bytes}) fail("snapshot exceeds #{@max_bytes} bytes");
         else {
-          fs.writeFileSync(path.join(base,"#{@relative_dir}",sid+".seen"),crypto.createHash("sha256").update(bytes).digest("hex"),{mode:0o600});
+          fs.writeFileSync(path.join(base,sid+".seen"),crypto.createHash("sha256").update(bytes).digest("hex"),{mode:0o600});
           const snapshot=bytes.toString("utf8");
           if(await previouslyDelivered(event.transcript_path,snapshot)) process.stdout.write("{}");
           else process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:snapshot}}));

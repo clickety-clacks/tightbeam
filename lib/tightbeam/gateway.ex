@@ -5887,12 +5887,20 @@ defmodule Tightbeam.Gateway do
     :ok
   end
 
+  # The home a session's conversation is served from: the account's, or a
+  # sandboxed session's own.
+  defp pinned_home_key(session, harness, slot) do
+    if Tightbeam.Sandbox.sandboxed?(session),
+      do: Harness.session_slot_adapter_key(Harness.module!(harness), session, slot),
+      else: {harness, slot, session.host}
+  end
+
   defp pin_home_to_session_model(config, session, harness, slot) do
     deliver_opts = if config[:sh], do: [sh: config.sh], else: []
 
     Placement.deliver_home(
       config,
-      {harness, slot, session.host},
+      pinned_home_key(session, harness, slot),
       Keyword.put(deliver_opts, :model, session.model)
     )
   end
@@ -11462,7 +11470,7 @@ defmodule Tightbeam.Gateway do
       with_home_pin_lock(harness_atom, session.host, slot, fn ->
         Placement.deliver_home(
           config,
-          {harness_atom, slot, session.host},
+          pinned_home_key(destination, harness_atom, slot),
           Keyword.put(deliver_opts, :model, model)
         )
 
@@ -14204,7 +14212,12 @@ defmodule Tightbeam.Gateway do
         )
       end)
 
-      Enum.each(retired, &close_sandbox_workers(coordinator, db, &1.session_key))
+      if Tightbeam.FeatureFlags.archetype_sandbox?() do
+        for %{session: session} <- retired do
+          close_sandbox_workers(coordinator, db, session.session_key)
+          Placement.remove_sandbox(config, session)
+        end
+      end
 
       worker_sessions
       |> Enum.group_by(& &1.placement_key)

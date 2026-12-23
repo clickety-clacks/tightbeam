@@ -304,8 +304,11 @@ defmodule Tightbeam.Harness.Claude do
   def owned_home_entries,
     do: Support.owned_home_entries("settings.json")
 
-  # Claude files each conversation under a directory named for its cwd. The other
-  # entries hold per-conversation or per-process state of every session here.
+  @impl true
+  def sandbox_home(_target, account_home),
+    do: Support.sandbox_home(account_home, sign_in: [@credential_file])
+
+  # Claude files each conversation under a directory named for its cwd.
   @impl true
   def sandbox_needs(_target, home, context) do
     projects = Path.join(context.shared_home, "projects")
@@ -315,13 +318,7 @@ defmodule Tightbeam.Harness.Claude do
     Support.sandbox_needs(
       domains: [Tightbeam.Sandbox.url_domain(base_url), "platform.claude.com"],
       write: [own],
-      hide: [
-        projects
-        | Enum.map(
-            ~w(file-history paste-cache session-env sessions shell-snapshots),
-            &Path.join(home, &1)
-          )
-      ],
+      protect: [Path.join(home, "settings.json")],
       executables: ["$CLAUDE_CODE_EXECUTABLE"],
       env: ["CLAUDE_CODE_EXECUTABLE"]
     )

@@ -40,24 +40,33 @@ archetype without `[sandbox]` runs as it always has.
 - Paths are absolute, start with `~/` (the home of the user the harness runs
   as), or are relative to the agent's workdir. There are no globs.
 - A granted path that does not exist on the host at launch is skipped, with a
-  line in the gateway log.
+  line in the harness's error log. So is a `deny` path, which then hides nothing.
+- Links you make outside the folders an agent can write work as usual. A link
+  inside one could be the agent's own, so a grant that leads through it is
+  skipped too.
+- Think before granting `write` on a folder that programs outside the sandbox run
+  from or read settings in, such as a folder on your `PATH`.
 - `network.domains` takes `host`, `*.host` and `host:port`.
+  A name that leads to the harness's own host works only if that address is listed
+  as well, such as `127.0.0.1:8443`.
 - `credentials.env` passes named environment variables of the harness process
   through. `credentials.files` grants reading of named files.
 
 A change takes effect when the agent's harness next starts. Publishing a
 manifest that adds or removes `[sandbox]` moves the archetype's agents in or out
-at their next turn. They keep their conversations, except that a Codex agent
-entering a sandbox starts a fresh one: the Codex process it leaves goes on
-holding the old conversation until it is idle or restarts.
+at their next turn. They keep their conversations, with two exceptions. A Codex
+agent entering a sandbox starts a fresh one, because the Codex process it leaves
+goes on holding the old one until it is idle or restarts. A Cursor agent starts a
+fresh one both ways.
 
 ## What a sandboxed agent has without any grant
 
 - **Files.** It reads the operating system and its toolchain (`/usr`, `/bin`,
   `/sbin`, `/lib*`, `/etc`, `/nix/store`), Node, the harness and the Tightbeam
-  CLI. It reads and writes its own workdir, its harness home and a private
-  temporary directory, `.tightbeam/tmp` in the workdir. The user's home, other
-  agents' workdirs, `/run`, `/var` and the host's `/tmp` are hidden.
+  CLI. It reads and writes its own workdir, a harness home of its own, a private
+  temporary directory and its harness's conversation folder. The user's home,
+  the account's shared harness home, other agents' workdirs, `/run`, `/var` and
+  the host's `/tmp` are hidden.
 - **Network.** It reaches the Tightbeam gateway and the endpoints its harness
   needs. Programs reach them through a proxy named in `HTTP_PROXY` and
   `HTTPS_PROXY`. There is no other network and no name lookup, so a program that
@@ -71,9 +80,18 @@ holding the old conversation until it is idle or restarts.
 
 A harness configured with an endpoint of its own, such as a custom Codex model
 provider or an `ANTHROPIC_BASE_URL` in the gateway's environment, needs that
-domain in `network.domains` and any variable it reads in `credentials.env`. The
-same goes for a GitHub sign-in made with `tightbeam onboard github`: list
-`auth/github/gh` in Tightbeam's base directory under `credentials.files`.
+domain in `network.domains` and any variable it reads in `credentials.env`.
+
+A GitHub sign-in made with `tightbeam onboard github` is not included. To let an
+archetype use it, add this, with your own base directory if you moved it:
+
+```toml
+[sandbox.network]
+domains = ["github.com", "api.github.com"]
+
+[sandbox.credentials]
+files = ["~/.tightbeam/auth/github/gh"]
+```
 
 ## Refusals
 
@@ -88,23 +106,28 @@ never runs without its sandbox.
 
 ## Agents that share an account
 
-Agents on one account share a harness home, so a sandboxed agent can read and
-change what the harness keeps there, including the account's sign-in. Where the
-harness files conversations separately, the others are hidden. Codex agents can
-also read and change each other's Tightbeam instructions, which Codex reads from
-one directory (`codex-context`).
+Agents without a sandbox share their account's harness home, with its settings,
+hooks, skills and tool servers. A sandboxed agent has a private home instead, in
+`sandboxes/<session>/home` in the base directory, so it can change none of
+those. Tightbeam makes the home afresh at every launch with the account's
+sign-in, Tightbeam's own hooks and skills, and for Codex, Pi and Antigravity a
+copy of the account's settings file. Anything else you added to the account's
+home, such as your own hooks or skills, is not there.
+
+The sign-in is the one thing kept in step both ways while the agent runs,
+because the harness renews it. An agent can therefore read the account's
+sign-in, and could spoil it.
+
+Conversations stay in the account's shared folder, so an agent keeps its own when
+it enters or leaves a sandbox:
 
 | Harness | Other agents' conversations on the same account |
 | --- | --- |
-| Claude | Hidden. The prompt history (`history.jsonl`), `todos`, `tasks`, `plans` and `.claude.json` are shared and stay visible. |
-| Pi | Hidden. |
-| Codex | Visible: Codex files conversations by date and keeps history in shared databases. |
-| Antigravity | Visible: conversations share one profile. |
-| Cursor | Visible: conversations share one home. |
+| Claude, Pi | Hidden. |
+| Codex, Antigravity | Visible and writable: the harness files them together. |
+| Cursor | Hidden. A Cursor agent starts a fresh conversation when it enters or leaves a sandbox. |
 
-A harness home also holds settings and hooks that other agents on the account
-load, so a sandboxed agent that must not influence them needs an account of its
-own.
+Give an agent an account of its own where that matters.
 
 Cursor runs as its own user through its installed launcher, so sandboxed Cursor
 agents need the launcher reinstalled from this version, and that user must be
@@ -119,10 +142,18 @@ adapter. Agents without a sandbox keep their adapter keys and launch commands.
 
 `lib/tightbeam/sandbox.ex` checks the manifest and builds one JSON launch
 description from the manifest, the session and what the harness declares through
-`sandbox_needs/3`. The launch command puts `tightbeam sandbox-exec '<spec>' --`
-in front of the harness binary, on whichever host the harness runs. There
+`sandbox_needs/3` and `sandbox_home/2`. The launch command puts
+`tightbeam sandbox-exec '<spec>' --` in front of the harness binary, on whichever
+host the harness runs. There
 `cli/src/sandbox/` checks the host, resolves the paths, writes the runtime's
 settings outside the agent's reach and starts the harness inside. A new harness
-implements `sandbox_needs/3` and needs nothing else here.
+implements those two and needs nothing else here.
+
+Tightbeam remembers in `sandboxes/archetypes` which archetypes were sandboxed. If
+the manifest of one is renamed, removed or refused, its agents do not start until
+a usable manifest has that name again. A sandbox that does not start is that
+agent's failure alone: it never marks the harness or the account unhealthy.
+
+Inside a sandbox `TIGHTBEAM_SANDBOX` is `1`.
 
 `[containment]` is a separate, older setting and does not affect this.

@@ -343,7 +343,7 @@ defmodule Tightbeam.Harness.Antigravity do
 
   @impl true
   def credential_ready?(target, home) do
-    if Tightbeam.Homes.login_home?(home),
+    if Tightbeam.Homes.own_profile?(home),
       do: native_ready(target, home) == :ok and signed_in?(target, home),
       else: native_ready(target) == :ok
   end
@@ -353,8 +353,18 @@ defmodule Tightbeam.Harness.Antigravity do
   defp signed_in?(target, home),
     do: Tightbeam.Homes.credential_ready?(target, home, [@token_file])
 
-  # Logins share conversations with the native home, so a session resumes on
-  # whichever login serves it.
+  @impl true
+  def sandbox_home(target, account_home) do
+    target
+    |> target_configuration()
+    |> account_config(account_home)
+    |> Map.fetch!(:home)
+    |> Support.sandbox_home(
+      sign_in: [@token_file],
+      copy: [Path.join([".gemini", "antigravity-cli", "settings.json"])]
+    )
+  end
+
   # The CLI keeps every session's conversations side by side in one profile, so a
   # sandbox cannot hide the other sessions of the same account.
   @impl true
@@ -373,13 +383,14 @@ defmodule Tightbeam.Harness.Antigravity do
             "oauth2.googleapis.com",
             "www.googleapis.com"
           ],
-      write:
-        [Map.get(context.env, "HOME", config.home)] ++
-          Enum.map(account_shared_entries(target, target.host_name), &elem(&1, 1)),
-      executables: List.wrap(config.binary)
+      write: Enum.map(account_shared_entries(target, target.host_name), &elem(&1, 1)),
+      executables: List.wrap(config.binary),
+      switches: ["allowLocalBinding", "allowPty", "enableWeakerNetworkIsolation"]
     )
   end
 
+  # Logins share conversations with the native home, so a session resumes on
+  # whichever login serves it.
   @impl true
   def account_shared_entries(target, _machine) do
     native = target_configuration(target).home
@@ -1177,12 +1188,14 @@ defmodule Tightbeam.Harness.Antigravity do
   # A login home signed in through the account API replaces the native home
   # for the adapter serving that login.
   defp account_config(config, home) do
-    if Tightbeam.Homes.login_home?(home), do: %{config | home: home}, else: config
+    if Tightbeam.Homes.own_profile?(home), do: %{config | home: home}, else: config
   end
 
   defp configured_native_home(home) when is_binary(home) do
     configured =
-      if Tightbeam.Homes.login_home?(home), do: nil, else: explicit_path(:antigravity_native_home)
+      if Tightbeam.Homes.own_profile?(home),
+        do: nil,
+        else: explicit_path(:antigravity_native_home)
 
     cond do
       home == "" ->

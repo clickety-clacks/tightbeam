@@ -166,6 +166,10 @@ defmodule Tightbeam.Harness.Fixture do
   end
 
   @impl true
+  def sandbox_home(_target, account_home),
+    do: Support.sandbox_home(account_home, sign_in: ["fixture.json"])
+
+  @impl true
   def sandbox_needs(_target, _home, context),
     do: Support.sandbox_needs(write: [Path.join(context.shared_home, "conversations")])
 

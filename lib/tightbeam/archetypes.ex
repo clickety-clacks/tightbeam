@@ -104,20 +104,45 @@ defmodule Tightbeam.Archetypes do
         end
       end)
 
-    # A sandboxed archetype can also be dropped above, for its guidance or skills.
     refused_sandboxes =
-      for {name, %{sandbox: %{}}} <- declared,
-          not is_map_key(archetypes, name),
-          into: refused_sandboxes,
-          do: {name, "its guidance or skills did not load"}
+      base_dir
+      |> known_sandboxed!(archetypes, declared, refused_sandboxes)
+      |> Map.new(&{&1, "it was sandboxed, and no usable manifest has that name now"})
+      |> Map.merge(refused_sandboxes)
+      |> Map.drop(Map.keys(archetypes))
 
     :persistent_term.put(@refused_sandboxes_key, refused_sandboxes)
     :persistent_term.put(@persist_key, {archetypes, fragments})
     archetypes
   end
 
-  # Sessions of an archetype whose manifest was refused still exist. When that
-  # manifest declares `[sandbox]`, they must not launch without one.
+  # The names that last meant a sandboxed archetype, kept on disk. A session keeps
+  # its archetype's name when the manifest is renamed, removed or refused, and
+  # must not run without its sandbox then. Only a usable manifest of that name
+  # without `[sandbox]` takes it off the list.
+  defp known_sandboxed!(base_dir, archetypes, declared, refused) do
+    path = Path.join([base_dir, "sandboxes", "archetypes"])
+
+    recorded =
+      case File.read(path) do
+        {:ok, text} -> String.split(text, "\n", trim: true)
+        {:error, :enoent} -> []
+      end
+
+    unsandboxed = for {name, archetype} <- archetypes, !archetype[:sandbox], do: name
+    sandboxed = for {name, %{sandbox: %{}}} <- declared, do: name
+
+    known = Enum.uniq(Enum.sort((recorded ++ sandboxed ++ Map.keys(refused)) -- unsandboxed))
+
+    if known != Enum.sort(recorded) do
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, Enum.map(known, &[&1, "\n"]))
+    end
+
+    known
+  end
+
+  # A refused manifest that declares `[sandbox]`, with the reason.
   defp refused_sandbox(path, base_dir, message) do
     bytes =
       case File.read(path) do
@@ -125,13 +150,13 @@ defmodule Tightbeam.Archetypes do
         {:error, _reason} -> ""
       end
 
-    if Regex.match?(~r/^\s*\[\s*sandbox\s*[\].]|^\s*sandbox\s*[.=]/m, bytes) do
-      name =
-        case Toml.decode(bytes) do
-          {:ok, manifest} -> manifest_name(manifest, path)
-          _ -> Path.basename(path, ".toml")
-        end
+    {name, declares?} =
+      case Toml.decode(bytes) do
+        {:ok, manifest} -> {manifest_name(manifest, path), is_map_key(manifest, "sandbox")}
+        _ -> {Path.basename(path, ".toml"), bytes =~ ~r/^\s*\[?\s*["']?sandbox\b/m}
+      end
 
+    if declares? do
       owner =
         Tightbeam.Identity.Provenance.owner_for_path(base_dir, Path.relative_to(path, base_dir))
 

@@ -18,6 +18,8 @@ defmodule Tightbeam.Sandbox do
   alias Tightbeam.{Archetypes, DB, FeatureFlags, Harness, Org, Placement}
   alias Tightbeam.Harness.Support
 
+  require Logger
+
   @package "@anthropic-ai/sandbox-runtime"
   @version "0.0.84"
 
@@ -174,30 +176,156 @@ defmodule Tightbeam.Sandbox do
     end
   end
 
-  @doc "Where a sandboxed session's private temporary files live."
-  @spec temp_dir(map(), String.t()) :: String.t()
-  def temp_dir(host_config, session_key),
-    do: Path.join([Placement.host_workdir_path(host_config, session_key), ".tightbeam", "tmp"])
+  @doc """
+  A sandboxed session's own directory on its host: the harness `home`, `tmp` and
+  `identity` in it are the session's to write. The directory itself is not, so an
+  agent cannot replace one of them with a link before its next launch.
+  """
+  @spec root(map(), String.t()) :: String.t()
+  def root(host_config, session_key) do
+    digest = :crypto.hash(:sha256, session_key) |> Base.encode16(case: :lower)
+    Path.join([host_config.base_dir, "sandboxes", binary_part(digest, 0, 16)])
+  end
+
+  @doc "The session's private harness home."
+  def home_dir(host_config, session_key), do: Path.join(root(host_config, session_key), "home")
+
+  @doc "Where the session's private temporary files live."
+  def temp_dir(host_config, session_key), do: Path.join(root(host_config, session_key), "tmp")
+
+  @doc "Where a harness that reads its session's instructions from a file finds them."
+  def identity_dir(host_config, session_key),
+    do: Path.join(root(host_config, session_key), "identity")
+
+  @doc """
+  Start a sandboxed session's private home afresh for a launch: whatever the agent
+  left there goes, except what `c:Tightbeam.Harness.sandbox_home/2` keeps, and the
+  account's sign-in and settings are copied in from the home it names.
+  """
+  @spec reset_home(map(), module(), String.t(), String.t()) :: String.t()
+  def reset_home(target, module, account_home, session_key) do
+    root = root(target.host_config, session_key)
+    home = Path.join(root, "home")
+    contents = module.sandbox_home(target, account_home)
+    q = &Support.shell_quote/1
+
+    kept = Enum.map_join(contents.keep, " ", &"! -name #{q.(&1)}")
+
+    copies =
+      for {entry, source} <- contents.sign_in ++ contents.copy do
+        to = Path.join(home, entry)
+
+        "if [ -f #{q.(source)} ]; then mkdir -p #{q.(Path.dirname(to))}; " <>
+          "cp -p #{q.(source)} #{q.(to)}; fi\n"
+      end
+
+    # A folder that would not go could still hold a link, and `cp` follows links.
+    cleared =
+      (contents.sign_in ++ contents.copy)
+      |> Enum.map(fn {entry, _source} -> Path.join(home, entry |> Path.split() |> hd()) end)
+      |> Enum.uniq()
+      |> Enum.map_join("\n", fn path ->
+        "if [ -e #{q.(path)} ] || [ -L #{q.(path)} ]; then echo #{q.("cannot clear #{path}")}; exit 1; fi"
+      end)
+
+    script = """
+    set -eu
+    mkdir -p #{q.(home)} #{q.(Path.join(root, "tmp"))} #{q.(Path.join(root, "identity"))}
+    chmod 700 #{q.(home)} 2>/dev/null || :
+    chmod 1777 #{q.(Path.join(root, "tmp"))}
+    #{open_folders(home)}
+    find #{q.(home)} -mindepth 1 -maxdepth 1 #{kept} -exec rm -rf -- {} + 2>/dev/null || :
+    #{cleared}
+    #{copies}
+    """
+
+    {output, status} = target.sh.(host_script(target, script))
+
+    if status != 0,
+      do: raise("could not prepare the sandbox home #{home} (exit #{status}): #{output}")
+
+    home
+  end
+
+  # An agent can close a folder of its own, and `rm` needs it open. This follows
+  # no link, so it changes nothing outside.
+  defp open_folders(directory) do
+    "find #{Support.shell_quote(directory)} -type d ! -perm -700 " <>
+      "-exec chmod u+rwx {} \\; 2>/dev/null || :"
+  end
+
+  @doc """
+  Remove links a sandboxed agent made at names Tightbeam writes in its workdir.
+  Tightbeam writes from outside the sandbox and would follow them. Name a folder
+  before what is in it.
+  """
+  @spec unlink(map(), String.t(), [String.t()]) :: :ok
+  def unlink(target, directory, names) do
+    script =
+      Enum.map_join(names, "\n", fn name ->
+        path = Support.shell_quote(Path.join(directory, name))
+        "if [ -L #{path} ]; then rm -f -- #{path}; fi"
+      end)
+
+    {output, status} = target.sh.(host_script(target, "set -e\n" <> script))
+    if status != 0, do: raise("could not clear links in #{directory}: #{output}")
+    :ok
+  end
+
+  @doc "Remove what a retired session's sandbox left on its host."
+  @spec remove(map(), map()) :: :ok
+  def remove(target, session) do
+    :persistent_term.erase({__MODULE__, :model, session.session_key})
+    root = root(target.host_config, session.session_key)
+
+    script = open_folders(root) <> "\nrm -rf -- #{Support.shell_quote(root)}"
+
+    case target.sh.(host_script(target, script)) do
+      {_output, 0} -> :ok
+      {output, status} -> Logger.warning("could not remove #{root} (exit #{status}): #{output}")
+    end
+
+    :ok
+  end
+
+  defp host_script(%{host_config: %{ssh: nil}}, script), do: ["/bin/sh", "-c", script]
+
+  defp host_script(%{host_config: %{ssh: ssh}}, script),
+    do: ["ssh" | Support.ssh_opts()] ++ [ssh, "sh", "-c", Support.shell_quote(script)]
+
+  @doc "The model a session's private home was last pinned to, for its next launch."
+  def pinned_model(session_key), do: :persistent_term.get({__MODULE__, :model, session_key}, nil)
+
+  def pin_model(session_key, model) do
+    if pinned_model(session_key) != model,
+      do: :persistent_term.put({__MODULE__, :model, session_key}, model)
+
+    :ok
+  end
 
   @doc """
   Turn a harness's launch plan into the sandboxed launch for this key. Other keys
-  return the plan as it is.
+  return the plan as it is. `account_home` is the home the account's unsandboxed
+  sessions use, and `log` the file its harness writes its errors to.
   """
-  @spec prepare(map(), Placement.adapter_key(), module(), map(), String.t(), keyword()) ::
+  @spec prepare(map(), Placement.adapter_key(), module(), map(), String.t(), keyword(), map()) ::
           {:ok, keyword()} | {:error, Harness.launch_refusal()}
-  def prepare(config, {_harness, identity, host}, module, target, home, plan) do
+  def prepare(config, {_harness, identity, host}, module, target, home, plan, launch) do
     case parse_identity(identity) do
       nil ->
         {:ok, plan}
 
-      {slot, session_key} ->
+      {_slot, session_key} ->
         with {:ok, grants} <- grants(config, session_key),
              {:ok, runtime} <- Tightbeam.Spinup.ensure_sandbox_runtime(target) do
           # The parent adapter ran the permission probe in this home.
           plan = Keyword.drop(plan, [:probe_cwd, :probe_model])
-          launch = %{slot: slot, session_key: session_key, host: host, runtime: runtime}
-          spec = spec(config, launch, grants, module, target, home, plan)
-          {:ok, Keyword.put(plan, :sandbox_spec, JSON.encode!(spec))}
+
+          launch =
+            Map.merge(launch, %{session_key: session_key, host: host, runtime: runtime})
+
+          with {:ok, spec} <- spec(config, launch, grants, module, target, home, plan),
+               do: {:ok, Keyword.put(plan, :sandbox_spec, JSON.encode!(spec))}
         end
     end
   end
@@ -227,19 +355,40 @@ defmodule Tightbeam.Sandbox do
     workdir = Placement.host_workdir_path(host_config, launch.session_key)
     launch_env = launch_env(plan)
 
-    needs =
-      module.sandbox_needs(target, home, %{
-        workdir: workdir,
-        shared_home: Tightbeam.Homes.home_path(base_dir, launch.host, module.id()),
-        env: launch_env
-      })
+    context = %{
+      workdir: workdir,
+      shared_home: Tightbeam.Homes.home_path(base_dir, launch.host, module.id()),
+      env: launch_env
+    }
+
+    case module.sandbox_needs(target, home, context) do
+      {:refuse, message} -> refusal("sandbox_refused", message)
+      needs -> {:ok, spec(config, launch, grants, module, target, home, launch_env, needs)}
+    end
+  end
+
+  defp spec(config, launch, grants, module, target, home, launch_env, needs) do
+    host_config = target.host_config
+    base_dir = host_config.base_dir
+    session_key = launch.session_key
+
+    sign_in =
+      for {entry, source} <- module.sandbox_home(target, launch.account_home).sign_in,
+          do: %{inside: entry, outside: source}
+
+    # On the gateway's host the harness writes its errors straight to this file.
+    log = if Support.local?(target), do: [launch.log], else: []
 
     %{
       version: 1,
       runtime: launch.runtime,
-      workdir: workdir,
-      temp: temp_dir(host_config, launch.session_key),
-      write: Enum.uniq([home | needs.write]),
+      workdir: Placement.host_workdir_path(host_config, session_key),
+      temp: temp_dir(host_config, session_key),
+      home: home,
+      sign_in: sign_in,
+      write: Enum.uniq([home, identity_dir(host_config, session_key) | needs.write]),
+      protect:
+        Enum.uniq([Path.join(home, ".tightbeam"), Path.join(home, "skills") | needs.protect]),
       read:
         Enum.uniq(
           [
@@ -247,9 +396,10 @@ defmodule Tightbeam.Sandbox do
             Path.join(base_dir, "adapters")
           ] ++
             List.wrap(host_config[:cli_bin]) ++
-            Map.get(host_config, :toolchain_dirs, []) ++ shipped_skills(target) ++ needs.read
+            Map.get(host_config, :toolchain_dirs, []) ++
+            shipped_skills(target) ++ log ++ needs.read
         ),
-      hide: needs.hide,
+      switches: needs.switches,
       executables: needs.executables,
       grants: %{
         read: grants.read,

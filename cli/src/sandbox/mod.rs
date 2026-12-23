@@ -22,7 +22,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 mod inside;
+mod paths;
 pub mod proxy;
+mod sign_in;
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
@@ -37,6 +39,10 @@ const SPEC_VERSION: u64 = 1;
 const MINIMUM_NODE: (u64, u64) = (22, 12);
 
 type Environment = BTreeMap<OsString, OsString>;
+
+/// Set for everything in an archetype sandbox. sandbox-runtime has a variable of
+/// its own, but sets it for everyone who uses it.
+const MARKER: &str = "TIGHTBEAM_SANDBOX";
 
 struct Spec(Value);
 
@@ -106,19 +112,37 @@ fn launch(args: &[String]) -> Result<i32, String> {
 
     let workdir = spec.path("workdir")?;
     let temp = spec.path("temp")?;
+    let private_home = spec.path("home")?;
+    let sign_in = sign_in_pairs(&spec)?;
     for directory in [&workdir, &temp] {
         create_directory(directory)?;
     }
 
     let this =
         std::env::current_exe().map_err(|error| format!("could not find this program: {error}"))?;
-    let mut files = files(&spec, &host, &node, &environment, &workdir, &temp)?;
-    files.read.extend(existing(vec![this.clone()]));
-    let state = State::create(&workdir, &files.write)?;
-    let settings = settings(&spec, &host, files, &state)?;
+    let home = user_home()?;
+    let files = files(&spec, &host, &node, &environment, &workdir, &home)?;
+    let state = State::create(&workdir)?;
+    let switches = spec.list("/switches")?;
+    let mut settings = settings(&spec, &files, &state)?;
+    host.configure(
+        &mut settings,
+        &mut environment,
+        &Launch {
+            temp: &temp,
+            state: &state.root,
+            home: &home,
+            write: &files.write,
+            granted: &files.granted,
+            switches: &switches,
+        },
+    )?;
+    let settings = Value::Object(settings);
     let settings_path = state.root.join("settings.json");
     fs::write(&settings_path, settings.to_string())
         .map_err(|error| format!("could not write {}: {error}", settings_path.display()))?;
+
+    sign_in::keep(&private_home, sign_in)?;
 
     // sandbox-runtime protects the project files of the directory it starts in,
     // such as .git/config and .mcp.json. A session owns its workdir, so start it
@@ -144,6 +168,7 @@ fn launch(args: &[String]) -> Result<i32, String> {
         // The runtime's own sockets, and the TMPDIR it gives the command.
         .env("TMPDIR", state.root.join("run"))
         .env("CLAUDE_CODE_TMPDIR", &temp)
+        .env(MARKER, "1")
         .exec();
 
     Err(format!("the sandbox runtime could not start: {error}"))
@@ -166,10 +191,45 @@ fn create_directory(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("could not create {}: {error}", path.display()))
 }
 
+/// What the per-OS settings are made from.
+#[allow(dead_code)]
+pub struct Launch<'a> {
+    /// The session's private temporary folder.
+    pub temp: &'a Path,
+    /// This launch's own files, which the agent cannot write.
+    pub state: &'a Path,
+    /// The home of the user the harness runs as.
+    pub home: &'a Path,
+    pub write: &'a [PathBuf],
+    /// The archetype's grants as it names them, without those skipped.
+    pub granted: &'a [PathBuf],
+    /// What the harness cannot run without (`sandbox_needs/3`).
+    pub switches: &'a [String],
+}
+
+/// The account's sign-in files, and where the private home has them.
+fn sign_in_pairs(spec: &Spec) -> Result<Vec<sign_in::Pair>, String> {
+    let entries = spec.0["sign_in"].as_array();
+    let pairs = entries.and_then(|entries| {
+        entries
+            .iter()
+            .map(|entry| {
+                Some(sign_in::Pair {
+                    inside: entry["inside"].as_str()?.into(),
+                    outside: entry["outside"].as_str()?.into(),
+                })
+            })
+            .collect()
+    });
+    pairs.ok_or_else(|| "the launch spec has no sign_in".into())
+}
+
 struct Files {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
     deny: Vec<PathBuf>,
+    protect: Vec<PathBuf>,
+    granted: Vec<PathBuf>,
 }
 
 fn files(
@@ -178,36 +238,65 @@ fn files(
     node: &Node,
     environment: &Environment,
     workdir: &Path,
-    temp: &Path,
+    home: &Path,
 ) -> Result<Files, String> {
-    let mut read: Vec<PathBuf> = host::SYSTEM_READ_PATHS.iter().map(PathBuf::from).collect();
-    read.extend(host.read_paths());
-    read.extend(node.read_paths());
-    read.extend(spec.list("/read")?.into_iter().map(PathBuf::from));
-    for name in spec.list("/executables")? {
-        read.extend(executable_paths(&name, environment));
-    }
-
-    let mut write = vec![workdir.to_owned(), temp.to_owned()];
+    let mut own = vec![workdir.to_owned(), spec.path("temp")?];
     for path in spec.list("/write")? {
         let path = PathBuf::from(path);
         create_directory(&path)?;
-        write.push(path);
+        own.push(path);
+    }
+    let mut granted_paths = granted(spec, "/grants/write", workdir, home)?;
+    let (writable, planted) = paths::Writable::settle(own, granted_paths.clone())?;
+    for path in &planted {
+        skipped_link("write", path);
+    }
+    granted_paths.retain(|path| !planted.contains(path));
+
+    let mut needed: Vec<PathBuf> = host::SYSTEM_READ_PATHS.iter().map(PathBuf::from).collect();
+    needed.extend(host.read_paths());
+    needed.extend(node.read_paths());
+    needed.extend(std::env::current_exe());
+    needed.extend(spec.list("/read")?.into_iter().map(PathBuf::from));
+    for name in spec.list("/executables")? {
+        needed.extend(executable_paths(&name, environment));
+    }
+    let mut read: Vec<PathBuf> = needed
+        .iter()
+        .filter_map(|path| writable.readable(path).ok())
+        .flatten()
+        .collect();
+    for grant in ["read", "credentials"] {
+        for path in granted(spec, &format!("/grants/{grant}"), workdir, home)? {
+            match writable.readable(&path) {
+                Ok(entries) => {
+                    read.extend(entries);
+                    granted_paths.push(path);
+                }
+                Err(()) => skipped_link(grant, &path),
+            }
+        }
     }
 
-    let mut deny: Vec<PathBuf> = spec.list("/hide")?.into_iter().map(PathBuf::from).collect();
-
-    let home = user_home()?;
-    read.extend(granted(spec, "/grants/read", workdir, &home)?);
-    read.extend(granted(spec, "/grants/credentials", workdir, &home)?);
-    write.extend(granted(spec, "/grants/write", workdir, &home)?);
-    deny.extend(granted(spec, "/grants/deny", workdir, &home)?);
-
     Ok(Files {
-        read: existing(read),
-        write: existing(write),
-        deny: existing(deny),
+        read,
+        write: writable.entries(),
+        // Following a link here only hides more.
+        deny: existing(granted(spec, "/grants/deny", workdir, home)?),
+        protect: spec
+            .list("/protect")?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+        granted: granted_paths,
     })
+}
+
+fn skipped_link(grant: &str, path: &Path) {
+    eprintln!(
+        "sandbox: skipped {grant} {}: it leads through a link in a folder the agent can write",
+        path.display()
+    );
 }
 
 /// The archetype's own paths for one grant, without those missing on this host.
@@ -404,21 +493,14 @@ impl Node {
 /// Files for one launch, outside every path the agent can reach: the settings,
 /// the runtime's sockets and the empty directory it starts in. The name is short
 /// because a unix socket path is limited to about 100 bytes, and fixed for one
-/// session and home so that the next launch replaces it.
+/// session so that the next launch replaces it.
 struct State {
     root: PathBuf,
 }
 
 impl State {
-    fn create(workdir: &Path, write: &[PathBuf]) -> Result<Self, String> {
-        let mut digest = Sha256::new();
-        digest.update(workdir.as_os_str().as_bytes());
-        for path in write {
-            digest.update([0]);
-            digest.update(path.as_os_str().as_bytes());
-        }
-        let name: String = digest
-            .finalize()
+    fn create(workdir: &Path) -> Result<Self, String> {
+        let name: String = Sha256::digest(workdir.as_os_str().as_bytes())
             .iter()
             .take(8)
             .map(|byte| format!("{byte:02x}"))
@@ -440,15 +522,15 @@ impl State {
     }
 }
 
-fn settings(spec: &Spec, host: &host::Host, files: Files, state: &State) -> Result<Value, String> {
-    let mut read = files.read;
+fn settings(spec: &Spec, files: &Files, state: &State) -> Result<Map<String, Value>, String> {
+    let mut read = files.read.clone();
     read.extend(existing(vec![state.root.join("run")]));
     // The runtime shows a writable path inside a hidden one only if it is
     // readable too.
     read.extend(files.write.iter().cloned());
 
     let mut deny = vec![PathBuf::from("/")];
-    deny.extend(files.deny);
+    deny.extend(files.deny.iter().cloned());
 
     let mut settings = Map::new();
     settings.insert(
@@ -461,11 +543,10 @@ fn settings(spec: &Spec, host: &host::Host, files: Files, state: &State) -> Resu
             "denyRead": strings(&deny)?,
             "allowRead": strings(&read)?,
             "allowWrite": strings(&files.write)?,
-            "denyWrite": [],
+            "denyWrite": strings(&files.protect)?,
         }),
     );
-    host.configure(&mut settings);
-    Ok(Value::Object(settings))
+    Ok(settings)
 }
 
 fn strings(paths: &[PathBuf]) -> Result<Vec<&str>, String> {

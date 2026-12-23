@@ -779,9 +779,14 @@ defmodule Tightbeam.Harness.Pi do
     Tightbeam.Homes.credential_ready?(target, home, [@credential_file])
   end
 
+  @impl true
+  def sandbox_home(_target, account_home) do
+    Support.sandbox_home(account_home, sign_in: [@credential_file], copy: ["settings.json"])
+  end
+
   # Pi files each conversation under a directory named for its cwd.
   @impl true
-  def sandbox_needs(target, _home, context) do
+  def sandbox_needs(target, home, context) do
     sessions = Path.join(context.shared_home, "sessions")
 
     own =
@@ -800,7 +805,7 @@ defmodule Tightbeam.Harness.Pi do
     Support.sandbox_needs(
       domains: ["opencode.ai" | local],
       write: [Path.join(sessions, "--#{own}--")],
-      hide: [sessions],
+      protect: Enum.map(["extensions", @models_json, @launcher], &Path.join(home, &1)),
       executables: ["pi"]
     )
   end
