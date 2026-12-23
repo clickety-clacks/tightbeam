@@ -785,8 +785,12 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
     assert {:ok, steps} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
 
-    assert [:harklight_account_identity, :harness_health, :harklight_briefing_multi_binding] =
-             Enum.map(steps, & &1.name)
+    assert [
+             :harklight_account_identity,
+             :harness_health,
+             :harklight_briefing_multi_binding,
+             :turn_provider
+           ] = Enum.map(steps, & &1.name)
 
     assert :ok = Schema.ensure_all(db)
 
