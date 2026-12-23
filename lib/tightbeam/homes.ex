@@ -277,7 +277,10 @@ defmodule Tightbeam.Homes do
 
   @doc false
   def link_account_conversations(target, machine, harness, home) do
+    own = if sandbox_home?(home), do: harness.sandbox_home(target, home).keep, else: []
+
     for {entry, shared} <- harness.account_shared_entries(target, machine),
+        entry not in own,
         Path.join(home, entry) != shared do
       link_conversations(target, home, entry, shared)
     end

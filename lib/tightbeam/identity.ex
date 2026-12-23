@@ -693,6 +693,8 @@ defmodule Tightbeam.Identity do
 
     if Support.local?(target) do
       materialize_local!(snapshot, cwd, relative_skills)
+      unless target[:sandboxed], do: maybe_exclude_materialized_skills(cwd, relative_skills)
+      snapshot
     else
       stage_cwd =
         Path.join([
@@ -709,15 +711,18 @@ defmodule Tightbeam.Identity do
         remote_skills = Path.join(cwd, relative_skills)
         exclude_pattern = Path.join(relative_skills, "#{@reserved_prefix}*")
 
-        script =
-          "mkdir -p #{Support.shell_quote(remote_skills)}; " <>
-            "find #{Support.shell_quote(remote_skills)} -mindepth 1 -maxdepth 1 -name 'tightbeam__*' -exec rm -rf {} +; " <>
-            "root=$(git -C #{Support.shell_quote(cwd)} rev-parse --show-toplevel 2>/dev/null || true); " <>
+        exclude =
+          "root=$(git -C #{Support.shell_quote(cwd)} rev-parse --show-toplevel 2>/dev/null || true); " <>
             "if [ \"$root\" = #{Support.shell_quote(cwd)} ]; then " <>
             "exclude=$(git -C #{Support.shell_quote(cwd)} rev-parse --git-path info/exclude); " <>
             "mkdir -p \"$(dirname \"$exclude\")\"; " <>
             "grep -qxF #{Support.shell_quote(exclude_pattern)} \"$exclude\" 2>/dev/null || " <>
             "printf '%s\\n' #{Support.shell_quote(exclude_pattern)} >> \"$exclude\"; fi"
+
+        script =
+          "mkdir -p #{Support.shell_quote(remote_skills)}; " <>
+            "find #{Support.shell_quote(remote_skills)} -mindepth 1 -maxdepth 1 -name 'tightbeam__*' -exec rm -rf {} +" <>
+            if(target[:sandboxed], do: "", else: "; " <> exclude)
 
         Support.run!(
           target,
@@ -751,7 +756,7 @@ defmodule Tightbeam.Identity do
         target = Path.join(skills_root, directory)
         File.rm_rf!(target)
         File.mkdir_p!(target)
-        File.write!(Path.join(target, "SKILL.md"), body)
+        File.write!(Path.join(target, "SKILL.md"), body, [:exclusive])
         {directory, true}
       end)
 
@@ -761,7 +766,6 @@ defmodule Tightbeam.Identity do
     |> Enum.reject(&Map.has_key?(elected, &1))
     |> Enum.each(fn entry -> File.rm_rf!(Path.join(skills_root, entry)) end)
 
-    maybe_exclude_materialized_skills(cwd, relative_skills)
     snapshot
   end
 

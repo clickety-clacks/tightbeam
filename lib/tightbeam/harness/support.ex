@@ -495,6 +495,19 @@ defmodule Tightbeam.Harness.Support do
     )
   end
 
+  @doc """
+  Write a file under a new name and rename it into place, so a link already at
+  its name is replaced and never followed.
+  """
+  @spec replace_file!(String.t(), iodata(), non_neg_integer()) :: :ok
+  def replace_file!(path, content, mode) do
+    staged = "#{path}.#{System.unique_integer([:positive])}.new"
+    File.rm_rf!(staged)
+    File.write!(staged, content, [:exclusive])
+    File.chmod!(staged, mode)
+    File.rename!(staged, path)
+  end
+
   @doc "A private sandbox home that starts with these entries of the account's home."
   @spec sandbox_home(String.t(), keyword()) :: map()
   def sandbox_home(account_home, contents) do

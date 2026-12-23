@@ -125,6 +125,7 @@ fn launch(args: &[String]) -> Result<i32, String> {
     let home = user_home()?;
     let files = files(&spec, &host, &node, &environment, &workdir, &home)?;
     let state = State::create(&workdir)?;
+    exclude_from_git(&state, &mut environment)?;
     let switches = spec.list("/switches")?;
     let mut settings = settings(&spec, &files, &state)?;
     host.configure(
@@ -186,6 +187,20 @@ fn allowed_environment(names: &[String]) -> Environment {
             })
         })
         .collect()
+}
+
+/// Keep Tightbeam's files in a workdir out of a checkout's changes. Outside a
+/// sandbox the gateway adds them to the checkout's own exclude file, but it must
+/// not write where an agent decides what a name leads to.
+fn exclude_from_git(state: &State, environment: &mut Environment) -> Result<(), String> {
+    let path = state.root.join("run/git-exclude");
+    let names = ".tightbeam-session\n.tightbeam-rail-scope.json\ntightbeam__*\n";
+    fs::write(&path, names)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    environment.insert("GIT_CONFIG_COUNT".into(), "1".into());
+    environment.insert("GIT_CONFIG_KEY_0".into(), "core.excludesFile".into());
+    environment.insert("GIT_CONFIG_VALUE_0".into(), path.into());
+    Ok(())
 }
 
 fn create_directory(path: &Path) -> Result<(), String> {

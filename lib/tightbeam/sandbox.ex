@@ -209,7 +209,17 @@ defmodule Tightbeam.Sandbox do
     contents = module.sandbox_home(target, account_home)
     q = &Support.shell_quote/1
 
-    kept = Enum.map_join(contents.keep, " ", &"! -name #{q.(&1)}")
+    # What is kept, and the real folders it is in, stay where they are.
+    kept = Enum.map_join(contents.keep, " ", &"-path #{q.("./" <> &1)} -prune -o")
+
+    above =
+      contents.keep
+      |> Enum.flat_map(fn path ->
+        path |> Path.dirname() |> Path.split() |> Enum.scan(&Path.join(&2, &1))
+      end)
+      |> Enum.reject(&(&1 == "."))
+      |> Enum.uniq()
+      |> Enum.map_join(" ", &"-type d -path #{q.("./" <> &1)} -o")
 
     copies =
       for {entry, source} <- copies(contents) do
@@ -223,10 +233,14 @@ defmodule Tightbeam.Sandbox do
     cleared =
       contents
       |> copies()
-      |> Enum.map(fn {entry, _source} -> Path.join(home, entry |> Path.split() |> hd()) end)
+      |> Enum.flat_map(fn {entry, _source} ->
+        [name | above] = entry |> Path.split() |> Enum.scan(&Path.join(&2, &1)) |> Enum.reverse()
+        [{"-e", name} | Enum.map([name | above], &{"-L", &1})]
+      end)
       |> Enum.uniq()
-      |> Enum.map_join("\n", fn path ->
-        "if [ -e #{q.(path)} ] || [ -L #{q.(path)} ]; then echo #{q.("cannot clear #{path}")}; exit 1; fi"
+      |> Enum.map_join("\n", fn {test, name} ->
+        path = Path.join(home, name)
+        "if [ #{test} #{q.(path)} ]; then echo #{q.("cannot clear #{path}")}; exit 1; fi"
       end)
 
     script = """
@@ -235,7 +249,7 @@ defmodule Tightbeam.Sandbox do
     chmod 700 #{q.(home)} 2>/dev/null || :
     chmod 1777 #{q.(Path.join(root, "tmp"))}
     #{open_folders(home)}
-    find #{q.(home)} -mindepth 1 -maxdepth 1 #{kept} -exec rm -rf -- {} + 2>/dev/null || :
+    (cd #{q.(home)} && find . -mindepth 1 #{kept} #{above} -prune -exec rm -rf -- {} +) 2>/dev/null || :
     #{cleared}
     #{copies}
     """
@@ -262,9 +276,10 @@ defmodule Tightbeam.Sandbox do
   end
 
   @doc """
-  Remove links a sandboxed agent made at names Tightbeam writes in its workdir.
-  Tightbeam writes from outside the sandbox and would follow them. Name a folder
-  before what is in it.
+  Remove links a sandboxed agent made at folders Tightbeam writes in, in its
+  workdir. Tightbeam writes from outside the sandbox and would follow them. The
+  files themselves go in by a rename (`Harness.Support.replace_file!/3`), which
+  follows none. Name a folder before what is in it.
   """
   @spec unlink(map(), String.t(), [String.t()]) :: :ok
   def unlink(target, directory, names) do
