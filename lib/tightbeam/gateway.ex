@@ -5852,7 +5852,7 @@ defmodule Tightbeam.Gateway do
     coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
     close_sandbox_workers(coordinator, db, session.session_key, route_adapter_key(session, route))
 
-    if Tightbeam.Sandbox.sandboxed?(session) do
+    if Tightbeam.Archetypes.sandboxed?(session) do
       open = %{session | archetype: nil}
       open_route = resident_route(db, session)
 
@@ -5890,7 +5890,7 @@ defmodule Tightbeam.Gateway do
   # The home a session's conversation is served from: the account's, or a
   # sandboxed session's own.
   defp pinned_home_key(session, harness, slot) do
-    if Tightbeam.Sandbox.sandboxed?(session),
+    if Tightbeam.Archetypes.sandboxed?(session),
       do: Harness.session_slot_adapter_key(Harness.module!(harness), session, slot),
       else: {harness, slot, session.host}
   end

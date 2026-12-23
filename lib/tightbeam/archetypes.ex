@@ -189,6 +189,13 @@ defmodule Tightbeam.Archetypes do
     end
   end
 
+  @doc "Whether this session runs sandboxed. A refused `[sandbox]` still counts."
+  @spec sandboxed?(map()) :: boolean()
+  def sandboxed?(%{archetype: archetype}) when is_binary(archetype),
+    do: sandbox(archetype) != nil
+
+  def sandboxed?(_session), do: false
+
   defp refuse_reserved_substrate_skills!(base_dir) do
     for name <- Tightbeam.Homes.baseline_skill_names() do
       path = Path.join([skills_dir(base_dir), name, "SKILL.md"])
