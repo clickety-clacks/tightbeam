@@ -1654,11 +1654,18 @@ defmodule Tightbeam.Harness.Support do
       private = Path.join(base, "sandboxes/vector/home/#{module.id()}")
       contents = module.sandbox_home(target, home)
 
+      for {entry, _source, _renews} <- contents.sign_in do
+        path = Path.join(private, entry)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, "vector")
+      end
+
       needs =
         module.sandbox_needs(target, private, %{
           workdir: Path.join(base, "work/vector"),
           shared_home: home,
-          env: %{"HOME" => private}
+          env: %{"HOME" => private},
+          granted_env: []
         })
 
       holds? =

@@ -127,6 +127,7 @@ fn launch(args: &[String]) -> Result<i32, String> {
     let state = State::create(&workdir)?;
     exclude_from_git(&state, &mut environment)?;
     let switches = spec.list("/switches")?;
+    let declared: Vec<PathBuf> = spec.list("/read")?.into_iter().map(PathBuf::from).collect();
     let mut settings = settings(&spec, &files, &state)?;
     host.configure(
         &mut settings,
@@ -137,6 +138,7 @@ fn launch(args: &[String]) -> Result<i32, String> {
             home: &home,
             write: &files.write,
             granted: &files.granted,
+            declared: &declared,
             switches: &switches,
         },
     )?;
@@ -216,7 +218,7 @@ fn create_directory(path: &Path) -> Result<(), String> {
 }
 
 /// What the per-OS settings are made from.
-#[allow(dead_code)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub struct Launch<'a> {
     /// The session's private temporary folder.
     pub temp: &'a Path,
@@ -227,6 +229,8 @@ pub struct Launch<'a> {
     pub write: &'a [PathBuf],
     /// The archetype's grants as it names them, without those skipped.
     pub granted: &'a [PathBuf],
+    /// What the harness declares it reads.
+    pub declared: &'a [PathBuf],
     /// What the harness cannot run without (`sandbox_needs/3`).
     pub switches: &'a [String],
 }
@@ -515,10 +519,47 @@ impl Node {
     }
 }
 
+/// Remove a folder, if it is there, that an agent may have closed parts of: Go's
+/// module cache, for one, is read-only, and macOS lets it mark files unchangeable.
+/// No step follows links.
+fn remove(root: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    const CHANGEABLE: &[&str] = &[
+        "(",
+        "-flags",
+        "+uchg,uappnd",
+        "-exec",
+        "chflags",
+        "-h",
+        "nouchg,nouappnd",
+        "{}",
+        ";",
+        "-o",
+        "-true",
+        ")",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    const CHANGEABLE: &[&str] = &[];
+
+    match fs::remove_dir_all(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Command::new("find")
+                .arg(root)
+                .args(CHANGEABLE)
+                .args(["-type", "d", "!", "-perm", "-700"])
+                .args(["-exec", "chmod", "u+rwx", "{}", ";"])
+                .output()?;
+            fs::remove_dir_all(root)
+        }
+        result => result,
+    }
+}
+
 /// Files for one launch, outside every path the agent can reach: the settings,
 /// the runtime's sockets and the empty directory it starts in. The name is short
 /// because a unix socket path is limited to about 100 bytes, and fixed for one
-/// session so that the next launch replaces it.
+/// session and user so that the next launch replaces it.
 struct State {
     root: PathBuf,
 }
@@ -536,11 +577,7 @@ impl State {
             .collect();
         let root = PathBuf::from("/tmp").join(format!("tightbeam-sandbox-{name}"));
 
-        match fs::remove_dir_all(&root) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("could not replace {}: {error}", root.display())),
-        }
+        remove(&root).map_err(|error| format!("could not replace {}: {error}", root.display()))?;
         for directory in [root.clone(), root.join("run"), root.join("cwd")] {
             fs::DirBuilder::new()
                 .mode(0o700)
