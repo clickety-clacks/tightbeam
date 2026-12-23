@@ -3378,7 +3378,16 @@ defmodule Tightbeam.Identity do
   defp archetype_manifest_at!(identity_dir, revision, requested_name, create_substrate? \\ false) do
     files =
       identity_dir
-      |> git_output!(["ls-tree", "-r", "-z", "--name-only", revision, "--", "archetypes", "kungfu"])
+      |> git_output!([
+        "ls-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        revision,
+        "--",
+        "archetypes",
+        "kungfu"
+      ])
       |> String.split(<<0>>, trim: true)
       |> Enum.filter(&archetype_identity_path?/1)
 
