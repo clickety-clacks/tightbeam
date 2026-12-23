@@ -10,6 +10,23 @@ An archetype supplies guidance and skills for an agent's job. A kungfu bundle ca
 
 Main starts with a neutral identity. We recommend Uncle Enzo, the primary shipped kungfu. Ask Main to learn Uncle Enzo after setup. It uses a mostly flat delivery structure. An executive holds your intent and talks to you, deliverators each own delivery of a feature or concern, and generic agents do the work with briefs tailored to their assignments. Use `tightbeam kungfu list` to see the bundles available in your version. Learning or unlearning a bundle does not transfer responsibility for existing assignments or change provider credentials.
 
+### Kungfu hosted on GitHub
+
+`tightbeam learn` also installs a bundle from a GitHub repository, public or private:
+
+```sh
+tightbeam learn owner/repo                    # the default branch
+tightbeam learn owner/repo@v1.2               # a tag, a branch or a commit
+tightbeam learn owner/repo/bundles/ops@v1.2   # a bundle in a subfolder
+tightbeam learn https://github.com/owner/repo/tree/main/bundles/ops
+```
+
+The gateway's host fetches the repository with its own GitHub sign-in: the one banked by `tightbeam onboard github`, the host's `gh` or Git credentials, or its SSH key. Tightbeam records the repository, the ref and folder you gave and the exact commit in `identity/kungfu/<name>/installed.toml`, and never a credential. Rules and sentinels in a bundle run on your machines, so learn bundles only from people you trust.
+
+The folder has the layout of a [shipped bundle](../priv/kungfu/uncle-enzo): `manifest.toml`, with `archetypes/`, `guidance/`, `skills/`, `rules/`, `rails/`, `sentinels/` and `setup.md` as needed. The bundle's name is the part before the dot in the manifest's `root_archetype` (`ops` for `ops.lead`), or the folder's or repository's name when that has no dot. `guidance/`, `skills/` and `reminders/` join the organization's shared folders. Every other file is kept under `kungfu/<name>/`, except dotfiles at the top of the folder, which are not installed.
+
+Learning a bundle again changes nothing. To update, run `tightbeam identity relearn`, which fetches each GitHub bundle again at its recorded ref: a branch, or no ref, brings its newest commit, while a tag or commit stays put. To move a bundle to another ref, name it: `tightbeam identity relearn owner/repo@v1.3`. If a recorded repository cannot be fetched, relearn keeps that bundle as it was and says why in `kungfuSources`. `tightbeam unlearn <name>` removes the bundle.
+
 ## Models and gateway settings
 
 Configure model, effort, and context window as separate fields. The model and any chosen effort or context tier must be available for the selected harness. Provider credentials are managed by Tightbeam. See [Onboarding](ONBOARDING.md) for adding a provider credential after installation.
