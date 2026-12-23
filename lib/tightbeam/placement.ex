@@ -107,7 +107,12 @@ defmodule Tightbeam.Placement do
   @type adapter_key :: {harness :: atom(), archetype :: String.t(), host :: String.t()}
 
   @doc false
-  def placement_adapter_key({harness, _identity, host}), do: {harness, "shared", host}
+  def placement_adapter_key({harness, identity, host}) do
+    case Tightbeam.Sandbox.parse_identity(identity) do
+      {slot, _session_key} -> {harness, slot, host}
+      nil -> {harness, "shared", host}
+    end
+  end
 
   @hosts_ddl """
   CREATE TABLE IF NOT EXISTS hosts (
@@ -608,6 +613,13 @@ defmodule Tightbeam.Placement do
           do: Keyword.put(ensure_opts, :sh_out, config.sh_out),
           else: ensure_opts
 
+      unlink_workdir(config, host, holder_session, path, [
+        ".tightbeam-session",
+        Rails.session_scope_filename(),
+        ".git/info",
+        ".git/info/exclude"
+      ])
+
       ensure_workdir(host, path, content, ensure_opts)
 
       ensure_session_rail_scope(
@@ -621,6 +633,13 @@ defmodule Tightbeam.Placement do
     end
   end
 
+  defp unlink_workdir(config, host, session, path, names) do
+    if Archetypes.sandboxed?(session) do
+      target = %{host_config: host, sh: Map.get(config, :sh, &system_cmd/1)}
+      Tightbeam.Sandbox.unlink(target, path, names)
+    end
+  end
+
   @doc false
   def deliver_attachment(config, holder_session, message_id, source_path, index, filename) do
     host = fetch_session_host!(config, holder_session)
@@ -628,6 +647,7 @@ defmodule Tightbeam.Placement do
     safe_name = safe_attachment_name(filename)
     relative_path = Path.join([".tightbeam", "attachments", message_id, "#{index}-#{safe_name}"])
     destination = Path.join(workdir, relative_path)
+    unlink_workdir(config, host, holder_session, workdir, [".tightbeam", ".tightbeam/attachments"])
 
     with {:ok, source_hash} <- file_sha256(source_path),
          :ok <- deliver_attachment_file(config, host, source_path, destination),
@@ -662,12 +682,22 @@ defmodule Tightbeam.Placement do
         end
       end
 
+      # A sandbox hides the host's /tmp, so its turns run in the session's own.
+      temp_root =
+        if Archetypes.sandboxed?(session) do
+          root = Tightbeam.Sandbox.temp_dir(host, session.session_key)
+          run.(["mkdir", "-p", root])
+          root
+        else
+          "/tmp"
+        end
+
       owner = self()
 
       {cleaner, ref} =
         spawn_monitor(fn ->
           monitor = Process.monitor(owner)
-          path = run.(["mktemp", "-d", "/tmp/tightbeam-helper.XXXXXXXXXX"])
+          path = run.(["mktemp", "-d", Path.join(temp_root, "tightbeam-helper.XXXXXXXXXX")])
           send(owner, {self(), :directory, path})
 
           receive do
@@ -742,6 +772,7 @@ defmodule Tightbeam.Placement do
         host_config: host,
         host_name: session.host,
         session_key: session.session_key,
+        sandboxed: Archetypes.sandboxed?(session),
         sh: sh
       },
       cwd,
@@ -1395,7 +1426,7 @@ defmodule Tightbeam.Placement do
 
     with :ok <- account_login_ready(config, host, module, account_slot(identity_name)),
          {:ok, _} <- locality_before_kind(module, target, projected_home),
-         kind = launch_credential_kind(config, module, host, identity_name),
+         kind = launch_credential_kind(config, module, host, account_slot(identity_name)),
          {:ok, checked_opts} <-
            Harness.preflight_launch(module, target, projected_home, credential_kind: kind) do
       build_adapter_opts(
@@ -1433,8 +1464,10 @@ defmodule Tightbeam.Placement do
 
     lineage = "tb1-" <> Base.url_encode64(lineage_key, padding: false)
 
+    sandboxed = Tightbeam.Sandbox.parse_identity(identity_name)
+
     deliver_opts =
-      [resolved_home: projected_home]
+      [resolved_home: projected_home, launch: true]
       |> then(&if(config[:sh], do: Keyword.put(&1, :sh, config.sh), else: &1))
       |> then(&if(config[:sh_out], do: Keyword.put(&1, :sh_out, config.sh_out), else: &1))
 
@@ -1461,6 +1494,19 @@ defmodule Tightbeam.Placement do
       ] ++
         github_env(config.base_dir) ++ overlay_env ++ Tightbeam.ProviderEndpoints.harness_env()
 
+    {common_env, identity_env, target} =
+      case sandboxed do
+        {_slot, session_key} ->
+          dir = Tightbeam.Sandbox.identity_dir(host_config, session_key)
+
+          {common_env ++ [{"TIGHTBEAM_SESSION_IDENTITY_DIR", dir}],
+           ["TIGHTBEAM_SESSION_IDENTITY_DIR=#{dir}"],
+           Map.put(target, :session_identity_dir, dir)}
+
+        nil ->
+          {common_env, [], target}
+      end
+
     remote_env =
       if host_config.ssh do
         [
@@ -1477,7 +1523,7 @@ defmodule Tightbeam.Placement do
         ] ++
           Enum.map(overlay_env ++ Tightbeam.ProviderEndpoints.harness_env(), fn {name, value} ->
             "#{name}=#{Tightbeam.Harness.Support.shell_quote(value)}"
-          end)
+          end) ++ identity_env
       else
         []
       end
@@ -1496,7 +1542,13 @@ defmodule Tightbeam.Placement do
       |> Keyword.merge(projected_opts)
       |> Kernel.++(checked_opts)
 
-    launch_opts = Harness.runtime_launch_opts(module, launch_opts, host_config, identity_name)
+    launch_opts =
+      Harness.runtime_launch_opts(
+        module,
+        launch_opts,
+        host_config,
+        sandbox_harness_identity(module, identity_name, host)
+      )
 
     process_identity_dir =
       if is_nil(host_config.ssh),
@@ -1553,8 +1605,78 @@ defmodule Tightbeam.Placement do
         base
       end
 
-    with {:ok, plan} <- Harness.prepare_launch(module, target, home, launch_opts) do
+    with {:ok, plan} <- Harness.prepare_launch(module, target, home, launch_opts),
+         {:ok, plan} <-
+           sandbox_launch(config, key, module, target, home, plan, %{
+             account_home: projected_home,
+             log: stderr_path
+           }) do
       {:ok, Keyword.merge(base, plan)}
+    end
+  end
+
+  # Turn a harness's launch plan into the sandboxed launch for this key. Other keys
+  # return the plan as it is.
+  defp sandbox_launch(config, {_harness, identity, host}, module, target, home, plan, launch) do
+    case Tightbeam.Sandbox.parse_identity(identity) do
+      nil ->
+        {:ok, plan}
+
+      {_slot, session_key} ->
+        with {:ok, grants} <- sandbox_grants(config, session_key),
+             {:ok, runtime} <- Tightbeam.Spinup.ensure_sandbox_runtime(target) do
+          # The parent adapter ran the permission probe in this home.
+          plan = Keyword.drop(plan, [:probe_cwd, :probe_model])
+
+          launch =
+            Map.merge(launch, %{
+              session_key: session_key,
+              grants: grants,
+              runtime: runtime,
+              workdir: host_workdir_path(target.host_config, session_key),
+              shared_home: Homes.home_path(target.host_config.base_dir, host, module.id())
+            })
+
+          case Tightbeam.Sandbox.spec(config, launch, module, target, home, plan) do
+            {:ok, spec} -> {:ok, Keyword.put(plan, :sandbox_spec, spec)}
+            {:refuse, message} -> sandbox_refusal("sandbox_refused", message)
+          end
+        end
+    end
+  end
+
+  defp sandbox_grants(config, session_key) do
+    with %{archetype: archetype} <- Org.get(Map.get(config, :db, DB), session_key),
+         {:ok, grants} <- Archetypes.sandbox(archetype) do
+      {:ok, grants}
+    else
+      {:refused, message} ->
+        sandbox_refusal(
+          "archetype_sandbox_refused",
+          "This session's archetype is sandboxed: #{message}"
+        )
+
+      # Launching without grants would run outside the sandbox this key names.
+      nil ->
+        sandbox_refusal(
+          "archetype_sandbox_changed",
+          "This session's archetype no longer declares [sandbox]. Retry the turn."
+        )
+    end
+  end
+
+  defp sandbox_refusal(code, message), do: {:error, %{code: code, message: message}}
+
+  # The identity the harness itself would use for this adapter unsandboxed.
+  defp sandbox_harness_identity(module, identity, host) do
+    case Tightbeam.Sandbox.parse_identity(identity) do
+      nil ->
+        identity
+
+      {slot, session_key} ->
+        if Harness.session_adapter_scope?(module),
+          do: module.session_adapter_key(session_key, host) |> elem(1),
+          else: slot
     end
   end
 
@@ -1685,7 +1807,7 @@ defmodule Tightbeam.Placement do
   def adapter_context(config, {harness, identity_name, host}) do
     module = Harness.module!(harness)
 
-    [credential_kind: adapter_slot_kind(config, module, host, identity_name)]
+    [credential_kind: adapter_slot_kind(config, module, host, account_slot(identity_name))]
   end
 
   defp launch_credential_kind(config, module, host, "acct_" <> _ = id),
@@ -1728,7 +1850,13 @@ defmodule Tightbeam.Placement do
   end
 
   defp account_slot("acct_" <> _ = slot), do: slot
-  defp account_slot(_identity_name), do: "shared"
+
+  defp account_slot(identity_name) do
+    case Tightbeam.Sandbox.parse_identity(identity_name) do
+      {slot, _session_key} -> slot
+      nil -> "shared"
+    end
+  end
 
   @doc "Derive the stored name for a normalized overridden identity."
   @spec identity_name(map(), Archetypes.t(), map() | nil, atom()) :: String.t()
@@ -2147,10 +2275,19 @@ defmodule Tightbeam.Placement do
 
     slot = account_slot(identity_name)
 
-    home =
+    account_home =
       Keyword.get_lazy(opts, :resolved_home, fn ->
         Credentials.resolved_home(config, target, harness, slot)
       end)
+
+    {home, desired} =
+      case Tightbeam.Sandbox.parse_identity(identity_name) do
+        {_slot, session_key} ->
+          sandbox_home(config, target, module, account_home, session_key, desired, opts)
+
+        nil ->
+          {account_home, desired}
+      end
 
     result =
       if slot == "shared" and home == Homes.home_path(host_config.base_dir, host, harness) do
@@ -2169,6 +2306,29 @@ defmodule Tightbeam.Placement do
       })
 
     {Map.fetch!(result, :home_path), projected_opts}
+  end
+
+  # A sandboxed session has a home of its own, made afresh at each launch. A
+  # later delivery only pins its model, for this process and for the next.
+  defp sandbox_home(config, target, module, account_home, session_key, desired, opts) do
+    if model = Keyword.get(opts, :model), do: Tightbeam.Sandbox.pin_model(session_key, model)
+
+    model =
+      Tightbeam.Sandbox.pinned_model(session_key) ||
+        with(%{model: model} <- Org.get(Map.get(config, :db, DB), session_key), do: model)
+
+    home =
+      if Keyword.get(opts, :launch, false),
+        do: Tightbeam.Sandbox.reset_home(target, module, account_home, session_key),
+        else: Tightbeam.Sandbox.home_dir(target.host_config, session_key)
+
+    {home, %{desired | default_model: model || desired.default_model}}
+  end
+
+  @doc "Remove a retired session's sandbox directory from its host."
+  def remove_sandbox(config, session) do
+    with {:ok, target} <- account_target(config, session.host),
+         do: Tightbeam.Sandbox.remove(target, session)
   end
 
   defp effective_identity_fingerprint(effective) do

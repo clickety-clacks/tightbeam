@@ -268,23 +268,21 @@ defmodule Tightbeam.RunningModel do
   end
 
   defp model_route(txn, session, pointer) do
-    {harness, _, host} = key = Tightbeam.Gateway.adapter_key(session)
+    {account_slot, report_after} =
+      AccountPointerResidency.pointer_model_scope_in_txn(txn, pointer)
 
-    case AccountPointerResidency.pointer_model_scope_in_txn(txn, pointer) do
-      {"shared", report_after} -> {key, report_after}
-      {account_slot, report_after} -> {{harness, account_slot, host}, report_after}
-    end
+    {Tightbeam.Gateway.adapter_key(session, account_slot), report_after}
   end
 
   defp running_sessions(db) do
     {:ok, rows} =
       DB.query(
         db,
-        "SELECT sessionKey, harness, host FROM sessions WHERE runningModelId IS NOT NULL"
+        "SELECT sessionKey, harness, host, archetype FROM sessions WHERE runningModelId IS NOT NULL"
       )
 
-    Enum.map(rows, fn [session_key, harness, host] ->
-      %{session_key: session_key, harness: harness, host: host}
+    Enum.map(rows, fn [session_key, harness, host, archetype] ->
+      %{session_key: session_key, harness: harness, host: host, archetype: archetype}
     end)
   end
 

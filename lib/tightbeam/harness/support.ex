@@ -486,6 +486,31 @@ defmodule Tightbeam.Harness.Support do
   @credential_contract "credential_hollow_reason/banked_credential/onboarded_metadata/recheck_credential/confirm_terminal_auth/credential_auth_dir"
   @renewal_contract "sign_in_renewal_due/renew_sign_in"
 
+  @doc "A harness's sandbox needs, with an empty list for each kind it leaves out."
+  @spec sandbox_needs(keyword()) :: Tightbeam.Harness.sandbox_needs()
+  def sandbox_needs(needs) do
+    Map.merge(
+      %{domains: [], read: [], write: [], protect: [], executables: [], env: [], switches: []},
+      Map.new(needs)
+    )
+  end
+
+  @doc "A private sandbox home that starts with these entries of the account's home."
+  @spec sandbox_home(String.t(), keyword()) :: map()
+  def sandbox_home(account_home, contents) do
+    from = &Path.join(account_home, &1)
+
+    %{
+      sign_in:
+        for(
+          {name, renews} <- Keyword.get(contents, :sign_in, []),
+          do: {name, from.(name), renews}
+        ),
+      copy: for(name <- Keyword.get(contents, :copy, []), do: {name, from.(name)}),
+      keep: Keyword.get(contents, :keep, [])
+    }
+  end
+
   @doc false
   def conformance_vectors(module, profile) do
     %{
@@ -511,7 +536,8 @@ defmodule Tightbeam.Harness.Support do
       @credential_contract => [
         vector("banked_credential", :credential_lifecycle_holds, %{}, :supported)
       ],
-      @renewal_contract => [vector("no_sign_in", :sign_in_renewal_holds, %{}, :supported)]
+      @renewal_contract => [vector("no_sign_in", :sign_in_renewal_holds, %{}, :supported)],
+      "sandbox_needs/sandbox_home" => [vector("declared", :sandbox_needs_hold, %{}, :supported)]
     }
   end
 
@@ -588,6 +614,9 @@ defmodule Tightbeam.Harness.Support do
 
   def observe_vector(module, @renewal_contract, %{input: %{}}),
     do: observe_sign_in_renewal(module)
+
+  def observe_vector(module, "sandbox_needs/sandbox_home", %{input: %{}}),
+    do: observe_sandbox_needs(module)
 
   def observe_vector(module, "wire_projection", %{input: %{}}) do
     {:ok, decoded} = module.wire_projection() |> JSON.decode()
@@ -1591,6 +1620,47 @@ defmodule Tightbeam.Harness.Support do
         end)
 
       if holds?, do: :sign_in_renewal_holds, else: {:sign_in_renewal_violated, module, answers}
+    end)
+  end
+
+  # Hosts and environment names are plain, and every path is absolute. Nothing it
+  # writes is, or holds, the home other sessions use: its hooks run outside.
+  defp observe_sandbox_needs(module) do
+    with_tmp("sandbox", fn base ->
+      home = Path.join(base, "homes/vector/#{module.id()}")
+
+      target = %{
+        base_dir: base,
+        host_name: "vector",
+        host_config: %{base_dir: base, ssh: nil, cli_bin: Path.join(base, "bin")},
+        cli_bin: Path.join(base, "bin"),
+        sh: fn _argv -> {"", 127} end
+      }
+
+      private = Path.join(base, "sandboxes/vector/home")
+      contents = module.sandbox_home(target, home)
+
+      needs =
+        module.sandbox_needs(target, private, %{
+          workdir: Path.join(base, "work/vector"),
+          shared_home: home,
+          env: %{"HOME" => private}
+        })
+
+      holds? =
+        Enum.sort(Map.keys(needs)) ==
+          [:domains, :env, :executables, :protect, :read, :switches, :write] and
+          Enum.all?(needs.domains, &(is_binary(&1) and not String.contains?(&1, "/"))) and
+          Enum.all?(needs.env, &Regex.match?(~r/^[A-Z_][A-Z0-9_]*$/, &1)) and
+          Enum.all?(needs.read ++ needs.write ++ needs.protect, &(Path.type(&1) == :absolute)) and
+          Enum.all?(needs.protect, &String.starts_with?(&1, private <> "/")) and
+          not Enum.any?(needs.write, &(&1 == home or String.starts_with?(home, &1 <> "/"))) and
+          Enum.all?(contents.sign_in, fn {_entry, _source, renews} -> renews != [] end) and
+          Enum.all?(Tightbeam.Sandbox.copies(contents), fn {entry, source} ->
+            Path.type(entry) == :relative and Path.type(source) == :absolute
+          end)
+
+      if holds?, do: :sandbox_needs_hold, else: {:sandbox_needs_violated, module, needs}
     end)
   end
 

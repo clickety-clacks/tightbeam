@@ -187,6 +187,10 @@ def resolve_environment(environment):
             elif segment:
                 parts.append(segment)
         resolved["PATH"] = ":".join(parts) if parts else ambient
+    # An archetype sandbox has already reduced its environment to what is allowed,
+    # and adds the proxy settings that are its only way out.
+    if os.environ.get("TIGHTBEAM_SANDBOX"):
+        resolved = {**os.environ, **resolved}
     return resolved
 
 

@@ -467,6 +467,13 @@ compatibility.
 Everything below was measured on 2026-07-26 against a real `state.db` with work
 genuinely in flight.
 
+## Cursor agents in an archetype sandbox
+
+The installed Cursor launcher is a copy of the `tightbeam` program and does not
+change with an upgrade. Before you turn on `TIGHTBEAM_ARCHETYPE_SANDBOX` for an
+archetype whose agents use Cursor, install the launcher again from the new
+version. Other Cursor agents do not need this.
+
 ## Take a backup first
 
 Use `VACUUM INTO` from a read-only SQLite handle when the source is a live WAL

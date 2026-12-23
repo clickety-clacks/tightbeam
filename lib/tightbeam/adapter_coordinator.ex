@@ -140,6 +140,12 @@ defmodule Tightbeam.AdapterCoordinator do
     GenServer.call(server, {:running_adapter, key}, :infinity)
   end
 
+  @doc "The keys of every sandboxed adapter held for a session."
+  @spec sandbox_keys(GenServer.server(), String.t()) :: [adapter_key()]
+  def sandbox_keys(server \\ __MODULE__, session_key) do
+    GenServer.call(server, {:sandbox_keys, session_key}, :infinity)
+  end
+
   @doc "Use the ordinary checkout rules with the temporary compactor's remaining time."
   def adapter_for_compaction(server, key, timeout) do
     GenServer.call(server, {:adapter_for, key}, timeout)
@@ -492,6 +498,15 @@ defmodule Tightbeam.AdapterCoordinator do
      order_close_operation(state, &close_keys(&1, key), checkout, checkout_dependencies(key))}
   end
 
+  def handle_call({:sandbox_keys, session_key}, _from, state) do
+    keys =
+      for {_harness, identity, _host} = key <- Map.keys(state.adapters),
+          {_slot, ^session_key} <- [Tightbeam.Sandbox.parse_identity(identity)],
+          do: key
+
+    {:reply, keys, state}
+  end
+
   def handle_call({:running_adapter, key}, _from, state) do
     entry = Map.get(state.adapters, key, fresh_entry())
 
@@ -795,24 +810,18 @@ defmodule Tightbeam.AdapterCoordinator do
     {:noreply, state}
   end
 
-  # Closing a readiness adapter also occupies its current workers' keys.
+  # Closing an adapter also occupies the keys of the session workers under it: a
+  # readiness adapter's, or an account's sandboxed sessions'.
   # New worker checkouts depend on the parent for the duration of that close.
-  defp close_keys(state, {harness, _identity, host} = key) do
-    if Harness.adapter_key_scope(key) == :readiness do
-      state.adapters
-      |> Map.keys()
-      |> Enum.filter(fn
-        {^harness, _identity, ^host} = child ->
-          match?({:session, _}, Harness.adapter_key_scope(child))
-
-        _ ->
-          false
-      end)
-      |> Enum.sort()
-      |> Kernel.++([key])
-    else
-      [key]
-    end
+  defp close_keys(state, {_harness, _identity, _host} = key) do
+    state.adapters
+    |> Map.keys()
+    |> Enum.filter(fn child ->
+      child != key and match?({:session, _}, Harness.adapter_key_scope(child)) and
+        Tightbeam.Placement.placement_adapter_key(child) == key
+    end)
+    |> Enum.sort()
+    |> Kernel.++([key])
   end
 
   defp close_keys(_state, key), do: [key]

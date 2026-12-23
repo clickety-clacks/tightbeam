@@ -305,6 +305,31 @@ defmodule Tightbeam.Harness.Claude do
     do: Support.owned_home_entries("settings.json")
 
   @impl true
+  def sandbox_home(_target, account_home),
+    do:
+      Support.sandbox_home(account_home,
+        sign_in: [
+          {@credential_file, ~w(accessToken refreshToken expiresAt refreshTokenExpiresAt)}
+        ]
+      )
+
+  # Claude files each conversation under a directory named for its cwd.
+  @impl true
+  def sandbox_needs(_target, home, context) do
+    projects = Path.join(context.shared_home, "projects")
+    own = Path.join(projects, String.replace(context.workdir, ~r/[^a-zA-Z0-9]/, "-"))
+    base_url = Map.get(context.env, "ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+
+    Support.sandbox_needs(
+      domains: [Tightbeam.Sandbox.url_domain(base_url), "platform.claude.com"],
+      write: [own],
+      protect: [Path.join(home, "settings.json")],
+      executables: ["$CLAUDE_CODE_EXECUTABLE"],
+      env: ["CLAUDE_CODE_EXECUTABLE"]
+    )
+  end
+
+  @impl true
   def account_shared_entries(target, machine),
     do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["projects"])
 

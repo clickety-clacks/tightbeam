@@ -209,7 +209,7 @@ fn open_watch(
     warnings: &mut impl Write,
 ) -> Result<Socket, WatchError> {
     let url = websocket_url(&endpoint.base, PROTOCOL);
-    let (mut socket, _) = tungstenite::connect(url.as_str()).map_err(|error| {
+    let (mut socket, _) = crate::sandbox::proxy::connect(url.as_str()).map_err(|error| {
         if let tungstenite::Error::Http(response) = error {
             match response.status().as_u16() {
                 401 | 403 | 404 | 426 => {
