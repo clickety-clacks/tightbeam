@@ -167,7 +167,7 @@ defmodule Tightbeam.Harness.Fixture do
 
   @impl true
   def sandbox_home(_target, account_home),
-    do: Support.sandbox_home(account_home, sign_in: ["fixture.json"])
+    do: Support.sandbox_home(account_home, sign_in: [{"fixture.json", ["token"]}])
 
   @impl true
   def sandbox_needs(_target, _home, context),

@@ -36,7 +36,8 @@ Every key is optional. A bare `[sandbox]` is the locked-down default. An
 archetype without `[sandbox]` runs as it always has.
 
 - `files.read` and `files.write` grant a file, or a directory with everything
-  in it. `files.deny` takes a path back out of a grant.
+  in it. That includes sockets: an agent that can read a service's socket can
+  talk to the service, which runs outside the sandbox. `files.deny` takes a path back out of a grant.
 - Paths are absolute, start with `~/` (the home of the user the harness runs
   as), or are relative to the agent's workdir. There are no globs.
 - A granted path that does not exist on the host at launch is skipped, with a
@@ -73,7 +74,9 @@ fresh one both ways.
   ignores those variables cannot connect. The exception is a granted port on the
   host's own loopback, such as `127.0.0.1:11434` for a local model: it answers at
   the same address inside. The agent's own servers on loopback work as usual.
-- **Processes.** It sees only its own processes.
+- **Processes.** It sees only its own processes. Shared memory segments and the
+  kernel's session keyring are not separated from those of the user the harness
+  runs as.
 - **Environment.** It gets `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, the
   language, time zone and terminal variables, what Tightbeam sets, and what the
   harness declares.
@@ -114,9 +117,11 @@ sign-in, Tightbeam's own hooks and skills, and for Codex, Pi and Antigravity a
 copy of the account's settings file. Anything else you added to the account's
 home, such as your own hooks or skills, is not there.
 
-The sign-in is the one thing kept in step both ways while the agent runs,
-because the harness renews it. An agent can therefore read the account's
-sign-in, and could spoil it.
+A sign-in the harness renews is kept in step while the agent runs: Claude, Codex
+and Antigravity. A renewal inside reaches the account's own file, but only the
+token values do. An agent can therefore read its account's sign-in, and could
+write tokens that do not work or belong to another account, for every agent on
+the account. Pi's sign-in and Cursor's key are never written back.
 
 Conversations stay in the account's shared folder, so an agent keeps its own when
 it enters or leaves a sandbox:

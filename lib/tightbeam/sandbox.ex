@@ -212,7 +212,7 @@ defmodule Tightbeam.Sandbox do
     kept = Enum.map_join(contents.keep, " ", &"! -name #{q.(&1)}")
 
     copies =
-      for {entry, source} <- contents.sign_in ++ contents.copy do
+      for {entry, source} <- copies(contents) do
         to = Path.join(home, entry)
 
         "if [ -f #{q.(source)} ]; then mkdir -p #{q.(Path.dirname(to))}; " <>
@@ -221,7 +221,8 @@ defmodule Tightbeam.Sandbox do
 
     # A folder that would not go could still hold a link, and `cp` follows links.
     cleared =
-      (contents.sign_in ++ contents.copy)
+      contents
+      |> copies()
       |> Enum.map(fn {entry, _source} -> Path.join(home, entry |> Path.split() |> hd()) end)
       |> Enum.uniq()
       |> Enum.map_join("\n", fn path ->
@@ -246,6 +247,12 @@ defmodule Tightbeam.Sandbox do
 
     home
   end
+
+  @doc "Every file a private home starts with, and where it comes from."
+  def copies(contents),
+    do:
+      Enum.map(contents.sign_in, fn {entry, source, _renews} -> {entry, source} end) ++
+        contents.copy
 
   # An agent can close a folder of its own, and `rm` needs it open. This follows
   # no link, so it changes nothing outside.
@@ -373,8 +380,8 @@ defmodule Tightbeam.Sandbox do
     session_key = launch.session_key
 
     sign_in =
-      for {entry, source} <- module.sandbox_home(target, launch.account_home).sign_in,
-          do: %{inside: entry, outside: source}
+      for {entry, source, renews} <- module.sandbox_home(target, launch.account_home).sign_in,
+          do: %{inside: entry, outside: source, renews: renews}
 
     # On the gateway's host the harness writes its errors straight to this file.
     log = if Support.local?(target), do: [launch.log], else: []

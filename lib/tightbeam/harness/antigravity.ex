@@ -360,7 +360,7 @@ defmodule Tightbeam.Harness.Antigravity do
     |> account_config(account_home)
     |> Map.fetch!(:home)
     |> Support.sandbox_home(
-      sign_in: [@token_file],
+      sign_in: [{@token_file, ~w(id_token access_token refresh_token expiry)}],
       copy: [Path.join([".gemini", "antigravity-cli", "settings.json"])]
     )
   end

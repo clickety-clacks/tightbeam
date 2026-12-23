@@ -362,13 +362,16 @@ defmodule Tightbeam.Harness do
   account's other sessions use. Each entry is its path in the home and the file
   it comes from.
 
-    * `sign_in` - the account's sign-in. It is kept in step both ways while the
-      session runs, so a renewal on either side reaches the other.
-    * `copy` - settings the harness needs, copied afresh at every launch.
+    * `sign_in` - a sign-in the harness renews, with the names of the fields a
+      renewal rewrites. The account's file is kept in step while the session runs,
+      and a sandboxed renewal reaches it, but only those fields. Name none a
+      harness would run, look up or connect to.
+    * `copy` - settings the harness needs, and a sign-in it does not renew,
+      copied afresh at every launch.
     * `keep` - names (with `*`) at the top of the home that outlive a launch.
   """
   @callback sandbox_home(target(), String.t()) :: %{
-              sign_in: [{String.t(), String.t()}],
+              sign_in: [{String.t(), String.t(), [String.t()]}],
               copy: [{String.t(), String.t()}],
               keep: [String.t()]
             }

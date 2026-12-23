@@ -344,7 +344,7 @@ defmodule Tightbeam.Harness.Codex do
   @impl true
   def sandbox_home(_target, account_home) do
     Support.sandbox_home(account_home,
-      sign_in: ["auth.json"],
+      sign_in: [{"auth.json", ~w(id_token access_token refresh_token last_refresh)}],
       copy: ["config.toml"],
       keep: ["*.sqlite*"]
     )

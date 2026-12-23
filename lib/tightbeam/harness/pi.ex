@@ -781,7 +781,9 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def sandbox_home(_target, account_home) do
-    Support.sandbox_home(account_home, sign_in: [@credential_file], copy: ["settings.json"])
+    # Pi renews no sign-in, and runs a key that starts with `!` as a command, so
+    # what a sandboxed session makes of this file must never reach the account.
+    Support.sandbox_home(account_home, copy: [@credential_file, "settings.json"])
   end
 
   # Pi files each conversation under a directory named for its cwd.

@@ -306,7 +306,12 @@ defmodule Tightbeam.Harness.Claude do
 
   @impl true
   def sandbox_home(_target, account_home),
-    do: Support.sandbox_home(account_home, sign_in: [@credential_file])
+    do:
+      Support.sandbox_home(account_home,
+        sign_in: [
+          {@credential_file, ~w(accessToken refreshToken expiresAt refreshTokenExpiresAt)}
+        ]
+      )
 
   # Claude files each conversation under a directory named for its cwd.
   @impl true

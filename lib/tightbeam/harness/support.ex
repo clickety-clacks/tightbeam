@@ -498,11 +498,15 @@ defmodule Tightbeam.Harness.Support do
   @doc "A private sandbox home that starts with these entries of the account's home."
   @spec sandbox_home(String.t(), keyword()) :: map()
   def sandbox_home(account_home, contents) do
-    from = fn names -> Enum.map(names, &{&1, Path.join(account_home, &1)}) end
+    from = &Path.join(account_home, &1)
 
     %{
-      sign_in: from.(Keyword.get(contents, :sign_in, [])),
-      copy: from.(Keyword.get(contents, :copy, [])),
+      sign_in:
+        for(
+          {name, renews} <- Keyword.get(contents, :sign_in, []),
+          do: {name, from.(name), renews}
+        ),
+      copy: for(name <- Keyword.get(contents, :copy, []), do: {name, from.(name)}),
       keep: Keyword.get(contents, :keep, [])
     }
   end
@@ -1651,7 +1655,8 @@ defmodule Tightbeam.Harness.Support do
           Enum.all?(needs.read ++ needs.write ++ needs.protect, &(Path.type(&1) == :absolute)) and
           Enum.all?(needs.protect, &String.starts_with?(&1, private <> "/")) and
           not Enum.any?(needs.write, &(&1 == home or String.starts_with?(home, &1 <> "/"))) and
-          Enum.all?(contents.sign_in ++ contents.copy, fn {entry, source} ->
+          Enum.all?(contents.sign_in, fn {_entry, _source, renews} -> renews != [] end) and
+          Enum.all?(Tightbeam.Sandbox.copies(contents), fn {entry, source} ->
             Path.type(entry) == :relative and Path.type(source) == :absolute
           end)
 

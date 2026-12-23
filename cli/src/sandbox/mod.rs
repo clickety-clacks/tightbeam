@@ -217,6 +217,7 @@ fn sign_in_pairs(spec: &Spec) -> Result<Vec<sign_in::Pair>, String> {
                 Some(sign_in::Pair {
                     inside: entry["inside"].as_str()?.into(),
                     outside: entry["outside"].as_str()?.into(),
+                    renews: serde_json::from_value(entry["renews"].clone()).ok()?,
                 })
             })
             .collect()

@@ -3,8 +3,9 @@
 //! can end the previous one, so each side has to see the other's promptly.
 //!
 //! This runs outside the sandbox beside the runtime and ends with it. The agent
-//! can write its private home, so nothing in there is followed or trusted beyond
-//! being a sign-in file.
+//! can write its private home, so nothing in there is followed, and only what a
+//! renewal changes goes out: the values of the named token fields the account's
+//! file already has. Agents without a sandbox act on the rest of that file.
 
 use std::ffi::{CString, OsStr};
 use std::fs::File;
@@ -15,6 +16,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use serde_json::Value;
+
 const INTERVAL: Duration = Duration::from_millis(250);
 const MAXIMUM_BYTES: u64 = 1024 * 1024;
 
@@ -23,6 +26,8 @@ pub struct Pair {
     pub inside: PathBuf,
     /// The account's own file.
     pub outside: PathBuf,
+    /// The fields a renewal rewrites, wherever they are in the file.
+    pub renews: Vec<String>,
 }
 
 /// What identifies one version of a file without reading it.
@@ -30,8 +35,8 @@ type Version = (u64, i64, i64, u64);
 
 struct Watched {
     pair: Pair,
-    known: Vec<u8>,
     inside: Option<Version>,
+    /// None until the account's file was compared with the private copy.
     outside: Option<Version>,
 }
 
@@ -44,10 +49,9 @@ pub fn keep(home: &Path, pairs: Vec<Pair>) -> Result<(), String> {
         .filter_map(|mut pair| {
             pair.outside = pair.outside.canonicalize().ok()?;
             Some(Watched {
-                known: read_inside(&home, &pair.inside).ok()?.1,
-                pair,
-                inside: None,
+                inside: Some(read_inside(&home, &pair.inside).ok()?.0),
                 outside: None,
+                pair,
             })
         })
         .collect();
@@ -94,33 +98,77 @@ impl Watched {
         if let Ok((version, bytes)) = read_inside(home, &self.pair.inside)
             && self.inside != Some(version)
         {
-            if bytes != self.known
-                && serde_json::from_slice::<serde_json::Map<_, _>>(&bytes).is_ok()
-            {
-                if write_outside(&self.pair.outside, &bytes).is_err() {
-                    return;
-                }
-                self.known = bytes;
+            if self.renew_outside(&bytes).is_err() {
+                return;
             }
             self.inside = Some(version);
         }
-        if let Ok((version, bytes)) = read_file(
-            File::options()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&self.pair.outside),
-        ) && self.outside != Some(version)
+        if let Ok((version, bytes)) = self.read_outside()
+            && self.outside != Some(version)
         {
             // Half of a file being rewritten in place is not a sign-in.
-            if bytes != self.known && !bytes.is_empty() {
+            let current = read_inside(home, &self.pair.inside).map(|(_, bytes)| bytes);
+            if !bytes.is_empty() && current.ok().as_ref() != Some(&bytes) {
                 if write_inside(home, &self.pair.inside, &bytes).is_err() {
                     return;
                 }
-                self.known = bytes;
+                // Its own copy is no renewal.
+                if let Ok((version, written)) = read_inside(home, &self.pair.inside)
+                    && written == bytes
+                {
+                    self.inside = Some(version);
+                }
             }
             self.outside = Some(version);
         }
     }
+
+    fn renew_outside(&self, bytes: &[u8]) -> io::Result<()> {
+        let Ok(inside) = serde_json::from_slice(bytes) else {
+            return Ok(());
+        };
+        let (_, account) = self.read_outside()?;
+        let Ok(mut account) = serde_json::from_slice(&account) else {
+            return Ok(());
+        };
+        if renew(&mut account, &inside, &self.pair.renews) {
+            write_outside(&self.pair.outside, account.to_string().as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn read_outside(&self) -> io::Result<(Version, Vec<u8>)> {
+        read_file(
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&self.pair.outside),
+        )
+    }
+}
+
+/// Take the named fields' values into the account's record. A field the record
+/// does not have, or has as another kind of value, stays as it is.
+fn renew(account: &mut Value, inside: &Value, names: &[String]) -> bool {
+    let (Value::Object(account), Value::Object(inside)) = (account, inside) else {
+        return false;
+    };
+    let mut changed = false;
+    for (name, value) in account {
+        let Some(new) = inside.get(name) else {
+            continue;
+        };
+        if value.is_object() {
+            changed |= renew(value, new, names);
+        } else if names.contains(name)
+            && value != new
+            && (value.is_string() && new.is_string() || value.is_number() && new.is_number())
+        {
+            *value = new.clone();
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn read_file(file: io::Result<File>) -> io::Result<(Version, Vec<u8>)> {
