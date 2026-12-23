@@ -107,7 +107,12 @@ defmodule Tightbeam.Placement do
   @type adapter_key :: {harness :: atom(), archetype :: String.t(), host :: String.t()}
 
   @doc false
-  def placement_adapter_key({harness, _identity, host}), do: {harness, "shared", host}
+  def placement_adapter_key({harness, identity, host}) do
+    case Tightbeam.Sandbox.parse_identity(identity) do
+      {slot, _session_key} -> {harness, slot, host}
+      nil -> {harness, "shared", host}
+    end
+  end
 
   @hosts_ddl """
   CREATE TABLE IF NOT EXISTS hosts (
@@ -662,12 +667,22 @@ defmodule Tightbeam.Placement do
         end
       end
 
+      # A sandbox hides the host's /tmp, so its turns run in the session's own.
+      temp_root =
+        if Tightbeam.Sandbox.sandboxed?(session) do
+          root = Tightbeam.Sandbox.temp_dir(host, session.session_key)
+          run.(["mkdir", "-p", root])
+          root
+        else
+          "/tmp"
+        end
+
       owner = self()
 
       {cleaner, ref} =
         spawn_monitor(fn ->
           monitor = Process.monitor(owner)
-          path = run.(["mktemp", "-d", "/tmp/tightbeam-helper.XXXXXXXXXX"])
+          path = run.(["mktemp", "-d", Path.join(temp_root, "tightbeam-helper.XXXXXXXXXX")])
           send(owner, {self(), :directory, path})
 
           receive do
@@ -1395,7 +1410,7 @@ defmodule Tightbeam.Placement do
 
     with :ok <- account_login_ready(config, host, module, account_slot(identity_name)),
          {:ok, _} <- locality_before_kind(module, target, projected_home),
-         kind = launch_credential_kind(config, module, host, identity_name),
+         kind = launch_credential_kind(config, module, host, account_slot(identity_name)),
          {:ok, checked_opts} <-
            Harness.preflight_launch(module, target, projected_home, credential_kind: kind) do
       build_adapter_opts(
@@ -1496,7 +1511,13 @@ defmodule Tightbeam.Placement do
       |> Keyword.merge(projected_opts)
       |> Kernel.++(checked_opts)
 
-    launch_opts = Harness.runtime_launch_opts(module, launch_opts, host_config, identity_name)
+    launch_opts =
+      Harness.runtime_launch_opts(
+        module,
+        launch_opts,
+        host_config,
+        Tightbeam.Sandbox.harness_identity(module, identity_name, host)
+      )
 
     process_identity_dir =
       if is_nil(host_config.ssh),
@@ -1553,7 +1574,8 @@ defmodule Tightbeam.Placement do
         base
       end
 
-    with {:ok, plan} <- Harness.prepare_launch(module, target, home, launch_opts) do
+    with {:ok, plan} <- Harness.prepare_launch(module, target, home, launch_opts),
+         {:ok, plan} <- Tightbeam.Sandbox.prepare(config, key, module, target, home, plan) do
       {:ok, Keyword.merge(base, plan)}
     end
   end
@@ -1685,7 +1707,7 @@ defmodule Tightbeam.Placement do
   def adapter_context(config, {harness, identity_name, host}) do
     module = Harness.module!(harness)
 
-    [credential_kind: adapter_slot_kind(config, module, host, identity_name)]
+    [credential_kind: adapter_slot_kind(config, module, host, account_slot(identity_name))]
   end
 
   defp launch_credential_kind(config, module, host, "acct_" <> _ = id),
@@ -1728,7 +1750,13 @@ defmodule Tightbeam.Placement do
   end
 
   defp account_slot("acct_" <> _ = slot), do: slot
-  defp account_slot(_identity_name), do: "shared"
+
+  defp account_slot(identity_name) do
+    case Tightbeam.Sandbox.parse_identity(identity_name) do
+      {slot, _session_key} -> slot
+      nil -> "shared"
+    end
+  end
 
   @doc "Derive the stored name for a normalized overridden identity."
   @spec identity_name(map(), Archetypes.t(), map() | nil, atom()) :: String.t()

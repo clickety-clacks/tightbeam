@@ -304,6 +304,29 @@ defmodule Tightbeam.Harness.Claude do
   def owned_home_entries,
     do: Support.owned_home_entries("settings.json")
 
+  # Claude files each conversation under a directory named for its cwd. The other
+  # entries hold per-conversation or per-process state of every session here.
+  @impl true
+  def sandbox_needs(_target, home, context) do
+    projects = Path.join(context.shared_home, "projects")
+    own = Path.join(projects, String.replace(context.workdir, ~r/[^a-zA-Z0-9]/, "-"))
+    base_url = Map.get(context.env, "ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+
+    Support.sandbox_needs(
+      domains: [Tightbeam.Sandbox.url_domain(base_url), "platform.claude.com"],
+      write: [own],
+      hide: [
+        projects
+        | Enum.map(
+            ~w(file-history paste-cache session-env sessions shell-snapshots),
+            &Path.join(home, &1)
+          )
+      ],
+      executables: ["$CLAUDE_CODE_EXECUTABLE"],
+      env: ["CLAUDE_CODE_EXECUTABLE"]
+    )
+  end
+
   @impl true
   def account_shared_entries(target, machine),
     do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["projects"])

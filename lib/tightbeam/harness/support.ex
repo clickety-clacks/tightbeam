@@ -486,6 +486,15 @@ defmodule Tightbeam.Harness.Support do
   @credential_contract "credential_hollow_reason/banked_credential/onboarded_metadata/recheck_credential/confirm_terminal_auth/credential_auth_dir"
   @renewal_contract "sign_in_renewal_due/renew_sign_in"
 
+  @doc "A harness's sandbox needs, with an empty list for each kind it leaves out."
+  @spec sandbox_needs(keyword()) :: Tightbeam.Harness.sandbox_needs()
+  def sandbox_needs(needs) do
+    Map.merge(
+      %{domains: [], read: [], write: [], hide: [], executables: [], env: []},
+      Map.new(needs)
+    )
+  end
+
   @doc false
   def conformance_vectors(module, profile) do
     %{
@@ -511,7 +520,8 @@ defmodule Tightbeam.Harness.Support do
       @credential_contract => [
         vector("banked_credential", :credential_lifecycle_holds, %{}, :supported)
       ],
-      @renewal_contract => [vector("no_sign_in", :sign_in_renewal_holds, %{}, :supported)]
+      @renewal_contract => [vector("no_sign_in", :sign_in_renewal_holds, %{}, :supported)],
+      "sandbox_needs" => [vector("declared", :sandbox_needs_hold, %{}, :supported)]
     }
   end
 
@@ -588,6 +598,9 @@ defmodule Tightbeam.Harness.Support do
 
   def observe_vector(module, @renewal_contract, %{input: %{}}),
     do: observe_sign_in_renewal(module)
+
+  def observe_vector(module, "sandbox_needs", %{input: %{}}),
+    do: observe_sandbox_needs(module)
 
   def observe_vector(module, "wire_projection", %{input: %{}}) do
     {:ok, decoded} = module.wire_projection() |> JSON.decode()
@@ -1591,6 +1604,41 @@ defmodule Tightbeam.Harness.Support do
         end)
 
       if holds?, do: :sign_in_renewal_holds, else: {:sign_in_renewal_violated, module, answers}
+    end)
+  end
+
+  # Hosts and environment names are plain; every path is absolute; a home that
+  # hides other conversations keeps this session's own writable beneath.
+  defp observe_sandbox_needs(module) do
+    with_tmp("sandbox", fn base ->
+      home = Path.join(base, "homes/vector/#{module.id()}")
+
+      target = %{
+        base_dir: base,
+        host_name: "vector",
+        host_config: %{base_dir: base, ssh: nil, cli_bin: Path.join(base, "bin")},
+        cli_bin: Path.join(base, "bin"),
+        sh: fn _argv -> {"", 127} end
+      }
+
+      needs =
+        module.sandbox_needs(target, home, %{
+          workdir: Path.join(base, "work/vector"),
+          shared_home: home,
+          env: %{"HOME" => home}
+        })
+
+      holds? =
+        Enum.sort(Map.keys(needs)) == [:domains, :env, :executables, :hide, :read, :write] and
+          Enum.all?(needs.domains, &(is_binary(&1) and not String.contains?(&1, "/"))) and
+          Enum.all?(needs.env, &Regex.match?(~r/^[A-Z_][A-Z0-9_]*$/, &1)) and
+          Enum.all?(needs.read ++ needs.write ++ needs.hide, &(Path.type(&1) == :absolute)) and
+          (needs.hide == [] or
+             Enum.any?(needs.write, fn path ->
+               Enum.any?(needs.hide, &String.starts_with?(path, &1 <> "/"))
+             end))
+
+      if holds?, do: :sandbox_needs_hold, else: {:sandbox_needs_violated, module, needs}
     end)
   end
 

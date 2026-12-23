@@ -33,6 +33,7 @@ mod probe;
 mod process_tree;
 mod provider_endpoints;
 mod rail_action;
+mod sandbox;
 mod session_connect;
 mod session_rail_scope;
 mod setup;
@@ -140,6 +141,16 @@ fn main() {
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(2);
+            }
+        }
+    }
+
+    if args.first().is_some_and(|arg| arg == "sandbox-exec") {
+        match sandbox::run(&args[1..]) {
+            Ok(status) => std::process::exit(status),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
             }
         }
     }

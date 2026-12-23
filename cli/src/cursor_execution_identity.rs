@@ -424,9 +424,28 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         }
         "launch" => {
             let command = verify_launch_args(rest)?;
-            verify_launch_command(Path::new(&rest[0]), Path::new(&rest[1]), command)?;
-            crate::harness_process::cursor_session_exec(command)
+            let (command, sandbox) = split_sandbox(command);
+            verify_launch_command(Path::new(&rest[0]), Path::new(&rest[1]), &command)?;
+            let command = match sandbox {
+                Some(spec) => sandboxed_command(command, spec),
+                None => command,
+            };
+            crate::harness_process::cursor_session_exec(&command)
         }
+        // What a sandboxed launch runs once its identity is recorded.
+        "sandbox" => match rest {
+            [spec, separator, agent, acp] if separator == "--" && acp == "acp" => {
+                let base = account_named(ACCOUNT)?.home.join(".tightbeam");
+                verify_managed_adapter(&base, agent)?;
+                crate::sandbox::run(&[
+                    spec.clone(),
+                    "--".into(),
+                    agent.clone(),
+                    acp.clone(),
+                ])
+            }
+            _ => Err(usage().to_owned()),
+        },
         "check" => {
             if rest.len() != 8 && rest.len() != 9 {
                 return Err(usage().to_owned());
@@ -443,6 +462,31 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         }
         _ => Err(usage().to_owned()),
     }
+}
+
+/// Take `--sandbox <spec>` out of a launch command, leaving the plain one.
+fn split_sandbox(command: &[String]) -> (Vec<String>, Option<String>) {
+    match command {
+        [identity, launch, flag, spec, rest @ ..] if flag == "--sandbox" => {
+            let mut plain = vec![identity.clone(), launch.clone()];
+            plain.extend_from_slice(rest);
+            (plain, Some(spec.clone()))
+        }
+        _ => (command.to_vec(), None),
+    }
+}
+
+fn sandboxed_command(mut command: Vec<String>, spec: String) -> Vec<String> {
+    let agent = command.split_off(3);
+    command.extend([
+        LAUNCHER.to_owned(),
+        "cursor-exec".into(),
+        "sandbox".into(),
+        spec,
+        "--".into(),
+    ]);
+    command.extend(agent);
+    command
 }
 
 fn verify_launch_command(base: &Path, _org_base: &Path, command: &[String]) -> Result<(), String> {
@@ -464,7 +508,11 @@ fn verify_launch_command(base: &Path, _org_base: &Path, command: &[String]) -> R
             "cursor execution identity refused: identity path is outside the managed base".into(),
         );
     }
-    let executable = fs::canonicalize(&command[3]).map_err(|error| {
+    verify_managed_adapter(base, &command[3])
+}
+
+fn verify_managed_adapter(base: &Path, executable: &str) -> Result<(), String> {
+    let executable = fs::canonicalize(executable).map_err(|error| {
         format!("cursor execution identity refused: adapter executable: {error}")
     })?;
     let expected = fs::canonicalize(

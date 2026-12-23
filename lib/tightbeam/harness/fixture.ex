@@ -166,6 +166,10 @@ defmodule Tightbeam.Harness.Fixture do
   end
 
   @impl true
+  def sandbox_needs(_target, _home, context),
+    do: Support.sandbox_needs(write: [Path.join(context.shared_home, "conversations")])
+
+  @impl true
   def account_shared_entries(target, machine),
     do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["conversations"])
 

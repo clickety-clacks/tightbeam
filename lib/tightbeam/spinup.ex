@@ -79,6 +79,70 @@ defmodule Tightbeam.Spinup do
     end
   end
 
+  @doc """
+  Install the pinned sandbox runtime on a host that is missing it, and return the
+  path of its command. It has a directory of its own because `npm install` removes
+  packages it was not asked for.
+  """
+  @spec ensure_sandbox_runtime(map()) :: {:ok, String.t()} | {:error, map()}
+  def ensure_sandbox_runtime(target) do
+    install_dir = Path.join(target.host_config.base_dir, "adapters/sandbox-runtime")
+    package = Path.join([install_dir, "node_modules", Tightbeam.Sandbox.package()])
+
+    if sandbox_runtime_installed?(target, package) do
+      {:ok, Path.join(package, "dist/cli.js")}
+    else
+      Tightbeam.Spinup.Flight.run(target.host_name, fn ->
+        install_sandbox_runtime(target, install_dir, package)
+      end)
+    end
+  end
+
+  defp install_sandbox_runtime(target, install_dir, package) do
+    pinned = "#{Tightbeam.Sandbox.package()}@#{Tightbeam.Sandbox.version()}"
+    Logger.info("installing #{pinned} into #{install_dir} on #{target.host_name}")
+
+    script =
+      "mkdir -p #{shell_quote(install_dir)} && " <>
+        "npm install --prefix #{shell_quote(install_dir)} --no-save #{pinned}"
+
+    {output, status} = target.sh.(host_script(target, script))
+
+    if status == 0 and sandbox_runtime_installed?(target, package) do
+      {:ok, Path.join(package, "dist/cli.js")}
+    else
+      {:error,
+       %{
+         code: "sandbox_unavailable",
+         message:
+           "host #{target.host_name} cannot run sandboxed archetypes: installing #{pinned} " <>
+             "into #{install_dir} failed: #{String.trim(output)}"
+       }}
+    end
+  end
+
+  defp sandbox_runtime_installed?(target, package) do
+    manifest = Path.join(package, "package.json")
+
+    contents =
+      if Support.local?(target) do
+        File.read(manifest)
+      else
+        case target.sh.(host_script(target, "cat #{shell_quote(manifest)}")) do
+          {contents, 0} -> {:ok, contents}
+          _ -> :error
+        end
+      end
+
+    package_version_matches?(contents, Tightbeam.Sandbox.version())
+  end
+
+  defp host_script(target, script) do
+    if Support.local?(target),
+      do: ["/bin/sh", "-c", script],
+      else: remote_command(target.host_config.ssh, script)
+  end
+
   # One provisioning mechanism for both localities. The gateway host used to be the only
   # machine that could not supply its own adapters — it refused and told the operator to
   # go install them by hand, on the host tightbeam is standing on. The asymmetry made

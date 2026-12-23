@@ -12,11 +12,13 @@ defmodule Tightbeam.Archetypes do
 
   require Logger
   @persist_key __MODULE__
+  @refused_sandboxes_key {__MODULE__, :refused_sandboxes}
   alias Tightbeam.Identity.Renderer
 
   @typedoc "A validated archetype."
   @type t :: %{
           optional(:manifest_name) => String.t(),
+          optional(:sandbox) => Tightbeam.Sandbox.grants() | nil,
           name: String.t(),
           skills: [String.t()],
           where: [String.t()],
@@ -57,28 +59,33 @@ defmodule Tightbeam.Archetypes do
       |> MapSet.new()
       |> MapSet.union(MapSet.new(Tightbeam.Homes.baseline_skill_names()))
 
-    archetypes =
+    {archetypes, refused_sandboxes} =
       base_dir
       |> archetype_paths()
-      |> Enum.reduce(%{"default" => builtin_default()}, fn path, loaded ->
+      |> Enum.reduce({%{"default" => builtin_default()}, %{}}, fn path, {loaded, refused} ->
         case load_manifest(path, base_dir) do
           {:ok, name, archetype} ->
-            Map.put(loaded, name, archetype)
+            {Map.put(loaded, name, archetype), refused}
 
           {:error, error} ->
-            Logger.warning("archetype #{path} unavailable: #{Exception.message(error)}")
+            message = Exception.message(error)
+            Logger.warning("archetype #{path} unavailable: #{message}")
 
-            case Path.split(Path.relative_to(path, base_dir)) do
-              ["identity", "archetypes", short_name] ->
-                Map.delete(loaded, Path.rootname(short_name))
+            loaded =
+              case Path.split(Path.relative_to(path, base_dir)) do
+                ["identity", "archetypes", short_name] ->
+                  Map.delete(loaded, Path.rootname(short_name))
 
-              _ ->
-                loaded
-            end
+                _ ->
+                  loaded
+              end
+
+            {loaded, Map.merge(refused, refused_sandbox(path, base_dir, message))}
         end
       end)
 
     fragments = load_fragments!(base_dir)
+    declared = archetypes
 
     archetypes =
       Enum.reduce(archetypes, %{}, fn {name, archetype}, loaded ->
@@ -97,8 +104,64 @@ defmodule Tightbeam.Archetypes do
         end
       end)
 
+    # A sandboxed archetype can also be dropped above, for its guidance or skills.
+    refused_sandboxes =
+      for {name, %{sandbox: %{}}} <- declared,
+          not is_map_key(archetypes, name),
+          into: refused_sandboxes,
+          do: {name, "its guidance or skills did not load"}
+
+    :persistent_term.put(@refused_sandboxes_key, refused_sandboxes)
     :persistent_term.put(@persist_key, {archetypes, fragments})
     archetypes
+  end
+
+  # Sessions of an archetype whose manifest was refused still exist. When that
+  # manifest declares `[sandbox]`, they must not launch without one.
+  defp refused_sandbox(path, base_dir, message) do
+    bytes =
+      case File.read(path) do
+        {:ok, bytes} -> bytes
+        {:error, _reason} -> ""
+      end
+
+    if Regex.match?(~r/^\s*\[\s*sandbox\s*[\].]|^\s*sandbox\s*[.=]/m, bytes) do
+      name =
+        case Toml.decode(bytes) do
+          {:ok, manifest} -> manifest_name(manifest, path)
+          _ -> Path.basename(path, ".toml")
+        end
+
+      owner =
+        Tightbeam.Identity.Provenance.owner_for_path(base_dir, Path.relative_to(path, base_dir))
+
+      %{Tightbeam.Identity.Provenance.qualify(owner, to_string(name)) => message}
+    else
+      %{}
+    end
+  end
+
+  @doc """
+  The sandbox a session of this archetype runs in: nil without `[sandbox]`, its
+  grants, or why the manifest that declares it was refused.
+  """
+  @spec sandbox(String.t()) :: nil | {:ok, Tightbeam.Sandbox.grants()} | {:refused, String.t()}
+  def sandbox(name) do
+    {archetypes, _fragments} = :persistent_term.get(@persist_key, {%{}, %{}})
+
+    case archetypes do
+      %{^name => %{sandbox: %{} = grants}} ->
+        {:ok, grants}
+
+      %{^name => _archetype} ->
+        nil
+
+      _ ->
+        case :persistent_term.get(@refused_sandboxes_key, %{}) do
+          %{^name => message} -> {:refused, message}
+          _ -> nil
+        end
+    end
   end
 
   defp refuse_reserved_substrate_skills!(base_dir) do
@@ -674,6 +737,7 @@ defmodule Tightbeam.Archetypes do
       model_preference_entries: [],
       ephemeral: false,
       containment: %{fs: :off, network: :open},
+      sandbox: nil,
       mcp: [],
       guidance: nil,
       source: nil
@@ -699,7 +763,8 @@ defmodule Tightbeam.Archetypes do
         "idle_cleanup",
         "guidance",
         "mcp",
-        "containment"
+        "containment",
+        "sandbox"
       ])
 
     unknown =
@@ -776,6 +841,7 @@ defmodule Tightbeam.Archetypes do
 
     mcp = validate_mcp!(Map.get(manifest, "mcp", %{}))
     containment = validate_containment!(Map.get(manifest, "containment", %{}), path)
+    sandbox = Tightbeam.Sandbox.parse_manifest!(Map.get(manifest, "sandbox"), name, path)
 
     %{
       name: name,
@@ -785,6 +851,7 @@ defmodule Tightbeam.Archetypes do
       model_preference_entries: model_preference_entries,
       ephemeral: ephemeral,
       containment: containment,
+      sandbox: sandbox,
       defaults: defaults,
       references: references,
       mcp: mcp,

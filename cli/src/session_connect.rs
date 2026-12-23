@@ -20,10 +20,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Error as WebSocketError, Message, connect};
+use tungstenite::{Error as WebSocketError, Message};
 
 use crate::args::{Command, Identity, Target};
 use crate::dispatch::{self, Endpoint};
+use crate::sandbox::proxy::connect;
 
 const PROTOCOL_VERSION: u64 = 1;
 const FIREHOSE_PROTOCOL_PLAN: [u64; 2] = [2, 1];

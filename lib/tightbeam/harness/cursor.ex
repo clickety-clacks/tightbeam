@@ -489,6 +489,22 @@ defmodule Tightbeam.Harness.Cursor do
 
   def harvest_credential(_target, _home), do: nil
 
+  # Cursor keeps its conversations side by side in one home, so a sandbox cannot
+  # hide the other sessions there. It runs as its own user, from that user's home.
+  @impl true
+  def sandbox_needs(_target, _home, _context) do
+    execution = execution_home(nil)
+
+    Support.sandbox_needs(
+      domains: ["*.cursor.sh", "api.cursor.com"],
+      read: [
+        Path.join(execution, ".local/share/cursor-agent"),
+        Path.join(execution, ".cursor/hooks.json")
+      ],
+      write: [Path.join(execution, ".config/cursor"), Path.join(execution, ".cache")]
+    )
+  end
+
   # Cursor reads one machine-wide API key from the credential store, not from
   # a home, so it has no separate login homes to sign in.
   @impl true

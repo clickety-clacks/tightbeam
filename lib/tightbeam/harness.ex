@@ -331,6 +331,41 @@ defmodule Tightbeam.Harness do
   """
   @callback renews_as_account_writer?() :: boolean()
 
+  @typedoc """
+  What a harness needs inside an archetype sandbox, beyond its home, the workdir
+  and the pinned adapters, which every sandboxed session gets.
+
+    * `domains` - its model API and sign-in renewal endpoints: `host`, `*.host`,
+      optionally with `:port`.
+    * `read`, `write` - absolute paths it reads or writes while running. A write
+      path is created when it is missing.
+    * `hide` - paths inside its home that hold other sessions' conversations.
+      A `write` path under one stays visible.
+    * `executables` - programs it starts from outside the system directories: a
+      name on `PATH`, an absolute path, or `$NAME` for a path in a variable.
+    * `env` - host variables it reads that its launch plan does not set.
+  """
+  @type sandbox_needs :: %{
+          domains: [String.t()],
+          read: [String.t()],
+          write: [String.t()],
+          hide: [String.t()],
+          executables: [String.t()],
+          env: [String.t()]
+        }
+
+  @doc """
+  Declare what this harness needs inside an archetype sandbox (`docs/SANDBOX.md`).
+
+  The context has the session's `workdir`, the harness's `shared_home` on the
+  host, and `env`, the variables its launch plan sets.
+  """
+  @callback sandbox_needs(target(), String.t(), %{
+              workdir: String.t(),
+              shared_home: String.t(),
+              env: %{optional(String.t()) => String.t()}
+            }) :: sandbox_needs()
+
   @callback materialize_skills(target(), String.t(), map()) :: map()
   @callback credential_ready?(target(), String.t()) :: boolean()
   @callback credential_live?(target(), String.t(), keyword()) :: credential_liveness()
@@ -981,14 +1016,28 @@ defmodule Tightbeam.Harness do
     do: {:error, :unknown_credential_source}
 
   @doc "The runtime adapter for a session on the named host."
-  def session_adapter_key(module, session) do
-    if session_adapter_scope?(module),
-      do: module.session_adapter_key(session.session_key, session.host),
-      else: {module.id(), "shared", session.host}
-  end
+  def session_adapter_key(module, session),
+    do: session_slot_adapter_key(module, session, "shared")
 
   def session_adapter_key(module, session_key, host),
     do: session_adapter_key(module, %{session_key: session_key, host: host})
+
+  @doc """
+  The runtime adapter for a session on one account slot. A session whose archetype
+  declares `[sandbox]` always has its own (`Tightbeam.Sandbox`).
+  """
+  def session_slot_adapter_key(module, session, slot) do
+    cond do
+      Tightbeam.Sandbox.sandboxed?(session) ->
+        Tightbeam.Sandbox.adapter_key(module, slot, session.session_key, session.host)
+
+      slot == "shared" and session_adapter_scope?(module) ->
+        module.session_adapter_key(session.session_key, session.host)
+
+      true ->
+        {module.id(), slot, session.host}
+    end
+  end
 
   @doc "Whether sessions run in dedicated adapters under placement readiness."
   def session_adapter_scope?(harness) do
@@ -1001,8 +1050,12 @@ defmodule Tightbeam.Harness do
   @doc "Identify the scope of an existing adapter key without rewriting it."
   def adapter_key_scope({harness, identity, _host}) do
     module = if is_atom(harness), do: registered_module(harness)
+    sandbox = module && Tightbeam.Sandbox.parse_identity(identity)
 
     cond do
+      sandbox ->
+        {:session, elem(sandbox, 1)}
+
       module && function_exported?(module, :adapter_identity_scope, 1) ->
         module.adapter_identity_scope(identity)
 

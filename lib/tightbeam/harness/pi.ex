@@ -779,6 +779,32 @@ defmodule Tightbeam.Harness.Pi do
     Tightbeam.Homes.credential_ready?(target, home, [@credential_file])
   end
 
+  # Pi files each conversation under a directory named for its cwd.
+  @impl true
+  def sandbox_needs(target, _home, context) do
+    sessions = Path.join(context.shared_home, "sessions")
+
+    own =
+      context.workdir |> String.replace_prefix("/", "") |> String.replace(~r"[/\\:]", "-")
+
+    local =
+      case Providers.read_all_target(target) do
+        {:ok, records} ->
+          Enum.map(records, &Tightbeam.Sandbox.url_domain(&1.endpoint))
+
+        {:error, reason} ->
+          Logger.warning("pi sandbox has no local model endpoints (#{target_failure(reason)})")
+          []
+      end
+
+    Support.sandbox_needs(
+      domains: ["opencode.ai" | local],
+      write: [Path.join(sessions, "--#{own}--")],
+      hide: [sessions],
+      executables: ["pi"]
+    )
+  end
+
   @impl true
   def account_shared_entries(target, machine),
     do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["sessions"])

@@ -339,6 +339,23 @@ defmodule Tightbeam.Harness.Codex do
   def owned_home_entries,
     do: Support.owned_home_entries("hooks.json")
 
+  # Codex keeps every session's rollouts by date and its history in shared
+  # databases, so a sandbox cannot hide the other sessions of the same account.
+  @impl true
+  def sandbox_needs(_target, _home, context) do
+    openai =
+      ["https://api.openai.com", "https://chatgpt.com"]
+      |> Enum.map(&Tightbeam.ProviderEndpoints.url/1)
+      |> Enum.map(&Tightbeam.Sandbox.url_domain/1)
+
+    Support.sandbox_needs(
+      domains: Enum.uniq(["auth.openai.com" | openai]),
+      write: [Path.join(context.shared_home, "sessions")],
+      executables: ["$CODEX_PATH"],
+      env: ["CODEX_PATH"]
+    )
+  end
+
   @impl true
   def account_shared_entries(target, machine),
     do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["sessions"])

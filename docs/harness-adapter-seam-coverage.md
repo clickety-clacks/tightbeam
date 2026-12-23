@@ -135,6 +135,14 @@ credential provider from `credential_provider/0` and
 `runtime_credential_providers/0`, and the credential file from the optional
 `credential_file/0`, so registering a harness needs no edit there.
 
+## Sandbox seam
+
+`sandbox_needs/3` is required: each harness names the domains, paths, programs
+and environment variables it needs inside an archetype's sandbox, and the paths
+in its home that belong to other sessions. The shared conformance suite checks
+the `sandbox_needs` vector for every registered harness. `Tightbeam.Sandbox`
+builds the launch from that answer and never matches on a harness.
+
 ## Findings
 
 Every discovered production coupling maps to a required seam operation,

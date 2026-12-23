@@ -71,6 +71,11 @@
       "id": "HB-14-SIGN-IN-RENEWAL",
       "title": "Sign-in renewal",
       "description": "Implement sign_in_renewal_due/1, renew_sign_in/1 and renews_as_account_writer?/0 so the gateway renews each of the harness's sign-ins, the one named in the context, before it expires through the vendor's own mechanism, judging when it is due without reading token bytes, or reports plainly that there is nothing to renew. Answer renews_as_account_writer?/0 true only when the renewal runs as the sign-in home's account writer, which must not share that home with a running harness. A sign-in the adapter renews counts as working again, and the gateway clears the rejected marks recorded against it."
+    },
+    {
+      "id": "HB-15-SANDBOX",
+      "title": "Archetype sandbox needs",
+      "description": "Implement sandbox_needs/3: the model API and sign-in renewal hosts, the extra paths, programs and environment names the harness needs inside an archetype sandbox, and where its home keeps other sessions' conversations so they can be hidden. State in docs/SANDBOX.md what a sandboxed session can still see of them. The core applies the answer without knowing the harness."
     }
   ],
   "constant_accessor_callbacks": [
@@ -236,6 +241,12 @@
         "no_sign_in"
       ],
       "oracle": "on a host with no sign-in and a vendor command that fails, the harness says plainly that nothing is due for renewal, and asking it to renew is refused with a reason or reported as not renewed, never as renewed"
+    },
+    "sandbox_needs": {
+      "required_cases": [
+        "declared"
+      ],
+      "oracle": "domains are hosts without a scheme or path, environment entries are variable names, every path is absolute, and a harness that hides other sessions' conversations keeps this session's own writable beneath"
     }
   },
   "wire_projection_fields": [

@@ -355,6 +355,31 @@ defmodule Tightbeam.Harness.Antigravity do
 
   # Logins share conversations with the native home, so a session resumes on
   # whichever login serves it.
+  # The CLI keeps every session's conversations side by side in one profile, so a
+  # sandbox cannot hide the other sessions of the same account.
+  @impl true
+  def sandbox_needs(target, _home, context) do
+    config = target_configuration(target)
+    base_url = context.env["GOOGLE_GEMINI_BASE_URL"]
+    gemini = if base_url, do: [Tightbeam.Sandbox.url_domain(base_url)], else: []
+
+    Support.sandbox_needs(
+      domains:
+        gemini ++
+          [
+            "generativelanguage.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "oauth2.googleapis.com",
+            "www.googleapis.com"
+          ],
+      write:
+        [Map.get(context.env, "HOME", config.home)] ++
+          Enum.map(account_shared_entries(target, target.host_name), &elem(&1, 1)),
+      executables: List.wrap(config.binary)
+    )
+  end
+
   @impl true
   def account_shared_entries(target, _machine) do
     native = target_configuration(target).home

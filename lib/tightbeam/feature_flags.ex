@@ -19,6 +19,8 @@ defmodule Tightbeam.FeatureFlags do
      :boolean},
     {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", :antigravity_interactive,
      "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", false, :data, :enable_only},
+    {"TIGHTBEAM_ARCHETYPE_SANDBOX", :archetype_sandbox, "TIGHTBEAM_ARCHETYPE_SANDBOX", false,
+     :none, :boolean},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", :harklight_item_id_capture,
      "TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", false, :schema, :enable_only},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING", :harklight_item_id_matching,
@@ -202,6 +204,10 @@ defmodule Tightbeam.FeatureFlags do
   @doc "Whether the Antigravity harness is opted in."
   @spec antigravity_interactive?() :: boolean()
   def antigravity_interactive?, do: read(:antigravity_interactive) == true
+
+  @doc "Whether archetype manifests may declare `[sandbox]`."
+  @spec archetype_sandbox?() :: boolean()
+  def archetype_sandbox?, do: read(:archetype_sandbox) == true
 
   @doc "Whether harness sign-ins are renewed before they expire."
   @spec sign_in_renewal?() :: boolean()

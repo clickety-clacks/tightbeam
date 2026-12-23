@@ -109,8 +109,8 @@ defmodule Tightbeam.StaleTurnSettlement do
   @spec settle(DB.server(), request(), (-> boolean())) :: {:ok, map()} | {:error, map()}
   def settle(db, request, fence_valid? \\ fn -> true end) do
     case preliminary(db, request) do
-      {:ok, %{adapter_gen: adapter_gen, harness: harness, host: host}} ->
-        key = Harness.session_adapter_key(Harness.parse!(harness), request.session_key, host)
+      {:ok, %{adapter_gen: adapter_gen, session: session}} ->
+        key = Harness.session_adapter_key(Harness.parse!(session.harness), session)
 
         callback = fn adapter, connection_generation, coordinator_fence_valid? ->
           valid? = fn -> fence_valid?.() and coordinator_fence_valid?.() end
@@ -184,7 +184,11 @@ defmodule Tightbeam.StaleTurnSettlement do
         turn.status == "running" and is_nil(turn.ended_at) and is_integer(turn.adapter_gen) and
             turn.adapter_gen > 0 ->
           with :ok <- require_legacy_claim(db, request) do
-            {:ok, %{adapter_gen: turn.adapter_gen, harness: session.harness, host: session.host}}
+            {:ok,
+             %{
+               adapter_gen: turn.adapter_gen,
+               session: Map.put(session, :session_key, request.session_key)
+             }}
           end
 
         turn.status == "running" ->
@@ -420,8 +424,14 @@ defmodule Tightbeam.StaleTurnSettlement do
   end
 
   defp session(db, session_key) do
-    case DB.query(db, "SELECT state,harness,host FROM sessions WHERE sessionKey=?1", [session_key]) do
-      {:ok, [[state, harness, host]]} -> {:ok, %{state: state, harness: harness, host: host}}
+    case DB.query(
+           db,
+           "SELECT state,harness,host,archetype FROM sessions WHERE sessionKey=?1",
+           [session_key]
+         ) do
+      {:ok, [[state, harness, host, archetype]]} ->
+        {:ok, %{state: state, harness: harness, host: host, archetype: archetype}}
+
       {:ok, []} -> error("session_not_found", "session not found")
       _ -> ambiguous()
     end
