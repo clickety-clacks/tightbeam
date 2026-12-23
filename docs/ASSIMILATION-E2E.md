@@ -84,7 +84,8 @@ tightbeam assimilate <ssh-dest> --name <host-name> --dry-run --as-user <admin>
 ```
 
 The probe is the one step a dry run performs rather than prints: it runs over the
-same non-interactive ssh the real run uses, and writes nothing. Every step that
+same non-interactive ssh the real run uses, and writes nothing. A dry run also
+reads the gateway's adapter pins, to print the exact versions. Every step that
 writes stays a `DRY` line.
 
 PASS: reports the probe results — ssh reachable, `node`/`npm`/`rsync` present, the

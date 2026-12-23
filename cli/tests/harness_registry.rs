@@ -204,7 +204,7 @@ fn assimilate_installs_every_adapter_at_the_gateways_pin() {
     );
     server.join().unwrap();
 
-    let adapters = fs::canonicalize(&satellite).unwrap().join("adapters");
+    let adapters = satellite.join("adapters");
     let npm_args = fs::read_to_string(&npm_log).unwrap();
     assert_eq!(
         npm_args.lines().collect::<Vec<_>>(),

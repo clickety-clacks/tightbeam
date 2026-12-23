@@ -91,8 +91,17 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
 
     Roles.create!(db, "adapter-e2e", "carla", session.session_key)
 
+    # Registering a satellite starts its credential server here.
+    credential_supervisor =
+      start_supervised!(%{
+        id: :credential_supervisor,
+        start: {Supervisor, :start_link, [[], [strategy: :one_for_one]]},
+        type: :supervisor
+      })
+
     config = %{
       db: db,
+      credential_supervisor: credential_supervisor,
       base_dir: base_dir,
       cwd: base_dir,
       default_harness: :claude,
@@ -148,7 +157,7 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
       )
     end
 
-    %{db: db, cli: &run.(binary, &1, &2), run: run}
+    %{db: db, base_dir: base_dir, cli: &run.(binary, &1, &2), run: run}
   end
 
   test "stale satellite adapters are explained at onboarding and pinned by update-clients",
@@ -209,6 +218,15 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
   end
 
   test "assimilate installs this gateway's exact adapter pins on a new satellite", ctx do
+    # Registration copies these to the satellite so its CLI can find the gateway.
+    File.write!(
+      Path.join(ctx.base_dir, "gateway.json"),
+      JSON.encode!(%{port: 11_373, cliToken: "tbc_adapter_e2e"})
+    )
+
+    Application.put_env(:tightbeam, :advertised_url, "http://gateway.example:11373")
+    on_exit(fn -> Application.delete_env(:tightbeam, :advertised_url) end)
+
     for {{dest, scratch}, index} <- Enum.with_index(@satellites, 1) do
       base = scratch <> "-assimilated"
       remote!(dest, "rm -rf #{Support.shell_quote(base)}")
@@ -222,7 +240,7 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
         )
 
       IO.puts("\n--- assimilate (exit #{status}) ---\n#{output}")
-      assert output =~ "[assimilate] ADAPTERS... ok"
+      assert status == 0
       assert installed(dest, base) == {Claude.adapter_version(), Codex.adapter_version()}
 
       manifest =
