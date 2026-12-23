@@ -859,6 +859,7 @@ defmodule Tightbeam.ToolCallsTest do
 
     assert index_names == [
              ["messages_client_dedupe"],
+             ["messages_missing_human_sender"],
              ["messages_record_event_ids"],
              ["messages_record_event_reply"],
              ["messages_session"]
