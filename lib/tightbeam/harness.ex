@@ -380,10 +380,10 @@ defmodule Tightbeam.Harness do
   @doc """
   Declare what this harness needs inside an archetype sandbox (`docs/SANDBOX.md`).
 
-  The context has the session's `workdir`, the harness's `shared_home` on the
-  host, `env`, the variables its launch plan sets, and `granted_env`, the names of
-  those its archetype passes through. `{:refuse, message}` stops the launch and
-  shows the message.
+  The context has the session's `workdir`, with its links followed, the
+  harness's `shared_home` on the host, `env`, the variables its launch plan sets,
+  and `granted_env`, the names of those its archetype passes through.
+  `{:refuse, message}` stops the launch and shows the message.
   """
   @callback sandbox_needs(target(), String.t(), %{
               workdir: String.t(),

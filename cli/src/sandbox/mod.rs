@@ -123,7 +123,14 @@ fn launch(args: &[String]) -> Result<i32, String> {
     let this =
         std::env::current_exe().map_err(|error| format!("could not find this program: {error}"))?;
     let home = user_home()?;
-    let files = files(&spec, &host, &node, &environment, &workdir, &home)?;
+    let mut files = files(&spec, &host, &node, &environment, &workdir, &home)?;
+    let real_workdir = fs::canonicalize(&workdir)
+        .map_err(|error| format!("could not find {}: {error}", workdir.display()))?;
+    // The runtime shows such a link read-only, or not at all where it leads out of
+    // its top folder, so `inside` makes it.
+    if host::OWN_FILES && real_workdir != workdir {
+        files.write.retain(|path| *path != workdir);
+    }
     let state = State::create(&workdir)?;
     exclude_from_git(&state, &mut environment)?;
     let switches = spec.list("/switches")?;
@@ -164,7 +171,7 @@ fn launch(args: &[String]) -> Result<i32, String> {
         .arg("--")
         .arg(&this)
         .args(["sandbox-exec", inside::FLAG])
-        .arg(&workdir)
+        .args([&workdir, &real_workdir])
         .args([loopback.as_str(), "--"])
         .args(command)
         .current_dir(state.root.join("cwd"))

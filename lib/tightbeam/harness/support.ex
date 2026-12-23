@@ -498,15 +498,40 @@ defmodule Tightbeam.Harness.Support do
   @doc """
   Write the file `name` in `directory` by a rename, so a link already at its name
   is replaced and never followed. It is made beside the directory, not in it: an
-  agent whose directory it is sees only the finished file.
+  agent whose directory it is sees only the finished file. A directory on another
+  disk gets a copy first, because a rename cannot cross disks. `cp` sets the mode
+  on the file it has open, so it follows no link put at the copy's name.
   """
   @spec replace_file!(String.t(), String.t(), iodata(), non_neg_integer()) :: :ok
   def replace_file!(directory, name, content, mode) do
     staged = "#{directory}.#{System.unique_integer([:positive])}.new"
+    path = Path.join(directory, name)
     File.rm_rf!(staged)
-    File.write!(staged, content, [:exclusive])
-    File.chmod!(staged, mode)
-    File.rename!(staged, Path.join(directory, name))
+
+    try do
+      File.write!(staged, content, [:exclusive])
+      File.chmod!(staged, mode)
+
+      case File.rename(staged, path) do
+        :ok -> :ok
+        {:error, :exdev} -> replace_from_other_disk!(staged, path)
+        {:error, _reason} -> File.rename!(staged, path)
+      end
+    after
+      File.rm(staged)
+    end
+  end
+
+  defp replace_from_other_disk!(staged, path) do
+    random = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    copy = Path.join(Path.dirname(path), ".tightbeam-#{random}.new")
+
+    try do
+      {_output, 0} = System.cmd("cp", ["-p", staged, copy], stderr_to_stdout: true)
+      File.rename!(copy, path)
+    after
+      File.rm(copy)
+    end
   end
 
   @doc "A private sandbox home that starts with these entries of the account's home."

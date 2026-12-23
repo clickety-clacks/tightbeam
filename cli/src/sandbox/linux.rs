@@ -26,6 +26,10 @@ pub const SYSTEM_READ_PATHS: &[&str] = &[
 /// loopback port has to be brought inside.
 pub const OWN_LOOPBACK: bool = true;
 
+/// Whether the sandbox shows files of its own, so that a workdir that is a link
+/// has to be made a link inside.
+pub const OWN_FILES: bool = true;
+
 pub struct Host {
     bwrap: PathBuf,
     socat: PathBuf,

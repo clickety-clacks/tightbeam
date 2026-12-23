@@ -284,6 +284,15 @@ defmodule Tightbeam.Sandbox do
     :ok
   end
 
+  # A harness names a conversation folder after the directory it finds itself in,
+  # which for a workdir that is a link is where the link leads.
+  defp real_path(target, directory) do
+    case target.sh.(host_script(target, "cd #{shell_quote(directory)} && pwd -P")) do
+      {"/" <> _ = path, 0} -> String.trim_trailing(path, "\n")
+      _ -> directory
+    end
+  end
+
   defp host_script(%{host_config: %{ssh: nil}}, script), do: ["/bin/sh", "-c", script]
 
   defp host_script(%{host_config: %{ssh: ssh}}, script),
@@ -317,7 +326,7 @@ defmodule Tightbeam.Sandbox do
     launch_env = launch_env(plan)
 
     context = %{
-      workdir: launch.workdir,
+      workdir: real_path(target, launch.workdir),
       shared_home: launch.shared_home,
       env: launch_env,
       granted_env: launch.grants.credential_env

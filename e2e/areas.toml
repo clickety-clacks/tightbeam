@@ -258,6 +258,14 @@ paths = [
   "e2e/vendor_rules_test.exs",
 ]
 
+[area.workdir-other-disk]
+# An agent whose workdir is on another disk (e2e/workdir_other_disk_test.exs).
+paths = [
+  "lib/tightbeam/placement.ex",
+  "lib/tightbeam/harness/support.ex",
+  "e2e/workdir_other_disk_test.exs",
+]
+
 [area.archetype-sandbox-macos]
 # A sandboxed archetype's agents on macOS. The modules have no tests on another
 # platform.

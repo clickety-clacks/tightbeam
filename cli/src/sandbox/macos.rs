@@ -74,6 +74,10 @@ const PIN: &str = ".tightbeam-sandbox";
 /// loopback port has to be brought inside.
 pub const OWN_LOOPBACK: bool = false;
 
+/// Whether the sandbox shows files of its own, so that a workdir that is a link
+/// has to be made a link inside.
+pub const OWN_FILES: bool = false;
+
 pub struct Host;
 
 pub fn check(_search: Option<&OsStr>) -> Result<Host, String> {

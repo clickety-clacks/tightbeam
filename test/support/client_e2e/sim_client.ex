@@ -311,11 +311,14 @@ defmodule Tightbeam.ClientE2E.SimClient do
   `clientMessageId` and the assistant reply as `replyToClientMessageId`. The
   turn that answers it names the echo's server id as its `messageId`.
   """
-  @spec post(t(), String.t(), String.t()) ::
+  @spec post(t(), String.t(), String.t(), [map()]) ::
           {:ok, t(), String.t()} | {:error, term()}
-  def post(%__MODULE__{cli_token: nil}, _session_key, _content), do: {:error, :no_cli_token}
+  def post(client, session_key, content, attachments \\ [])
 
-  def post(client, session_key, content) do
+  def post(%__MODULE__{cli_token: nil}, _session_key, _content, _attachments),
+    do: {:error, :no_cli_token}
+
+  def post(client, session_key, content, attachments) do
     client = %{client | counter: client.counter + 1}
     id = "c_sim_#{System.unique_integer([:positive, :monotonic])}_#{client.counter}"
 
@@ -326,13 +329,39 @@ defmodule Tightbeam.ClientE2E.SimClient do
       "params" => %{
         "clientMessageId" => id,
         "deviceId" => client.device_id,
-        "content" => content
+        "content" => content,
+        "attachments" => attachments
       }
     }
 
     case post_json_as(client, client.cli_token, "/agent/dispatch", body) do
       {200, _result} -> {:ok, client, id}
       other -> {:error, other}
+    end
+  end
+
+  @doc "Uploads a file with the device bearer; returns the attachment `post/4` takes."
+  @spec upload(t(), String.t(), String.t(), binary()) :: {:ok, map()} | {:error, term()}
+  def upload(client, filename, mime_type, bytes) do
+    boundary = "sim#{System.unique_integer([:positive])}"
+
+    body = """
+    --#{boundary}\r
+    content-disposition: form-data; name="file"; filename="#{filename}"\r
+    content-type: #{mime_type}\r
+    \r
+    #{bytes}\r
+    --#{boundary}--\r
+    """
+
+    type = "multipart/form-data; boundary=#{boundary}"
+
+    case http(client.host, client.port, client.token, :post, "/upload", {type, body}) do
+      {200, %{"assetId" => _, "mimeType" => _, "size" => _} = asset} ->
+        {:ok, asset |> Map.take(~w(assetId mimeType size)) |> Map.put("filename", filename)}
+
+      other ->
+        {:error, other}
     end
   end
 
@@ -485,9 +514,11 @@ defmodule Tightbeam.ClientE2E.SimClient do
         if is_binary(token), do: [{~c"authorization", ~c"Bearer #{token}"}], else: []
 
     request =
-      if is_nil(body),
-        do: {url, headers},
-        else: {url, headers, ~c"application/json", JSON.encode!(body)}
+      case body do
+        nil -> {url, headers}
+        {type, bytes} -> {url, headers, to_charlist(type), bytes}
+        _ -> {url, headers, ~c"application/json", JSON.encode!(body)}
+      end
 
     case :httpc.request(method, request, [{:timeout, @http_timeout_ms}], body_format: :binary) do
       {:ok, {{_version, status, _reason}, _headers, response}} ->
