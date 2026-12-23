@@ -235,7 +235,8 @@ the map.
   (stood in for) refuses the agent and says why, without holding up other agents
   on the host,
   and with the flag off the manifest is refused. The host needs `bwrap` and
-  `socat`. **pi-launch** runs the same kind of probe from a Pi agent over a
+  `socat`. The module has no tests on macOS, which has **archetype-sandbox-macos**.
+  **pi-launch** runs the same kind of probe from a Pi agent over a
   real network, with the sandbox runtime installed by the gateway,
   both on the gateway's host and from an added account on a satellite.
 - **workdir-other-disk** (scripted, Linux): an agent whose workdir is a link to a
