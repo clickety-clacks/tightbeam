@@ -505,21 +505,32 @@ defmodule Tightbeam.Harness.Support do
   @spec replace_file!(String.t(), String.t(), iodata(), non_neg_integer()) :: :ok
   def replace_file!(directory, name, content, mode) do
     staged = "#{directory}.#{System.unique_integer([:positive])}.new"
-    File.rm_rf!(staged)
-    File.write!(staged, content, [:exclusive])
-    File.chmod!(staged, mode)
     path = Path.join(directory, name)
+    File.rm_rf!(staged)
 
-    case File.rename(staged, path) do
-      {:error, :exdev} ->
-        random = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
-        copy = Path.join(Path.dirname(path), ".tightbeam-#{random}.new")
-        {_output, 0} = System.cmd("cp", ["-p", staged, copy], stderr_to_stdout: true)
-        File.rename!(copy, path)
-        File.rm!(staged)
+    try do
+      File.write!(staged, content, [:exclusive])
+      File.chmod!(staged, mode)
 
-      :ok ->
-        :ok
+      case File.rename(staged, path) do
+        :ok -> :ok
+        {:error, :exdev} -> replace_from_other_disk!(staged, path)
+        {:error, _reason} -> File.rename!(staged, path)
+      end
+    after
+      File.rm(staged)
+    end
+  end
+
+  defp replace_from_other_disk!(staged, path) do
+    random = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    copy = Path.join(Path.dirname(path), ".tightbeam-#{random}.new")
+
+    try do
+      {_output, 0} = System.cmd("cp", ["-p", staged, copy], stderr_to_stdout: true)
+      File.rename!(copy, path)
+    after
+      File.rm(copy)
     end
   end
 
