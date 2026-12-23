@@ -498,7 +498,9 @@ defmodule Tightbeam.Harness.Support do
   @doc """
   Write the file `name` in `directory` by a rename, so a link already at its name
   is replaced and never followed. It is made beside the directory, not in it: an
-  agent whose directory it is sees only the finished file.
+  agent whose directory it is sees only the finished file. A directory on another
+  disk gets a copy first, because a rename cannot cross disks. `cp` sets the mode
+  on the file it has open, so it follows no link put at the copy's name.
   """
   @spec replace_file!(String.t(), String.t(), iodata(), non_neg_integer()) :: :ok
   def replace_file!(directory, name, content, mode) do
@@ -506,7 +508,19 @@ defmodule Tightbeam.Harness.Support do
     File.rm_rf!(staged)
     File.write!(staged, content, [:exclusive])
     File.chmod!(staged, mode)
-    File.rename!(staged, Path.join(directory, name))
+    path = Path.join(directory, name)
+
+    case File.rename(staged, path) do
+      {:error, :exdev} ->
+        random = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+        copy = Path.join(Path.dirname(path), ".tightbeam-#{random}.new")
+        {_output, 0} = System.cmd("cp", ["-p", staged, copy], stderr_to_stdout: true)
+        File.rename!(copy, path)
+        File.rm!(staged)
+
+      :ok ->
+        :ok
+    end
   end
 
   @doc "A private sandbox home that starts with these entries of the account's home."

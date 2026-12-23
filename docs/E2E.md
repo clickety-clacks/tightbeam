@@ -238,6 +238,12 @@ the map.
   `socat`. **pi-launch** runs the same kind of probe from a Pi agent over a
   real network, with the sandbox runtime installed by the gateway,
   both on the gateway's host and from an added account on a satellite.
+- **workdir-other-disk** (scripted, Linux): an agent whose workdir is a link to a
+  folder on another disk starts, uses the `tightbeam` CLI and reads a file sent to
+  it. This holds with archetype sandboxes off, and with them on for an agent of an
+  ordinary archetype and one of a sandboxed archetype. A link planted at the
+  sandboxed agent's session file must be replaced, not followed, and that agent
+  must keep its conversation when the gateway restarts.
 - **archetype-sandbox-macos**: an archetype's `[sandbox]` on macOS
   ([SANDBOX.md](SANDBOX.md)), on both legs. An agent of an ordinary archetype
   and one of a sandboxed archetype run the same script of checks on one gateway.

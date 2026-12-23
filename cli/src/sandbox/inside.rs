@@ -1,15 +1,19 @@
 //! The last step of a sandboxed launch, already inside the sandbox: enter the
 //! workdir, put granted loopback ports within reach, and become the command.
 
+use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 
 use super::proxy;
 
 pub const FLAG: &str = "--inside";
-const USAGE: &str = "usage: tightbeam sandbox-exec --inside <workdir> <ports> -- <command>...";
+const USAGE: &str = "usage: tightbeam sandbox-exec --inside <workdir> <real workdir> <ports> \
+                     -- <command>...";
 
 /// The granted `host:port` entries that name the host's own loopback.
 pub fn loopback_ports(domains: &[String]) -> String {
@@ -35,12 +39,14 @@ fn loopback(entry: &str) -> Option<Vec<SocketAddr>> {
 }
 
 pub fn run(args: &[String]) -> Result<i32, String> {
-    let [workdir, ports, separator, program, rest @ ..] = args else {
+    let [workdir, real_workdir, ports, separator, program, rest @ ..] = args else {
         return Err(USAGE.into());
     };
     if separator != "--" {
         return Err(USAGE.into());
     }
+    link_workdir(Path::new(workdir), Path::new(real_workdir))
+        .map_err(|error| format!("could not link {workdir} to {real_workdir}: {error}"))?;
     std::env::set_current_dir(workdir)
         .map_err(|error| format!("could not enter {workdir}: {error}"))?;
     relay_loopback(ports)?;
@@ -53,6 +59,17 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         .env("no_proxy", "localhost,127.0.0.1,::1")
         .exec();
     Err(format!("{program} could not start: {error}"))
+}
+
+/// The harness and its tools know a workdir that is a link by the link's name.
+fn link_workdir(workdir: &Path, real: &Path) -> io::Result<()> {
+    if workdir.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = workdir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    symlink(real, workdir)
 }
 
 /// The sandbox has a loopback of its own, so a granted port on the host's is
