@@ -775,10 +775,14 @@ async function setup() {
       : `Start the Tightbeam system service under your ordinary user account, advertising ${advertisedOrigin}.`);
     add(linkCli, `Expose the Tightbeam command at ${commandLink}.`);
     add(needsPair, `Pair this computer and create the first Tightbeam administrator for ${account.username}.`);
-    for (const { provider } of pending) add(true, `Set up your ${provider} credential for agent turns.`);
-    for (const { provider, key, native } of withoutKeys) {
+    for (const { provider, harness, key, subscription } of pending) {
+      add(true, `Set up your ${provider} credential for agent turns.${subscription && !env[key]
+        ? ` You sign in once for Tightbeam, separately from any ${harness} login you already have.` : ''}`);
+    }
+    for (const { provider, key, native, subscription } of withoutKeys) {
       notes.push(native ? `Run tightbeam onboard ${provider} --as-user ${receipt?.admin ?? account.username} in a terminal to sign in.` :
-        `Skip ${provider} credential setup until you provide ${key}.`);
+        `Skip ${provider} credential setup until you ${subscription
+          ? `run setup again in a terminal to sign in, or provide ${key}` : `provide ${key}`}.`);
     }
     add(needsMain, 'Create your main Tightbeam conversation.');
     add(installChatPackage, mac
@@ -791,7 +795,10 @@ async function setup() {
     add(interactiveWelcome && needsFirstRun, 'Open Tightbeam Chat and start the welcome with your Tour Guide.');
     for (const line of [...install, ...notes]) console.log(`- ${line}`);
     if (flags.dryRun || !install.length) return;
-    if (!flags.yes && await ask(answers, 'Install yes or no') !== 'yes') return;
+    if (!flags.yes && !['yes', 'y'].includes(await ask(answers, 'Install yes or no'))) {
+      console.log('Setup stopped without changing anything. To install, run it again and answer yes.');
+      return;
+    }
     reader.close();
     process.stdin.pause();
 
