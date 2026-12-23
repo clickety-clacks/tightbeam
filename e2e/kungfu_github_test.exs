@@ -16,7 +16,7 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
         remotes = Path.join(sandbox.dir, "remotes")
         ssh = Path.join(sandbox.dir, "ssh")
         File.mkdir_p!(sandbox.home)
-        File.write!(ssh, "#!/bin/sh\nshift\ncd '#{remotes}/private' && exec sh -c \"$*\"\n")
+        File.write!(ssh, "#!/bin/sh\nfor last; do :; done\ncd '#{remotes}/private' && exec sh -c \"$last\"\n")
         File.chmod!(ssh, 0o755)
 
         File.write!(Path.join(sandbox.home, ".gitconfig"), """
@@ -124,7 +124,8 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     refute File.exists?(Path.join(installed, "skills/ops-kit-check"))
     refute File.exists?(guidance)
 
-    # It can be learned again afterwards.
+    # After a relearn, as for a shipped bundle, it can be learned again.
+    assert ok!(ctx, ["identity", "relearn"])["kungfuSources"] == []
     assert ok!(ctx, ["learn", "acme/team-kungfu@v1"])["state"] == "published"
     assert served(ctx, "ops-kit.lead") =~ "First guidance."
 

@@ -25,7 +25,7 @@ The gateway's host fetches the repository with its own GitHub sign-in: the one b
 
 The folder has the layout of a [shipped bundle](../priv/kungfu/uncle-enzo): `manifest.toml`, with `archetypes/`, `guidance/`, `skills/`, `rules/`, `rails/`, `sentinels/` and `setup.md` as needed. The bundle's name is the part before the dot in the manifest's `root_archetype` (`ops` for `ops.lead`), or the folder's or repository's name when that has no dot. `guidance/`, `skills/` and `reminders/` join the organization's shared folders. Every other file is kept under `kungfu/<name>/`, except dotfiles at the top of the folder, which are not installed.
 
-Learning a bundle again changes nothing. To update, run `tightbeam identity relearn`, which fetches each GitHub bundle again at its recorded ref: a branch, or no ref, brings its newest commit, while a tag or commit stays put. To move a bundle to another ref, name it: `tightbeam identity relearn owner/repo@v1.3`. If a recorded repository cannot be fetched, relearn keeps that bundle as it was and says why in `kungfuSources`. `tightbeam unlearn <name>` removes the bundle.
+Learning a bundle again changes nothing. To update, run `tightbeam identity relearn`, which fetches each GitHub bundle again at its recorded ref: a branch, or no ref, brings its newest commit, while a tag or commit stays put. To move a bundle to another ref, name it: `tightbeam identity relearn owner/repo@v1.3`. If a recorded repository cannot be fetched, relearn keeps that bundle as it was and says why in `kungfuSources`. `tightbeam unlearn <name>` removes the bundle. To learn any bundle again after unlearning it, run `tightbeam identity relearn` first.
 
 ## Models and gateway settings
 
