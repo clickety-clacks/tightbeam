@@ -248,7 +248,8 @@ defmodule Tightbeam.Schema.UpgradePlan do
           ) ++
           List.wrap(marker_step(snapshot, current, :wake_holder_activity_retired)) ++
           provider_accounts_step(snapshot.provider_accounts) ++
-          List.wrap(stored_shape_step(snapshot, :work_item_close_reason, :current))
+          List.wrap(stored_shape_step(snapshot, :work_item_close_reason, :current)) ++
+          List.wrap(stored_shape_step(snapshot, :turn_provider, :current))
 
       {:ok, selected ++ last}
     else

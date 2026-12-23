@@ -2637,7 +2637,8 @@ defmodule Tightbeam.Schema do
             do: :current,
             else: :predecessor
         end),
-      work_item_close_reason: column_shape(table_columns.("work_items"), ["closeReason"])
+      work_item_close_reason: column_shape(table_columns.("work_items"), ["closeReason"]),
+      turn_provider: column_shape(turn_columns, ["provider"])
     }
   end
 
@@ -3491,6 +3492,7 @@ defmodule Tightbeam.Schema do
 
     # Keep the historical work-item shape until predecessor migrations succeed.
     :ok = Tightbeam.WorkItems.ensure_close_reason_schema(db)
+    :ok = Tightbeam.Ledger.ensure_provider_column(db)
 
     case DB.finish_schema(db) do
       :ok -> :ok

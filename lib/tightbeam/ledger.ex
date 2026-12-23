@@ -64,6 +64,7 @@ defmodule Tightbeam.Ledger do
     thinkingLevel TEXT,
     modelContext  TEXT,
     harness    TEXT,
+    provider   TEXT,
     replyAttention INTEGER NOT NULL DEFAULT 0,
     status     TEXT NOT NULL DEFAULT 'queued'
                CHECK (status IN ('queued','running','delivered','canceled',
@@ -154,6 +155,19 @@ defmodule Tightbeam.Ledger do
 
   @spec ensure_schema(db()) :: :ok | {:error, term()}
   def ensure_schema(db \\ Tightbeam.DB), do: DB.execute(db, @ddl)
+
+  # Additive and nullable. A turn claimed before the upgrade keeps null: its
+  # provider was not recorded.
+  @doc false
+  @spec ensure_provider_column(db()) :: :ok
+  def ensure_provider_column(db) do
+    {:ok, columns} = DB.query(db, "PRAGMA table_info(turns)")
+
+    unless Enum.any?(columns, &(Enum.at(&1, 1) == "provider")),
+      do: :ok = DB.execute(db, "ALTER TABLE turns ADD COLUMN provider TEXT")
+
+    :ok
+  end
 
   @doc """
   Transactionally enqueue a turn (call inside the same DB.transaction that
@@ -730,13 +744,16 @@ defmodule Tightbeam.Ledger do
                     case Txn.q(
                            txn,
                            """
-                           SELECT model, thinkingLevel, modelContext, harness
+                           SELECT model, thinkingLevel, modelContext, harness, provider
                            FROM sessions WHERE sessionKey = ?1
                            """,
                            [session_key]
                          ) do
-                      [[model, effort, context, harness]] -> {model, effort, context, harness}
-                      [] -> {nil, nil, nil, nil}
+                      [[model, effort, context, harness, provider]] ->
+                        {model, effort, context, harness, provider}
+
+                      [] ->
+                        {nil, nil, nil, nil, nil}
                     end
 
                   # The redundant IN term lets SQLite use the partial index
@@ -747,7 +764,8 @@ defmodule Tightbeam.Ledger do
                     """
                       UPDATE turns
                       SET status = 'running', owner = ?2, startedAt = ?3,
-                          model = ?4, harness = ?5, thinkingLevel = ?6, modelContext = ?7
+                          model = ?4, harness = ?5, thinkingLevel = ?6, modelContext = ?7,
+                          provider = ?10
                       WHERE seq = (SELECT t.seq FROM turns AS t
                                    WHERE t.sessionKey = ?1 AND t.status = 'queued'
                                      AND t.status IN ('queued','running')
@@ -767,7 +785,8 @@ defmodule Tightbeam.Ledger do
                       elem(selected_mind, 1),
                       elem(selected_mind, 2),
                       expected_seq,
-                      if(route == :held, do: 0, else: 1)
+                      if(route == :held, do: 0, else: 1),
+                      elem(selected_mind, 4)
                     ]
                   )
 

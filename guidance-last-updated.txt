@@ -2,7 +2,8 @@
 # kungfu guidance) was last updated for a change in agent-facing behavior.
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
-2026-12-21
+2026-12-23
+# 2026-12-23: Described the AI vendor (provider) rule facts, and what the provider names, in the law-minting skill.
 # 2026-12-21: Checked Harklight Progress plan guidance. The reminder now points to the existing plan update option.
 # 2026-12-21: Documented the read-only gateway-version command in the Tightbeam CLI skill.
 # 2026-12-21: Checked artifact guidance for the REST pagination fix. The release notes describe the optional custody field.
