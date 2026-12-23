@@ -45,9 +45,6 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
         over_ssh
       )
 
-      # Assimilation installs the newest adapter, this the one the gateway needs.
-      cli!(ctx, ["update-clients"], over_ssh)
-
       choose_sign_in!(ctx, shared())
       Satellite.cli!(satellite, ctx.client.user_id, ["onboard", "anthropic"])
 
