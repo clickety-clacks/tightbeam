@@ -179,7 +179,7 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     assert refused(ctx, ["learn", "acme/broken"]) =~ "broken-lead.md"
     assert refused(ctx, ["learn", "acme/several"]) =~ "is not a kungfu bundle"
 
-    assert refused(ctx, ["learn", "acme/several/bundles/beta@nope"]) =~
+    assert refused(ctx, ["learn", "acme/broken@nope"]) =~
              "no tag, branch or commit nope"
 
     assert refused(ctx, ["learn", "acme/several/bundles/beta@two"]) =~
