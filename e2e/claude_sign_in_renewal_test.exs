@@ -50,9 +50,17 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     test "an idle Claude sign-in renewed into the Keychain counts as renewed", context do
       renew_idle_sign_in(context, true, :renewed_to_keychain)
     end
+
+    # A sign-in from before login homes sits in the Claude home itself, and no
+    # record names it. It must still count as signed in once its file is gone.
+    @tag stands_in: "claude.ai (its browser sign-in and the service that renews a login)"
+    test "an idle Claude sign-in in the shared home renewed into the Keychain stays signed in",
+         context do
+      renew_idle_sign_in(context, true, :renewed_to_keychain, :shared_home)
+    end
   end
 
-  defp renew_idle_sign_in(context, accounts?, answer \\ :renewed) do
+  defp renew_idle_sign_in(context, accounts?, answer \\ :renewed, signed_in \\ :login_home) do
     ctx = journey_ctx(context)
     if answer == :renewed_to_keychain, do: create_keychain!(ctx)
     {ctx, rows} = walk(ctx, ["J0"])
@@ -64,10 +72,27 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     wrapper = write_stand_in!(stand_in_dir, real, answer)
     path = stand_in_dir <> ":" <> System.get_env("PATH", "")
 
-    # A fresh Claude sign-in, with renewal on.
+    # A fresh Claude sign-in, with renewal on. One in the shared home is there
+    # before the gateway starts; the other is made with `onboard` below.
     unseed = fn ->
       File.rm_rf!(Path.join(claude_home, ".credentials.json"))
       File.rm_rf!(Path.join([claude_home, ".tightbeam", "credential.json"]))
+
+      if signed_in == :shared_home do
+        File.cp!(
+          Path.join(stand_in_dir, "login.json"),
+          Path.join(claude_home, ".credentials.json")
+        )
+
+        File.write!(Path.join(claude_home, ".claude.json"), ~s({"hasCompletedOnboarding":true}))
+
+        # The sandbox's template signs Claude in with an API key.
+        sql!(ctx, """
+        UPDATE provider_accounts SET kind='subscription'
+        WHERE harness='claude' AND slot='shared' AND host='#{E2E.machine()}';
+        """)
+      end
+
       :ok
     end
 
@@ -91,15 +116,10 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
       user
     ])
 
-    {out, code} = run_cli(ctx, ["onboard", "anthropic", "--as-user", user])
-    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
-    assert code == 0, "onboard anthropic exited #{code}: #{out}"
-
-    [login] =
-      Path.wildcard(
-        Path.join([claude_home, ".tightbeam", "login-homes", "*", ".credentials.json"]),
-        match_dot: true
-      )
+    login =
+      if signed_in == :shared_home,
+        do: Path.join(claude_home, ".credentials.json"),
+        else: onboard!(ctx, user, claude_home)
 
     assert File.regular?(Path.join(Path.dirname(login), ".claude.json")),
            "the sign-in did not leave a home Claude has used"
@@ -149,6 +169,20 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     assert_rows(ctx, rows)
   end
 
+  defp onboard!(ctx, user, claude_home) do
+    {out, code} = run_cli(ctx, ["onboard", "anthropic", "--as-user", user])
+    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
+    assert code == 0, "onboard anthropic exited #{code}: #{out}"
+
+    [login] =
+      Path.wildcard(
+        Path.join([claude_home, ".tightbeam", "login-homes", "*", ".credentials.json"]),
+        match_dot: true
+      )
+
+    login
+  end
+
   defp assert_outcome(ctx, login, accounts?, :renewed) do
     assert_renewed(ctx, accounts?)
 
@@ -169,8 +203,14 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     {:ok, sandbox} = Sandbox.restart(ctx.sandbox, set_log_aside)
     log = sandbox.gateway.log_path
 
-    assert await(fn -> File.read!(log) =~ "sign-in renewal for pi on #{E2E.machine()}" end)
-    refute File.read!(log) =~ "sign-in renewal for claude on #{E2E.machine()}"
+    next_due = ~r/sign-in renewal for claude on #{E2E.machine()}: next due in (\d+) minutes/
+
+    assert await(fn -> File.read!(log) =~ next_due end),
+           "Claude's sign-in was not found in the Keychain:\n" <> File.read!(log)
+
+    # Eight hours after the renewal just made.
+    [_, minutes] = Regex.run(next_due, File.read!(log))
+    assert String.to_integer(minutes) in 465..480
   end
 
   defp assert_outcome(ctx, _login, _accounts?, :refused) do

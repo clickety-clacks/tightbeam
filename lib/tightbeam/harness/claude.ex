@@ -103,7 +103,9 @@ defmodule Tightbeam.Harness.Claude do
   defp sign_in_saved_at(context) do
     file = sign_in_file(context)
 
-    case {Support.file_modified_at(context, file), keychain_saved_at(context, Path.dirname(file))} do
+    in_keychain = context |> Support.sign_in_target() |> keychain_saved_at(Path.dirname(file))
+
+    case {Support.file_modified_at(context, file), in_keychain} do
       {{:ok, in_file}, {:ok, in_keychain}} -> {:ok, max(in_file, in_keychain)}
       {:missing, in_keychain} -> in_keychain
       {in_file, :missing} -> in_file
@@ -113,15 +115,15 @@ defmodule Tightbeam.Harness.Claude do
   # Claude names a config directory's Keychain entry after the directory's hash.
   # Without `-w` or `-g`, `security` prints the entry's attributes and never the
   # sign-in. Other systems have no `/usr/bin/security`.
-  defp keychain_saved_at(context, home) do
+  defp keychain_saved_at(target, home) do
     hash = :crypto.hash(:sha256, home) |> Base.encode16(case: :lower) |> binary_part(0, 8)
 
     script =
       "/usr/bin/security find-generic-password -s 'Claude Code-credentials-#{hash}' 2>/dev/null"
 
-    %{sh: sh, host_config: %{ssh: ssh}} = Support.sign_in_target(context)
+    sh = Map.get(target, :sh) || (&Support.system_cmd_out/1)
 
-    with {output, 0} <- sh.(Support.catalog_probe_argv(ssh, script)),
+    with {output, 0} <- sh.(Support.catalog_probe_argv(target.host_config.ssh, script)),
          [_, year, month, day, hour, minute, second] <-
            Regex.run(~r/"mdat"<timedate>=.*"(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z/, output),
          {:ok, saved_at, 0} <-
@@ -362,7 +364,7 @@ defmodule Tightbeam.Harness.Claude do
   def sandbox_needs(target, home, context) do
     granted? = Enum.any?(~w(ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN), &(&1 in context.granted_env))
 
-    if granted? or credential_ready?(target, home) or not macos?(target),
+    if granted? or credential_file_ready?(target, home) or not macos?(target),
       do: readable_sandbox_needs(home, context),
       else: {:refuse, no_readable_sign_in(target.host_name)}
   end
@@ -730,9 +732,11 @@ defmodule Tightbeam.Harness.Claude do
   end
 
   @impl true
-  def credential_ready?(target, home) do
-    Tightbeam.Homes.credential_ready?(target, home, [@credential_file])
-  end
+  def credential_ready?(target, home),
+    do: credential_file_ready?(target, home) or keychain_saved_at(target, home) != :missing
+
+  defp credential_file_ready?(target, home),
+    do: Tightbeam.Homes.credential_ready?(target, home, [@credential_file])
 
   @impl true
   def credential_live?(target, home, opts) do
