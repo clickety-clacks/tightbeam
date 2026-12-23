@@ -152,11 +152,23 @@ defmodule Tightbeam.Harness.Support do
           (-> :ok | {:error, term()} | {:refused, term()})
         ) ::
           :renewed | {:not_renewed, term()}
-  def renewal_by_file(context, path, renew) do
-    before = file_modified_at(context, path)
+  def renewal_by_file(context, path, renew),
+    do: renewal_by_saved_at(fn -> file_modified_at(context, path) end, renew)
+
+  @doc """
+  `renewal_by_file/3` for a harness that may save its sign-in somewhere other
+  than a file. `saved_at` says when the sign-in was last saved, or `:missing`.
+  """
+  @spec renewal_by_saved_at(
+          (-> {:ok, integer()} | :missing),
+          (-> :ok | {:error, term()} | {:refused, term()})
+        ) ::
+          :renewed | {:not_renewed, term()}
+  def renewal_by_saved_at(saved_at, renew) do
+    before = saved_at.()
     result = renew.()
 
-    case {result, before, file_modified_at(context, path)} do
+    case {result, before, saved_at.()} do
       {{:refused, reason}, _before, _after} -> {:not_renewed, {:error, reason}}
       {_result, {:ok, was}, {:ok, now}} when now > was -> :renewed
       {_result, :missing, {:ok, _now}} -> :renewed
@@ -170,9 +182,18 @@ defmodule Tightbeam.Harness.Support do
   """
   @spec renewal_due_by_file(map(), String.t(), pos_integer()) ::
           {:due_at, integer()} | {:no_renewal, String.t()}
-  def renewal_due_by_file(context, path, renew_after_ms) do
-    case file_modified_at(context, path) do
-      {:ok, modified_at} -> {:due_at, modified_at + renew_after_ms}
+  def renewal_due_by_file(context, path, renew_after_ms),
+    do: renewal_due_by_saved_at(file_modified_at(context, path), path, renew_after_ms)
+
+  @doc """
+  `renewal_due_by_file/3` for a sign-in last saved at `saved_at`, which may be
+  somewhere other than the file at `path`.
+  """
+  @spec renewal_due_by_saved_at({:ok, integer()} | :missing, String.t(), pos_integer()) ::
+          {:due_at, integer()} | {:no_renewal, String.t()}
+  def renewal_due_by_saved_at(saved_at, path, renew_after_ms) do
+    case saved_at do
+      {:ok, saved_at} -> {:due_at, saved_at + renew_after_ms}
       :missing -> {:no_renewal, "no sign-in file at #{path}"}
     end
   end

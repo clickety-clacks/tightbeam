@@ -7996,7 +7996,7 @@ defmodule Tightbeam.GatewayTest do
     first_pid = GenServer.whereis(server)
     assert is_pid(first_pid)
     assert Credentials.status(:anthropic, server) == {:needs_onboarding, :missing}
-    first_commands = collect_credential_commands(:initial, [])
+    first_commands = collect_credential_commands(:initial, []) |> without_keychain_lookup()
     assert first_commands != []
     assert Enum.all?(first_commands, &(Enum.join(&1, " ") =~ "/remote/tb"))
 
@@ -8054,7 +8054,7 @@ defmodule Tightbeam.GatewayTest do
     refute second_pid == first_pid
     assert Credentials.status(:anthropic, server) == {:needs_onboarding, :missing}
     refute File.exists?(probe_ssh <> ".executed")
-    second_commands = collect_credential_commands(:replacement, [])
+    second_commands = collect_credential_commands(:replacement, []) |> without_keychain_lookup()
     assert second_commands != []
     assert Enum.all?(second_commands, &(Enum.join(&1, " ") =~ "/remote/new-tb"))
 
@@ -10011,9 +10011,14 @@ defmodule Tightbeam.GatewayTest do
       home = Tightbeam.Homes.home_path(base, "kindhost", :claude)
       warm = ["env", "CLAUDE_CONFIG_DIR=#{home}", "claude", "-p", "ok", "--model", "sonnet"]
 
-      runner = fn argv ->
-        assert argv == warm, "unexpected credential fixture command: #{inspect(argv)}"
-        {"", 0}
+      runner = fn
+        # No Claude sign-in in the Keychain.
+        ["sh", "-c", "security find-generic-password " <> _] ->
+          {"", 44}
+
+        argv ->
+          assert argv == warm, "unexpected credential fixture command: #{inspect(argv)}"
+          {"", 0}
       end
 
       start_supervised!(
@@ -19341,6 +19346,10 @@ defmodule Tightbeam.GatewayTest do
       0 -> Enum.reverse(commands)
     end
   end
+
+  # It names the Claude home by its hash, not its path.
+  defp without_keychain_lookup(commands),
+    do: Enum.reject(commands, &(Enum.join(&1, " ") =~ "security find-generic-password"))
 
   defp successful_readiness_probe(command) do
     script = Enum.join(command, " ")

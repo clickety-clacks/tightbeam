@@ -954,8 +954,10 @@ defmodule Tightbeam.ModelCatalog do
       {:no_renewal, reason} ->
         Logger.info("sign-in renewal for #{name} on #{host}: nothing to renew: #{reason}")
 
-      {:not_due, _remaining} ->
-        :ok
+      {:not_due, remaining} ->
+        Logger.debug(
+          "sign-in renewal for #{name} on #{host}: next due in #{div(remaining, 60_000)} minutes"
+        )
     end
 
     :ok

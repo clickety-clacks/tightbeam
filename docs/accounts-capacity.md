@@ -87,10 +87,13 @@ an hour.
   `refreshToken`) once `auth.json` is five days old; its access token lasts
   about ten. An API key sign-in has nothing to renew.
 - **Claude** renews through `tightbeam capacity-probe --renew-claude`
-  (`claude plugin list`, which makes no model call) once `.credentials.json` is
-  eight hours old. If the sign-in service refuses the renewal, Claude signs
-  itself out; the gateway log then says "did not renew it" and "Claude renewal:
-  signed out".
+  (`claude plugin list`, which makes no model call) once the sign-in was last
+  saved eight hours ago. On macOS Claude saves it in the Keychain when it can,
+  and removes `.credentials.json` when it moves it there. Tightbeam then reads
+  the Keychain entry's modification date, never the sign-in in it, and an entry
+  with no file still counts as signed in. If the sign-in service refuses the
+  renewal, Claude signs itself out; the gateway log then says "did not renew it"
+  and "Claude renewal: signed out".
 - **Antigravity** has no renew-only command. Its CLI refreshes and saves its
   Google sign-in on any authenticated call, so it runs `agy usage` once the
   sign-in file is a day old. That file is in the login home of a sign-in made
