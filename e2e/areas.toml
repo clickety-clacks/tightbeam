@@ -198,6 +198,20 @@ guidance = [
   "priv/kungfu/**",
 ]
 
+[area.archetype-sandbox]
+# An archetype's [sandbox] is enforced, and a host that cannot enforce it refuses
+# (e2e/archetype_sandbox_test.exs, docs/SANDBOX.md). Linux hosts need bubblewrap
+# and socat.
+paths = [
+  "lib/tightbeam/sandbox.ex",
+  "lib/tightbeam/archetypes.ex",
+  "lib/tightbeam/harness_process.ex",
+  "lib/tightbeam/harness/**",
+  "cli/src/sandbox/**",
+  "e2e/archetype_sandbox_test.exs",
+  "e2e/support/archetype_sandbox.ex",
+]
+
 [area.pi-launch]
 # A Pi agent starts and answers a turn when the gateway's base directory is
 # under a package.json that says "type": "module" (e2e/pi_launch_test.exs).
@@ -208,6 +222,8 @@ paths = [
   "lib/tightbeam/harness_process.ex",
   "lib/tightbeam/account_writer.ex",
   "priv/pi-launcher.cjs",
+  "lib/tightbeam/sandbox.ex",
+  "cli/src/sandbox/**",
   "e2e/pi_launch_test.exs",
 ]
 

@@ -10,9 +10,7 @@ The feature is off by default. Start the gateway with
 manifest with `[sandbox]` is refused, and an agent whose archetype already has
 one does not start.
 
-Enforcement is not in place on any operating system yet: until it is, an agent of
-a sandboxed archetype is refused on every host. This page describes what the
-manifest means and how the pieces fit.
+Sandboxes work on Linux. On macOS an agent of a sandboxed archetype is refused.
 
 ## The manifest
 
@@ -98,16 +96,22 @@ domains = ["github.com", "api.github.com"]
 files = ["~/.tightbeam/auth/github/gh"]
 ```
 
-## Refusals
+## What the host needs
+
+- bubblewrap (`bwrap`) 0.8 or newer and not setuid, `socat` and `bash`, from the
+  system package manager, on the `PATH` the harness runs with.
+- Permission for an ordinary user to create a sandbox. Some distributions
+  restrict user namespaces, and some of those allow them for `bwrap` alone.
+- Node.js 22.12 or newer.
 
 Tightbeam installs the pinned
-[sandbox runtime](https://github.com/anthropics/sandbox-runtime) itself, in
-`adapters/sandbox-runtime` in the host's base directory, the first time a
-sandboxed agent starts there. It needs Node.js 22.12 or newer.
+[sandbox runtime](https://github.com/anthropics/sandbox-runtime)
+itself, in `adapters/sandbox-runtime` in the host's base directory, the first
+time a sandboxed agent starts there.
 
 The host is checked at every launch, in place, as the user the harness runs as.
-If anything is missing the agent does not start, and the error names it. It
-never runs without its sandbox.
+If anything is missing, or a trial sandbox does not start, the agent does not
+start and the error names what is missing. It never runs without its sandbox.
 
 ## Agents that share an account
 
