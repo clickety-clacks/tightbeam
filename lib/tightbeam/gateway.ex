@@ -3703,6 +3703,7 @@ defmodule Tightbeam.Gateway do
         # this very wrapper by hand.
         File.rm(wrapper)
         File.cp!(rust_cli, wrapper)
+        write_cli_build_marker(rust_cli, wrapper)
 
       nil ->
         # There is NO fallback to another implementation (a retired one used to
@@ -3722,6 +3723,26 @@ defmodule Tightbeam.Gateway do
     Enum.each(Harness.all(), fn module -> :ok = module.install_cli_projection(bin_dir) end)
 
     bin_dir
+  end
+
+  # The copy is outside its package, so it cannot read the package's release
+  # provenance. `.tightbeam-build` beside it (`<tag> <sha256>`, as assimilate and
+  # update-clients write beside a satellite CLI) tells it which release build it
+  # is, so `tightbeam update-clients` run from here tells two builds of one
+  # version apart. A CLI from a package without provenance gets no marker.
+  defp write_cli_build_marker(source, wrapper) do
+    marker = Path.join(Path.dirname(wrapper), ".tightbeam-build")
+    provenance = Path.join(Path.dirname(Path.dirname(source)), "release-provenance.json")
+
+    with {:ok, body} <- File.read(provenance),
+         {:ok, %{"tag" => tag}} when is_binary(tag) <- JSON.decode(body) do
+      sha256 = :crypto.hash(:sha256, File.read!(wrapper)) |> Base.encode16(case: :lower)
+      staged = marker <> ".update-#{System.pid()}"
+      File.write!(staged, "#{tag} #{sha256}\n")
+      File.rename!(staged, marker)
+    else
+      _ -> File.rm(marker)
+    end
   end
 
   # The copied CLI runs `tightbeam harklight-agent` from `../libexec`, so the
