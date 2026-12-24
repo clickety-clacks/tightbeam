@@ -3713,7 +3713,9 @@ fn write_build_marker(
 }
 
 /// This CLI's release tag, build number and binary SHA-256, when it runs from a
-/// packaged release. A source build has none and compares by version alone.
+/// packaged release, or from a copy whose build marker names it (the copy the
+/// gateway installs in `<base-dir>/bin`, or a shipped satellite CLI). A source
+/// build has neither and compares by version alone.
 fn local_release_build(io: &dyn CeremonyIo) -> Result<Option<(String, u64, String)>, String> {
     let executable = io.current_exe()?;
     let packaged = executable
@@ -3721,7 +3723,7 @@ fn local_release_build(io: &dyn CeremonyIo) -> Result<Option<(String, u64, Strin
         .and_then(Path::parent)
         .is_some_and(|root| root.join("release-provenance.json").exists());
     if !packaged {
-        return Ok(None);
+        return marked_release_build(&executable);
     }
     let identity = current_release_identity(io)?;
     let Some(build) = tag_build(&identity.tag)? else {
@@ -3730,6 +3732,27 @@ fn local_release_build(io: &dyn CeremonyIo) -> Result<Option<(String, u64, Strin
     let bytes = fs::read(&executable)
         .map_err(|error| format!("cannot read this CLI to hash it: {error}"))?;
     Ok(Some((identity.tag, build, sha256_hex(&bytes))))
+}
+
+/// The release build named by the build marker beside `executable`, when that
+/// marker names this very binary.
+fn marked_release_build(executable: &Path) -> Result<Option<(String, u64, String)>, String> {
+    let Some(marker) = executable.parent().map(|bin| bin.join(BUILD_MARKER)) else {
+        return Ok(None);
+    };
+    let line = match fs::read_to_string(&marker) {
+        Ok(contents) => contents.lines().next().unwrap_or_default().to_owned(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read this CLI's build marker: {error}")),
+    };
+    let bytes = fs::read(executable)
+        .map_err(|error| format!("cannot read this CLI to hash it: {error}"))?;
+    let sha256 = sha256_hex(&bytes);
+    let Some(build) = marker_build(Some(&line), &sha256)? else {
+        return Ok(None);
+    };
+    let tag = line.split_whitespace().next().unwrap_or_default().to_owned();
+    Ok(Some((tag, build, sha256)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

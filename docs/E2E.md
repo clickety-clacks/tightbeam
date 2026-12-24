@@ -288,6 +288,12 @@ the map.
   It also adds a satellite, a second base directory behind its own `sshd` on
   the same machine, signs Pi in there, and checks that Pi answers, comes back
   after a gateway restart and stops, with provider accounts off and on.
+- **satellite-cli**: needs no harness leg. The package boots as a release (a
+  `build:` package is given provenance for its own build in a copy), and the
+  CLI copy the gateway installs in `<base>/bin` carries `.tightbeam-build`.
+  Run from that copy, `assimilate` ships the CLI to a satellite with its
+  marker, and `update-clients` replaces a satellite CLI on an older build of
+  the same version, then reports it already current.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json

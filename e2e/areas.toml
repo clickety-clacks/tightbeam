@@ -229,6 +229,16 @@ paths = [
   "e2e/support/satellite.ex",
 ]
 
+[area.satellite-cli]
+# The CLI copy the gateway installs in <base>/bin knows its release build, so
+# update-clients run from it replaces a satellite CLI on an older build of the
+# same version (e2e/satellite_cli_build_test.exs). No harness leg is needed.
+paths = [
+  "cli/src/ceremonies.rs",
+  "e2e/satellite_cli_build_test.exs",
+  "e2e/support/satellite.ex",
+]
+
 [area.select-cjs]
 # The packaged selector runs when its install root is under a package.json
 # that says "type": "module" (e2e/select_cjs_test.exs). It needs no harness leg
