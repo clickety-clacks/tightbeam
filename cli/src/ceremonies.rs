@@ -1578,7 +1578,10 @@ fn rejection_reason(status: u16) -> &'static str {
         401 => "The provider did not accept the piped input as a valid API key.",
         403 => "The provider refused access for this key.",
         404 => "The provider did not find what the request named.",
-        429 => "The provider is rate limiting requests; retry later.",
+        429 => {
+            "The provider refused the request for rate or quota limits; this can be a \
+             temporary rate limit or an exhausted quota."
+        }
         500..=599 => "The provider reported a server error; retry later.",
         _ => "The provider refused the request.",
     }
@@ -1613,7 +1616,17 @@ fn transport_error(error: ureq::Transport, provider: &str, host: &str) -> String
     {
         reason = format!("{reason}, {}", io_diagnostic(io_error));
     }
-    unvalidated_api_key(provider, &reason, host)
+    // Only these kinds fail before the provider is reached; any other kind may
+    // come after the request (and the key) was sent.
+    match error.kind() {
+        ureq::ErrorKind::Dns
+        | ureq::ErrorKind::ConnectionFailed
+        | ureq::ErrorKind::ProxyConnect => unvalidated_api_key(provider, &reason, host),
+        _ => format!(
+            "API-key validation with {provider} could not be completed from {host}: {reason}. \
+             Nothing was banked -- the {provider} credential on {host} is unchanged."
+        ),
+    }
 }
 
 /// The search path is passed in rather than read here, so the check is exercisable
@@ -4235,7 +4248,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap_err();
-        assert!(error.contains("could not reach local-openai"), "{error}");
+        assert!(error.contains("could not be completed"), "{error}");
         assert!(!error.contains("SENTINEL"), "{error}");
     }
 
