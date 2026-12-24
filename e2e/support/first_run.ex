@@ -64,7 +64,9 @@ defmodule Tightbeam.E2E.FirstRun do
     guidance = "# Guide the user through Tightbeam"
 
     assert File.read!(Path.join(@repo, "cli/src/first_run_prompt.md")) =~ welcome
-    assert File.read!(Path.join(@repo, "priv/tour-guide-seed/archetypes/tour-guide.toml")) =~ guidance
+
+    assert File.read!(Path.join(@repo, "priv/tour-guide-seed/archetypes/tour-guide.toml")) =~
+             guidance
 
     [_, purpose] =
       Regex.run(
@@ -137,7 +139,12 @@ defmodule Tightbeam.E2E.FirstRun do
     if script do
       Scripted.script!(
         sandbox.scripted,
-        script.(%{tour_guide: tour, fact_kind: fact_kind, chat_root: chat.origin, gateway: gateway})
+        script.(%{
+          tour_guide: tour,
+          fact_kind: fact_kind,
+          chat_root: chat.origin,
+          gateway: gateway
+        })
       )
     end
 
@@ -194,6 +201,7 @@ defmodule Tightbeam.E2E.FirstRun do
 
   defp converse!(j) do
     welcome = await_settled!(j, nil)
+    converse_log(j, "Tour Guide", welcome)
 
     for name <- ["Tour Guide", "Main", "kungfu", "Uncle Enzo"] do
       assert welcome =~ ~r/\b#{Regex.escape(name)}\b/i,
@@ -217,7 +225,9 @@ defmodule Tightbeam.E2E.FirstRun do
     learned = learned?(base)
 
     if learned and @yes not in state.said do
-      flunk("Uncle Enzo was installed before the person agreed; the Tour Guide said: #{state.last}")
+      flunk(
+        "Uncle Enzo was installed before the person agreed; the Tour Guide said: #{state.last}"
+      )
     end
 
     case project_ready(j) do
@@ -227,10 +237,16 @@ defmodule Tightbeam.E2E.FirstRun do
       _ ->
         {message, state} = next_message(j, state, learned)
         {:ok, id} = Chat.send_message(j.chat, j.gateway, j.tour, message)
+        converse_log(j, "Person", message)
         reply = await_settled!(j, id)
+        converse_log(j, "Tour Guide", reply)
         state = %{state | said: state.said ++ [message], last: reply, turns: state.turns + 1}
         talk!(j, state)
     end
+  end
+
+  defp converse_log(j, who, text) do
+    File.write!(evidence(j.sandbox, "conversation.txt"), "## #{who}\n\n#{text}\n\n", [:append])
   end
 
   # What the person says next, given what the Tour Guide last said.
@@ -244,7 +260,12 @@ defmodule Tightbeam.E2E.FirstRun do
         {@yes, %{state | offered: state.last}}
 
       @yes not in state.said ->
-        scripted_only!(j, "the Tour Guide did not offer Uncle Enzo for software development", state)
+        scripted_only!(
+          j,
+          "the Tour Guide did not offer Uncle Enzo for software development",
+          state
+        )
+
         {"Which kungfu do you recommend for software development?", state}
 
       not learned ->
@@ -270,7 +291,9 @@ defmodule Tightbeam.E2E.FirstRun do
   # {exec, link} once the Tour Guide filed the project-ready fact; the link is
   # the one its messages give for that exec, or nil.
   defp project_ready(j) do
-    case JSON.decode!(cli_json!(j.sandbox, ["fact-get", "--kind", j.fact_kind, "--as-user", j.admin])) do
+    case JSON.decode!(
+           cli_json!(j.sandbox, ["fact-get", "--kind", j.fact_kind, "--as-user", j.admin])
+         ) do
       %{"exists" => true, "fact" => %{"scope" => exec, "origin" => origin}} ->
         assert origin == "agent:#{j.tour}", "the project-ready fact came from #{origin}"
 
@@ -358,7 +381,8 @@ defmodule Tightbeam.E2E.FirstRun do
           "AND (dueAt IS NULL OR dueAt <= #{System.system_time(:millisecond)})"
       )
 
-    turns != [] and Enum.all?(turns, &(&1["status"] in ~w(delivered canceled failed failed_unknown))) and
+    turns != [] and
+      Enum.all?(turns, &(&1["status"] in ~w(delivered canceled failed failed_unknown))) and
       match?([%{"n" => 0}], pending)
   end
 
@@ -396,7 +420,10 @@ defmodule Tightbeam.E2E.FirstRun do
   def assert_link!(link, chat, gateway, session) do
     assert same_origin?(link, chat.origin), "#{link} is not a link into Chat at #{chat.origin}"
     params = query(link)
-    assert params["session"] == session, "#{link} opens #{inspect(params["session"])}, not #{session}"
+
+    assert params["session"] == session,
+           "#{link} opens #{inspect(params["session"])}, not #{session}"
+
     assert params["gateway"] == gateway, "#{link} names gateway #{inspect(params["gateway"])}"
   end
 
@@ -409,9 +436,13 @@ defmodule Tightbeam.E2E.FirstRun do
     assert config["gateway"] == gateway
 
     {status, detail} =
-      Chat.get_json(chat, "__chat/api/sessions/" <> URI.encode_www_form(session), [
-        {"gateway", gateway}
-      ])
+      Chat.get_json(
+        chat,
+        "__chat/api/sessions/" <> URI.encode(session, &URI.char_unreserved?/1),
+        [
+          {"gateway", gateway}
+        ]
+      )
 
     assert status == 200 and JSON.encode!(detail) =~ session,
            "Chat could not open #{session} on #{gateway} (#{status}): #{inspect(detail)}"
@@ -443,7 +474,7 @@ defmodule Tightbeam.E2E.FirstRun do
   defp start_first_run!(sandbox, chat) do
     dir = Path.join(sandbox.dir, "browser")
     File.mkdir_p!(dir)
-    opened = Path.join(dir, "opened.txt")
+    opened = evidence(sandbox, "opened.txt")
 
     for opener <- ["xdg-open", "open"] do
       path = Path.join(dir, opener)
@@ -451,8 +482,8 @@ defmodule Tightbeam.E2E.FirstRun do
       File.chmod!(path, 0o755)
     end
 
-    out = Path.join(sandbox.dir, "first-run.txt")
-    status = Path.join(sandbox.dir, "first-run.status")
+    out = evidence(sandbox, "first-run.txt")
+    status = evidence(sandbox, "first-run.status")
     cli = Path.join(sandbox.base, "bin/tightbeam")
 
     env =
@@ -521,7 +552,8 @@ defmodule Tightbeam.E2E.FirstRun do
         text
         |> String.split("\n")
         |> Enum.find_value(fn line ->
-          if String.starts_with?(line, prefix), do: String.trim(String.replace_prefix(line, prefix, ""))
+          if String.starts_with?(line, prefix),
+            do: String.trim(String.replace_prefix(line, prefix, ""))
         end)
 
       cond do
@@ -619,7 +651,7 @@ defmodule Tightbeam.E2E.FirstRun do
         cli(sandbox, args)
       end
 
-    File.write!(Path.join(sandbox.dir, "onboard.txt"), out)
+    File.write!(evidence(sandbox, "onboard.txt"), out)
     assert code == 0, "tightbeam onboard anthropic exited #{code}: #{out}"
   end
 
@@ -705,12 +737,28 @@ defmodule Tightbeam.E2E.FirstRun do
 
     case System.cmd(
            "git",
-           ["-C", identity, "ls-tree", "--name-only", "tightbeam/live", "--", "kungfu/uncle-enzo/manifest.toml"],
+           [
+             "-C",
+             identity,
+             "ls-tree",
+             "--name-only",
+             "tightbeam/live",
+             "--",
+             "kungfu/uncle-enzo/manifest.toml"
+           ],
            stderr_to_stdout: true
          ) do
       {out, 0} -> String.trim(out) != ""
       {_, _} -> false
     end
+  end
+
+  # A file under the sandbox's evidence directory, which the recorder keeps
+  # when the test fails.
+  defp evidence(sandbox, name) do
+    dir = Path.join(sandbox.dir, "evidence")
+    File.mkdir_p!(dir)
+    Path.join(dir, name)
   end
 
   defp sha256(text), do: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower)

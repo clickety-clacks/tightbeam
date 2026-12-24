@@ -61,8 +61,10 @@ defmodule Tightbeam.E2E.FirstRunTest do
       |> String.split("\n", trim: true)
       |> Enum.map(&JSON.decode!/1)
 
-    welcome = Enum.find(requests, &(&1["rule"] == "welcome"))
-    assert welcome, "no model request answered the installer's welcome"
+    # The welcome turn's own request: Claude Code also sends side requests
+    # without tools (a title), which carry only the prompt.
+    welcome = Enum.find(requests, &(&1["rule"] == "welcome" and (&1["tools"] || []) != []))
+    assert welcome, "no model request with tools answered the installer's welcome"
 
     assert Enum.sort(welcome["probes"] || []) == ["tour-guide", "uncle-enzo", "welcome"],
            "the welcome's model request carried only #{inspect(welcome["probes"])}"

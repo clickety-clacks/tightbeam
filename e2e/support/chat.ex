@@ -34,6 +34,7 @@ defmodule Tightbeam.E2E.Chat do
     origin = "http://127.0.0.1:#{port}/"
     dir = Path.join(sandbox.dir, "chat")
     File.mkdir_p!(dir)
+    File.mkdir_p!(Path.join(sandbox.dir, "evidence"))
     launcher = Path.join(dir, "launch-chat.mjs")
 
     File.write!(launcher, """
@@ -43,7 +44,8 @@ defmodule Tightbeam.E2E.Chat do
     """)
 
     node = System.find_executable("node") || raise "no node on PATH for the Chat server"
-    log = Path.join(dir, "chat.log")
+    # Kept as evidence when the test fails.
+    log = Path.join([sandbox.dir, "evidence", "chat.log"])
 
     env = [
       {"HOME", sandbox.home},
@@ -223,7 +225,9 @@ defmodule Tightbeam.E2E.Chat do
         _ -> raise "the Chat release must list one package checksum: #{File.read!(sums)}"
       end
 
-    tag = name |> String.replace_prefix("tightbeam-chat-", "") |> String.replace_suffix(".tar.gz", "")
+    tag =
+      name |> String.replace_prefix("tightbeam-chat-", "") |> String.replace_suffix(".tar.gz", "")
+
     tarball = Path.join(root, name)
     download!("#{@releases}/download/#{tag}/#{name}", tarball)
     digest = :crypto.hash(:sha256, File.read!(tarball)) |> Base.encode16(case: :lower)
