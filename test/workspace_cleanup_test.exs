@@ -2415,6 +2415,310 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     end
   end
 
+  describe "session-sized data never rides on the command line" do
+    # Linux refuses one exec argument longer than MAX_ARG_STRLEN (32 pages,
+    # 131,072 bytes) with E2BIG before the script runs a single line.
+    @max_arg_strlen 131_072
+
+    test "an acknowledgement list longer than one argument still completes the cleanup", ctx do
+      repo = init_repo(ctx.workspace, "repo")
+      commit(repo, "work.txt", "unpushed")
+      File.write!(Path.join(ctx.workspace, "notes.txt"), "unrecorded notes")
+      retire(ctx)
+      key = ctx.session.session_key
+
+      assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+      assert {:ok, [%{"path" => "repo"}]} =
+               WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
+
+      # The real acknowledgement sits behind enough older ones to pass the limit,
+      # so the cleanup can finish only if every key reaches the script.
+      {:ok, [[stored]]} =
+        DB.query(ctx.db, "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1", [key])
+
+      %{"acknowledged" => [real]} = report = JSON.decode!(stored)
+
+      padding =
+        for n <- 1..1_200 do
+          %{"key" => "git:" <> String.duplicate("old", 40) <> "/#{n}@0", "by" => "user:owner"}
+        end
+
+      acknowledged = padding ++ [real]
+      assert byte_size(Enum.map_join(acknowledged, "\n", & &1["key"])) > @max_arg_strlen
+
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE retired_workspace_cleanup SET report=?2 WHERE sessionKey=?1", [
+          key,
+          JSON.encode!(Map.put(report, "acknowledged", acknowledged))
+        ])
+
+      assert %{status: "completed", command_exit: 0} =
+               WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+      archive = archive_of(ctx)
+      refute File.exists?(Path.join(archive, "repo"))
+      assert File.read!(Path.join(archive, "notes.txt")) == "unrecorded notes"
+    end
+
+    # The ssh route runs `sh -lc`, so the remote user's login profile runs
+    # before the script and shares its standard input. These read some of it
+    # first, as such a profile may: all of it, or its first line.
+    @profile_reads ["cat >/dev/null", "read -r _"]
+
+    defp reading_profile(read) do
+      fn invocation, script, input ->
+        WorkspaceCleanup.system_runner(
+          ["sh", "-c", read <> "; exec \"$@\"", "profile" | invocation],
+          script,
+          input
+        )
+      end
+    end
+
+    test "a cleanup whose input a login profile read first stops before it removes anything",
+         ctx do
+      kept = Path.join(ctx.workspace, ".cache/kept.txt")
+      File.mkdir_p!(Path.dirname(kept))
+      File.write!(kept, "recorded")
+      artifact(ctx, kept)
+      retire(ctx)
+      key = ctx.session.session_key
+
+      for read <- @profile_reads do
+        config = Map.put(ctx.config, :workspace_cleanup_runner, reading_profile(read))
+
+        assert %{status: status, command_exit: 65} =
+                 WorkspaceCleanup.process_session(config, ctx.db, key)
+
+        assert File.read!(kept) == "recorded"
+        refute status == "completed"
+      end
+
+      assert %{status: "completed"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+      assert File.read!(Path.join(archive_of(ctx), ".cache/kept.txt")) == "recorded"
+    end
+
+    test "a profile read that ends inside a value spelled like the first line still stops the cleanup",
+         ctx do
+      # What is left after such a read starts with a line that reads BEGIN.
+      kept = Path.join(ctx.workspace, ".cache/BEGIN")
+      File.mkdir_p!(Path.dirname(kept))
+      File.write!(kept, "recorded")
+      artifact(ctx, kept)
+      retire(ctx)
+      key = ctx.session.session_key
+      read = "dd bs=#{byte_size("BEGIN\nK .cache/")} count=1 of=/dev/null 2>/dev/null"
+      config = Map.put(ctx.config, :workspace_cleanup_runner, reading_profile(read))
+
+      assert %{status: status, command_exit: 65} =
+               WorkspaceCleanup.process_session(config, ctx.db, key)
+
+      refute status == "completed"
+      assert File.read!(kept) == "recorded"
+    end
+
+    test "a cleanup whose input is cut off before its end stops before it removes anything",
+         ctx do
+      for name <- ["a.txt", "b.txt"] do
+        path = Path.join(ctx.workspace, ".cache/" <> name)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, "recorded")
+        artifact(ctx, path)
+      end
+
+      retire(ctx)
+      key = ctx.session.session_key
+
+      # The script receives its input only up to the end of the first value.
+      cut_short = fn invocation, script, input ->
+        [first, second | _] = String.split(input, "\n")
+        keep = byte_size(first) + 1 + byte_size(second) + 1
+
+        WorkspaceCleanup.system_runner(
+          ["sh", "-c", "head -c #{keep} | \"$@\"", "cut" | invocation],
+          script,
+          input
+        )
+      end
+
+      config = Map.put(ctx.config, :workspace_cleanup_runner, cut_short)
+
+      assert %{status: status, command_exit: 65} =
+               WorkspaceCleanup.process_session(config, ctx.db, key)
+
+      refute status == "completed"
+
+      for name <- ["a.txt", "b.txt"],
+          do: assert(File.read!(Path.join(ctx.workspace, ".cache/" <> name)) == "recorded")
+    end
+
+    test "a history move whose input a login profile read first moves nothing and is retried",
+         ctx do
+      retire(ctx)
+      key = ctx.session.session_key
+      machine = Placement.local_host_name()
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "INSERT INTO harness_pointers(sessionKey,harnessSessionId,sourceSessionRef,harness,machine,reason,createdAt) VALUES(?1,'thread-1','ref','codex',?2,'created',1)",
+          [key, machine]
+        )
+
+      rollout =
+        Path.join([ctx.base, "homes", machine, "codex", "sessions", "rollout-1-thread-1.jsonl"])
+
+      File.mkdir_p!(Path.dirname(rollout))
+      File.write!(rollout, "thread")
+
+      for read <- @profile_reads do
+        config = Map.put(ctx.config, :workspace_cleanup_runner, reading_profile(read))
+        assert :retry = WorkspaceCleanup.process_history(config, ctx.db, key)
+        assert File.read!(rollout) == "thread"
+
+        {:ok, [[stored]]} =
+          DB.query(ctx.db, "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1", [
+            key
+          ])
+
+        refute Map.has_key?(JSON.decode!(stored || "{}"), "harness_history_moved")
+      end
+
+      assert :ok = WorkspaceCleanup.process_history(ctx.config, ctx.db, key)
+      refute File.exists?(rollout)
+    end
+
+    test "a harness history list longer than one argument still moves", ctx do
+      retire(ctx)
+      key = ctx.session.session_key
+      machine = Placement.local_host_name()
+      ids = for n <- 1..700, do: "thread-#{n}-" <> String.duplicate("x", 190)
+      assert byte_size(Enum.map_join(ids, "\n", &("codex " <> &1))) > @max_arg_strlen
+
+      for id <- ids do
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            "INSERT INTO harness_pointers(sessionKey,harnessSessionId,sourceSessionRef,harness,machine,reason,createdAt) VALUES(?1,?2,'ref','codex',?3,'created',1)",
+            [key, id, machine]
+          )
+      end
+
+      rollout =
+        Path.join([
+          ctx.base,
+          "homes",
+          machine,
+          "codex",
+          "sessions",
+          "rollout-1-#{List.last(ids)}.jsonl"
+        ])
+
+      File.mkdir_p!(Path.dirname(rollout))
+      File.write!(rollout, "thread")
+
+      assert :ok = WorkspaceCleanup.process_history(ctx.config, ctx.db, key)
+      refute File.exists?(rollout)
+
+      assert File.read!(
+               Path.join([
+                 archive_of(ctx),
+                 ".tightbeam-harness-history",
+                 "codex",
+                 "sessions",
+                 Path.basename(rollout)
+               ])
+             ) == "thread"
+
+      {:ok, [[stored]]} =
+        DB.query(ctx.db, "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1", [key])
+
+      assert %{"harness_history_moved" => true} = JSON.decode!(stored)
+    end
+
+    test "the command line is the same whatever the session holds, on both routes", ctx do
+      retire(ctx)
+      key = ctx.session.session_key
+      parent = self()
+
+      runner = fn invocation, _script, input ->
+        send(parent, {:ran, invocation, input})
+        {"DONE\t0\n", 0}
+      end
+
+      small = %{
+        acknowledged: ["git:a@1"],
+        history: [{"codex", "t1"}],
+        sandbox_kept: [{"claude", "projects/small"}],
+        kept: 1
+      }
+
+      large = %{
+        acknowledged: for(n <- 1..2_000, do: "git:large/#{n}@" <> String.duplicate("f", 40)),
+        history: for(n <- 1..2_000, do: {"claude", "large-thread-#{n}"}),
+        sandbox_kept: for(n <- 1..2_000, do: {"claude", "projects/large-kept-#{n}"}),
+        kept: 2_000
+      }
+
+      local_hosts = Placement.hosts(ctx.base, ctx.db)
+      local = Map.fetch!(local_hosts, Placement.local_host_name())
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "INSERT INTO hosts(name,ssh,baseDir) VALUES('remote-box','remote-box.example','/remote/base')"
+        )
+
+      remote = %{ssh: "remote-box.example", base_dir: "/remote/base", cli_bin: nil}
+
+      for {host_name, host} <- [{Placement.local_host_name(), local}, {"remote-box", remote}] do
+        {:ok, _} =
+          DB.query(ctx.db, "UPDATE sessions SET host=?2 WHERE sessionKey=?1", [key, host_name])
+
+        workspace = Placement.host_workdir_path(host, key)
+
+        [{small_argv, small_input, _}, {large_argv, large_input, large_kept}] =
+          for {data, size} <- [{small, "small"}, {large, "large"}] do
+            kept = record_kept(ctx, workspace, "#{host_name}-#{size}", data.kept)
+
+            WorkspaceCleanup.reap(ctx.db,
+              session_key: key,
+              host_name: host_name,
+              host: host,
+              hosts: local_hosts,
+              workspace: workspace,
+              archive_path: WorkspaceCleanup.archive_destination(host, key),
+              acknowledged_losses: data.acknowledged,
+              harness_history: %{
+                homes: "/homes",
+                sandbox: %{root: "/sandboxes/retired", kept: data.sandbox_kept},
+                entries: data.history
+              },
+              runner: runner
+            )
+
+            assert_receive {:ran, argv, input}
+            {argv, input, kept}
+          end
+
+        assert large_argv == small_argv
+        assert Enum.all?(large_argv, &(byte_size(&1) < div(@max_arg_strlen, 2)))
+        if host.ssh, do: assert(["ssh" | _] = large_argv), else: assert(["sh" | _] = large_argv)
+
+        for value <-
+              large.acknowledged ++
+                Enum.map(large.history, fn {_, id} -> id end) ++
+                Enum.map(large.sandbox_kept, fn {_, path} -> path end) ++ large_kept do
+          refute Enum.any?(large_argv, &String.contains?(&1, value))
+          assert String.contains?(large_input, value)
+        end
+
+        refute small_input == large_input
+      end
+    end
+  end
+
   defp child_session(ctx, slug, parent_key) do
     child =
       Org.create(ctx.db, %{
@@ -2487,6 +2791,33 @@ defmodule Tightbeam.WorkspaceCleanupTest do
   defp untracked_file(repo), do: File.write!(Path.join(repo, "new.txt"), "new")
 
   # Where the cleanup archives this session's workspace (whole, when it holds work).
+  # Records `count` in-workspace artifacts under `workspace` and returns their
+  # paths relative to it.
+  defp record_kept(ctx, workspace, tag, count) do
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        """
+        WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?1)
+        INSERT INTO artifacts(artifactId, kind, title, createdBySession, workItemId, originPath,
+                              recordedTurnEvidence, state, createdAt, updatedAt)
+        SELECT printf('art_%s_%05d', ?2, i), 'data', 'kept', ?3, 'cleanup-work',
+               ?4 || '/kept/' || ?2 || '/' || i || '-' || ?5, 'none', 'in-workspace', 1, 1
+        FROM seq
+        """,
+        [count, tag, ctx.session.session_key, workspace, String.duplicate("k", 40)]
+      )
+
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        "INSERT INTO artifact_version_floors(artifactId,rowVersion) SELECT artifactId,1 FROM artifacts WHERE substr(artifactId,1,length(?1))=?1",
+        ["art_#{tag}_"]
+      )
+
+    for i <- 1..count, do: "kept/#{tag}/#{i}-" <> String.duplicate("k", 40)
+  end
+
   defp archive_of(ctx),
     do:
       WorkspaceCleanup.archive_destination(

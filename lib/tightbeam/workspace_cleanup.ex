@@ -626,7 +626,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         runner = Map.get(config, :workspace_cleanup_runner) || (&system_runner/3)
         timeout = Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
 
-        case run_bounded(runner, invocation, script, "", timeout) do
+        case run_bounded(runner, invocation, script, script_input(%{}, history), timeout) do
           {output, 0} when is_binary(output) ->
             lines = String.split(output, "\n")
             if "M" in lines, do: {:ok, "A" in lines}, else: :retry
@@ -1784,17 +1784,13 @@ defmodule Tightbeam.WorkspaceCleanup do
         {:error, %{reason: "cleanup_runner_timeout_invalid"}}
 
       true ->
-        script =
-          cleanup_script(
-            Path.expand(workspace),
-            archive_path,
-            timeout_ms,
-            acknowledged,
-            limits,
-            run
-          )
+        script = cleanup_script(Path.expand(workspace), archive_path, timeout_ms, limits, run)
 
-        manifest = if keep.paths == [], do: "", else: Enum.join(keep.paths, "\n") <> "\n"
+        manifest =
+          script_input(
+            %{keep: keep.paths, acknowledged: acknowledged},
+            Map.get(run, :history) || %{}
+          )
 
         invocation =
           case host.ssh do
@@ -2006,20 +2002,69 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  defp history_variables(history) do
-    entries =
-      history
-      |> Map.get(:entries, [])
-      |> Enum.map_join("\n", fn {harness, id} -> harness <> " " <> id end)
-
+  # Everything whose size grows with the session reaches the script on its
+  # standard input, never in its text: the text is one command-line argument,
+  # and Linux refuses an argument over 128 KiB (E2BIG) before the script runs
+  # a line. Each value is one line behind a one-letter section tag, so no value
+  # can be read as another section's. Paths and keys with a line break are
+  # refused before they get here; a newline would split a value, so one stops
+  # the run rather than go through. The lines sit between BEGIN and an END
+  # line that counts them, so the script can tell its input arrived whole (see
+  # script_input_reader/0).
+  defp script_input(lists, history) do
     sandbox = history[:sandbox] || %{root: "", kept: []}
-    kept = Enum.map_join(sandbox.kept, "\n", fn {harness, path} -> harness <> " " <> path end)
+
+    [
+      {"K", Map.get(lists, :keep, [])},
+      {"A", Map.get(lists, :acknowledged, [])},
+      {"H",
+       history |> Map.get(:entries, []) |> Enum.map(fn {harness, id} -> harness <> " " <> id end)},
+      {"S", Enum.map(sandbox.kept, fn {harness, path} -> harness <> " " <> path end)}
+    ]
+    |> Enum.flat_map(fn {tag, values} ->
+      Enum.map(values, fn value ->
+        if String.contains?(value, "\n"),
+          do: raise(ArgumentError, "cleanup script input value contains a newline")
+
+        [tag, " ", value, "\n"]
+      end)
+    end)
+    |> then(&IO.iodata_to_binary(["BEGIN\n", &1, "END #{length(&1)}\n"]))
+  end
+
+  # Reads the script's standard input once and defines `input_values TAG`,
+  # which prints that section's values one per line, in order.
+  #
+  # Over ssh the script runs under `sh -lc`, so the remote login profile runs
+  # first on the same standard input; one that reads it would leave the script
+  # short lists, and a short keep list removes kept files. Whatever such a
+  # reader takes starts at the first line and runs on, so the script stops
+  # with exit 65, before it acts, unless BEGIN, every value and the END line
+  # that counts them all arrived. A read that ends inside a value can leave a
+  # line reading BEGIN first, but never as many lines as END counts.
+  defp script_input_reader do
+    """
+    script_input=$(cat)
+    input_lines=$(printf '%s\\n' "$script_input" | sed -n '$=')
+    if [ "$(printf '%s\\n' "$script_input" | sed -n '1p')" != BEGIN ] ||
+       [ "$(printf '%s\\n' "$script_input" | sed -n '$p')" != "END $((input_lines - 2))" ]; then
+      printf 'cleanup input incomplete\\n' >&2
+      exit 65
+    fi
+    input_values() {
+      printf '%s\\n' "$script_input" | LC_ALL=C sed -n "s/^$1 //p"
+    }
+    """
+  end
+
+  defp history_variables(history) do
+    sandbox = history[:sandbox] || %{root: "", kept: []}
 
     """
     history_homes=#{shell_quote(Map.get(history, :homes, ""))}
-    history_list=#{shell_quote(entries)}
+    history_list=$(input_values H)
     history_sandbox=#{shell_quote(sandbox.root)}
-    history_kept=#{shell_quote(kept)}
+    history_kept=$(input_values S)
     history_dir=.tightbeam-harness-history
     history_moved=0
     history_failed=0
@@ -2116,6 +2161,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     umask 077
     archive=#{shell_quote(archive)}
     had_error=0
+    #{script_input_reader()}
     #{history_variables(history)}
     emit_path() {
       printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'
@@ -2132,7 +2178,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     """
   end
 
-  defp cleanup_script(root, archive_path, timeout_ms, acknowledged, limits, run) do
+  defp cleanup_script(root, archive_path, timeout_ms, limits, run) do
     history = Map.get(run, :history) || %{}
 
     """
@@ -2141,8 +2187,9 @@ defmodule Tightbeam.WorkspaceCleanup do
     root=#{shell_quote(root)}
     workspace_root=$root
     archive=#{shell_quote(archive_path || "")}
-    ack_list=#{shell_quote(Enum.join(acknowledged, "\n"))}
-    keep_list=$(cat)
+    #{script_input_reader()}
+    ack_list=$(input_values A)
+    keep_list=$(input_values K)
     loss_hold=0
     scan_only=#{if run.scan_only, do: 1, else: 0}
     archive_held=0
