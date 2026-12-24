@@ -883,17 +883,20 @@ jobs:
           verify_staged_setup_entrypoints "$PWD/candidate-stage" linux-x86_64
 
   # Harklight compatibility: the candidate's own Linux package against Harklight Agent
-  # {current, previous} and Harklight Server current. Flag only, by the release owner's ruling: a
-  # failing cell shows red, but nothing else in this workflow needs these jobs and report_only keeps
-  # the run's conclusion, so the candidate is still built, uploaded and soaked. Publishing reads
-  # the passing cells from this run for the release's compatibility line.
+  # {previous, current} × Harklight Server {previous, current}, plus the Agent the candidate ships, each
+  # running the compatibility set, direct-sends and shared-feed; the previous-Agent cells also upgrade
+  # in place to the current Agent and back. One more cell checks the incompatibility reports. Flag
+  # only, by the release owner's ruling: every cell runs on ubuntu-24.04, a failing cell shows red, but
+  # nothing else in this workflow (proof, upload, publishing) needs these jobs and report_only keeps the
+  # run's conclusion, so the candidate is still built, uploaded and soaked. Publishing reads the
+  # passing candidate-* cells from this run for the release's compatibility line.
   harklight-compat-window:
     needs: [metadata, proof-linux]
     if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     continue-on-error: true
     outputs:
-      agents: ${{ steps.window.outputs.agents }}
+      cells: ${{ steps.window.outputs.cells }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -909,27 +912,39 @@ jobs:
         run: |
           set -euo pipefail
           agents=$(node compat/harklight/window.mjs harklight-agent)
-          echo "agents=$agents" >> "$GITHUB_OUTPUT"
+          servers=$(node compat/harklight/window.mjs harklight-server)
+          # Every released Agent in the window against every Server in it, and the shipped Agent against
+          # the previous Server (it meets the current Server in harklight-compat-bundled).
+          cells=$(jq -cn --argjson agents "$agents" --argjson servers "$servers" '
+            "compat,direct-sends,shared-feed" as $scenarios
+            | [($agents | to_entries[]) as $agent | $servers[] as $server
+                | {label: "candidate-agent-\($agent.value.version)-server-\($server.version)",
+                   agent: $agent.value.tag, server: $server.tag,
+                   scenarios: ($scenarios + (if $agent.key < ($agents | length) - 1 then ",agent-upgrade" else "" end))}]
+              + [$servers[:-1][] | {label: "candidate-agent-bundled-server-\(.version)", agent: "bundled", server: .tag, scenarios: $scenarios}]')
+          echo "cells=$cells" >> "$GITHUB_OUTPUT"
 
   harklight-compat:
     needs: [metadata, harklight-compat-window]
-    # A failed window (for example a GitHub API error) leaves agents empty: the cells are skipped rather
+    # A failed window (for example a GitHub API error) leaves cells empty: the cells are skipped rather
     # than failing on an empty matrix, so the candidate run's conclusion does not depend on the window.
-    if: ${{ !cancelled() && needs.harklight-compat-window.result == 'success' && needs.harklight-compat-window.outputs.agents != '' }}
+    if: ${{ !cancelled() && needs.harklight-compat-window.result == 'success' && needs.harklight-compat-window.outputs.cells != '' }}
     strategy:
       fail-fast: false
       matrix:
-        agent: ${{ fromJSON(needs.harklight-compat-window.outputs.agents) }}
+        cell: ${{ fromJSON(needs.harklight-compat-window.outputs.cells) }}
     uses: ./.github/workflows/harklight-compat.yml
     with:
       harness_ref: ${{ github.workflow_sha }}
-      label: candidate-agent-${{ matrix.agent.version }}-server-current
+      label: ${{ matrix.cell.label }}
       tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
-      agent_release: ${{ matrix.agent.tag }}
-      server_release: latest
+      agent_release: ${{ matrix.cell.agent }}
+      server_release: ${{ matrix.cell.server }}
+      scenarios: ${{ matrix.cell.scenarios }}
       report_only: true
 
   # The Agent the candidate ships in libexec/harklight-agent, against the current Server. Flag only too.
+  # It does not need the window, so the shipped Agent is checked even when the window cannot be read.
   harklight-compat-bundled:
     needs: [metadata, proof-linux]
     if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
@@ -940,4 +955,53 @@ jobs:
       tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
       agent_release: bundled
       server_release: latest
+      scenarios: compat,direct-sends,shared-feed
       report_only: true
+
+  # The reports Main gets about an Agent outside the compatibility statement and about a listener the
+  # Agent refuses. Its Agents are deliberately incompatible, so its label is not candidate-*: publishing
+  # never reads it, and compat/harklight/declare.mjs would not count it (it runs no compatibility set).
+  harklight-compat-incompatibility:
+    needs: [metadata, proof-linux]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
+    uses: ./.github/workflows/harklight-compat.yml
+    with:
+      harness_ref: ${{ github.workflow_sha }}
+      label: incompatibility-agent-current-server-current
+      tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+      agent_release: latest
+      server_release: latest
+      scenarios: incompatibility
+      report_only: true
+
+  # One table of every Harklight cell in this run, so a red report-only cell is visible on the run's
+  # summary page. Nothing needs this job.
+  harklight-compat-summary:
+    needs: [harklight-compat-window, harklight-compat, harklight-compat-bundled, harklight-compat-incompatibility]
+    if: ${{ always() && needs.harklight-compat-window.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: harklight-compat-*
+          path: cells
+      - name: Summarize the Harklight cells
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find cells -name cell.json | sort)
+          {
+            echo "## Harklight compatibility cells (report only)"
+            echo
+            if [[ ${#files[@]} -eq 0 ]]; then
+              echo "No Harklight cell reported a result."
+            else
+              echo "| Cell | Agent | Server | Result | Scenarios not passing |"
+              echo "|---|---|---|---|---|"
+              jq -rs '.[] | "| \(.label) | \(.versions.harklightAgent)\(if .bundledAgent then " (shipped)" else "" end) | \(.versions.harklightServer) | \(if .passed then "passed" else "**FAILED**" end) | \([(.scenarios // [])[] | select(.passed | not) | .name] | join(", ")) |"' "${files[@]}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ ${#files[@]} -gt 0 ]]; then
+            jq -rs '.[] | select(.passed | not) | "::warning title=Harklight compatibility (report only)::\(.label) failed: \([(.scenarios // [])[] | select(.passed | not) | .name] | join(", "))"' "${files[@]}"
+          fi

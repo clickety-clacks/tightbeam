@@ -1,11 +1,11 @@
 name: Harklight compatibility cell
 description: >-
-  Runs one Tightbeam × Harklight Agent × Harklight Server cell with the harness in this directory.
-  Each input is a public release tag ("latest" by default) or a directory already holding the Linux
-  x86_64 file and its SHA256SUMS; every file is checked against its SHA256SUMS. Writes the versions and
-  each operation's result to the job summary, names every failing operation in an error annotation and
-  uploads cell.json as the artifact harklight-compat-<label>. It does not fail the job itself: read
-  the passed output.
+  Runs one Tightbeam × Harklight Agent × Harklight Server cell with the harness in this directory:
+  the scenarios it names, one harness run each. Each input is a public release tag ("latest" by
+  default) or a directory already holding the Linux x86_64 file and its SHA256SUMS; every file is
+  checked against its SHA256SUMS. Writes the versions, each scenario's result and each operation's
+  result to the job summary, names every failing operation in an error annotation and uploads cell.json
+  as the artifact harklight-compat-<label>. It does not fail the job itself: read the passed output.
 
 inputs:
   label:
@@ -31,6 +31,14 @@ inputs:
   server-dir:
     description: Directory holding harklight-server-*-linux-x86_64.tar.gz and its SHA256SUMS.
     default: ""
+  scenarios:
+    description: >-
+      Comma-separated scenarios to run, each a separate harness run reported as its own rows. "compat" is
+      the compatibility set; any other name is a harness scenario (harness.py --scenario), for example
+      direct-sends or shared-feed. "agent-upgrade" upgrades in place from this cell's Agent to the
+      current Agent release and back, so it runs only when agent-release is an older release tag.
+      "incompatibility" checks the reports of an untested Agent and of a listener the Agent refuses.
+    default: compat
 
 outputs:
   passed:
@@ -107,6 +115,7 @@ runs:
         AGENT_BINARY: ${{ steps.inputs.outputs.agent_binary }}
         SERVER_TARBALL: ${{ steps.inputs.outputs.server_file }}
         PERSON_BINARY: ${{ steps.inputs.outputs.person_binary }}
+        SCENARIOS: ${{ inputs.scenarios }}
       run: |
         set +e
         # A decoy Tightbeam session workdir around the run: $WORK carries a .tightbeam-session naming a
@@ -138,14 +147,38 @@ runs:
         person=()
         [[ -n "$PERSON_BINARY" ]] && person=(--person-binary "$PERSON_BINARY")
         echo "Tightbeam ${{ steps.inputs.outputs.tightbeam_version }} × Harklight Agent ${{ steps.inputs.outputs.agent_version }} × Harklight Server ${{ steps.inputs.outputs.server_version }}"
-        bash "$GITHUB_ACTION_PATH/run.sh" \
-          --tightbeam-package "$TIGHTBEAM_PACKAGE" \
-          --agent-binary "$AGENT_BINARY" \
-          --server-tarball "$SERVER_TARBALL" \
-          --legacy-dir "$WORK/legacy" \
-          "${person[@]}" \
-          --out "$WORK/out"
-        echo "exit=$?" >> "$GITHUB_OUTPUT"
+        mkdir -p "$WORK/out"
+        IFS=', ' read -ra scenarios <<<"$SCENARIOS"
+        for scenario in "${scenarios[@]}"; do
+          [[ -n "$scenario" ]] || continue
+          echo "::group::Scenario $scenario"
+          args=(--tightbeam-package "$TIGHTBEAM_PACKAGE" --server-tarball "$SERVER_TARBALL" "${person[@]}" --out "$WORK/out/$scenario")
+          case "$scenario" in
+            compat)
+              args+=(--agent-binary "$AGENT_BINARY" --legacy-dir "$WORK/legacy") ;;
+            agent-upgrade)
+              # This cell's Agent is the baseline; the current Agent release, fetched to act as the person
+              # for an older Agent, is the upgrade target.
+              if [[ -z "$PERSON_BINARY" ]]; then
+                echo "agent-upgrade needs an older Agent release tag as agent-release, so the current release can be the upgrade target" > "$WORK/out/$scenario.not_run"
+                echo "::endgroup::"
+                continue
+              fi
+              args+=(--scenario agent-upgrade --agent-binary "$PERSON_BINARY" --baseline-agent-binary "$AGENT_BINARY") ;;
+            incompatibility)
+              # The old Agent fetch.sh --legacy brings, whose listen command refuses today's flags.
+              mkdir -p "$WORK/mismatch"
+              tar -xzf "$(ls "$WORK"/legacy/harklight-agent-0.1.*-x86_64-unknown-linux-gnu.tar.gz | head -n 1)" -C "$WORK/mismatch"
+              args+=(--scenario incompatibility --agent-binary "$AGENT_BINARY" \
+                --mismatch-agent-binary "$(find "$WORK/mismatch" -name harklight-agent -type f | head -n 1)") ;;
+            *)
+              args+=(--scenario "$scenario" --agent-binary "$AGENT_BINARY") ;;
+          esac
+          bash "$GITHUB_ACTION_PATH/run.sh" "${args[@]}"
+          echo $? > "$WORK/out/$scenario.exit"
+          echo "::endgroup::"
+        done
+        echo "exit=0" >> "$GITHUB_OUTPUT"
         kill "$decoy_pid"
         rm -f "$WORK/.tightbeam-session"
         echo "decoy_hits=$(cat "$decoy/hits" 2>/dev/null | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
@@ -155,6 +188,7 @@ runs:
       shell: bash
       env:
         LABEL: ${{ inputs.label }}
+        SCENARIOS: ${{ inputs.scenarios }}
         WORK: ${{ runner.temp }}/harklight-compat-${{ inputs.label }}
         FETCHED: ${{ steps.inputs.outcome }}
         HARNESS_EXIT: ${{ steps.harness.outputs.exit }}
@@ -169,37 +203,55 @@ runs:
         set -euo pipefail
         cell="$WORK/cell"
         mkdir -p "$cell"
-        result="$WORK/out/result.json"
-        if [[ "$FETCHED" != success ]]; then
-          jq -n '{operations: [{name: "setup", status: "fail", detail: "an input could not be fetched or did not match its SHA256SUMS; see the step log"}], passed: false}' > "$cell/result.json"
-        elif [[ -f "$result" ]] && jq -e . "$result" >/dev/null 2>&1; then
-          cp "$result" "$cell/result.json"
-        else
-          jq -n '{operations: [{name: "setup", status: "fail", detail: "the harness wrote no result.json"}], passed: false}' > "$cell/result.json"
-        fi
+        # One entry per listed scenario: its harness result, or why it has none.
+        echo '[]' > "$cell/scenarios.json"
+        IFS=', ' read -ra scenarios <<<"$SCENARIOS"
+        for scenario in "${scenarios[@]}"; do
+          [[ -n "$scenario" ]] || continue
+          result="$WORK/out/$scenario/result.json"
+          exit_status=$(cat "$WORK/out/$scenario.exit" 2>/dev/null || true)
+          if [[ "$FETCHED" != success ]]; then
+            row='{"operations": [{"name": "setup", "status": "fail", "detail": "an input could not be fetched or did not match its SHA256SUMS; see the step log"}], "passed": false}'
+          elif [[ -f "$WORK/out/$scenario.not_run" ]]; then
+            row=$(jq -n --rawfile why "$WORK/out/$scenario.not_run" '{operations: [{name: "setup", status: "not_run", detail: ($why | rtrimstr("\n"))}], passed: false}')
+          elif [[ -f "$result" ]] && jq -e . "$result" >/dev/null 2>&1; then
+            row=$(jq -c --arg exit "$exit_status" '{operations, passed: ($exit == "0" and .passed == true)}' "$result")
+          else
+            row='{"operations": [{"name": "setup", "status": "fail", "detail": "the harness wrote no result.json"}], "passed": false}'
+          fi
+          jq --arg name "$scenario" --argjson row "$row" '. += [{name: $name, passed: $row.passed, operations: $row.operations}]' \
+            "$cell/scenarios.json" > "$cell/scenarios.json.new"
+          mv "$cell/scenarios.json.new" "$cell/scenarios.json"
+        done
+        # The decoy check covers every run in the cell.
         if [[ "${DECOY_HITS:-}" == unplanted ]]; then
-          jq '.operations += [{name: "scratch_only", status: "fail", detail: "the decoy listener did not start, so the run was not checked; see the step log"}] | .passed = false' \
-            "$cell/result.json" > "$cell/result.json.new"
-          mv "$cell/result.json.new" "$cell/result.json"
+          scratch='{"name": "scratch_only", "status": "fail", "detail": "the decoy listener did not start, so the run was not checked; see the step log"}'
         elif [[ -n "${DECOY_HITS:-}" ]]; then
-          jq --argjson hits "$DECOY_HITS" '
-            .operations += [if $hits == 0
-              then {name: "scratch_only", status: "pass", detail: "run from inside a decoy session workdir; its gateway was never contacted"}
-              else {name: "scratch_only", status: "fail", detail: "\($hits) connection(s) reached the decoy session gateway above the run directory"} end]
-            | .passed = (.passed and $hits == 0)
-          ' "$cell/result.json" > "$cell/result.json.new"
-          mv "$cell/result.json.new" "$cell/result.json"
+          scratch=$(jq -n --argjson hits "$DECOY_HITS" 'if $hits == 0
+            then {name: "scratch_only", status: "pass", detail: "run from inside a decoy session workdir; its gateway was never contacted"}
+            else {name: "scratch_only", status: "fail", detail: "\($hits) connection(s) reached the decoy session gateway above the run directory"} end')
+        else
+          scratch=null
         fi
+        # The compatibility set keeps its operation names; another scenario's operations are named
+        # <scenario>/<operation>. A cell passes only when every scenario and the decoy check passed.
         jq -n --arg label "$LABEL" --arg tb "$TIGHTBEAM_VERSION" --arg tb_tag "$TIGHTBEAM_TAG" \
           --arg agent "$AGENT_VERSION" --arg server "$SERVER_VERSION" --arg run "$RUN_URL" \
-          --arg exit "${HARNESS_EXIT:-}" --argjson bundled "$AGENT_BUNDLED" --slurpfile result "$cell/result.json" '
-            {label: $label,
-             versions: {tightbeam: $tb, harklightAgent: $agent, harklightServer: $server},
-             bundledAgent: $bundled,
-             tightbeamTag: $tb_tag, run: $run,
-             passed: ($exit == "0" and $result[0].passed == true),
-             operations: $result[0].operations}
+          --arg exit "${HARNESS_EXIT:-}" --argjson bundled "$AGENT_BUNDLED" --argjson scratch "$scratch" \
+          --slurpfile scenarios "$cell/scenarios.json" '
+            ($scenarios[0]) as $s
+            | {label: $label,
+               versions: {tightbeam: $tb, harklightAgent: $agent, harklightServer: $server},
+               bundledAgent: $bundled,
+               tightbeamTag: $tb_tag, run: $run,
+               supportEvidence: any($s[]; .name == "compat"),
+               passed: ($exit == "0" and ($s | length > 0) and all($s[]; .passed) and ($scratch == null or $scratch.status == "pass")),
+               scenarios: [$s[] | {name, passed, operations: (.operations | length), failed: [.operations[] | select(.status != "pass") | .name]}],
+               operations: ([$s[] | .name as $n | .operations[] | . + {scenario: $n}
+                             | if $n == "compat" then . else .name = "\($n)/\(.name)" end]
+                            + (if $scratch == null then [] else [$scratch + {scenario: "cell"}] end))}
           ' > "$cell/cell.json"
+        rm "$cell/scenarios.json"
         passed=$(jq -r '.passed' "$cell/cell.json")
         {
           echo "passed=$passed"
@@ -208,17 +260,21 @@ runs:
         } >> "$GITHUB_OUTPUT"
         pair="Tightbeam ${TIGHTBEAM_VERSION:-?} × Harklight Agent ${AGENT_VERSION:-?} × Harklight Server ${SERVER_VERSION:-?}"
         {
-          echo "## $pair: $([[ $passed == true ]] && echo passed || echo FAILED)"
+          echo "## $LABEL: $pair: $([[ $passed == true ]] && echo passed || echo FAILED)"
           echo
-          echo "| Operation | Result | Detail |"
-          echo "|---|---|---|"
-          jq -r '.operations[]? | "| \(.name) | \(.status) | \((.detail // "") | tostring | gsub("[|\n]"; " ")) |"' "$cell/cell.json"
+          echo "| Scenario | Result | Operations | Not passing |"
+          echo "|---|---|---|---|"
+          jq -r '.scenarios[] | "| \(.name) | \(if .passed then "passed" else "FAILED" end) | \(.operations) | \(.failed | join(", ")) |"' "$cell/cell.json"
+          echo
+          echo "| Scenario | Operation | Result | Detail |"
+          echo "|---|---|---|---|"
+          jq -r '.operations[]? | "| \(.scenario) | \(.name) | \(.status) | \((.detail // "") | tostring | gsub("[|\n]"; " ")) |"' "$cell/cell.json"
           echo
         } >> "$GITHUB_STEP_SUMMARY"
         jq -r --arg pair "$pair" '.operations[]? | select(.status != "pass") |
           "::error title=Harklight compatibility::\($pair): \(.name) \(.status): \((.detail // "") | tostring | gsub("\n"; " "))"' "$cell/cell.json"
         if [[ "$passed" != true ]] && ! jq -e '[.operations[]? | select(.status != "pass")] | length > 0' "$cell/cell.json" >/dev/null; then
-          echo "::error title=Harklight compatibility::$pair: the harness exited ${HARNESS_EXIT:-without running} although every operation reported pass"
+          echo "::error title=Harklight compatibility::$pair: a scenario's harness exited non-zero although every operation reported pass, or no scenario ran"
         fi
 
     - uses: actions/upload-artifact@v4
@@ -231,7 +287,7 @@ runs:
     - uses: actions/upload-artifact@v4
       with:
         name: harklight-compat-logs-${{ inputs.label }}-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/harklight-compat-${{ inputs.label }}/out/logs/
+        path: ${{ runner.temp }}/harklight-compat-${{ inputs.label }}/out/*/logs/
         overwrite: true
         if-no-files-found: ignore
         retention-days: 14
