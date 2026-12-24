@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Shared by the hosted candidate, installer smoke and public readback.
 smoke_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# Set once prepare_setup_smoke has passed its hosted-runner check.
+# The fake model, started once prepare_setup_smoke has passed its hosted-runner check.
 setup_model=
+# Set just before the first real setup; only then may exit remove an install.
+setup_armed=
 
 # Setup installs Pi as Main's harness against the local fake model. Real setup
 # changes this account's home and user service manager, so it runs only on a
@@ -39,6 +41,8 @@ verify_real_setup() {
   shift 2
   local base=${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam} log="$scratch/$name-quick.log"
   local gateway=http://127.0.0.1:11373 chat=http://127.0.0.1:4178 main token link config body id
+  test -n "$setup_model"
+  setup_armed=1
   "$@" --mode quick --yes | tee "$log"
   grep -q '^READY:' "$log"
   test -x "$HOME/.local/bin/tightbeam"
@@ -112,12 +116,11 @@ remove_real_setup() {
   return 1
 }
 
-# Stops real setup's services and the fake model when a smoke exits. Does
-# nothing unless prepare_setup_smoke passed its hosted-runner check.
+# Stops the fake model when a smoke exits, and removes the install only if
+# this smoke ran real setup.
 end_setup_smoke() {
-  if [ -z "$setup_model" ]; then return 0; fi
-  remove_real_setup || true
-  kill "$setup_model" 2>/dev/null || true
+  if [ -n "$setup_armed" ]; then remove_real_setup || true; fi
+  if [ -n "$setup_model" ]; then kill "$setup_model" 2>/dev/null || true; fi
 }
 
 assert_setup_plan() {
