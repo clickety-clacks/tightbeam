@@ -912,15 +912,20 @@ fn validate_local_openai_endpoint_with_timeout(
     let url = format!("{endpoint}/models");
     let mut request = agent.get(&url);
     if let Some(key) = api_key {
-        request = request.set("authorization", &format!("Bearer {key}"));
+        let value = format!("Bearer {key}");
+        if !header_value_sendable(&value) {
+            return Err(invalid_api_key_format("local-openai", host));
+        }
+        request = request.set("authorization", &value);
     }
     match request.call() {
         Ok(response) => match response.into_string() {
             Ok(body) => parse_local_openai_models_body(&body),
             Err(error) => Err(format!(
                 "the local-openai endpoint on {host} answered /models but its body could not be \
-                 read: {error}. Nothing was banked -- the local-openai credential on {host} is \
-                 unchanged."
+                 read: {}. Nothing was banked -- the local-openai credential on {host} is \
+                 unchanged.",
+                io_diagnostic(&error)
             )),
         },
         // With a key, the body is not shown: see `api_key_status_error`.
@@ -1280,11 +1285,13 @@ fn run_api_key_step(
                 .ok_or("the gateway returned an API-key program without a command")?;
             let program = sign_in_program(argv[0], &search_path())?;
             let mut command = ProcessCommand::new(program);
+            // The program reads the key, so its output is not shown: a vendor
+            // program may print what it was given when it fails.
             command
                 .args(&argv[1..])
                 .stdin(Stdio::piped())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             if let Some(env) = step["env"].as_object() {
                 for (name, value) in env {
                     let value = value
@@ -1301,7 +1308,10 @@ fn run_api_key_step(
             let what = SignInDrive::from_step(step).label;
             let status = run_bounded(command, &what, ceremony.deadline, Some(key.as_bytes()))?;
             if !status.success() {
-                return Err(format!("{what} failed: {status}"));
+                return Err(format!(
+                    "{what} failed: {status}. Its output is not shown because it may contain \
+                     the key."
+                ));
             }
             for path in step["expect"]
                 .as_array()
@@ -1501,10 +1511,11 @@ fn validate_api_key_with_timeout(
         let value = value
             .as_str()
             .ok_or("the gateway returned a non-text API-key check header")?;
-        request = request.set(
-            header,
-            &validation_text(value, key, &request_id, model.as_deref()),
-        );
+        let value = validation_text(value, key, &request_id, model.as_deref());
+        if !header_value_sendable(&value) {
+            return Err(invalid_api_key_format(name, host));
+        }
+        request = request.set(header, &value);
     }
     let response = if check["body"].is_null() {
         request.call()
@@ -1573,22 +1584,36 @@ fn rejection_reason(status: u16) -> &'static str {
     }
 }
 
-/// A transport failure says why the provider could not be reached, except
-/// the one kind that quotes the request: the HTTP client refuses a header
-/// value it cannot send and puts the whole header, key included, in its
-/// message. That only happens when the piped input holds bytes no HTTP
-/// header can carry (a line break, non-ASCII text), so it is the input's
-/// format that is wrong, and nothing was sent.
+/// A header value the HTTP client can send: the same bytes its own check
+/// allows (visible ASCII, space and tab). Checked before the request so input
+/// no header can carry, such as a line break or non-ASCII text, is refused by
+/// format; the client's own refusal would quote the whole header, key included.
+fn header_value_sendable(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | 0x21..=0x7E))
+}
+
+fn invalid_api_key_format(provider: &str, host: &str) -> String {
+    format!(
+        "invalid API key format: the piped input contains characters an API key cannot hold, \
+         such as a line break or non-ASCII text, so it was not sent to {provider}. Pipe only \
+         the key itself. Nothing was banked -- the {provider} credential on {host} is unchanged."
+    )
+}
+
+/// A transport failure is reported by its kind and, for a network error, the
+/// operating system's own reason. The client's message text is never shown:
+/// it can quote the request's headers (key included) or bytes the server sent
+/// back, such as a redirect location.
 fn transport_error(error: ureq::Transport, provider: &str, host: &str) -> String {
-    if error.kind() == ureq::ErrorKind::BadHeader {
-        return format!(
-            "invalid API key format: the piped input contains characters an API key cannot \
-             hold, such as a line break or non-ASCII text, so it was not sent to {provider}. \
-             Pipe only the key itself. Nothing was banked -- the {provider} credential on \
-             {host} is unchanged."
-        );
+    let mut reason = error.kind().to_string();
+    if let Some(io_error) = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<io::Error>())
+    {
+        reason = format!("{reason}, {}", io_diagnostic(io_error));
     }
-    unvalidated_api_key(provider, &error.to_string(), host)
+    unvalidated_api_key(provider, &reason, host)
 }
 
 /// The search path is passed in rather than read here, so the check is exercisable
@@ -4196,6 +4221,22 @@ mod tests {
         assert!(error.starts_with("invalid API key format"), "{error}");
         assert!(!error.contains("SENTINEL"), "{error}");
         assert!(!error.contains("OPENAI_API_KEY"), "{error}");
+
+        // Transport errors never carry the client's text, which can quote what
+        // the server sent back (here a redirect location).
+        let endpoint = serve_once(
+            "302 Found\r\nlocation: http://[SENTINEL-redirect",
+            String::new(),
+        );
+        let error = validate_local_openai_endpoint_with_timeout(
+            &endpoint,
+            Some(SENTINEL_KEY),
+            "fixture-host",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(error.contains("could not reach local-openai"), "{error}");
+        assert!(!error.contains("SENTINEL"), "{error}");
     }
 
     #[test]
