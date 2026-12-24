@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Shared by the hosted candidate, installer smoke and public readback.
 smoke_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Set once prepare_setup_smoke has passed its hosted-runner check.
+setup_model=
 
 # Setup installs Pi as Main's harness against the local fake model. Real setup
 # changes this account's home and user service manager, so it runs only on a
@@ -89,6 +91,8 @@ remove_real_setup() {
       systemctl --user disable --now "$unit" 2>/dev/null || true
     done
     rm -f "$HOME"/.config/systemd/user/{tightbeam.service,tightbeam-chat.service,tightbeam-chat-release-watch.service,tightbeam-chat-release-watch.timer}
+    # Setup links the Node that runs Chat here when the link is absent.
+    rm -f "$HOME/.local/bin/node"
     systemctl --user daemon-reload
   else
     for unit in gateway chat; do
@@ -108,10 +112,12 @@ remove_real_setup() {
   return 1
 }
 
-# Stops real setup's services and the fake model when a smoke exits.
+# Stops real setup's services and the fake model when a smoke exits. Does
+# nothing unless prepare_setup_smoke passed its hosted-runner check.
 end_setup_smoke() {
+  if [ -z "$setup_model" ]; then return 0; fi
   remove_real_setup || true
-  if [ -n "${setup_model:-}" ]; then kill "$setup_model" 2>/dev/null || true; fi
+  kill "$setup_model" 2>/dev/null || true
 }
 
 assert_setup_plan() {
