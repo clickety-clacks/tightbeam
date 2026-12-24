@@ -954,3 +954,13 @@ jobs:
       agent_release: bundled
       server_release: latest
       report_only: true
+
+  # The candidate's people relay against Harklight Server {previous, current}. Flag only too.
+  people-relay:
+    needs: [metadata, proof-linux]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
+    uses: ./.github/workflows/people-relay.yml
+    with:
+      harness_ref: ${{ github.workflow_sha }}
+      tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+      report_only: true
