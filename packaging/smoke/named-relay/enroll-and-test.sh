@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 sandbox=$(pwd -P)
-server="$sandbox/harklight-server-0.2.34-linux-x86_64"
+server="$sandbox/server-release"
 agent_dir="$sandbox/bundle/tightbeam/libexec"
 state="$sandbox/server-state"
 export E2E_ROOT="$sandbox" E2E_IDENTITY="$sandbox/relay-identity"

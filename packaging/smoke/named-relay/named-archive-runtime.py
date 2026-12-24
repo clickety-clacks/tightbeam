@@ -141,7 +141,8 @@ def main(archive, root, smoke_path):
     descriptor.write_text(json.dumps({"cliToken": "tbc_" + secrets.token_urlsafe(24)}))
     (root / "relay.json").write_text(json.dumps({
         "connection": os.environ["E2E_IDENTITY"], "sender": "app:relay-e2e",
-        "users": {SENDER: os.environ["E2E_PERSON"], "group-member": os.environ["E2E_MEMBER"]},
+        "users": {SENDER: os.environ["E2E_PERSON"], "group-member": os.environ["E2E_MEMBER"],
+                  "outside-person": os.environ["E2E_OUTSIDE"]},
     }))
     seed = """
       for {label, action} <- [
@@ -195,6 +196,21 @@ exec "$E2E_REAL_TIGHTBEAM" "$@"
             if line.startswith("RELAY_PROOF_SEED:"):
                 print(line)
         result.check_returncode()
+        if os.environ["E2E_GROUPS_DISABLED"] == "1":
+            with smoke.start_gateway(gateway, root, dict(env, TIGHTBEAM_PEOPLE_MESSAGING="false"), port, None,
+                                     gateway_log, expected,
+                                     on_start=lambda pid: record_cleanup_target("group", pid)):
+                for role, command, body in (
+                    ("relay", "people-wait", {"limit": 1, "timeout_ms": 20}),
+                    ("sender", "people-send", {"addresses": ["user:" + SENDER], "title": "Messaging off",
+                                               "body": "synthetic", "work_item_id": "wi-relay-fixture"}),
+                ):
+                    refused = subprocess.run([cli, command, "--json", json.dumps(body)], cwd=root / role,
+                                             env=env, capture_output=True, text=True, timeout=30)
+                    assert refused.returncode != 0
+                    assert "people messaging is not enabled" in refused.stdout + refused.stderr, \
+                        f"{command} refusal: {refused.stdout + refused.stderr}"
+            print("PASS people messaging turned off refuses the relay and the sender by name")
         with smoke.start_gateway(gateway, root, env, port, None, gateway_log, expected,
                                  on_start=lambda pid: record_cleanup_target("group", pid)):
             print(f"packaged gateway {expected}: verified owned process and sole loopback listener")
