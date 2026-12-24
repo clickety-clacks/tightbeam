@@ -62,10 +62,10 @@ defmodule Tightbeam.E2E.Case do
 
   `prepare` runs before the gateway's first start, for a test that changes what
   that start finds. It gets the context's `:base_dir`, `:leg` and `:sandbox`, and
-  returns gateway environment variables to add.
+  returns gateway environment variables to add. `opts` go to `Sandbox.start!/3`.
   """
-  def journey_ctx(context, prepare \\ fn _ctx -> [] end) do
-    sandbox = Sandbox.start!(context, &prepare.(sandbox_ctx(&1)))
+  def journey_ctx(context, prepare \\ fn _ctx -> [] end, opts \\ []) do
+    sandbox = Sandbox.start!(context, &prepare.(sandbox_ctx(&1)), opts)
     {:ok, %{token: token}} = Sandbox.pair(sandbox)
     {:ok, _main_key} = SimClient.seed_main("127.0.0.1", sandbox.port, token)
     {:ok, cli_token} = Tightbeam.ClientE2E.Substrate.cli_token(sandbox.base)

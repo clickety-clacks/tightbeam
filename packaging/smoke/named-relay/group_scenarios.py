@@ -106,6 +106,23 @@ def run(root, tb, relay, relay_env, log, watcher, wait_for, read_rows, recipient
         print("PASS Server reconnect switches cursor scope and produces one group send")
         return
 
+    writes = read_rows(relay_db, "SELECT count(*) FROM writes")
+    inbox = recipient("/v2/inbox")["items"]
+    tick()
+    assert read_rows(relay_db, "SELECT count(*) FROM writes") == writes
+    assert recipient("/v2/inbox")["items"] == inbox
+    print("PASS a relay pass with nothing queued succeeds and sends nothing")
+
+    removed = send("user:outside-person", "Removed from the organization")
+    tick()
+    result = report(removed)
+    assert result["refusal"]["code"] == "recipient_refused" and result["outcomes"] == [], result
+    assert "recipient_refused" in result["refusal"]["message"]
+    added = send("user:group-member", "Added to the organization")
+    tick()
+    assert report(added)["outcomes"] == [{"address": "user:group-member", "status": "reached"}]
+    print("PASS a person added to the organization is reached and a removed one is refused")
+
     creator = "E2E_MEMBER_IDENTITY"
     group = recipient("/v2/groups", {"name": "Fixture release team"}, identity=creator)["group"]
     group_id = group["id"]
@@ -216,6 +233,27 @@ def run(root, tb, relay, relay_env, log, watcher, wait_for, read_rows, recipient
         assert before_rev < event_rev <= after_rev, \
             f"group cursor did not advance: before={before_rev} event={event_rev} after={after_rev}"
     print("PASS group Chat replay preserves one durable wake and group cursor")
+
+    # The other person Chats too, and the other person answers a question either may answer.
+    question = send(known, "Either person may answer", answer_rule={"kind": "first"},
+                    choices=[{"id": "yes", "label": "accept"}])
+    tick()
+    asked, = projection(report(question)["remote_conversation_id"], creator)
+    recipient(f"/v2/items/{asked['item_id']}/answer", {"request_revision": 1, "choice": "yes"}, identity=creator)
+    recipient(f"/v2/items/{first['item_id']}/replies", {"text": "Chat from the other person"})
+    query = ("SELECT conversation, kind, count(*), count(DISTINCT wakeId) FROM people_events "
+             "WHERE conversation IN (?,?) AND kind IN ('answer','chat') "
+             "GROUP BY conversation, kind ORDER BY kind, conversation")
+    expected = sorted([(conversation, "answer", 1), (question, "answer", 1), (conversation, "chat", 2)],
+                      key=lambda row: (row[1], row[0]))
+    for attempt in ("first pass", "repeat pass"):
+        tick()
+        rows = read_rows(gateway_db, query, (conversation, question))
+        assert [row[:3] for row in rows] == expected, f"{attempt}: {[row[1:] for row in rows]}"
+        # A named decision's answer is delivered as the ruling, so only the others carry a wake here.
+        assert all(row[3] == row[2] for row in rows if row[:2] != (conversation, "answer")), \
+            f"{attempt} wakes: {[row[1:] for row in rows]}"
+    print("PASS each person's answer and Chat reaches the sender once, with none repeated")
 
     send_fault = root / "agent-fault"
     send_fault.mkdir(mode=0o700)

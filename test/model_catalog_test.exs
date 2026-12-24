@@ -2526,6 +2526,116 @@ defmodule Tightbeam.ModelCatalogTest do
       await_fresh(catalog, "claude")
       await_fresh(catalog, "codex")
     end
+
+    test "a credential kind timeout keeps cached models and waits the credential retry interval",
+         ctx do
+      ttl_ms = :timer.minutes(15)
+      retry_ms = :timer.seconds(60)
+      key = {"satellite", "codex"}
+      parent = self()
+      {:ok, clock} = Agent.start_link(fn -> 0 end)
+      {:ok, answering?} = Agent.start_link(fn -> true end)
+
+      # Stands in for the satellite's credential server, which stops answering
+      # while its host is unreachable.
+      server =
+        start_supervised!(
+          {Task,
+           fn ->
+             :yes = :global.register_name({Tightbeam.Credentials, "satellite"}, self())
+             send(parent, :credential_server_ready)
+             serve_credential_kind(parent, answering?)
+           end}
+        )
+
+      assert_receive :credential_server_ready, 2_000
+      assert GenServer.whereis(Tightbeam.Credentials.server("satellite")) == server
+
+      capture_log(fn ->
+        # No `credential_kind` override: the real `Credentials.kind/2` call runs.
+        catalog = unique_name(:kind_timeout_catalog)
+
+        start_supervised!(
+          {ModelCatalog,
+           name: catalog,
+           base_dir: ctx.base_dir,
+           db: ctx.db,
+           claude_fetch: ctx.claude_fetch,
+           sh: ctx.codex_sh,
+           ttl_ms: ttl_ms,
+           now: fn -> Agent.get(clock, & &1) end,
+           credential_status: fn
+             :openai, "satellite" -> :onboarded
+             _provider, _host -> {:needs_onboarding, :missing}
+           end}
+        )
+
+        await_fresh(catalog, "codex", "satellite")
+        assert_received :kind_requested
+        {models, :fresh} = ModelCatalog.get("satellite", "codex", catalog)
+        assert models != []
+
+        settled = fn attempted_at ->
+          await(fn ->
+            state = :sys.get_state(catalog)
+            cache = state.entries[key]
+
+            not cache.refreshing and cache.attempted_at == attempted_at and
+              state.background == nil and :queue.is_empty(state.pending)
+          end)
+        end
+
+        settled.(0)
+
+        # The catalog goes stale while the credential server is unresponsive.
+        Agent.update(answering?, fn _ -> false end)
+        Agent.update(clock, fn _ -> ttl_ms end)
+        assert {^models, :stale} = ModelCatalog.get("satellite", "codex", catalog)
+        assert_receive :kind_requested, 2_000
+        settled.(ttl_ms)
+
+        reason = :sys.get_state(catalog).entries[key].reason
+
+        assert {:exit, {:timeout, {GenServer, :call, [_server, {:kind, :openai}, _timeout]}}} =
+                 ErrorDiagnostic.classified(reason)
+
+        assert %{"operation" => "derive_catalog", "host" => "satellite"} =
+                 ErrorDiagnostic.of(reason)
+
+        # Repeated reads inside the retry interval serve the cached models and
+        # ask nothing.
+        for elapsed <- [0, div(retry_ms, 2), retry_ms - 1] do
+          Agent.update(clock, fn _ -> ttl_ms + elapsed end)
+          assert {^models, :stale} = ModelCatalog.get("satellite", "codex", catalog)
+          settled.(ttl_ms)
+        end
+
+        refute_received :kind_requested
+
+        # The interval passes: one read, one retry.
+        Agent.update(clock, fn _ -> ttl_ms + retry_ms end)
+        assert {^models, :stale} = ModelCatalog.get("satellite", "codex", catalog)
+        assert_receive :kind_requested, 2_000
+        settled.(ttl_ms + retry_ms)
+        refute_received :kind_requested
+
+        # A sign-in change refreshes at once, with the clock still at the failure.
+        Agent.update(answering?, fn _ -> true end)
+        ModelCatalog.credential_present("satellite", :openai, catalog)
+        assert_receive :kind_requested, 2_000
+        await_fresh(catalog, "codex", "satellite")
+        assert {^models, :fresh} = ModelCatalog.get("satellite", "codex", catalog)
+      end)
+    end
+  end
+
+  defp serve_credential_kind(parent, answering?) do
+    receive do
+      {:"$gen_call", from, {:kind, :openai}} ->
+        send(parent, :kind_requested)
+        if Agent.get(answering?, & &1), do: GenServer.reply(from, :subscription)
+        serve_credential_kind(parent, answering?)
+    end
   end
 
   defp claude_probe?(command), do: Enum.any?(command, &String.contains?(&1, "api.anthropic.com"))
