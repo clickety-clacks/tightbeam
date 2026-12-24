@@ -2038,8 +2038,11 @@ defmodule Tightbeam.Harness.Codex do
 
   # What codex-acp answers session/load with when Codex has no such thread.
   # From 2.17.0 it maps Codex's missing-thread errors to ACP's resource-not-found
-  # error naming the session. Earlier versions sent the engine's own message
-  # inside a generic internal error, so the details decide.
+  # error naming the session. It answers the same for a thread Codex archived,
+  # because Tightbeam does not advertise codex-acp's session index; replacing
+  # it is what a shared-login session already does after any failed load.
+  # Earlier versions sent the engine's own message inside a generic internal
+  # error, so the details decide.
   @impl true
   def conversation_missing?(%{
         "code" => -32_002,
