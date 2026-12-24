@@ -2775,9 +2775,9 @@ UNTESTED_NOTICE = "Harklight Agent compatibility heads-up"
 INCOMPATIBILITY_REPORT = "Harklight incompatibility report"
 # A stopped listener is reported to the conversation's receiver this long after it stopped.
 OUTAGE_NOTICE_S = 10 * 60
-# Known red until it ships: with the listener's defaults the gateway never asks the Agent its version.
-DEFAULT_LISTENER_GAP = ("known gap, tracked as Tightbeam work item wi_121753a8-a689-4c69-942f-52ee8bdd19fd: the default "
-                        "per-conversation listener does not ask the Agent its version, so it cannot tell Main the Agent is untested")
+# Shown if the default listener's untested-Agent notice is missing again.
+DEFAULT_LISTENER_GAP = ("the default per-conversation listener did not ask the Agent its version, so it could not tell Main "
+                        "the Agent is untested (fixed by asking on every listener start, PR #1655)")
 REFUSAL = re.compile(r"unexpected argument '--[\w-]+' found")
 INCOMPATIBILITY_REQUIRED = ["incompat.untested_notice", "incompat.untested_notice_default", "incompat.untested_unblocked",
                             "incompat.mismatch_report", "incompat.mismatch_refusal"]
@@ -2908,10 +2908,13 @@ exec '{w.agent}' "$@"
         time.sleep(60)  # the listener keeps retrying; each attempt is the same outage
         reports = report_wakes(g, "w_harklight_incompatible_")
         prompt = (reports[0][2] or "") if reports else ""
+        agent_line = f"Agent: harklight-agent {R.versions['agent']} at "  # the version, not "version unknown"
         R.check("incompat.mismatch_report",
                 len(reports) == 1 and reports[0][0] == main and reports[0][1] == "blocker" and prompt.startswith(INCOMPATIBILITY_REPORT)
-                and "the Agent did not recognize a command or flag" in prompt and bool(REFUSAL.search(prompt)) and h in prompt,
-                f"incompatibility reports={len(reports)}, to Main={[r[0] == main for r in reports]}, classes={[r[1] for r in reports]}, first={prompt[:400]}")
+                and "the Agent did not recognize a command or flag" in prompt and bool(REFUSAL.search(prompt)) and h in prompt
+                and agent_line in prompt,
+                f"incompatibility reports={len(reports)}, to Main={[r[0] == main for r in reports]}, classes={[r[1] for r in reports]}, "
+                f"names Agent {R.versions['agent']}={agent_line in prompt}, first={prompt[:400]}")
         notice = f"w_harklight_notice_recovery_{h}"
         wait_s = max(0, started + OUTAGE_NOTICE_S - time.time()) + 180
         notices = g.wait(lambda: report_wakes(g, notice), wait_s, 15)
