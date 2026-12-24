@@ -103,8 +103,16 @@ defmodule Tightbeam.E2E.CoreTest do
 
     client = SimClient.disconnect(ctx.client)
 
+    # Only a candidate or tag carries the release provenance that lets a
+    # package take over an existing base by itself. Any other build needs
+    # the operator to authorize this exact transition.
+    env =
+      if new.release_evidence,
+        do: [],
+        else: [{"TIGHTBEAM_LIVE_BASE_TRANSITION", transition(ctx, new)}]
+
     sandbox =
-      case Sandbox.restart(ctx.sandbox, fn -> :ok end, [], new.dir) do
+      case Sandbox.restart(ctx.sandbox, fn -> :ok end, env, new.dir) do
         {:ok, sandbox} -> sandbox
         {:error, reason} -> flunk("the package under test did not start: #{inspect(reason)}")
       end
@@ -206,6 +214,22 @@ defmodule Tightbeam.E2E.CoreTest do
       Process.sleep(1_000)
       harness_ready(ctx, deadline)
     end
+  end
+
+  # The exact build transition an operator authorizes: this base, from the
+  # build that owns it to `package`'s build.
+  defp transition(ctx, package) do
+    {base, 0} = System.cmd("pwd", ["-P"], cd: ctx.base_dir)
+    owner = ctx.base_dir |> Path.join("build-owner.json") |> File.read!() |> JSON.decode!()
+
+    [manifest] =
+      Path.wildcard(Path.join(package.dir, "release/lib/tightbeam-*/build-manifest.json"))
+
+    JSON.encode!(%{
+      "base" => String.trim(base),
+      "source" => owner["buildIdentity"],
+      "target" => manifest |> File.read!() |> JSON.decode!() |> Map.fetch!("buildIdentity")
+    })
   end
 
   # The packaged CLI in the sandbox base, as the operator runs it.

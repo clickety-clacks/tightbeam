@@ -100,7 +100,10 @@ the map.
   history, a paired device, the harness sign-in and open work, stops it, and
   starts the package under test on the same base and port. History, sign-ins
   and open work must survive and Main must answer again; if the previous
-  release cannot be fetched, the test fails. In `full`, also one real signed-in turn per harness,
+  release cannot be fetched, the test fails. A `candidate:` or `tag:` package
+  must take over the base by itself, through its release provenance. Other
+  packages carry no such authority, so the test authorizes the exact build
+  transition with `TIGHTBEAM_LIVE_BASE_TRANSITION`, as an operator would. In `full`, also one real signed-in turn per harness,
   and on the Claude leg one real turn on each of Claude Opus 5.6 and Claude Sonnet 5.6, spawned with an effort, which the
   live catalog must list with all five efforts and a 1M-token context.
   Part of `major` and `full`.
