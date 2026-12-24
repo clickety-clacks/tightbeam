@@ -234,7 +234,8 @@ defmodule Tightbeam.E2E.FirstRun do
       {exec, link} when is_binary(link) ->
         %{state | exec: exec, link: link}
 
-      _ ->
+      ready ->
+        state = %{state | exec: elem(ready || {nil, nil}, 0)}
         {message, state} = next_message(j, state, learned)
         {:ok, id} = Chat.send_message(j.chat, j.gateway, j.tour, message)
         converse_log(j, "Person", message)
@@ -276,7 +277,12 @@ defmodule Tightbeam.E2E.FirstRun do
         {@project, state}
 
       true ->
-        scripted_only!(j, "no project exec after the person named the project", state)
+        failure =
+          if state.exec,
+            do: "the Tour Guide gave no Chat link to the exec #{state.exec}",
+            else: "no project exec after the person named the project"
+
+        scripted_only!(j, failure, state)
         {@go_ahead, state}
     end
   end
