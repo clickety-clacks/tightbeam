@@ -93,7 +93,14 @@ Each test belongs to an area. `e2e/areas.toml` maps repository paths to areas;
 a change selects the areas its paths match, using the base commit's copy of
 the map.
 
-- **core**: boot and pair, one turn, a packaged stop and start, one wake; in `full`, also one real signed-in turn per harness,
+- **core**: boot and pair, one turn, an upgrade, one wake. The upgrade starts
+  the previous release's package (the newest published stable release older
+  than the package under test, skipping prereleases and do-not-install
+  releases; fetched with `gh` and verified once per run), gives it chat
+  history, a paired device, the harness sign-in and open work, stops it, and
+  starts the package under test on the same base and port. History, sign-ins
+  and open work must survive and Main must answer again; if the previous
+  release cannot be fetched, the test fails. In `full`, also one real signed-in turn per harness,
   and on the Claude leg one real turn on each of Claude Opus 5.6 and Claude Sonnet 5.6, spawned with an effort, which the
   live catalog must list with all five efforts and a 1M-token context.
   Part of `major` and `full`.
