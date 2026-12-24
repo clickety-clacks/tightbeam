@@ -206,9 +206,11 @@ guidance = [
 paths = [
   "lib/tightbeam/first_run_tour.ex",
   "lib/tightbeam/main_session.ex",
+  "lib/tightbeam/identity.ex",
   "cli/src/first_run.rs",
   "cli/src/first_run_prompt.md",
-  "cli/src/setup.mjs",
+  "cli/src/ceremonies.rs",
+  "cli/src/onboard_emit.rs",
   "priv/tour-guide-seed/**",
   "priv/kungfu/uncle-enzo/**",
   "priv/skills/tightbeam-onboarding/**",

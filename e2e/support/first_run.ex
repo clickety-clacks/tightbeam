@@ -154,7 +154,7 @@ defmodule Tightbeam.E2E.FirstRun do
     # The installer opens the Tour Guide in Chat and prints its link.
     tour_link = await_line!(installer, "Open Tightbeam Chat (Tour Guide): ")
     assert_link!(tour_link, chat, gateway, tour)
-    assert tour_link in opened(installer), "the installer did not open #{tour_link}"
+    await_opened!(installer, tour_link)
     open_in_chat!(chat, tour_link, gateway, tour)
 
     # 4.-6. The conversation, answered from what the Tour Guide asks.
@@ -181,7 +181,7 @@ defmodule Tightbeam.E2E.FirstRun do
 
     printed = await_line!(installer, "Open Tightbeam Chat (project exec): ")
     assert_link!(printed, chat, gateway, exec)
-    assert printed in opened(installer), "the installer did not open the exec's chat"
+    await_opened!(installer, printed)
 
     open_in_chat!(chat, exec_link, gateway, exec)
     {:ok, id} = Chat.send_message(chat, gateway, exec, @hello_exec)
@@ -256,18 +256,16 @@ defmodule Tightbeam.E2E.FirstRun do
       @dev not in state.said ->
         {@dev, state}
 
+      # The answer to the person's goal must offer Uncle Enzo.
       @yes not in state.said and state.last =~ ~r/uncle enzo/i ->
         refute learned
         {@yes, %{state | offered: state.last}}
 
       @yes not in state.said ->
-        scripted_only!(
-          j,
-          "the Tour Guide did not offer Uncle Enzo for software development",
-          state
+        flunk(
+          "the Tour Guide did not offer Uncle Enzo for software development; " <>
+            "it said: #{state.last}"
         )
-
-        {"Which kungfu do you recommend for software development?", state}
 
       not learned ->
         scripted_only!(j, "Uncle Enzo was not installed after the person agreed", state)
@@ -592,6 +590,27 @@ defmodule Tightbeam.E2E.FirstRun do
             Process.sleep(500)
             nil
           end
+      end
+    end)
+    |> Enum.find(& &1)
+  end
+
+  # The installer starts the browser without waiting for it, so the stand-in
+  # may record the link a moment after the installer prints it or exits.
+  defp await_opened!(installer, link) do
+    deadline = System.monotonic_time(:millisecond) + 15_000
+
+    Stream.repeatedly(fn ->
+      cond do
+        link in opened(installer) ->
+          true
+
+        System.monotonic_time(:millisecond) >= deadline ->
+          flunk("the installer did not open #{link}; it opened #{inspect(opened(installer))}")
+
+        true ->
+          Process.sleep(200)
+          nil
       end
     end)
     |> Enum.find(& &1)

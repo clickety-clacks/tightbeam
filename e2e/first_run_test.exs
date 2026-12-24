@@ -66,7 +66,8 @@ defmodule Tightbeam.E2E.FirstRunTest do
     welcome = Enum.find(requests, &(&1["rule"] == "welcome" and (&1["tools"] || []) != []))
     assert welcome, "no model request with tools answered the installer's welcome"
 
-    assert Enum.sort(welcome["probes"] || []) == ["tour-guide", "uncle-enzo", "welcome"],
+    assert Enum.sort(welcome["probes"] || []) ==
+             ["chat-root", "fact-kind", "gateway", "tour-guide", "uncle-enzo", "welcome"],
            "the welcome's model request carried only #{inspect(welcome["probes"])}"
 
     # The Tour Guide's work was its own tool calls.
@@ -90,7 +91,13 @@ defmodule Tightbeam.E2E.FirstRunTest do
         "'#{chat}' '#{gateway}' \"$key\""
 
     %{
-      "probes" => FirstRun.probes(),
+      # The installer must give the model what the link and the fact need.
+      "probes" =>
+        Map.merge(FirstRun.probes(), %{
+          "chat-root" => chat,
+          "gateway" => gateway,
+          "fact-kind" => kind
+        }),
       "rules" => [
         %{
           "id" => "welcome",

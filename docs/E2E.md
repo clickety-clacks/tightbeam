@@ -229,8 +229,11 @@ the map.
   person's web browser are stood in for. On the scripted model, the Tour
   Guide's work is its own shell tool calls to the packaged CLI (`learn`,
   `spawn`, `condition`), and the model request for the welcome must carry the
-  installer's welcome, the Tour Guide's guidance and the Uncle Enzo bundle
-  description (the scripted server's `probes`). In `full`, a real Tour Guide
+  installer's welcome (with the Chat root, the gateway and the project-ready
+  fact's kind), the Tour Guide's guidance and the Uncle Enzo bundle
+  description (the scripted server's `probes`). Like setup, the test takes
+  whichever Chat release is marked latest, so a new Chat release can change
+  its result. In `full`, a real Tour Guide
   holds the conversation: the person answers what it asked, and outcomes are
   judged rather than wording.
 - **workspace-cleanup**: retired-session storage through the packaged CLI.
