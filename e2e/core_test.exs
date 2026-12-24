@@ -5,8 +5,9 @@ defmodule Tightbeam.E2E.CoreTest do
   # scripted model server.
   use Tightbeam.E2E.Case, area: "core"
 
-  alias Tightbeam.ClientE2E.{Journeys, SimClient, Substrate}
-  alias Tightbeam.E2E.Sandbox
+  alias Tightbeam.ClientE2E.{Journeys, LegGateway, SimClient}
+  alias Tightbeam.E2E
+  alias Tightbeam.E2E.{ModelSource, Sandbox}
 
   test "boot and pair", context do
     ctx = journey_ctx(context)
@@ -24,62 +25,227 @@ defmodule Tightbeam.E2E.CoreTest do
     assert_rows(ctx, rows ++ [turn])
   end
 
-  # Packaged stop, then start on the same base and port: the session and its
-  # delivered turn survive, the client reconnects, and a new turn completes.
+  # Upgrade from the previous release: the newest published stable release
+  # older than the package under test starts first. Through its own CLI and the
+  # client wire it gets an answered chat turn, the paired device's sign-in, the
+  # sandbox's harness sign-in and open work. Its packaged stop ends it, and the
+  # package under test starts on the same base and port. The reconnected client
+  # reads the same messages without pairing again, the harness is still ready,
+  # the work is still open with the same holder, and Main answers a further
+  # turn. J7 covers a restart of the same package.
   test "restart", context do
-    ctx = journey_ctx(context)
+    previous =
+      case E2E.config().previous do
+        {:ok, previous} -> previous
+        {:error, reason} -> flunk("the previous release could not be prepared: #{reason}")
+      end
+
+    old = previous.package
+    new = E2E.config().package
+
+    ctx =
+      journey_ctx(context, fn _ctx -> [] end, package: old.dir, scripted: previous.scripted)
+
     {ctx, rows} = walk(ctx, ["J0"])
+    assert_runs!(ctx, old)
+
+    ModelSource.script!(ctx.sandbox.scripted, %{
+      "rules" =>
+        Journeys.fake_model_rules(["J0"]) ++
+          [
+            %{
+              "id" => "before upgrade",
+              "when" => %{"text" => "say BEFORE UPGRADE"},
+              "reply" => %{"text" => "Answered before the upgrade."}
+            },
+            %{
+              "id" => "after upgrade",
+              "when" => %{"text" => "say AFTER UPGRADE"},
+              "reply" => %{"text" => "Answered after the upgrade."}
+            }
+          ],
+      "default" => %{"text" => "OK"}
+    })
+
+    owner = ["--as-user", ctx.client.user_id]
+    item = cli!(ctx, ["work-item-create", "--title", "Carried across the upgrade"] ++ owner)
+
+    assignment =
+      cli!(
+        ctx,
+        ["assign", "--session", ctx.main_key, "--subject", "Keep this open"] ++
+          ["--work-item", item["id"]] ++ owner
+      )
 
     {ctx, before} =
       Journeys.turn_completes(
         ctx,
         ctx.main_key,
-        "say BEFORE",
+        "say BEFORE UPGRADE",
         "R1",
-        "turn before restart",
+        "turn on the previous release",
         "core"
       )
 
-    delivered_before =
-      Substrate.turns_for_session(ctx.base_dir, ctx.main_key)
-      |> Enum.filter(&(&1["status"] == "delivered"))
+    {:ok, history} = SimClient.history(ctx.client, ctx.main_key)
+    kept = Enum.map(history, &Map.take(&1, ~w(id role content)))
+
+    assert Enum.any?(
+             kept,
+             &(&1["role"] == "user" and (&1["content"] || "") =~ "say BEFORE UPGRADE")
+           ) and
+             Enum.any?(
+               kept,
+               &(&1["role"] == "assistant" and
+                   (&1["content"] || "") =~ "Answered before the upgrade.")
+             ),
+           "the previous release's history has no answered turn: #{inspect(kept)}"
 
     client = SimClient.disconnect(ctx.client)
 
-    case Sandbox.restart(ctx.sandbox) do
-      {:ok, sandbox} ->
-        {:ok, client} = SimClient.reconnect(client)
+    # Only a candidate or tag carries the release provenance that lets a
+    # package take over an existing base by itself. Any other build needs
+    # the operator to authorize this exact transition.
+    env =
+      if new.release_evidence,
+        do: [],
+        else: [{"TIGHTBEAM_LIVE_BASE_TRANSITION", transition(ctx, new)}]
 
-        ctx = %{ctx | client: client, gateway: sandbox.gateway, sandbox: sandbox}
+    sandbox =
+      case Sandbox.restart(ctx.sandbox, fn -> :ok end, env, new.dir) do
+        {:ok, sandbox} -> sandbox
+        {:error, reason} -> flunk("the package under test did not start: #{inspect(reason)}")
+      end
 
-        kept =
-          Substrate.turns_for_session(ctx.base_dir, ctx.main_key)
-          |> Enum.filter(&(&1["status"] == "delivered"))
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    assert_runs!(ctx, new)
 
-        assert length(kept) >= length(delivered_before) and delivered_before != [],
-               "delivered turns before restart #{length(delivered_before)}, after #{length(kept)}"
+    # The same device token: the app reconnecting by itself, never pairing again.
+    {:ok, client} = SimClient.reconnect(client)
+    ctx = %{ctx | client: client}
 
-        {ctx, after_row} =
-          Journeys.turn_completes(
-            ctx,
-            ctx.main_key,
-            "say AFTER",
-            "R2",
-            "turn after restart",
-            "core"
-          )
+    {:ok, history} = SimClient.history(ctx.client, ctx.main_key)
+    now = Map.new(history, &{&1["id"], Map.take(&1, ~w(id role content))})
+    changed = Enum.reject(kept, &(now[&1["id"]] == &1))
+    assert changed == [], "messages lost or changed by the upgrade: #{inspect(changed)}"
 
-        assert_rows(ctx, rows ++ [before, after_row])
+    assert :ok = harness_ready(ctx, System.monotonic_time(:millisecond) + 900_000)
 
-      {:error, reason} ->
-        flunk("packaged restart failed: #{inspect(reason)}")
-    end
+    work = cli!(ctx, ["work-item-get", item["id"]] ++ owner)
+
+    assert %{"state" => "open", "title" => "Carried across the upgrade"} = work["workItem"]
+
+    assert [%{"state" => "open", "subject" => "Keep this open", "holderKey" => holder}] =
+             Enum.filter(work["assignments"], &(&1["id"] == assignment["id"]))
+
+    assert holder == ctx.main_key
+
+    {ctx, after_row} =
+      Journeys.turn_completes(
+        ctx,
+        ctx.main_key,
+        "say AFTER UPGRADE",
+        "R2",
+        "turn after the upgrade",
+        "core"
+      )
+
+    {:ok, history} = SimClient.history(ctx.client, ctx.main_key)
+
+    assert Enum.any?(
+             history,
+             &(&1["role"] == "assistant" and
+                 (&1["content"] || "") =~ "Answered after the upgrade.")
+           ),
+           "Main did not answer after the upgrade"
+
+    assert_rows(ctx, rows ++ [before, after_row])
   end
 
   test "one wake", context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0", "J8"])
     assert_rows(ctx, rows)
+  end
+
+  # The running gateway is `package`: its build stamp names the package's commit.
+  defp assert_runs!(ctx, package) do
+    {200, version} = SimClient.get(ctx.client, "/version")
+
+    assert is_binary(version["sha"]) and is_binary(package.commit) and
+             String.starts_with?(package.commit, version["sha"]),
+           "the gateway reports #{inspect(Map.take(version, ~w(version build sha)))}, " <>
+             "not #{package.source} (#{package.commit})"
+  end
+
+  # The live readiness, read with the client's device token: the harness can run
+  # turns. On a scripted leg a catalog the network sandbox blocked is the one
+  # expected gap, as at first start.
+  defp harness_ready(ctx, deadline) do
+    leg = "#{ctx.leg.harness} on #{E2E.machine()}"
+
+    result =
+      case SimClient.get(ctx.client, "/api/setup-readiness") do
+        {200, %{"lines" => lines}} ->
+          LegGateway.leg_verdict(lines, ctx.leg.harness, E2E.machine())
+
+        other ->
+          {:error, {:unanswered, other}}
+      end
+
+    case result do
+      {:error, {:not_ready, detail}} when ctx.leg.source == "scripted" ->
+        if Tightbeam.E2E.Scripted.only_catalog_blocked?(detail, leg),
+          do: :ok,
+          else: retry_ready(ctx, deadline, result)
+
+      :ok ->
+        :ok
+
+      _ ->
+        retry_ready(ctx, deadline, result)
+    end
+  end
+
+  defp retry_ready(ctx, deadline, result) do
+    if System.monotonic_time(:millisecond) >= deadline do
+      result
+    else
+      Process.sleep(1_000)
+      harness_ready(ctx, deadline)
+    end
+  end
+
+  # The exact build transition an operator authorizes: this base, from the
+  # build that owns it to `package`'s build.
+  defp transition(ctx, package) do
+    {base, 0} = System.cmd("pwd", ["-P"], cd: ctx.base_dir)
+    owner = ctx.base_dir |> Path.join("build-owner.json") |> File.read!() |> JSON.decode!()
+
+    [manifest] =
+      Path.wildcard(Path.join(package.dir, "release/lib/tightbeam-*/build-manifest.json"))
+
+    JSON.encode!(%{
+      "base" => String.trim(base),
+      "source" => owner["buildIdentity"],
+      "target" => manifest |> File.read!() |> JSON.decode!() |> Map.fetch!("buildIdentity")
+    })
+  end
+
+  # The packaged CLI in the sandbox base, as the operator runs it.
+  defp cli!(ctx, args) do
+    {out, code} =
+      System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
+        cd: ctx.sandbox.dir,
+        env: [
+          {"HOME", ctx.sandbox.home},
+          {"TMPDIR", ctx.sandbox.tmp},
+          {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
+        ]
+      )
+
+    assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
+    JSON.decode!(out)
   end
 end
 
