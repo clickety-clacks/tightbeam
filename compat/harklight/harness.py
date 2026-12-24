@@ -2775,6 +2775,9 @@ UNTESTED_NOTICE = "Harklight Agent compatibility heads-up"
 INCOMPATIBILITY_REPORT = "Harklight incompatibility report"
 # A stopped listener is reported to the conversation's receiver this long after it stopped.
 OUTAGE_NOTICE_S = 10 * 60
+# Known red until it ships: with the listener's defaults the gateway never asks the Agent its version.
+DEFAULT_LISTENER_GAP = ("known gap, tracked as Tightbeam work item wi_121753a8-a689-4c69-942f-52ee8bdd19fd: the default "
+                        "per-conversation listener does not ask the Agent its version, so it cannot tell Main the Agent is untested")
 REFUSAL = re.compile(r"unexpected argument '--[\w-]+' found")
 INCOMPATIBILITY_REQUIRED = ["incompat.untested_notice", "incompat.untested_notice_default", "incompat.untested_unblocked",
                             "incompat.mismatch_report", "incompat.mismatch_refusal"]
@@ -2862,7 +2865,8 @@ exec '{w.agent}' "$@"
         R.check(notice_op, len(notices) == 1 and notices[0][0] == main and notices[0][1] == "fyi"
                 and f"harklight-agent {UNTESTED_AGENT_VERSION}" in (notices[0][2] or "") and "nothing was stopped" in (notices[0][2] or ""),
                 f"untested Agent notices={len(notices)}, to Main={[n[0] == main for n in notices]}, classes={[n[1] for n in notices]}, "
-                f"version probes={probes}, first={(notices[0][2] or '')[:300] if notices else None}")
+                f"version probes={probes}, first={(notices[0][2] or '')[:300] if notices else None}"
+                + (f"; {DEFAULT_LISTENER_GAP}" if notice_op == "incompat.untested_notice_default" and not notices else ""))
         reports = report_wakes(g, "w_harklight_incompatible_")
         R.check(notice_op, not reports, f"no incompatibility report for an Agent that works: reports={len(reports)}")
     finally:
