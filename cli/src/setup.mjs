@@ -927,6 +927,11 @@ async function setup() {
         if (endpoint) {
           onboard.push('--name', 'local', '--endpoint', endpoint);
         }
+        // Ctrl-C during a sign-in reaches setup as well as the sign-in. Setup
+        // stays running, so backing out of one provider's sign-in skips that
+        // provider below, as a sign-in that fails does.
+        const backOut = () => {};
+        process.on('SIGINT', backOut);
         try {
           if (env[key]) {
             run(cli, [...onboard, '--api-key'], { input: env[key], stdio: ['pipe', 'inherit', 'inherit'], cwd: home });
@@ -944,6 +949,9 @@ async function setup() {
             throw new Error(`${provider} sign-in did not complete. It is the only usable harness. Sign in or configure another harness, then rerun setup. ${error instanceof CommandError ? error.message : errorReason(error)}`);
           }
           console.error(`Skipped ${provider} because credential onboarding did not complete: ${error.message}`);
+          console.error(`To sign in to ${provider} later, run tightbeam setup again.`);
+        } finally {
+          process.off('SIGINT', backOut);
         }
       }
       if (installChatPackage && mac) installChat(scratch);

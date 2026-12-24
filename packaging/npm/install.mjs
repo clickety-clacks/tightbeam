@@ -67,10 +67,19 @@ async function main() {
   }
   const executable = await install({ tag, platform, home: homedir() });
   console.error('Installed Tightbeam ' + tag + ' at ' + executable);
-  const result = spawnSync(executable, ['setup', ...process.argv.slice(2)], {
-    stdio: 'inherit',
-    env: { ...process.env, PATH: dirname(executable) + ':' + (process.env.PATH ?? '') },
-  });
+  // Ctrl-C at a provider's sign-in reaches this process too, and setup keeps
+  // running to skip that provider, so wait for setup rather than end under it.
+  const waitForSetup = () => {};
+  process.on('SIGINT', waitForSetup);
+  let result;
+  try {
+    result = spawnSync(executable, ['setup', ...process.argv.slice(2)], {
+      stdio: 'inherit',
+      env: { ...process.env, PATH: dirname(executable) + ':' + (process.env.PATH ?? '') },
+    });
+  } finally {
+    process.off('SIGINT', waitForSetup);
+  }
   if (result.error) throw result.error;
   if (result.signal) process.kill(process.pid, result.signal);
   process.exitCode = result.status ?? 1;
