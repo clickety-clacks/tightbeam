@@ -3462,6 +3462,8 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.Org.ensure_running_model_columns(db)
     :ok = Tightbeam.Schema.RouteIdentifiers.upgrade(db)
     :ok = Tightbeam.RecordEvents.ensure_schema(db)
+    # After ToolCalls.ensure_schema, whose rebuild of messages drops its indexes.
+    :ok = Tightbeam.Projection.ensure_missing_sender_index(db)
     :ok = Tightbeam.HolderProd.ensure_schema(db)
     :ok = run_storage_steps(db, @holder_prod_upgrade_phase, Tightbeam.HolderProd)
     # This table rebuild follows all predecessor migrations so a refusal above

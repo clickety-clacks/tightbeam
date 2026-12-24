@@ -113,6 +113,16 @@ defmodule Tightbeam.Projection do
     :ok
   end
 
+  @doc false
+  # The rows repair_missing_human_senders/1 looks for, so a start with none to
+  # repair does not read the message history.
+  def ensure_missing_sender_index(db \\ Tightbeam.DB) do
+    DB.execute(db, """
+    CREATE INDEX IF NOT EXISTS messages_missing_human_sender ON messages(seq)
+      WHERE role='user' AND messageType IS NULL AND sender IS NULL
+    """)
+  end
+
   @doc """
   Append a message, idempotently per client send. Dedupe scope is
   `(session_key, device_id, client_message_id)` — when both ids are present
