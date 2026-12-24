@@ -209,6 +209,7 @@ paths = [
   "lib/tightbeam/identity.ex",
   "cli/src/first_run.rs",
   "cli/src/first_run_prompt.md",
+  "cli/src/setup.mjs",
   "cli/src/ceremonies.rs",
   "cli/src/onboard_emit.rs",
   "priv/tour-guide-seed/**",
