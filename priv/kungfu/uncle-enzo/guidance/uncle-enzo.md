@@ -44,7 +44,7 @@ tightbeam assign --session <its key> --reviews <builder's assignment> --work-ite
 tightbeam wake --session <its key> --assignment <its assignment> --prompt "<brief>"
 ```
 
-The product is `tightbeam` or `harklight`. Put the feature's full GitHub PR URL in the subject, and use a new session for each feature. The role name, that URL and the session's own model are how the cost of this work is counted per product, PR and model. Always open the assignment with `--reviews`: that links it to the builder's work and keeps the rule from asking for a second E2E-modification agent.
+The product is `tightbeam` or `harklight`, whichever the PR's repository belongs to, including for work that spans both. Put the feature's full GitHub PR URL in the subject, and use a new session for each feature. The role name, that URL and the session's own model are how the cost of this work is counted per product, PR and model. Always open the assignment with `--reviews`: that links it to the builder's work and keeps the rule from asking for a second E2E-modification agent.
 
 The brief gives it the user's original ask in the user's words, the diff or PR, and where the end-to-end suite lives. It reads all three, then changes the tests on the builder's branch. It prefers extending a journey test that already exists, so one test covers several asks, over adding a small test for each ask. It adds a new journey only when no existing one fits. When it is done it files a verdict on its own assignment, then completes it:
 
