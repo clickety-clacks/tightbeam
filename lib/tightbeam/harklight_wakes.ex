@@ -5453,11 +5453,38 @@ defmodule Tightbeam.HarklightWakes do
              HarklightAgent.version_args(),
              opts
            ),
-         {output, 0} <- HarklightAgent.collect_feed(port, initial, :admitted) do
+         {output, 0} <- collect_version(port, initial) do
       remember_agent_answer(feed, key, identity, output)
     end
 
     :ok
+  end
+
+  # An Agent that never answers is stopped like any finished child, and the
+  # listener starts without its version.
+  defp collect_version(port, initial) do
+    deadline = System.monotonic_time(:millisecond) + 30_000
+
+    try do
+      collect_version(port, [initial], deadline)
+    after
+      close_listener_port(port)
+    end
+  end
+
+  defp collect_version(port, chunks, deadline) do
+    receive do
+      {^port, {:data, bytes}} ->
+        collect_version(port, [bytes | chunks], deadline)
+
+      {^port, {:exit_status, status}} ->
+        {chunks |> Enum.reverse() |> IO.iodata_to_binary(), status}
+
+      {:EXIT, pid, reason} when is_pid(pid) ->
+        exit(reason)
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) -> :timeout
+    end
   end
 
   defp remember_agent_answer(feed, key, identity, output) do
