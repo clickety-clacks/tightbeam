@@ -46,7 +46,7 @@ def run(args, env, cwd, expect=0):
 def enroll(root, label, sender=None):
     """Enroll one disposable identity, allowed to send only as `sender`."""
     sandbox = Path.cwd()
-    server = next(sandbox.glob("harklight-server-*/bin/harklight"))
+    server = sandbox / "server-release/bin/harklight"
     state = sandbox / "server-state"
     identity = root / label
     endpoint = ["--directory", identity, "--connect", "127.0.0.1", "--name", "localhost",
