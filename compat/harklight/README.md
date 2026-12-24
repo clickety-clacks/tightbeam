@@ -57,8 +57,10 @@ one Agent and one Server. Its `scenarios` input (`scenarios` in the workflow) is
 those not passing) and every operation in `operations`, each with its `scenario`. The compatibility set
 keeps its operation names; another scenario's operations are named `<scenario>/<operation>`. The decoy
 check (`scratch_only`) covers the whole cell. A cell passes only when every scenario passed, and
-`supportEvidence` is true only when the cell ran `compat`: `declare.mjs` lists a version as supported
-only from passing cells with support evidence, so a cell that runs only `incompatibility` never counts.
+`supportEvidence` is true only when the cell ran `compat`. `declare.mjs` lists a version as supported
+from cells whose `compat` scenario and `scratch_only` check passed; the other scenarios are report rows
+and never remove a version (Harklight Release's ruling; a change to this rule goes back to the release
+owners). A cell that runs only `incompatibility` never counts.
 
 Tightbeam's release candidate runs Agent {previous, current} × Server {previous, current}, and the
 Agent it ships against both Servers, each with `compat,direct-sends,shared-feed`; the previous-Agent

@@ -1,6 +1,6 @@
 // The compatibility statement a release carries, computed from the matrix cells that passed.
-// A cell that failed, was not run, or did not run the compatibility set is left out; nothing here is
-// written by hand.
+// A cell whose compatibility set failed, that was not run, or that did not run the compatibility set is
+// left out; nothing here is written by hand.
 //
 // Usage: node compat/harklight/declare.mjs <tightbeam|harklight-agent|harklight-server> <version> <results dir> <compatibility.json out> [<Harklight API version>]
 // Reads every cell.json under <results dir> (written by compat/harklight/action.yml), writes
@@ -34,13 +34,22 @@ export function readCells(resultsDir) {
   return cells;
 }
 
+// A cell is evidence of support when its compatibility set and its scratch_only check passed; other
+// scenarios are report rows and never remove a version (Harklight Release's ruling). A cell that did
+// not run the compatibility set (the deliberately incompatible Agents of the incompatibility scenario)
+// never counts. A cell from a harness without per-scenario results counts when it passed.
+export function supports(cell) {
+  if (cell.supportEvidence === false) return false;
+  if (!Array.isArray(cell.scenarios)) return cell.passed === true;
+  return cell.scenarios.some(scenario => scenario.name === 'compat' && scenario.passed === true)
+    && !(cell.operations ?? []).some(operation => operation.scenario === 'cell' && operation.status !== 'pass');
+}
+
 export function declare(product, version, cells, apiVersion = null) {
   const key = KEYS[product];
   if (!key) throw new Error(`Unknown product ${product}.`);
   const others = OTHERS[key];
-  // Only a cell that ran the compatibility set is evidence of support; a cell that ran only other
-  // scenarios (the deliberately incompatible Agents of the incompatibility scenario) is not.
-  const passed = cells.filter(cell => cell.passed === true && cell.supportEvidence !== false && cell.versions?.[key] === version);
+  const passed = cells.filter(cell => supports(cell) && cell.versions?.[key] === version);
   const supported = Object.fromEntries(others.map(other => [other,
     [...new Set(passed.map(cell => cell.versions[other]).filter(Boolean))].sort(byVersion)]));
   const list = versions => (versions.length ? versions.join(', ') : 'None verified');
