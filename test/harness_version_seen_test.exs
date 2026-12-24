@@ -354,7 +354,7 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     fixture = codex_fixture(ctx, :unset)
     {opts, run} = codex_route(fixture, :local)
 
-    File.write!(fixture.package_json, ~s({"name":"other-adapter","version":"2.16.1"}))
+    File.write!(fixture.package_json, ~s({"name":"other-adapter","version":"2.17.0"}))
     assert {:ok, ^opts} = CodexCli.prepare_launch(opts, "host", run)
 
     File.write!(
@@ -527,7 +527,7 @@ defmodule Tightbeam.HarnessVersionSeenTest do
       refute probe["version"] == "0.199.2"
       refute String.contains?(output <> File.read!(fixture.log), fixture.writer_marker)
       # An unproven selection still leaves all ordinary launch options intact.
-      File.write!(fixture.package_json, ~s({"name":"unproven-adapter","version":"2.16.1"}))
+      File.write!(fixture.package_json, ~s({"name":"unproven-adapter","version":"2.17.0"}))
       assert {:ok, ^opts} = CodexCli.prepare_launch(opts, host, run)
       assert length(String.split(File.read!(fixture.log), "\n", trim: true)) == 2
     end
@@ -574,7 +574,7 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     end
 
     File.cp!(
-      Path.join(__DIR__, "fixtures/harness_version_seen/codex-acp-2.16.1-selection.mjs"),
+      Path.join(__DIR__, "fixtures/harness_version_seen/codex-acp-2.17.0-selection.mjs"),
       entry
     )
 
@@ -584,7 +584,7 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     package =
       JSON.encode!(%{
         "name" => "@agentclientprotocol/codex-acp",
-        "version" => "2.16.1",
+        "version" => "2.17.0",
         "type" => "module",
         "bin" => %{"codex-acp" => "dist/index.js"}
       })

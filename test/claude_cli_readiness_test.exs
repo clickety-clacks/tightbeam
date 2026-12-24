@@ -175,7 +175,8 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
     for {adapter_version, cli_version} <- [
           {"0.102.0", "2.1.321"},
           {"0.115.1", "2.1.337"},
-          {"0.118.1", "2.1.347"}
+          {"0.118.1", "2.1.347"},
+          {"0.119.0", "2.1.353"}
         ] do
       write_package(ctx.manifest, adapter_version)
       write_cli(ctx.bundled, cli_version)

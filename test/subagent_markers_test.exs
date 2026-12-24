@@ -46,7 +46,7 @@ defmodule Tightbeam.SubagentMarkersTest do
       scheduler: scheduler,
       codex: codex,
       claude: claude,
-      codex_fixture: fixture("codex-acp-2.16.1.jsonc"),
+      codex_fixture: fixture("codex-acp-2.17.0.jsonc"),
       claude_fixture: fixture("claude-agent-acp-0.79.0.jsonc")
     }
   end
