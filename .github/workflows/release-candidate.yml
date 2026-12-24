@@ -974,8 +974,9 @@ jobs:
       scenarios: incompatibility
       report_only: true
 
-  # One table of every Harklight cell in this run, so a red report-only cell is visible on the run's
-  # summary page. Nothing needs this job.
+  # One table of every Harklight cell this run should have, so a red report-only cell is visible on the
+  # run's summary page, including a cell that wrote no result (timed out, lost its runner, failed before
+  # the harness) and the matrix cells a failed window never started. Nothing needs this job.
   harklight-compat-summary:
     needs: [harklight-compat-window, harklight-compat, harklight-compat-bundled, harklight-compat-incompatibility]
     if: ${{ always() && needs.harklight-compat-window.result != 'skipped' }}
@@ -988,20 +989,35 @@ jobs:
           path: cells
       - name: Summarize the Harklight cells
         shell: bash
+        env:
+          WINDOW_CELLS: ${{ needs.harklight-compat-window.outputs.cells }}
         run: |
           set -euo pipefail
+          mkdir -p cells
           mapfile -t files < <(find cells -name cell.json | sort)
+          if [[ ${#files[@]} -gt 0 ]]; then jq -s . "${files[@]}" > reported.json; else echo '[]' > reported.json; fi
+          # The labels this run starts: the window's cells, the shipped Agent against the current Server,
+          # and the incompatibility cell.
+          jq -n --argjson window "${WINDOW_CELLS:-null}" '
+            [($window // [])[].label, "candidate-agent-bundled-server-current", "incompatibility-agent-current-server-current"]' > expected.json
           {
             echo "## Harklight compatibility cells (report only)"
             echo
-            if [[ ${#files[@]} -eq 0 ]]; then
-              echo "No Harklight cell reported a result."
-            else
-              echo "| Cell | Agent | Server | Result | Scenarios not passing |"
-              echo "|---|---|---|---|---|"
-              jq -rs '.[] | "| \(.label) | \(.versions.harklightAgent)\(if .bundledAgent then " (shipped)" else "" end) | \(.versions.harklightServer) | \(if .passed then "passed" else "**FAILED**" end) | \([(.scenarios // [])[] | select(.passed | not) | .name] | join(", ")) |"' "${files[@]}"
-            fi
+            [[ -n "${WINDOW_CELLS:-}" ]] || echo "**The Agent and Server windows could not be read, so the Agent × Server cells did not run.**"
+            echo
+            echo "| Cell | Agent | Server | Result | Not passing |"
+            echo "|---|---|---|---|---|"
+            jq -r --slurpfile expected expected.json '
+              def failing: [(.scenarios // [])[] | select(.passed | not) | .name]
+                + [.operations[]? | select(.scenario == "cell" and .status != "pass") | .name];
+              (.[] | "| \(.label) | \(.versions.harklightAgent)\(if .bundledAgent then " (shipped)" else "" end) | \(.versions.harklightServer) | \(if .passed then "passed" else "**FAILED**" end) | \(failing | join(", ")) |"),
+              (($expected[0] - map(.label))[] | "| \(.) | | | **no result** | the cell wrote no cell.json; see its job |")
+            ' reported.json
           } >> "$GITHUB_STEP_SUMMARY"
-          if [[ ${#files[@]} -gt 0 ]]; then
-            jq -rs '.[] | select(.passed | not) | "::warning title=Harklight compatibility (report only)::\(.label) failed: \([(.scenarios // [])[] | select(.passed | not) | .name] | join(", "))"' "${files[@]}"
-          fi
+          jq -r --slurpfile expected expected.json '
+            def failing: [(.scenarios // [])[] | select(.passed | not) | .name]
+              + [.operations[]? | select(.scenario == "cell" and .status != "pass") | .name];
+            (.[] | select(.passed | not) | "::warning title=Harklight compatibility (report only)::\(.label) failed: \(failing | join(", "))"),
+            (($expected[0] - map(.label))[] | "::warning title=Harklight compatibility (report only)::\(.) wrote no result")
+          ' reported.json
+          [[ -n "${WINDOW_CELLS:-}" ]] || echo "::warning title=Harklight compatibility (report only)::the Agent and Server windows could not be read; the Agent × Server cells did not run"

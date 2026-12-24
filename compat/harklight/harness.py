@@ -2862,7 +2862,8 @@ exec '{w.agent}' "$@"
         time.sleep(10)
         probes = len(g.calls(r"^--version$"))
         notices = report_wakes(g, "w_harklight_agent_untested_")
-        R.check(notice_op, len(notices) == 1 and notices[0][0] == main and notices[0][1] == "fyi"
+        # The restart asks the Agent its version again, so one notice means one per Agent, not one per probe.
+        R.check(notice_op, probes >= 2 and len(notices) == 1 and notices[0][0] == main and notices[0][1] == "fyi"
                 and f"harklight-agent {UNTESTED_AGENT_VERSION}" in (notices[0][2] or "") and "nothing was stopped" in (notices[0][2] or ""),
                 f"untested Agent notices={len(notices)}, to Main={[n[0] == main for n in notices]}, classes={[n[1] for n in notices]}, "
                 f"version probes={probes}, first={(notices[0][2] or '')[:300] if notices else None}"
