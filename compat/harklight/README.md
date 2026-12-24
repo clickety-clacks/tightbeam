@@ -16,7 +16,13 @@ the scratch session runs on Tightbeam's local-model provider, answered by a fake
 
 `--server-version X.Y.Z` can replace `--server-tarball`.
 
-Optional: `--baseline-agent-binary` adds the in-place upgrade from that Agent and back;
+In the compatibility set, the person's bounce deadline is set to seconds: a request nobody opens (a full bounce)
+and one the person opens but does not act on (a soft bounce) each give the sending session exactly one wake with
+the text for its kind, and the gateway records each advisory as acknowledged (`bounce.full`, `bounce.soft`,
+`advisory_ack`).
+
+Optional: `--baseline-agent-binary` adds the in-place upgrade from that Agent and back
+(`direct-sends` needs it: there it is the other Agent of the support window);
 `--person-binary` names the Agent that acts as the person (needed when the one under test lacks the
 person commands, 0.2.16 and older); `--pi-prefix` reuses an installed pi CLI; `--sender-prefix P` makes the run send as `Pcompat` and
 `Plegacy` instead of `compat` and `app:compat` (for example `app:tightbeam-e2e/<run-id>/`).
@@ -60,7 +66,14 @@ The compatibility cells never run these.
   stopped (never opened, an unservable saved position, and an earlier conversation that opens only by
   `harklight-retry`), the person sends Chat and answers before the gateway starts. Each waiting Chat and each
   waiting answer reaches the sending session exactly once, the earlier conversation shows nothing before its
-  retry, and a further restart replays neither. Agent 0.2.21, whose `focus --follow` marks answers delivered,
+  retry, and a further restart replays neither. For a conversation whose listener is down while the person answers,
+  `harklight-listener-restore` is accepted (`requested`, listener `active` or `restoring`) and the waiting answer
+  reaches the session exactly once. The gateway also restarts unavailable listeners when it starts, so the
+  scenario does not require that the answer arrive only after the restore. The Server runs with
+  `ATTENTION_SERVER_TEST_PROGRESS_REMINDER_MS`, so a Progress message not updated by its due time (half a minute)
+  gives its sender exactly one reminder wake, which the gateway acknowledges. With two open decision requests and
+  no briefing for either, `harklight-briefings-catchup --limit 1` admits one and stages the other, and
+  once the person's app has reported its focus, `harklight-show` reports `sent` or `held`. Agent 0.2.21, whose `focus --follow` marks answers delivered,
   fails this scenario; 0.2.22 and newer pass.
 - `refused-receipt` (about six minutes): the Server refuses the handoff receipt (400 `unsupported`) for
   a request answered by its automatic default, and for one answered on the connection that sent it. The
@@ -100,16 +113,29 @@ The compatibility cells never run these.
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:
   Tightbeam decodes an Agent command's stdout alone.
-- `direct-sends` (about fifteen minutes, needs Agent 0.2.39 or newer): sessions send with their own
-  `harklight-agent`, so Tightbeam has no record of the send, and the Agent's reply service (run in the
-  foreground, with the service manager's commands stood in for) hands each Chat and answer to
-  `tightbeam harklight-capture`. Chat wakes the sender once and a reply sent with the command in the wake
-  reaches the person; an answer shows as handed and then its result; a sender retired before or after its
-  first reply is replaced by its parent; Chat sent while the gateway is down arrives once after the start;
-  and a send whose response was lost and then settled still gets its replies. Tightbeam's own Agent never
-  listens to those conversations, reports their handoff or ends them. One sent through Tightbeam stays open beside them, so the shared stream
-  is up, and works as before; each Chat and answer still makes one turn. The set runs
-  with a listener per conversation and again with `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`.
+- `direct-sends` (about ten minutes, needs Agent 0.2.39 or newer and `--baseline-agent-binary`): sessions send
+  with their own `harklight-agent`, so Tightbeam has no record of the send, and the Agent's reply service (run in
+  the foreground, with the service manager's commands stood in for) delivers each Chat and answer. An Agent before
+  0.2.51 hands it to `tightbeam harklight-capture`; 0.2.51 and newer, when the gateway advertises
+  `wake-successor-v1`, send a keyed plain wake (`tightbeam wake --key [device id, event]`) to the sending session.
+  Each event's delivery is read from the gateway's own records and must be the one the Agent that started the
+  conversation uses: a conversation started on the older Agent keeps capture after the Agent is upgraded in place
+  to the newer, whose new conversations use keyed wakes, and the same keyed wake sent again returns the first
+  wake and makes no second turn. Chat wakes the sender once and a reply sent as the delivery says (the command
+  in a capture wake, or the Agent's Tightbeam skill for a keyed wake) reaches the person; an answer shows as
+  handed and then its result; Chat sent while the gateway is down arrives once after the start; after the reply
+  service restarts, with nothing else done, Chat on an existing and a new conversation still arrives; and a send
+  whose response was lost and then settled still gets its replies. A sender that has retired is replaced by
+  its parent (retired before or after its first reply), by its nearest living ancestor when its parent has
+  retired too, by its owner's Main when no ancestor lives (the scenario creates Main as `tightbeam setup` does),
+  and a retired product owner that is a child of Main by Main. The two deliveries differ for a sender whose
+  office passed to an heir: a capture goes to the heir, a keyed wake to the nearest living ancestor. The
+  retirement cases run on the older Agent's delivery in the first gateway and the newer's in the second.
+  Tightbeam's own Agent never listens to those conversations, reports their handoff or ends them. One sent
+  through Tightbeam stays open beside them, so the shared stream is up, and works as before; each Chat and
+  answer still makes one turn. The set runs with a listener per conversation and again with
+  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`. In the e2e `harklight` area the second Agent is the support window's
+  other release (`window.mjs`): the current one, unless the package bundles it.
 
 
 ### Mementos released-package qualification

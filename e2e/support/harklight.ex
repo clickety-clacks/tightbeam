@@ -332,7 +332,11 @@ defmodule Tightbeam.E2E.Harklight do
           else: ["--scenario", name]
         ) ++
         if(inputs.stack_fixture, do: ["--stack-fixture", inputs.stack_fixture], else: []) ++
-        if(inputs[:pi_prefix], do: ["--pi-prefix", inputs.pi_prefix], else: [])
+        if(inputs[:pi_prefix], do: ["--pi-prefix", inputs.pi_prefix], else: []) ++
+        if(name == "direct-sends",
+          do: ["--baseline-agent-binary", other_agent(inputs.agent_version, work)],
+          else: []
+        )
 
     log = Path.join(work, "harness.log")
 
@@ -395,6 +399,34 @@ defmodule Tightbeam.E2E.Harklight do
     else
       rows
     end
+  end
+
+  # direct-sends runs a second Agent beside the bundled one: the other release
+  # of the Agent support window (compat/harklight/window.mjs), the current one
+  # unless the package bundles it, so the scenario covers both the Agent's keyed
+  # wakes and its capture path, and the upgrade from the older to the newer.
+  defp other_agent(bundled_version, work) do
+    versions =
+      case System.cmd("node", ["compat/harklight/window.mjs", "harklight-agent"], cd: repo_root()) do
+        {out, 0} ->
+          out |> JSON.decode!() |> Enum.map(& &1["version"])
+
+        {out, code} ->
+          raise "could not read the Harklight Agent support window (exit #{code}): #{out}"
+      end
+
+    version = versions |> Enum.reverse() |> Enum.find(&(&1 != bundled_version))
+    dir = Path.join(work, "other-agent")
+
+    sh!(
+      ["compat/harklight/fetch.sh", "--agent", version, dir],
+      "fetch Harklight Agent #{version}"
+    )
+
+    [tarball] = Path.wildcard(Path.join(dir, "harklight-agent-*.tar.gz"))
+    {_, 0} = System.cmd("tar", ["-xzf", tarball, "-C", dir])
+    [binary] = Path.wildcard(Path.join(dir, "*/harklight-agent"))
+    binary
   end
 
   # The names `--scenario` accepts, from the harness's argparse usage
