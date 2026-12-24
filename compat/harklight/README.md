@@ -122,7 +122,9 @@ The compatibility cells never run these.
   conversation uses: a conversation started on the older Agent keeps capture after the Agent is upgraded in place
   to the newer, whose new conversations use keyed wakes, and the same keyed wake sent again returns the first
   wake and makes no second turn. Chat wakes the sender once and a reply sent as the delivery says (the command
-  in a capture wake, or the Agent's Tightbeam skill for a keyed wake) reaches the person; an answer shows as
+  in a capture wake, or the Agent's Tightbeam skill for a keyed wake) reaches the person, and the session reads
+  the conversation back (`tightbeam harklight-read` for capture, `harklight-agent read --session --snapshot` for keyed, as
+  that skill says); an answer shows as
   handed and then its result; Chat sent while the gateway is down arrives once after the start; after the reply
   service restarts, with nothing else done, Chat on an existing and a new conversation still arrives; and a send
   whose response was lost and then settled still gets its replies. A sender that has retired is replaced by

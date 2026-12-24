@@ -2586,8 +2586,15 @@ def direct_cases(g, direct):
             rc, d = direct.request(g.key, f"direct chat {account}", account)
             direct_chat(g, "direct.chat", direct, d.get("session_handle"), d.get("item_id"))
         h = d.get("session_handle")
-        rc, out, raw = g.tb("harklight-read", "--handle", h)
-        R.check("direct.chat", rc == 0 and "direct-chat-" in out.get("output", ""), f"harklight-read of the chat rc={rc}" + ("" if rc == 0 else " " + raw))
+        if direct.transports.get(h) == "keyed":
+            # A keyed conversation is the session's own; it reads it back with the Agent, not Tightbeam. The reply service
+            # already moved the saved position past the chat, so read a fresh baseline and leave that position alone.
+            rc, out, err = direct.run("direct", "read", "--session", h, "--snapshot", key=g.key)
+            R.check("direct.chat", rc == 0 and "direct-chat-" in out, f"harklight-agent read --snapshot of the chat rc={rc}"
+                    + ("" if rc == 0 and "direct-chat-" in out else " " + (out + err)[-300:]))
+        else:
+            rc, out, raw = g.tb("harklight-read", "--handle", h)
+            R.check("direct.chat", rc == 0 and "direct-chat-" in out.get("output", ""), f"harklight-read of the chat rc={rc}" + ("" if rc == 0 else " " + raw))
         rc, d = direct.request(g.key, "direct second message", session=h)
         R.check("direct.chat", d.get("session_handle") == h, f"a second message in the conversation rc={rc}")
         direct_chat(g, "direct.chat", direct, h, d.get("item_id"))
