@@ -523,9 +523,9 @@ defmodule Tightbeam.E2E.PiLaunchTest do
   end
 
   # The gateway installs the sandbox runtime itself here, and the machine has a
-  # real network, so the outside names below are real ones. The granted one must be
-  # one Apple's curl can verify in the sandbox from its own list of roots, which on
-  # macOS 26 lacks the root example.com uses.
+  # real network, so the outside names below are real ones. Those fetched must be
+  # sites Apple's curl can verify in the sandbox from its own list of roots, which on
+  # macOS 26 lacks the root example.com uses, or a leak would look like a refusal.
   test "a pi agent of a sandboxed archetype reaches only what it is granted", context do
     {sandbox, cli} = boot_pi_gateway(context, [{"TIGHTBEAM_ARCHETYPE_SANDBOX", "true"}])
 
@@ -552,7 +552,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
       allowed: "curl -fsS -m 30 https://registry.npmjs.org",
       gateway: "tightbeam list",
       own_conversation: "ls '#{Path.join(sessions, own)}'/*.jsonl",
-      unlisted_domain: "curl -fsS -m 30 https://example.org",
+      unlisted_domain: "curl -fsS -m 30 https://pypi.org",
       no_proxy: "curl -fsS -m 30 --noproxy '*' https://registry.npmjs.org",
       raw_socket: raw_socket(),
       dns: dns(),
@@ -628,7 +628,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
     checks = [
       gateway: "tightbeam list",
-      unlisted_domain: "curl -fsS -m 30 https://example.com",
+      unlisted_domain: "curl -fsS -m 30 https://pypi.org",
       other_account: "ls '#{Path.join(satellite.base, "work")}' | grep pi-",
       gateway_files: "ls '#{sandbox.base}'",
       outside_processes: outside_processes(sandbox)
