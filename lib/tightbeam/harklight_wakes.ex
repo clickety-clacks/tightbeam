@@ -5421,26 +5421,7 @@ defmodule Tightbeam.HarklightWakes do
       _ ->
         case run_agent(manager, feed, HarklightAgent.version_args()) do
           {:ok, output, 0} ->
-            answer =
-              case Regex.run(~r/(\d+\.\d+\.\d+)/, output) do
-                [_, version] ->
-                  HarklightCompatibility.remember_agent_version(executable, identity, version)
-
-                  HarklightCompatibility.agent_version_seen(
-                    feed.db,
-                    feed.handle,
-                    executable,
-                    version
-                  )
-
-                  Version.compare(version, "0.2.4") != :lt
-
-                nil ->
-                  false
-              end
-
-            :persistent_term.put(key, {identity, answer})
-            {:ok, answer}
+            {:ok, remember_agent_answer(feed, key, identity, output)}
 
           {:ok, output, status} ->
             {:error, pending_failure([], output, status)}
@@ -5451,6 +5432,57 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  # Every other start asks an Agent not yet asked its version too, so Main hears
+  # of an untested Agent and reports can name it. The listener starts whatever
+  # the answer: a failed or empty one is ignored and reported to nobody.
+  defp note_agent_version(manager, %{executable: executable} = feed) do
+    key = {__MODULE__, :pending_agent, executable}
+    identity = with {:ok, stat} <- File.stat(executable), do: {stat.inode, stat.mtime, stat.size}
+
+    opts =
+      Keyword.put(feed.child_opts, :register_port, fn port ->
+        call_feed_manager(manager, {:listener_port, feed.handle, feed.token, port})
+      end)
+
+    with false <- match?({^identity, _}, :persistent_term.get(key, nil)),
+         0 <- :atomics.get(feed.gate, 1),
+         {:ok, port, initial} <-
+           HarklightAgent.open_feed(
+             feed.handle,
+             executable,
+             HarklightAgent.version_args(),
+             opts
+           ),
+         {output, 0} <- HarklightAgent.collect_feed(port, initial, :admitted) do
+      remember_agent_answer(feed, key, identity, output)
+    end
+
+    :ok
+  end
+
+  defp remember_agent_answer(feed, key, identity, output) do
+    answer =
+      case Regex.run(~r/(\d+\.\d+\.\d+)/, output) do
+        [_, version] ->
+          HarklightCompatibility.remember_agent_version(feed.executable, identity, version)
+
+          HarklightCompatibility.agent_version_seen(
+            feed.db,
+            feed.handle,
+            feed.executable,
+            version
+          )
+
+          Version.compare(version, "0.2.4") != :lt
+
+        nil ->
+          false
+      end
+
+    :persistent_term.put(key, {identity, answer})
+    answer
+  end
+
   defp follow(manager, feed, handle, {:after, _} = start) do
     case pending_agent?(manager, feed) do
       {:ok, stops?} -> follow(manager, feed, handle, start, stops?)
@@ -5458,8 +5490,10 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp follow(manager, feed, handle, start),
-    do: follow(manager, feed, handle, start, false)
+  defp follow(manager, feed, handle, start) do
+    note_agent_version(manager, feed)
+    follow(manager, feed, handle, start, false)
+  end
 
   defp follow(manager, feed, handle, start, stops_on_expiry?) do
     args = HarklightAgent.listen_args(handle, start, stops_on_expiry?)
