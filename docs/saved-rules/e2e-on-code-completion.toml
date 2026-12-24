@@ -13,7 +13,7 @@
 name = "e2e-on-code-completion"
 verb = "attest"
 external_producer = true
-text = "A separate E2E-modification agent (role e2e-mod:<slug>) must answer for this change's end-to-end tests before it completes. Open its assignment with --reviews <this assignment>; it files --kind verdict --verdict e2e-updated (or no-e2e-needed) there, then you complete this one. If the change has no behavior to test (docs, chore, refactor), add --memento uncle-enzo/no-e2e-needed=<reason> to this completion instead."
+text = "A separate E2E-modification agent (role e2e-mod-<product>:<slug>) must answer for this change's end-to-end tests before it completes. Open its assignment with --reviews <this assignment>; it files --kind verdict --verdict e2e-updated (or no-e2e-needed) there, then you complete this one. If the change has no behavior to test (docs, chore, refactor, release upload), add --memento uncle-enzo/no-e2e-needed=<reason> to this completion instead."
 deny_when = [
   { fact = "attest.kind", op = "eq", value = "completion" },
   { fact = "assignment.effect_kind", op = "eq", value = "code" },

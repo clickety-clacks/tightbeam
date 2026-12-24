@@ -447,15 +447,13 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
       cli!(ctx, [
         "assign",
         "--subject",
-        "E2E tests: signup",
+        "E2E for " <> @pull <> "7",
         "--session",
         holder,
         "--work-item",
         item,
         "--reviews",
-        builder,
-        "--memento",
-        "uncle-enzo/github-pr=" <> @pull <> "7"
+        builder
       ])
       |> Map.fetch!("id")
     end
