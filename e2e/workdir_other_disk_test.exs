@@ -89,10 +89,11 @@ defmodule Tightbeam.E2E.WorkdirOtherDiskTest do
         |> walk(["J0"])
 
       agent = spawn!(ctx, "recorder")
+      work = decode(cli!(ctx, ["work-item-create", "--title", "Small disk reports"]))["id"]
 
       # With the default, the report is stored and reads back. Before 10 GiB
       # or 10% of the disk, 100 GiB had to stay free and this was refused.
-      results = records!(ctx, agent, "default")
+      results = records!(ctx, agent, work, "default")
       assert {true, _, capacity} = results["capacity"], inspect(results, pretty: true)
 
       assert field(capacity, "freeBytes") <= 1024 * 1024 * 1024,
@@ -116,7 +117,7 @@ defmodule Tightbeam.E2E.WorkdirOtherDiskTest do
         ])
 
       ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
-      results = records!(ctx, agent, "floor")
+      results = records!(ctx, agent, work, "floor")
       assert {true, _, capacity} = results["capacity"], inspect(results, pretty: true)
       assert field(capacity, "freeFloorBytes") == floor, inspect(capacity)
       assert {false, output, refused} = results["record"], inspect(results, pretty: true)
@@ -188,9 +189,10 @@ defmodule Tightbeam.E2E.WorkdirOtherDiskTest do
 
     # The agent records a file of its own as an artifact and reads its stored
     # contents back, with its shell tool; returns each step's result.
-    defp records!(ctx, agent, name) do
+    defp records!(ctx, agent, work, name) do
       record =
-        "tightbeam artifact-record --kind report --title 'Report #{name}' --path \"$PWD/#{name}-report.txt\""
+        "tightbeam artifact-record --kind report --title 'Report #{name}' --work-item #{work} " <>
+          "--path \"$PWD/#{name}-report.txt\""
 
       id = "s = sys.stdin.read(); print(json.loads(s[s.index('{'):])['artifactId'])"
 
