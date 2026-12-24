@@ -2776,7 +2776,7 @@ INCOMPATIBILITY_REPORT = "Harklight incompatibility report"
 # A stopped listener is reported to the conversation's receiver this long after it stopped.
 OUTAGE_NOTICE_S = 10 * 60
 REFUSAL = re.compile(r"unexpected argument '--[\w-]+' found")
-INCOMPATIBILITY_REQUIRED = ["incompat.untested_notice", "incompat.untested_unblocked",
+INCOMPATIBILITY_REQUIRED = ["incompat.untested_notice", "incompat.untested_notice_default", "incompat.untested_unblocked",
                             "incompat.mismatch_report", "incompat.mismatch_refusal"]
 
 
@@ -2821,9 +2821,9 @@ def transcript_text(g, key):
     return out
 
 
-def incompatibility_gateway(w, name, wrapper):
+def incompatibility_gateway(w, name, wrapper, flags=()):
     """A gateway whose installed Agent is the wrapper, with a pi Main on the fake model to receive reports."""
-    g = Gateway(w, name, flags=["TIGHTBEAM_DEFAULT_HARNESS=pi", "TIGHTBEAM_DEFAULT_MODEL=fake/echo"])
+    g = Gateway(w, name, flags=["TIGHTBEAM_DEFAULT_HARNESS=pi", "TIGHTBEAM_DEFAULT_MODEL=fake/echo", *flags])
     path = f"{g.d}/{name}-harklight-agent"
     with open(path, "w") as f:
         f.write(wrapper)
@@ -2831,14 +2831,15 @@ def incompatibility_gateway(w, name, wrapper):
     return g, path
 
 
-def untested_agent(w):
+def untested_agent(w, name, notice_op, flags=()):
     """The installed Agent reports a version outside the compatibility statement. The real Agent under test
     does all the work; only its answer to --version differs. Main hears of it once, as an FYI, and the
-    conversation works throughout, across a gateway restart that asks the Agent its version again."""
-    g, untested = incompatibility_gateway(w, "incompat-untested", f"""#!/bin/bash
+    conversation works throughout, across a gateway restart that asks the Agent its version again.
+    Run once with the listener's defaults and once with the shared feed, each with its own notice row."""
+    g, untested = incompatibility_gateway(w, name, f"""#!/bin/bash
 if [[ "$*" == --version ]]; then echo 'harklight-agent {UNTESTED_AGENT_VERSION}'; exit 0; fi
 exec '{w.agent}' "$@"
-""")
+""", flags)
     R = g.R
     g.use(untested)
     g.start()
@@ -2856,13 +2857,14 @@ exec '{w.agent}' "$@"
         chat_roundtrip(g, h, item, "incompat.untested_unblocked")
         terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-1"], "incompat.untested_unblocked")
         time.sleep(10)
+        probes = len(g.calls(r"^--version$"))
         notices = report_wakes(g, "w_harklight_agent_untested_")
-        R.check("incompat.untested_notice", len(notices) == 1 and notices[0][0] == main and notices[0][1] == "fyi"
+        R.check(notice_op, len(notices) == 1 and notices[0][0] == main and notices[0][1] == "fyi"
                 and f"harklight-agent {UNTESTED_AGENT_VERSION}" in (notices[0][2] or "") and "nothing was stopped" in (notices[0][2] or ""),
                 f"untested Agent notices={len(notices)}, to Main={[n[0] == main for n in notices]}, classes={[n[1] for n in notices]}, "
-                f"first={(notices[0][2] or '')[:300] if notices else None}")
+                f"version probes={probes}, first={(notices[0][2] or '')[:300] if notices else None}")
         reports = report_wakes(g, "w_harklight_incompatible_")
-        R.check("incompat.untested_notice", not reports, f"no incompatibility report for an Agent that works: reports={len(reports)}")
+        R.check(notice_op, not reports, f"no incompatibility report for an Agent that works: reports={len(reports)}")
     finally:
         g.stop()
 
@@ -2919,7 +2921,9 @@ exec '{w.agent}' "$@"
 
 
 def scenario_incompatibility(w):
-    step(w.R, "incompat.untested_notice", lambda: untested_agent(w))
+    step(w.R, "incompat.untested_notice_default", lambda: untested_agent(w, "incompat-untested", "incompat.untested_notice_default"))
+    step(w.R, "incompat.untested_notice", lambda: untested_agent(w, "incompat-untested-shared", "incompat.untested_notice",
+                                                                 ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"]))
     step(w.R, "incompat.mismatch_report", lambda: listener_mismatch(w))
 
 
