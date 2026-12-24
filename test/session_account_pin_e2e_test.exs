@@ -252,6 +252,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   # What each harness answers to loading a conversation it does not have.
   @conversation_missing %{
     # Codex's and Claude's are captured from their real adapters and engines.
+    # Codex's is codex-acp 2.16.1's; the Codex conformance vector carries 2.17.0's.
     "codex" => %{
       code: -32_603,
       message: "Internal error",
