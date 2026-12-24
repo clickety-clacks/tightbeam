@@ -32,12 +32,26 @@ On Tightbeam and Harklight work, the docs rule refuses a completion on an assign
 
 Assignments opened without `--effect-kind` count as code, so when you open non-code work here, set its effect kind.
 
-## End-to-end test line on Harklight code work
+## A separate agent updates the end-to-end tests
 
-On Harklight work, the end-to-end rule refuses a completion on an assignment whose effect kind is code until the attest names the end-to-end test you added or changed, or says why none was needed. Add one line, alongside the docs line:
+On Tightbeam and Harklight work, every feature added gets its own E2E-modification agent: a session other than the builder, whose job is to make the end-to-end tests cover what the user asked for. The delivery owner spawns it once the builder's change can be read, at medium effort unless the job needs more:
 
-- `--memento uncle-enzo/e2e-updated="<the e2e tests you added or changed>"`
-- `--memento uncle-enzo/no-e2e-needed="<reason>"`
+```sh
+tightbeam spawn --display "E2E tests: <feature>" --name e2e-mod:<product>-<feature> --archetype <generic> \
+  --harness <h> --model <m> --effort medium
+tightbeam assign --session <its key> --reviews <builder's assignment> --work-item <id> \
+  --subject "E2E tests: <feature>" --memento uncle-enzo/github-pr=<PR URL>
+tightbeam wake --session <its key> --assignment <its assignment> --prompt "<brief>"
+```
+
+Start the handle's slug with the product, `tightbeam` or `harklight`, and use a new session for each feature. The handle, the PR line and the session's own model are how the cost of this work is counted per product, model and PR.
+
+The brief gives it the user's original ask in the user's words, the diff or PR, and where the end-to-end suite lives. It reads all three, then changes the tests on the builder's branch. It prefers extending a journey test that already exists, so one test covers several asks, over adding a small test for each ask. It adds a new journey only when no existing one fits. When it is done it files a verdict on its own assignment, then completes it:
+
+- `--kind verdict --verdict e2e-updated --memento uncle-enzo/e2e-updated="<the e2e tests changed>" --memento uncle-enzo/github-pr=<PR URL>`
+- `--kind verdict --verdict no-e2e-needed --memento uncle-enzo/no-e2e-needed="<reason, such as the existing test that already covers it>" --memento uncle-enzo/github-pr=<PR URL>`
+
+The end-to-end rule refuses a completion on an assignment whose effect kind is code until that verdict exists, so the builder completes after it. Code work with no behavior to test, such as docs, a chore, a refactor or the end-to-end tests themselves, needs no separate agent: the builder adds `--memento uncle-enzo/no-e2e-needed="<reason>"` to its own completion.
 
 ## Do what was asked, and nothing more
 
