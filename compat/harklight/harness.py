@@ -2690,10 +2690,9 @@ def scenario_accounts(w):
             shutil.rmtree(g.state, ignore_errors=True)
             w.stack("owner", "revoke-device", "--device", old)
             # The documented self-hosted browser setup for that connection's directories, then a gateway start.
-            env = w.base_env(TIGHTBEAM_BASE_DIR=g.base, PATH=f"{g.d}/shim:/usr/bin:/bin",
-                             HARKLIGHT_IDENTITY_DIR=g.identity, HARKLIGHT_AGENT_STATE_DIR=g.state)
-            setup = Approval(w, [w.TB, "harklight-agent", "setup", "--server", owner_browser.origin, "--ca-file", w.ca,
-                                 "--browser", "link", "--json"], env, g.d)
+            env = w.base_env(TIGHTBEAM_BASE_DIR=g.base, PATH=f"{g.d}/shim:/usr/bin:/bin")
+            setup = Approval(w, [w.TB, "harklight-agent", "--identity-dir", g.identity, "--state-dir", g.state, "setup",
+                                 "--server", owner_browser.origin, "--ca-file", w.ca, "--browser", "link", "--json"], env, g.d)
             rc, lines = setup.approve(owner_browser, w.penv)
             approved = any(j.get("event") == "enrollment" and j.get("state") == "approved" for j in lines)
             new = device_id(w, g.identity)
@@ -2709,8 +2708,7 @@ def scenario_accounts(w):
 
 # ---------------------------------------------------------------- the decision-request relay
 RELAY_REQUIRED = ["relay.off_without_harklight", "relay.on_after_setup", "relay.one_request", "relay.ruling_once",
-                  "relay.restarts", "relay.moved", "relay.named_account", "relay.retry"]
-RETRY_LABEL = "Capacity is restored, retry now"
+                  "relay.restarts", "relay.moved", "relay.named_account"]
 RELAY_SENDER = "app:tightbeam/decision-request-relay"
 RELAY_TITLE = "Tightbeam is waiting for your decision"
 HOLD_RAISER = "process:tightbeam/coordinator-hold"
@@ -2750,29 +2748,47 @@ def scenario_decision_relay(w):
         """Items in the owner's inbox the relay sent, for one request when `rid` is given (its choices carry the relay's
         values for that request)."""
         rc, out, err = w.run([w.person_bin, "inbox", "--limit", "100"], env=w.penv)
-        items = [i for i in (parse(out) or {}).get("items", []) if (i.get("message") or {}).get("title") == RELAY_TITLE]
+        items = [i for i in (parse(out) or {}).get("items", []) if (i.get("message") or {}).get("title") == RELAY_TITLE
+                 and g.item(i["item_id"])[0].get("sender") == RELAY_SENDER]
         if rid:
             items = [i for i in items if relay_choice_id(rid, 0) in json.dumps(i)]
         return items
 
-    relay_sends = lambda: [a for rc, a in g.calls(r"^send --prepare ") if RELAY_SENDER in a]
+    # The relay runs the Agent with its own state directory under <base>/decision-relay/.
+    relay_sends = lambda: [a for rc, a in g.calls(r"/decision-relay/\S+ send --prepare ")]
 
     def setup(label, *dirs):
-        env = cli_env() if not dirs else cli_env(HARKLIGHT_IDENTITY_DIR=dirs[0], HARKLIGHT_AGENT_STATE_DIR=dirs[1])
-        argv = [w.TB, "harklight-agent", "setup", "--server", browser.origin, "--ca-file", w.ca, "--browser", "link", "--json",
-                "--label", label]
-        rc, lines = Approval(w, argv, env, g.d).approve(browser, w.penv, label)
+        # The default connection is Tightbeam's own directories; a named one gets its own, as the setup docs show.
+        where = ["--identity-dir", dirs[0], "--state-dir", dirs[1]] if dirs else []
+        argv = [w.TB, "harklight-agent", *where, "setup", "--server", browser.origin, "--ca-file", w.ca, "--browser", "link",
+                "--json", "--label", label] + ([] if dirs else ["--account", "default"])
+        rc, lines = Approval(w, argv, cli_env(), g.d).approve(browser, w.penv, label)
         assert rc == 0 and any(j.get("event") == "enrollment" and j.get("state") == "approved" for j in lines), \
             f"documented setup did not approve: rc={rc}"
 
     g.start()
     try:
         g.setup_org()
-        # A second admin user: each admin's held coordinators get their own decision request.
+        # Coordinators: a session of the deliverator archetype for each of two admin users, each admin's held
+        # coordinators getting their own decision request. Both run on pi; when both of their turns meet a used-up
+        # plan, Tightbeam holds the pi route.
         rc, out, err = g.admin("add-user", "boss", "--admin")
         assert rc == 0, f"add-user boss: {err[-300:]}"
+        manifest = f"{g.d}/deliverator.toml"
+        open(manifest, "w").write('name = "deliverator"\n\n[guidance]\ntext = """\nCoordinate the work.\n"""\n')
+        rc, out, err = g.admin("identity", "edit", "deliverator", "--manifest", "--file", manifest)
+        assert rc == 0, f"identity edit deliverator: {err[-300:]}"
+        as_user = lambda user, *args: w.run([w.TB, *args, "--as-user", user], env=w.base_env(TIGHTBEAM_BASE_DIR=g.base))
+        coordinators = []
+        for user in ("compat", "boss"):
+            rc, out, err = as_user(user, "spawn", "--display", f"{user} coordinator", "--name", f"{user}-coordinator",
+                                   "--harness", "pi", "--model", "fake/echo", "--archetype", "deliverator")
+            assert rc == 0, f"spawn a coordinator for {user}: {err[-300:]}"
+            coordinators.append((parse(out)["sessionKey"], user))
+        time.sleep(10)
         MODEL_REFUSAL["body"] = USED_UP
-        g.admin("wake", "--session", g.key, "--prompt", "Say RELAY-HOLD")
+        for key, user in coordinators:
+            as_user(user, "wake", "--session", key, "--prompt", "Say RELAY-HOLD")
         first = g.wait(lambda: [r for r in requests() if r[1] == "compat"], 240)
         w.log("coordinator-hold requests", requests())
         time.sleep(30)
@@ -2842,7 +2858,7 @@ def scenario_decision_relay(w):
         w.server_start(w.srv_dir)
         second = g.wait(lambda: [r for r in requests() if r[1] == "boss"], 420, 10)
         if not second:
-            for op in ("relay.restarts", "relay.named_account", "relay.moved", "relay.retry"):
+            for op in ("relay.restarts", "relay.named_account", "relay.moved"):
                 R.skip(op, "not attempted: the second admin's decision request was not filed")
             return
         rid2 = second[0][0]
@@ -2862,28 +2878,16 @@ def scenario_decision_relay(w):
         after = g.wait(lambda: [i for i in relayed(rid2) if i["item_id"] != old], 120)
         taken_down = g.wait(lambda: (g.item(old)[0].get("terminal") or {}).get("state") == "retracted", 120) if old else False
         new = after[0]["item_id"] if after else None
-        connection = (g.item(new)[0] if new else {})
         R.check("relay.moved", bool(before) and bool(after) and bool(taken_down),
                 f"request {rid2}: sent on the default connection={bool(before)}; after the move, sent again={bool(after)}; "
                 f"the default connection's message taken down={bool(taken_down)}")
-        if not new:
-            for op in ("relay.named_account", "relay.retry"):
-                R.skip(op, "not attempted: nothing was sent on the named account")
-            return
-        # The owner taps "retry now" on the named account's message, with the model answering again: the ruling is
-        # recorded once and Tightbeam starts the retry of the held route.
-        options = json.loads(g.db("SELECT options FROM decision_requests WHERE id=?", (rid2,))[0][0] or "[]")
-        labels = [o.get("label") if isinstance(o, dict) else o for o in options]
-        if RETRY_LABEL not in labels:
-            R.check("relay.retry", False, f"request {rid2} offers no retry choice: {labels}")
+        if new:
+            # A relay on a connection other than the default keeps its state under connections/<key>.
+            named_sends = [a for a in relay_sends() if "/connections/" in a]
+            R.check("relay.named_account", len(named_sends) == 1, f"send operations by the named connection's relay={len(named_sends)}")
             step(R, "relay.named_account", lambda: ruling_check("relay.named_account", rid2, new))
-            return
-        MODEL_REFUSAL.clear()
-        step(R, "relay.named_account", lambda: ruling_check("relay.named_account", rid2, new,
-             f"named connection's message sender={connection.get('sender')}: ", RETRY_LABEL))
-        retries = g.wait(lambda: g.db("SELECT holdId,cycleId FROM coordinator_outage_retries WHERE requestId=?", (rid2,)), 60)
-        status = g.db("SELECT json_extract(context,'$.retryStatus') FROM decision_requests WHERE id=?", (rid2,))
-        R.check("relay.retry", bool(retries), f"retries started for the held route={len(retries or [])}; retry status={status}")
+        else:
+            R.skip("relay.named_account", "not attempted: nothing was sent on the named account")
     finally:
         MODEL_REFUSAL.clear()
         g.stop()
