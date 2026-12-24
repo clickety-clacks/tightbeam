@@ -6,9 +6,9 @@ defmodule Tightbeam.Harness.Codex do
   alias Tightbeam.Harness.{AdapterPatch, Support}
   alias Tightbeam.{ErrorDiagnostic, Model, Placement}
 
-  @adapter_version "2.16.1"
+  @adapter_version "2.17.0"
   @adapter_package "codex-acp"
-  # rust-v0.178.0 MAX_USER_INPUT_TEXT_CHARS and validate_v2_input_limit:
+  # rust-v0.179.0 MAX_USER_INPUT_TEXT_CHARS and validate_v2_input_limit:
   # Unicode scalar values summed across every submitted text item.
   @submission_text_limit 1_048_576
   # Two routes, one per credential kind, because they are two different accounts'
@@ -1283,7 +1283,7 @@ defmodule Tightbeam.Harness.Codex do
       "#{Support.shell_quote(adapter)}); fi"
   end
 
-  # Query the same native model/list visibility that stock codex-acp 2.16.1
+  # Query the same native model/list visibility that stock codex-acp 2.17.0
   # queries. It does not pass includeHidden, and its set_config_option rejects
   # any model absent from that result. The provider's /v1/models IDs establish
   # entitlement separately; they cannot establish this client capability.
@@ -2018,7 +2018,7 @@ defmodule Tightbeam.Harness.Codex do
     |> AdapterPatch.remote_result(detail, "codex")
   end
 
-  # codex-acp 2.16.1 streams why a turn failed as a message without an id, then
+  # codex-acp 2.17.0 streams why a turn failed as a message without an id, then
   # fails the prompt with this placeholder. It leaves out codexErrorInfo when
   # Codex gave none.
   @impl true
@@ -2069,7 +2069,7 @@ defmodule Tightbeam.Harness.Codex do
   def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
     do: %{class: "rate-limit-dead", authoritative?: true}
 
-  # codex-acp 2.16.1 reports an account that is out of usage as ACP's quota
+  # codex-acp 2.17.0 reports an account that is out of usage as ACP's quota
   # error, usually without data.
   def failure_evidence(%{"code" => -32_003}, _context),
     do: %{class: "rate-limit-dead", authoritative?: true}

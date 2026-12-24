@@ -316,7 +316,7 @@ defmodule Tightbeam.Acp.AdapterTest do
         return { value, name: value };
     }
   };
-  // codex-acp 2.16.1's speed option; Ultrafast only where the model has it.
+  // codex-acp 2.17.0's speed option; Ultrafast only where the model has it.
   const codexSpeed = failMode.startsWith("fast-live-codex");
   const codexUltrafast = failMode === "fast-live-codex-ultrafast";
   const booleanFast = failMode === "fast-live-boolean";

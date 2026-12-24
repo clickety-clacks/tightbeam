@@ -8,7 +8,7 @@ defmodule Tightbeam.Harness.CodexCli do
   # before executing the local adapter or the remote env assignments. Do not
   # read or forward that inherited descriptor during best-effort attribution.
   @launcher_scrub ~S(unset TIGHTBEAM_ACCOUNT_WRITER_FD; exec "$@")
-  # codex-acp 2.16.1 starts its adapter-relative bundle with process.execPath
+  # codex-acp 2.17.0 starts its adapter-relative bundle with process.execPath
   # when CODEX_PATH is absent or empty. A PATH codex is a different selection.
   # The ordinary installed entry uses /usr/bin/env node, so use that same Node
   # and resolve from the real adapter entry, just as import.meta.url does.
@@ -39,14 +39,14 @@ defmodule Tightbeam.Harness.CodexCli do
       process.exit(1);
     const root = path.resolve(path.dirname(adapter), "..");
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-    if (pkg.name !== "@agentclientprotocol/codex-acp" || pkg.version !== "2.16.1" ||
+    if (pkg.name !== "@agentclientprotocol/codex-acp" || pkg.version !== "2.17.0" ||
         path.resolve(root, pkg.bin?.["codex-acp"] || "") !== adapter) process.exit(1);
     const override = process.env.CODEX_PATH;
     const selected = override ? executable(override) :
       createRequire(adapter).resolve("@openai/codex/bin/codex.js");
     const command = override || process.execPath;
     const args = override ? ["--version"] : [selected, "--version"];
-    // 2.16.1 startAcpServer passes process.env plus providerStartupConfig.env.
+    // 2.17.0 startAcpServer passes process.env plus providerStartupConfig.env.
     // Only string http_headers become new environment assignments, in order.
     // Keep values in child process options; never print or persist them.
     const config = (process.env.CODEX_CONFIG ? JSON.parse(process.env.CODEX_CONFIG) : null) ?? {};

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
-// POSIX selection excerpt from @agentclientprotocol/codex-acp 2.16.1.
-// npm dist/index.js SHA-256 a9ba016bbf8fff2ff4f070bd9937d143660838f0612133dfb73793cc47291df3.
-// Upstream gitHead 39db6945183e308712631e1f2ecec94f2ce4139c.
+// POSIX selection excerpt from @agentclientprotocol/codex-acp 2.17.0.
+// npm dist/index.js SHA-256 812b89aafbf686423fce75a108e2d62b9d074f28f91141361ddc2b188e63e008.
+// Upstream gitHead bcbec20f3f0e80a5d4aa5d56e0726633705e7d9b.
 // Function bodies below are verbatim, except that startCodexConnection, which
 // only adds ACP/IO plumbing around spawnCodexProcess, is replaced by that call.
 // This fixture starts a distinguishable offline engine, not a provider.
