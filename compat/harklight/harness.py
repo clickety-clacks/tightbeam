@@ -2530,7 +2530,7 @@ def wakes_once(g, h, item, person, key, label):
 
 # ---------------------------------------------------------------- accounts: another person's account, and resets
 ACCOUNTS_REQUIRED = ["accounts.user_connect", "accounts.other_person", "accounts.other_person_wakes", "accounts.user_default",
-                     "reset.base", "reset.identity"]
+                     "restart.gateway", "restart.server", "reset.base", "reset.identity"]
 
 
 def scenario_accounts(w):
@@ -2639,12 +2639,35 @@ def scenario_accounts(w):
                     + ("" if ok_a and ok_b else f" {raw_b} {raw_a}"))
         step(R, "accounts.user_default", user_default)
 
+        def after_restart(op, restart):
+            """After a restart and no other action: Chat on the conversation to the other person, opened before it, still
+            reaches its session once; and new sends on the user's own connection and on the default connection round-trip."""
+            if not needs(R, [op], "the second user's conversation", b.get("handle"), b.get("item")):
+                return
+            restart()
+            text = f"{op}-{uuid.uuid4().hex[:8]}"
+            rc, _, raw = other_person("person-reply", "--item-id", b["item"], "--text", text)
+            old = g.wait_event(b["handle"], is_chat(text), 120, key=b["key"])
+            R.check(op, rc == 0 and len(old) == 1, f"Chat on the earlier conversation: rc={rc} turns carrying it={len(old)}")
+            ok, sent, raw = g.send("--type", "request", "--title", f"{op} user", "--body", "pick", "--choices-json", CHOICES,
+                                   "--reply", session_dir=b["dir"])
+            good, detail = wakes_once(g, sent.get("handle"), sent.get("messageId"), other_person, b["key"], f"{op}-user") if ok else (False, raw)
+            R.check(op, ok and good, f"second user's own connection: {detail}")
+            round_trip(op, f"{op}-default", "default connection: ")
+
+        def restart_server():
+            w.server_stop()
+            w.server_start(w.srv_dir)
+
         def round_trip(op, label, extra=""):
             ok, sent, raw = g.send("--type", "request", "--title", label, "--body", "pick", "--choices-json", CHOICES, "--reply")
             if not ok:
                 return R.check(op, False, f"{extra}send outcome={sent.get('outcome')} {raw}")
             good, detail = wakes_once(g, sent["handle"], sent["messageId"], g.person, g.key, label)
             R.check(op, good, extra + detail)
+
+        step(R, "restart.gateway", lambda: after_restart("restart.gateway", lambda: (g.stop(), g.start())))
+        step(R, "restart.server", lambda: after_restart("restart.server", restart_server))
 
         def reset_base():
             # Reset A: the Tightbeam base goes and the Agent identity stays; then the documented install steps only.
@@ -2686,7 +2709,8 @@ def scenario_accounts(w):
 
 # ---------------------------------------------------------------- the decision-request relay
 RELAY_REQUIRED = ["relay.off_without_harklight", "relay.on_after_setup", "relay.one_request", "relay.ruling_once",
-                  "relay.named_account", "relay.moved"]
+                  "relay.restarts", "relay.moved", "relay.named_account", "relay.retry"]
+RETRY_LABEL = "Capacity is restored, retry now"
 RELAY_SENDER = "app:tightbeam/decision-request-relay"
 RELAY_TITLE = "Tightbeam is waiting for your decision"
 HOLD_RAISER = "process:tightbeam/coordinator-hold"
@@ -2781,15 +2805,21 @@ def scenario_decision_relay(w):
                 R.skip(op, "not attempted: the request was not relayed")
             return
 
-        def tap(item, choice="choice-1"):
-            return g.person("answer", "--item-id", item, "--request-revision", "1", "--choice", choice)
+        def tap(item, label):
+            """Taps the choice with that label, by the action id the person's client sees."""
+            actions = ((g.item(item)[0].get("message") or {}).get("answer_ui") or {}).get("actions", [])
+            w.log("relay message actions", actions)
+            action = next((a for a in actions if a.get("label") == label), None)
+            if action is None:
+                return 1, {}, f"no choice labelled {label!r} among {[a.get('label') for a in actions]}"
+            return g.person("answer", "--item-id", item, "--request-revision", "1", "--choice", action.get("id"))
 
         def ruled(r):
             row = next((x for x in requests() if x[0] == r), None)
             return row if row and row[2] != "open" else None
 
-        def ruling_check(op, r, item, extra=""):
-            rc, d, raw = tap(item)
+        def ruling_check(op, r, item, extra="", label="Wait"):
+            rc, d, raw = tap(item, label)
             row = g.wait(lambda: ruled(r), 120)
             time.sleep(10)
             # The ruling is one escalation-ruled fact. A coordinator-hold request's raiser is a Tightbeam process, not a
@@ -2798,7 +2828,7 @@ def scenario_decision_relay(w):
             woken = g.db("SELECT COUNT(*) FROM wakes WHERE prompt LIKE ?", (f"%{r}%",))[0][0]
             result = (g.item(item)[0].get("result") or {}).get("status")
             row = ruled(r)
-            R.check(op, rc == 0 and row is not None and row[2] == "ruled" and row[3] == "Wait"
+            R.check(op, rc == 0 and row is not None and row[2] == "ruled" and row[3] == label
                     and "decision-request-relay" in f"{row[4]} {row[5]}" and facts == 1 and woken == 0,
                     f"{extra}tap rc={rc}; request status={row and row[2]} decision={row and row[3]} ruled by={row and row[4]} "
                     f"via={row and row[5]}; ruling facts={facts}; session wakes naming it={woken}; Harklight result={result}"
@@ -2806,15 +2836,20 @@ def scenario_decision_relay(w):
 
         step(R, "relay.ruling_once", lambda: ruling_check("relay.ruling_once", rid, items[0]["item_id"]))
 
-        # The second admin's request comes once the filing interval has passed. It goes out on the default connection;
-        # then the relay moves to a named account.
+        # A Server restart, with no other action. The second admin's request comes once the filing interval has passed,
+        # after the gateway and Server restarts above, and must still go out on the default connection.
+        w.server_stop()
+        w.server_start(w.srv_dir)
         second = g.wait(lambda: [r for r in requests() if r[1] == "boss"], 420, 10)
         if not second:
-            for op in ("relay.named_account", "relay.moved"):
+            for op in ("relay.restarts", "relay.named_account", "relay.moved", "relay.retry"):
                 R.skip(op, "not attempted: the second admin's decision request was not filed")
             return
         rid2 = second[0][0]
-        before = g.wait(lambda: relayed(rid2), 120)
+        before = g.wait(lambda: relayed(rid2), 180)
+        R.check("relay.restarts", bool(before) and len(before) == 1,
+                f"after gateway restarts and a Server restart, the next request {rid2} reached the owner's inbox: "
+                f"{len(before or [])} message(s)")
         named = (f"{g.base}/harklight/named/identity", f"{g.base}/harklight/named/state")
         setup("Compat relay named", *named)
         account = {"named": {"HARKLIGHT_IDENTITY_DIR": named[0], "HARKLIGHT_AGENT_STATE_DIR": named[1],
@@ -2831,11 +2866,24 @@ def scenario_decision_relay(w):
         R.check("relay.moved", bool(before) and bool(after) and bool(taken_down),
                 f"request {rid2}: sent on the default connection={bool(before)}; after the move, sent again={bool(after)}; "
                 f"the default connection's message taken down={bool(taken_down)}")
-        if new:
-            step(R, "relay.named_account", lambda: ruling_check("relay.named_account", rid2, new,
-                 f"named connection's message sender={connection.get('sender')}: "))
-        else:
-            R.skip("relay.named_account", "not attempted: nothing was sent on the named account")
+        if not new:
+            for op in ("relay.named_account", "relay.retry"):
+                R.skip(op, "not attempted: nothing was sent on the named account")
+            return
+        # The owner taps "retry now" on the named account's message, with the model answering again: the ruling is
+        # recorded once and Tightbeam starts the retry of the held route.
+        options = json.loads(g.db("SELECT options FROM decision_requests WHERE id=?", (rid2,))[0][0] or "[]")
+        labels = [o.get("label") if isinstance(o, dict) else o for o in options]
+        if RETRY_LABEL not in labels:
+            R.check("relay.retry", False, f"request {rid2} offers no retry choice: {labels}")
+            step(R, "relay.named_account", lambda: ruling_check("relay.named_account", rid2, new))
+            return
+        MODEL_REFUSAL.clear()
+        step(R, "relay.named_account", lambda: ruling_check("relay.named_account", rid2, new,
+             f"named connection's message sender={connection.get('sender')}: ", RETRY_LABEL))
+        retries = g.wait(lambda: g.db("SELECT holdId,cycleId FROM coordinator_outage_retries WHERE requestId=?", (rid2,)), 60)
+        status = g.db("SELECT json_extract(context,'$.retryStatus') FROM decision_requests WHERE id=?", (rid2,))
+        R.check("relay.retry", bool(retries), f"retries started for the held route={len(retries or [])}; retry status={status}")
     finally:
         MODEL_REFUSAL.clear()
         g.stop()
