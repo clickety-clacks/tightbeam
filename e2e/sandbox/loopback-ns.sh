@@ -14,7 +14,11 @@
 #     outside hosts reach the stub and are recorded;
 #   - HTTP(S)_PROXY pointing at a sink that records proxied targets;
 #   - the fake model server (fake_model.py) on 127.0.0.1:<fake-port>, when asked;
-#   - its own user id, not root.
+#   - its own user id, not root;
+#   - when LOOPBACK_NS_SMALL_DISK is SIZE:PATH, a fresh tmpfs of SIZE (as
+#     `mount -o size=` takes it, e.g. 1g) on the existing directory PATH, seen
+#     only inside the sandbox and empty again at each start: a small disk for a
+#     test that needs one whatever the host's own disks are.
 # Each name lookup and proxied request is a line in DIR/egress.jsonl. A
 # direct connection to an IP address fails too, but leaves no record.
 #
@@ -105,6 +109,9 @@ case "$stage" in
       /run/systemd/resolve/*|/run/nscd/*) cp "$dir/resolv.conf" "$resolv" ;;
       ?*) if [ -e "$resolv" ]; then mount --bind "$dir/resolv.conf" "$resolv"; fi ;;
     esac
+    if [ -n "${LOOPBACK_NS_SMALL_DISK:-}" ]; then
+      mount -t tmpfs -o "size=${LOOPBACK_NS_SMALL_DISK%%:*},mode=0700" tmpfs "${LOOPBACK_NS_SMALL_DISK#*:}"
+    fi
     python3 -I "$here/egress.py" --log "$dir/egress.jsonl" --proxy-port "$proxy_port" > "$dir/egress.out" 2>&1 & helpers+=($!)
     python3 -I "$here/relay.py" unix-to-tcp "$LOOPBACK_NS_SOCK" "$expose" 2> "$dir/relay-inside.out" & helpers+=($!)
     if [ -n "$fake_port" ]; then
@@ -118,7 +125,7 @@ case "$stage" in
     trap 'stop; exit 143' TERM INT
     proxy="http://127.0.0.1:$proxy_port"
     unshare --user --map-user="$LOOPBACK_NS_UID" --map-group="$LOOPBACK_NS_GID" -- \
-      env -u LOOPBACK_NS_STAGE -u LOOPBACK_NS_UID -u LOOPBACK_NS_GID -u LOOPBACK_NS_SOCK \
+      env -u LOOPBACK_NS_STAGE -u LOOPBACK_NS_UID -u LOOPBACK_NS_GID -u LOOPBACK_NS_SOCK -u LOOPBACK_NS_SMALL_DISK \
       HTTPS_PROXY="$proxy" HTTP_PROXY="$proxy" https_proxy="$proxy" http_proxy="$proxy" \
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
       "$@" & child=$!

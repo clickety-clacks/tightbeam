@@ -244,7 +244,11 @@ the map.
   it. This holds with archetype sandboxes off, and with them on for an agent of an
   ordinary archetype and one of a sandboxed archetype. A link planted at the
   sandboxed agent's session file must be replaced, not followed, and that agent
-  must keep its conversation when the gateway restarts.
+  must keep its conversation when the gateway restarts. With the artifact store
+  on a 1 GiB disk of its own, an agent's recorded file must be stored and read
+  back with the default free-space floor (10% of that disk), and must be
+  refused once `TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES` asks for more than the
+  disk holds.
 - **archetype-sandbox-macos**: an archetype's `[sandbox]` on macOS
   ([SANDBOX.md](SANDBOX.md)), on both legs. An agent of an ordinary archetype
   and one of a sandboxed archetype run the same script of checks on one gateway.
