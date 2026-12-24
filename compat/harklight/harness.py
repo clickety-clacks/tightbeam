@@ -2504,6 +2504,17 @@ def answer_setup_question(w, person_env):
                    "--comment", "Ready"], env=person_env, private=True)
 
 
+def documented_setup(w, g, browser, identity=None, state=None, label=None):
+    """`tightbeam harklight-agent setup --server` for a self-hosted Server, approved by the gateway owner in the browser:
+    for Tightbeam's own directories, or for the identity and state directories given."""
+    where = ["--identity-dir", identity, "--state-dir", state] if identity else []
+    argv = [w.TB, "harklight-agent", *where, "setup", "--server", browser.origin, "--ca-file", w.ca, "--browser", "link",
+            "--json"] + (["--label", label] if label else []) + ([] if identity else ["--account", "default"])
+    env = w.base_env(TIGHTBEAM_BASE_DIR=g.base, PATH=f"{g.d}/shim:/usr/bin:/bin")
+    rc, lines = Approval(w, argv, env, g.d).approve(browser, w.penv, label)
+    return rc, any(j.get("event") == "enrollment" and j.get("state") == "approved" for j in lines)
+
+
 def device_id(w, identity, port=None):
     """The connection's device id, read back from the Server's /v2/me with that connection's own certificate."""
     rc, out, err = w.run(["curl", "--silent", "--show-error", "--fail", "--noproxy", "*", "--cacert", w.ca,
@@ -2556,11 +2567,18 @@ def scenario_accounts(w):
 
     other_person = as_person(other_env)
 
-    def reads(env, item):
+    def reads(env, item, title):
+        """Whether that person's feed has the message. Item ids count per person, so the title must match too."""
         rc, out, err = w.run([w.person_bin, "item-get", "--item-id", item], env=env)
-        return rc == 0 and bool(((parse(out) or {}).get("item") or {}).get("item_id"))
+        return rc == 0 and (((parse(out) or {}).get("item") or {}).get("message") or {}).get("title") == title
 
-    g = Gateway(w, "accounts", accounts=True)
+    # The gateway's own connection is made by the documented browser setup, in directories outside the Tightbeam base
+    # named by the gateway's environment, with no trust or port overrides: the Agent keeps the trust setup saved.
+    g = Gateway(w, "accounts", identity="(set up below)")
+    g.identity, g.state = f"{g.d}/identity", f"{g.d}/state"
+    g.hlenv = w.base_env(HARKLIGHT_IDENTITY_DIR=g.identity, HARKLIGHT_AGENT_STATE_DIR=g.state)
+    rc, approved = documented_setup(w, g, owner_browser, g.identity, g.state)
+    assert rc == 0 and approved, f"documented setup of the gateway's connection did not approve: rc={rc}"
     g.start()
     try:
         g.setup_org()
@@ -2609,7 +2627,7 @@ def scenario_accounts(w):
             ok, sent, raw2 = g.send("--type", "request", "--title", "to the other person", "--body", "pick", "--choices-json", CHOICES,
                                     "--reply", "--account", account, session_dir=b["dir"])
             b["handle"], b["item"] = sent.get("handle"), sent.get("messageId")
-            theirs, ours = ok and reads(other_env, b["item"]), ok and reads(w.penv, b["item"])
+            theirs, ours = ok and reads(other_env, b["item"], "to the other person"), ok and reads(w.penv, b["item"], "to the other person")
             R.check("accounts.other_person", ok and account == "personal" and theirs and not ours,
                     f"user-accounts rc={rc} harklight account={account}; send outcome={sent.get('outcome')}; "
                     f"in the other person's feed={theirs}, in the gateway owner's feed={ours}" + ("" if ok else " " + raw2))
@@ -2630,8 +2648,9 @@ def scenario_accounts(w):
             ok_b, sent_b, raw_b = g.send("--type", "fyi", "--title", "second user, no account named", session_dir=b["dir"])
             ok_a, sent_a, raw_a = g.send("--type", "fyi", "--title", "gateway owner, no account named")
             item_b, item_a = sent_b.get("messageId"), sent_a.get("messageId")
-            b_where = (ok_b and reads(other_env, item_b), ok_b and reads(w.penv, item_b))
-            a_where = (ok_a and reads(w.penv, item_a), ok_a and reads(other_env, item_a))
+            tb, ta = "second user, no account named", "gateway owner, no account named"
+            b_where = (ok_b and reads(other_env, item_b, tb), ok_b and reads(w.penv, item_b, tb))
+            a_where = (ok_a and reads(w.penv, item_a, ta), ok_a and reads(other_env, item_a, ta))
             same = g.proc.pid == gateway_pid and g.proc.poll() is None
             R.check("accounts.user_default", ok_b and ok_a and b_where == (True, False) and a_where == (True, False) and same,
                     f"second user's send: in their feed, in the owner's feed={b_where}; owner's session send: in the owner's feed, "
@@ -2683,18 +2702,11 @@ def scenario_accounts(w):
             # Reset B: Tightbeam's Agent identity and state go, and the Server owner revokes that connection.
             old = device_id(w, g.identity)
             g.stop()
-            real = os.path.realpath(g.identity)
-            shutil.rmtree(real)
-            if os.path.islink(g.identity):
-                os.unlink(g.identity)
-            shutil.rmtree(g.state, ignore_errors=True)
+            shutil.rmtree(g.identity)
+            shutil.rmtree(g.state)
             w.stack("owner", "revoke-device", "--device", old)
-            # The documented self-hosted browser setup for that connection's directories, then a gateway start.
-            env = w.base_env(TIGHTBEAM_BASE_DIR=g.base, PATH=f"{g.d}/shim:/usr/bin:/bin")
-            setup = Approval(w, [w.TB, "harklight-agent", "--identity-dir", g.identity, "--state-dir", g.state, "setup",
-                                 "--server", owner_browser.origin, "--ca-file", w.ca, "--browser", "link", "--json"], env, g.d)
-            rc, lines = setup.approve(owner_browser, w.penv)
-            approved = any(j.get("event") == "enrollment" and j.get("state") == "approved" for j in lines)
+            # The same documented setup as at the start, then a gateway start.
+            rc, approved = documented_setup(w, g, owner_browser, g.identity, g.state)
             new = device_id(w, g.identity)
             g.start()
             round_trip("reset.identity", "after-identity-reset",
@@ -2738,7 +2750,6 @@ def scenario_decision_relay(w):
     g = Gateway(w, "relay", identity="(set up later)")
     g.hlenv = w.base_env()
     g.identity, g.state = f"{g.base}/harklight/identity", f"{g.base}/harklight/state"
-    cli_env = lambda **extra: w.base_env(TIGHTBEAM_BASE_DIR=g.base, PATH=f"{g.d}/shim:/usr/bin:/bin", **extra)
 
     def requests():
         return g.db("SELECT id,ownerUserId,status,decision,ruledBy,ruledViaPrincipal,rulingFactId FROM decision_requests "
@@ -2759,12 +2770,8 @@ def scenario_decision_relay(w):
 
     def setup(label, *dirs):
         # The default connection is Tightbeam's own directories; a named one gets its own, as the setup docs show.
-        where = ["--identity-dir", dirs[0], "--state-dir", dirs[1]] if dirs else []
-        argv = [w.TB, "harklight-agent", *where, "setup", "--server", browser.origin, "--ca-file", w.ca, "--browser", "link",
-                "--json", "--label", label] + ([] if dirs else ["--account", "default"])
-        rc, lines = Approval(w, argv, cli_env(), g.d).approve(browser, w.penv, label)
-        assert rc == 0 and any(j.get("event") == "enrollment" and j.get("state") == "approved" for j in lines), \
-            f"documented setup did not approve: rc={rc}"
+        rc, approved = documented_setup(w, g, browser, *dirs, label=label)
+        assert rc == 0 and approved, f"documented setup did not approve: rc={rc}"
 
     g.start()
     try:

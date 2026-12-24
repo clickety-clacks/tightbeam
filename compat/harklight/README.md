@@ -96,8 +96,10 @@ The compatibility cells never run these.
   question, the scenario verifies it in the person inbox and answers it.
   This scenario uses the actual bundled Agent, which must match `--agent-binary`; it does not
   replace it with the compatibility recording shim.
-- `accounts` (about ACCOUNTS_MINUTES minutes, needs Agent 0.2.30 or newer and the released Server's
-  `--stack-fixture`): a second Server person and a second Tightbeam user. That user runs `tightbeam
+- `accounts` (about five minutes, needs Agent 0.2.30 or newer and the released Server's
+  `--stack-fixture`): the gateway's own connection is made with `tightbeam harklight-agent setup --server`,
+  approved in the browser, in identity and state directories its environment names outside the Tightbeam base,
+  with no CA or port override. A second Server person and a second Tightbeam user follow. That user runs `tightbeam
   harklight-connect` against the self-hosted Server, the person approves it in the browser, and the user
   chooses it with `harklight-default` and records it with `user-account-add harklight`. A session of that user
   finds the account in `tightbeam user-accounts` and sends to it: the message is in that person's feed and not
@@ -107,8 +109,8 @@ The compatibility cells never run these.
   with no other action, Chat on the conversation opened before reaches its session once and new sends on both
   connections round-trip. Reset A wipes the Tightbeam base and keeps the Agent identity, Reset B deletes
   Tightbeam's Agent identity and state and the Server owner revokes that connection; after each, the documented
-  steps alone (`add-user`, `onboard`, `spawn`; for Reset B also `tightbeam harklight-agent setup --server` and a
-  gateway start) make a send's Chat and answer wake the sender once again.
+  steps alone (`add-user`, `onboard`, `spawn`; for Reset B the same `tightbeam harklight-agent setup --server`
+  and a gateway start) make a send's Chat and answer wake the sender once again.
 - `decision-relay` (about eight minutes, needs Agent 0.2.30 or newer and the released Server's
   `--stack-fixture`): the decision requests Tightbeam files while every coordinator is held go to the owner's
   Harklight through the bundled relay. Two admin users each get a session of a `deliverator` archetype on pi,
