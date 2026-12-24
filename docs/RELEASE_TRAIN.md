@@ -96,7 +96,11 @@ Do not build a release candidate until all three gates hold.
    staged Homebrew formula on a disposable hosted runner, with Pi and a local
    fake model. For each, it checks that the user services run, Main exists,
    the Chat link setup prints opens, and Main answers a first message sent
-   through Chat, then removes the install before the next. Publication accepts
+   through Chat. It then runs setup again in a terminal with the real Claude
+   and Codex CLIs and no credentials, presses Ctrl-C at each provider's
+   sign-in as a terminal does, and checks that setup skips that provider,
+   keeps the terminal, reaches the Tour Guide welcome and returns. It removes
+   the install before the next. Publication accepts
    only a successful candidate run, so both platforms' setup results are known
    before a release is published.
    Once both platforms pass, the unsuffixed `release-candidate-proof-<sha>`
