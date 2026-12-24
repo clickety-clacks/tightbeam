@@ -33,14 +33,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  package:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.runner }}
+  package-linux:
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
-    steps:
+    steps: &package-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -128,8 +124,7 @@ jobs:
             bash packaging/smoke/bundled-agent/run-named-account.sh "$archive" "$server"
           done | tee "$RUNNER_TEMP/bundled-agent.log"
 
-      # The people-relay job below pairs this package with released Servers. It has its own job, so a macOS
-      # runner GitHub never provides cannot decide its result.
+      # The people-relay job below pairs this package with released Servers.
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
@@ -143,7 +138,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: relay-package-evidence-${{ matrix.runner }}
+          name: relay-package-evidence-${{ runner.os }}
           path: |
             _build/npm/toolchain.txt
             _build/npm/SHA256SUMS
@@ -152,10 +147,15 @@ jobs:
             ${{ runner.temp }}/relay-boundary.log
             ${{ runner.temp }}/bundled-agent.log
 
+  # The same steps on macOS, in a job nothing waits for: GitHub may take long to provide a macOS runner, or
+  # never provide one.
+  package-macos:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps: *package-steps
+
   people-relay:
-    needs: package
-    # Only the Linux package is needed; the caller's macOS leg may still fail or never start.
-    if: ${{ !cancelled() }}
+    needs: package-linux
     uses: ./.github/workflows/people-relay.yml
     with:
       harness_ref: ${{ github.event.pull_request.head.sha }}
