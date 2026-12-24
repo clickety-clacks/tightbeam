@@ -235,7 +235,8 @@ the map.
   (stood in for) refuses the agent and says why, without holding up other agents
   on the host,
   and with the flag off the manifest is refused. The host needs `bwrap` and
-  `socat`. **pi-launch** runs the same kind of probe from a Pi agent over a
+  `socat`. The module has no tests on macOS, which has **archetype-sandbox-macos**.
+  **pi-launch** runs the same kind of probe from a Pi agent over a
   real network, with the sandbox runtime installed by the gateway,
   both on the gateway's host and from an added account on a satellite.
 - **workdir-other-disk** (scripted, Linux): an agent whose workdir is a link to a
@@ -248,12 +249,17 @@ the map.
   ([SANDBOX.md](SANDBOX.md)), on both legs. An agent of an ordinary archetype
   and one of a sandboxed archetype run the same script of checks on one gateway.
   Everything must work for the first. For the second, only its grants, its workdir
-  and temporary files, the gateway, git and Python may: not other domains, ports
+  and temporary files, the gateway, git and Python may, and a granted GitHub sign-in
+  must work: not other domains, ports
   or files, the Keychain, other processes, host sockets or undeclared variables.
   Its conversation must survive a gateway restart, and retiring it must end every
   process of its sandbox. Links the agent plants, folders it closes and folders it
   tries to swap for links must neither grant it anything at its next launch nor
-  prevent that launch, and a sign-in renewed inside must reach the account. A host
+  prevent that launch, and a sign-in renewed inside must reach the account, whose
+  own hooks, settings and instruction files must stay as they were. Retiring the
+  agent must archive its held work and conversation. An agent whose archetype gains
+  and then loses `[sandbox]` must enter and leave it, on Claude in the same
+  conversation and on Codex in a fresh one handed the history. A host
   whose sandbox runtime cannot be installed must refuse the agent by name. On the
   Claude leg, sandboxed agents whose sign-in is only in the Keychain must be
   refused with the reason, open no incident, and leave an ordinary Claude agent
@@ -297,6 +303,10 @@ the map.
   reads its own user's list without naming the user, each change shows on the
   next lookup, and the lists survive a packaged restart. It runs on the Codex
   leg only.
+- **work-item-trace**: `tightbeam work-item-trace` reads back a work item whose
+  assignments were opened by a person, an agent and a process, which records no
+  opener. Every assignment and its progress must be in the result. It runs on
+  the Claude leg only.
 - **rules**: an organization's own rule that a review must come from a
   different AI vendor than the writer's, from the examples in
   `docs/saved-rules`, against real Claude and Codex sessions. Without the rule
