@@ -18,6 +18,10 @@ defmodule Tightbeam.WorkspaceCleanup do
   ]
   @default_runner_timeout_ms 900_000
   @default_stuck_attempts 3
+  # How many artifacts one cleanup database call reads or moves. Each call is
+  # short whatever the session holds, so the single database owner is never
+  # held for a time that grows with the session.
+  @default_batch_size 200
   @external_resource Path.join(__DIR__, "workspace_inventory.py")
   @inventory_script File.read!(@external_resource)
   @archive_limits %{
@@ -497,7 +501,8 @@ defmodule Tightbeam.WorkspaceCleanup do
           held_archive: previous["held_archive"] == true,
           runner: Map.get(config, :workspace_cleanup_runner),
           runner_timeout_ms:
-            Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
+            Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms),
+          batch_size: batch_size(config)
         )
       rescue
         error ->
@@ -721,11 +726,11 @@ defmodule Tightbeam.WorkspaceCleanup do
 
     {report, cause_logged?} =
       try do
-        case DB.transaction(db, fn txn -> cleanup_plan_in_txn(txn, opts) end) do
-          {:ok, {:ok, plan}} ->
+        case cleanup_plan(db, opts) do
+          {:ok, plan} ->
             run_cleanup_plan(db, plan, opts)
 
-          {:ok, {:error, blocker}} ->
+          {:blocked, blocker} ->
             {blocked_report(opts, blocker), false}
 
           {:error, reason} ->
@@ -778,25 +783,45 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  defp cleanup_plan_in_txn(txn, opts) do
+  # The route is checked in one short transaction; the artifacts to keep are
+  # then read a page at a time, so planning never holds the database for a
+  # time that grows with the session's artifacts.
+  defp cleanup_plan(db, opts) do
     session_key = Keyword.fetch!(opts, :session_key)
     host_name = Keyword.fetch!(opts, :host_name)
     requested_workspace = Keyword.fetch!(opts, :workspace)
+    batch = Keyword.get(opts, :batch_size, @default_batch_size)
 
-    with {:ok, host, hosts, workspace} <-
-           current_route(txn, session_key, host_name, requested_workspace, opts),
-         {:ok, keep} <- protection_plan(txn, host_name, host, hosts, workspace) do
-      keep = with_archived_artifacts(txn, keep, opts)
+    route =
+      DB.transaction(db, fn txn ->
+        current_route(txn, session_key, host_name, requested_workspace, opts)
+      end)
 
-      {:ok,
-       %{
-         session_key: session_key,
-         host_name: host_name,
-         host: host,
-         hosts: hosts,
-         workspace: workspace,
-         keep: keep
-       }}
+    case route do
+      {:ok, {:ok, host, hosts, workspace}} ->
+        case protection_plan(db, host_name, host, hosts, workspace, batch) do
+          {:ok, keep} ->
+            keep = with_archived_artifacts(db, keep, Keyword.get(opts, :archive_path), batch)
+
+            {:ok,
+             %{
+               session_key: session_key,
+               host_name: host_name,
+               host: host,
+               hosts: hosts,
+               workspace: workspace,
+               keep: keep
+             }}
+
+          {:error, blocker} ->
+            {:blocked, blocker}
+        end
+
+      {:ok, {:error, blocker}} ->
+        {:blocked, blocker}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -821,20 +846,13 @@ defmodule Tightbeam.WorkspaceCleanup do
         # workspace was archived whole.
         if (execution.status == "completed" or Map.get(execution, :held_archived, false)) and
              Keyword.get(opts, :archive_path) do
-          destination = Keyword.fetch!(opts, :archive_path)
-
-          {:ok, :ok} =
-            DB.transaction(db, fn txn ->
-              Enum.each(plan.keep.artifacts, fn artifact ->
-                unless Enum.any?(
-                         execution.blockers,
-                         &(&1.reason == "artifact_missing" and &1.path == artifact.relative_path)
-                       ) do
-                  home = Path.join(destination, artifact.relative_path)
-                  Tightbeam.Artifacts.archive_cleaned_in_txn(txn, artifact.artifact_id, home)
-                end
-              end)
-            end)
+          move_custody(
+            db,
+            plan.keep.artifacts,
+            execution.blockers,
+            Keyword.fetch!(opts, :archive_path),
+            Keyword.get(opts, :batch_size, @default_batch_size)
+          )
         end
 
         {Map.merge(execution, %{
@@ -855,6 +873,28 @@ defmodule Tightbeam.WorkspaceCleanup do
     kind, reason ->
       Logger.warning("workspace cleanup execution failed (#{kind})")
       {failed_report(opts, "cleanup_failed", "#{kind}: #{inspect(reason)}"), true}
+  end
+
+  # Each artifact found in the archive moves from in-workspace to archived, a
+  # batch per transaction. A batch moves only artifacts still in-workspace and
+  # publishes only the ones it moves, so a pass cut short between batches is
+  # finished by the next one: the next plan keeps the archived ones' files.
+  defp move_custody(db, artifacts, blockers, destination, batch) do
+    missing =
+      for %{reason: "artifact_missing", path: path} <- blockers, into: MapSet.new(), do: path
+
+    artifacts
+    |> Enum.reject(&MapSet.member?(missing, &1.relative_path))
+    |> Enum.chunk_every(batch)
+    |> Enum.each(fn chunk ->
+      {:ok, :ok} =
+        DB.transaction(db, fn txn ->
+          Enum.each(chunk, fn artifact ->
+            home = Path.join(destination, artifact.relative_path)
+            Tightbeam.Artifacts.archive_cleaned_in_txn(txn, artifact.artifact_id, home)
+          end)
+        end)
+    end)
   end
 
   defp blocked_report(opts, blocker) do
@@ -985,10 +1025,8 @@ defmodule Tightbeam.WorkspaceCleanup do
         host = Map.fetch!(hosts, session.host)
         workspace = Tightbeam.Placement.workdir_path(config, session)
 
-        with {:ok, {:ok, keep}} <-
-               DB.transaction(db, fn txn ->
-                 protection_plan(txn, session.host, host, hosts, workspace)
-               end),
+        with {:ok, keep} <-
+               protection_plan(db, session.host, host, hosts, workspace, batch_size(config)),
              {:ok, execution} <-
                execute(
                  host,
@@ -1021,7 +1059,6 @@ defmodule Tightbeam.WorkspaceCleanup do
             {:unavailable, inspect(Enum.map(execution.blockers, & &1.reason))}
           end
         else
-          {:ok, {:error, blocker}} -> {:unavailable, inspect(blocker)}
           {:error, blocker} -> {:unavailable, inspect(blocker)}
           other -> {:unavailable, inspect(other)}
         end
@@ -1374,6 +1411,19 @@ defmodule Tightbeam.WorkspaceCleanup do
     |> Enum.uniq()
   end
 
+  defp batch_size(config) do
+    size =
+      Map.get(
+        config || %{},
+        :workspace_cleanup_batch_size,
+        Application.get_env(:tightbeam, :workspace_cleanup_batch_size, @default_batch_size)
+      )
+
+    if is_integer(size) and size > 0,
+      do: size,
+      else: raise(ArgumentError, "workspace_cleanup_batch_size must be a positive integer")
+  end
+
   defp stuck_attempt_limit(config) do
     limit =
       Map.get(
@@ -1622,25 +1672,25 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  defp protection_plan(txn, host_name, host, hosts, workspace) do
+  defp protection_plan(db, host_name, host, hosts, workspace, batch) do
     with true <- Path.type(workspace) == :absolute,
          false <- contains_line_break?(workspace) do
       root = Path.expand(workspace)
 
       rows =
-        Txn.q(
-          txn,
+        db
+        |> artifact_pages(
           """
           SELECT artifactId, originPath, originHost, originWorkspace
           FROM artifacts WHERE state='in-workspace'
             AND (originWorkspace=?1 OR originPath=?1
                  OR substr(originPath,1,length(?1)+1)=?1 || '/'
                  OR instr(originPath,':' || ?1)>0)
-          ORDER BY artifactId
           """,
-          [root]
+          [root],
+          batch
         )
-        |> Enum.map(fn [artifact_id, origin_path, origin_host, origin_workspace] ->
+        |> Stream.map(fn [artifact_id, origin_path, origin_host, origin_workspace] ->
           %{
             artifact_id: artifact_id,
             origin_path: origin_path,
@@ -1677,17 +1727,18 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  # A workspace archived whole while held already moved its artifacts' custody
-  # into the archive; a later pass in the archive keeps them there.
-  defp with_archived_artifacts(txn, keep, opts) do
-    archive = Keyword.get(opts, :archive_path)
-
-    if Keyword.get(opts, :held_archive) && is_binary(archive) do
+  # Artifacts already in custody in this session's archive keep their files
+  # there on a later pass: a held workspace archived whole moved its
+  # artifacts' custody with it, and a pass cut short between custody batches
+  # left some moved and some not.
+  defp with_archived_artifacts(db, keep, archive, batch) do
+    if is_binary(archive) do
       archived =
-        Txn.q(
-          txn,
-          "SELECT artifactId, home FROM artifacts WHERE state='archived' AND substr(home,1,length(?1)+1)=?1||'/' ORDER BY artifactId",
-          [archive]
+        db
+        |> artifact_pages(
+          "SELECT artifactId, home FROM artifacts WHERE state='archived' AND substr(home,1,length(?1)+1)=?1||'/'",
+          [archive],
+          batch
         )
         |> Enum.flat_map(fn [id, home] ->
           case relative_inside(home, archive) do
@@ -1705,6 +1756,35 @@ defmodule Tightbeam.WorkspaceCleanup do
     else
       keep
     end
+  end
+
+  # The rows of an artifacts query, in artifactId order, read a page of
+  # `batch` rows at a time; each page is its own short read. A later page
+  # seeks past the last artifactId read rather than walking the index from
+  # its start, so the reads stay linear in the session's artifacts. The
+  # query's own parameters come first, then that artifactId and the page size.
+  defp artifact_pages(db, sql, params, batch) do
+    next = length(params) + 1
+    first = "#{sql} ORDER BY artifactId LIMIT ?#{next}"
+    later = "#{sql} AND artifactId > ?#{next} ORDER BY artifactId LIMIT ?#{next + 1}"
+
+    Stream.unfold({:next, nil}, fn
+      :done ->
+        nil
+
+      {:next, after_id} ->
+        {:ok, rows} =
+          if is_nil(after_id),
+            do: DB.query(db, first, params ++ [batch]),
+            else: DB.query(db, later, params ++ [after_id, batch])
+
+        case rows do
+          [] -> nil
+          _ when length(rows) < batch -> {rows, :done}
+          _ -> {rows, {:next, rows |> List.last() |> hd()}}
+        end
+    end)
+    |> Stream.concat()
   end
 
   defp protect_or_skip(row, origin_host, origin_path, host_name, host, hosts, root, acc) do
