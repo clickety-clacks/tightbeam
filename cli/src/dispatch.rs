@@ -588,10 +588,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             identity,
             action,
             session_key,
+            reason,
         } => {
             let mut params = vec![string_field("action", action)];
             if let Some(session_key) = session_key {
                 params.push(string_field("sessionKey", session_key));
+            }
+            if let Some(reason) = reason {
+                params.push(string_field("reason", reason));
             }
             Ok(request(identity, "workspace-cleanup", vec![], params))
         }
@@ -6197,6 +6201,27 @@ mod tests {
         assert_eq!(
             build_request(&command).unwrap().body_json,
             r#"{"asUser":"carla","verb":"identity-edit","params":{"idempotencyKey":"identity-edit-1","archetype":"coder","manifest":false,"remove":false,"skill":"swift","content":"line one\nline two"}}"#
+        );
+    }
+
+    #[test]
+    fn workspace_cleanup_release_sends_its_session_and_reason() {
+        assert_eq!(
+            body(&[
+                "workspace-cleanup",
+                "release",
+                "--session",
+                "retired-key",
+                "--reason",
+                "cleaned outside Tightbeam",
+                "--as-user",
+                "owner",
+            ]),
+            r#"{"asUser":"owner","verb":"workspace-cleanup","params":{"action":"release","sessionKey":"retired-key","reason":"cleaned outside Tightbeam"}}"#
+        );
+        assert_eq!(
+            body(&["workspace-cleanup", "retry", "--session", "retired-key"]),
+            r#"{"verb":"workspace-cleanup","params":{"action":"retry","sessionKey":"retired-key"}}"#
         );
     }
 

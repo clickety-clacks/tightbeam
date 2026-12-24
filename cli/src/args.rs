@@ -245,6 +245,7 @@ pub enum Command {
         identity: Identity,
         action: String,
         session_key: Option<String>,
+        reason: Option<String>,
     },
     Artifacts {
         identity: Identity,
@@ -1396,6 +1397,10 @@ COMMANDS:
       Show owner-scoped retired workspace cleanup state, blockers and archive location.
   workspace-cleanup retry --session <key>
       Requeue cleanup as the session owner or an admin. All hold and acknowledgement checks run again.
+  workspace-cleanup release --session <key> --reason <text>
+      Record, as the session owner or an admin, that this cleanup was done outside Tightbeam.
+      Tightbeam stops working on it and touches no files; status shows it as released.
+      Refused while in-workspace artifact records still point into its workspace or archive.
   memento-set --record <kind>:<id> --name <name> (--value <value>... | --clear)
       Set a declared record value and retain its history.
   mementos --record <kind>:<id> [--history] [--name <name>]
@@ -2739,6 +2744,7 @@ const TOPLINES_USAGE: &str = "usage: tightbeam execution-map [--origin user|sess
 const TOPLINE_USAGE: &str = "usage: tightbeam execution-map-select (--under <workItemId> | --assignments <id,...>) [the same roster filters]";
 const DURABLE_TOPLINES_USAGE: &str = "usage: tightbeam toplines [--state open|closed|all]";
 const DURABLE_TOPLINE_USAGE: &str = "usage: tightbeam topline <toplineId> [--history]";
+const WORKSPACE_CLEANUP_USAGE: &str = "usage: tightbeam workspace-cleanup status [--session <key>] | retry --session <key> | release --session <key> --reason <text>";
 
 /// Every roster-filter flag, in one place, so the assignment-mode refusal and the
 /// filter builder cannot drift apart.
@@ -3715,20 +3721,27 @@ fn parse_flags(
         "workspace-cleanup" => {
             let action = parsed.positional.get(1).map(String::as_str).unwrap_or("");
             let session_key = nonempty(flags, "session");
+            let reason = nonempty(flags, "reason");
             if parsed.positional.len() != 2
                 || flags.keys().any(|flag| {
-                    !matches!(flag.as_str(), "session" | "as" | "as-user" | "as-process")
+                    !matches!(
+                        flag.as_str(),
+                        "session" | "reason" | "as" | "as-user" | "as-process"
+                    )
                 })
-                || !matches!(action, "status" | "retry")
-                || (action == "retry" && session_key.is_none())
+                || !matches!(action, "status" | "retry" | "release")
+                || (action != "status" && session_key.is_none())
                 || (flags.contains_key("session") && session_key.is_none())
+                || ((action == "release") != reason.is_some())
+                || (flags.contains_key("reason") && reason.is_none())
             {
-                return Err("usage: tightbeam workspace-cleanup status [--session <key>] | retry --session <key>".to_owned());
+                return Err(WORKSPACE_CLEANUP_USAGE.to_owned());
             }
             Ok(Command::WorkspaceCleanup {
                 identity: identity(flags)?,
                 action: action.to_owned(),
                 session_key,
+                reason,
             })
         }
         "artifact-record" => {
@@ -10020,6 +10033,7 @@ mod tests {
                 identity: Identity::User("owner".to_owned()),
                 action: "status".to_owned(),
                 session_key: None,
+                reason: None,
             })
         );
         assert_eq!(
@@ -10033,16 +10047,53 @@ mod tests {
                 identity: Identity::Session,
                 action: "retry".to_owned(),
                 session_key: Some("retired-key".to_owned()),
+                reason: None,
+            })
+        );
+        assert_eq!(
+            parse(strings(&[
+                "workspace-cleanup",
+                "release",
+                "--session",
+                "retired-key",
+                "--reason",
+                "cleaned by hand from its rendered script",
+                "--as-user",
+                "owner"
+            ])),
+            Ok(Command::WorkspaceCleanup {
+                identity: Identity::User("owner".to_owned()),
+                action: "release".to_owned(),
+                session_key: Some("retired-key".to_owned()),
+                reason: Some("cleaned by hand from its rendered script".to_owned()),
             })
         );
         for values in [
             strings(&["workspace-cleanup", "retry"]),
             strings(&["workspace-cleanup", "retry", "--session"]),
             strings(&["workspace-cleanup", "unknown"]),
+            strings(&["workspace-cleanup", "release", "--session", "retired-key"]),
+            strings(&["workspace-cleanup", "release", "--reason", "done"]),
+            strings(&[
+                "workspace-cleanup",
+                "release",
+                "--session",
+                "retired-key",
+                "--reason",
+            ]),
+            strings(&[
+                "workspace-cleanup",
+                "retry",
+                "--session",
+                "retired-key",
+                "--reason",
+                "done",
+            ]),
+            strings(&["workspace-cleanup", "status", "--reason", "done"]),
         ] {
             assert_eq!(
                 parse(values),
-                Err("usage: tightbeam workspace-cleanup status [--session <key>] | retry --session <key>".to_owned())
+                Err("usage: tightbeam workspace-cleanup status [--session <key>] | retry --session <key> | release --session <key> --reason <text>".to_owned())
             );
         }
     }

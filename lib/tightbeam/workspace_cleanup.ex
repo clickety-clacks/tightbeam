@@ -31,6 +31,19 @@ defmodule Tightbeam.WorkspaceCleanup do
     workspace_archive_reserve_percent: 5
   }
 
+  # A cleanup released to an operator outside Tightbeam (`release/5`) is no
+  # longer Tightbeam's work: no pass, history move, archive relocation or
+  # retry touches it again. Its report carries `released` (who, when, why).
+  @not_released "instr(COALESCE(report,''),'\"released\":{')=0"
+  # Marks for the processes working on a session's cleanup now: a pass, a
+  # history move or an archive move, and each command one of them starts. A
+  # release waits while any is held. Each process holds its own mark, so two
+  # never collide; the registry outlives this worker, and a mark goes with the
+  # process that holds it.
+  @marks Tightbeam.LaneRegistry
+
+  @report_of "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1"
+
   @local_archived_home """
   state='archived' AND (originHost=?2 OR originHost IS NULL)
     AND (home=?1 OR substr(home,1,length(?1)+1)=?1 || '/')
@@ -39,7 +52,9 @@ defmodule Tightbeam.WorkspaceCleanup do
   # The next cleanup due. A stuck row holding work is taken again until its
   # workspace has been archived whole (rows held before archiving existed); a
   # finished or archived-while-held row whose harness history has not moved
-  # yet gets a history pass.
+  # yet gets a history pass. A released row is never due. The query is one
+  # literal, with @not_released written out, because the lifecycle index tests
+  # read it from the source and explain it as it stands.
   @due_cleanup """
   SELECT sessionKey,nextAt,kind FROM (
     SELECT * FROM (
@@ -61,6 +76,7 @@ defmodule Tightbeam.WorkspaceCleanup do
       SELECT sessionKey,nextAt,'history' AS kind
       FROM retired_workspace_cleanup
       WHERE completed=1 AND instr(COALESCE(report,''),'"harness_history_moved":true')=0
+        AND instr(COALESCE(report,''),'"released":{')=0
       ORDER BY nextAt,sessionKey LIMIT 1))
   ORDER BY nextAt,sessionKey LIMIT 1
   """
@@ -182,7 +198,7 @@ defmodule Tightbeam.WorkspaceCleanup do
           SELECT home FROM artifacts WHERE #{@local_archived_home} AND home<>?1
           UNION
           SELECT archivePath FROM retired_workspace_cleanup
-          WHERE substr(archivePath,1,length(?1)+1)=?1 || '/'
+          WHERE substr(archivePath,1,length(?1)+1)=?1 || '/' AND #{@not_released}
             AND sessionKey IN (SELECT sessionKey FROM sessions WHERE host=?2)
           """,
           [source, Tightbeam.Placement.local_host_name()]
@@ -190,6 +206,8 @@ defmodule Tightbeam.WorkspaceCleanup do
 
       recorded =
         Enum.map(rows, fn [path] -> path |> Path.relative_to(source) |> Path.split() |> hd() end)
+
+      released = released_entries(db, source)
 
       entries =
         case File.ls(source) do
@@ -203,7 +221,7 @@ defmodule Tightbeam.WorkspaceCleanup do
             raise File.Error, reason: reason, action: "list archive", path: source
         end
 
-      entries = Enum.sort(Enum.uniq(entries ++ recorded))
+      entries = Enum.sort(Enum.uniq(entries ++ recorded) -- released)
       failures = Map.take(failures, entries)
       now = System.monotonic_time(:millisecond)
 
@@ -238,7 +256,49 @@ defmodule Tightbeam.WorkspaceCleanup do
       {300_000, failures, backoff}
   end
 
+  # The archive entries of released cleanups: the recorded archive, and the
+  # entry named for the session.
+  defp released_entries(db, source) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        "SELECT sessionKey,archivePath FROM retired_workspace_cleanup WHERE NOT (#{@not_released})"
+      )
+
+    Enum.flat_map(rows, fn [key, path] ->
+      recorded =
+        case is_binary(path) && relative_inside(path, source) do
+          relative when is_binary(relative) and relative != "." -> [hd(Path.split(relative))]
+          _ -> []
+        end
+
+      [archive_name(key) | recorded]
+    end)
+    |> Enum.uniq()
+  end
+
+  # An entry named for a session moves while marked in flight, so a release
+  # of that session waits for it; a session released first keeps its entry.
   defp relocate_entry(config, db, source, destination, entry) do
+    case Base.url_decode64(entry, padding: false) do
+      {:ok, key} ->
+        while_in_flight(key, fn ->
+          case owner_read(
+                 db,
+                 "SELECT 1 FROM retired_workspace_cleanup WHERE sessionKey=?1 AND NOT (#{@not_released})",
+                 [key]
+               ) do
+            [[1]] -> :ok
+            [] -> move_entry(config, db, source, destination, entry, key)
+          end
+        end)
+
+      :error ->
+        move_entry(config, db, source, destination, entry, nil)
+    end
+  end
+
+  defp move_entry(config, db, source, destination, entry, key) do
     old = Path.join(source, entry)
     target = Path.join(destination, entry)
 
@@ -255,7 +315,10 @@ defmodule Tightbeam.WorkspaceCleanup do
 
     runner = Map.get(config, :workspace_cleanup_runner) || (&system_runner/3)
 
-    case run_bounded(runner, ["sh", "-c", script], script, "", @default_runner_timeout_ms) do
+    guard = if key, do: {db, key}
+    timeout = @default_runner_timeout_ms
+
+    case run_bounded(runner, ["sh", "-c", script], script, "", timeout, guard) do
       {_, 0} ->
         repoint_relocated_entry(db, old, target)
 
@@ -319,7 +382,7 @@ defmodule Tightbeam.WorkspaceCleanup do
 
         Txn.q(
           txn,
-          "UPDATE retired_workspace_cleanup SET archivePath=?2 WHERE archivePath=?1 AND sessionKey IN (SELECT sessionKey FROM sessions WHERE host=?3)",
+          "UPDATE retired_workspace_cleanup SET archivePath=?2 WHERE archivePath=?1 AND #{@not_released} AND sessionKey IN (SELECT sessionKey FROM sessions WHERE host=?3)",
           [old, target, Tightbeam.Placement.local_host_name()]
         )
 
@@ -464,13 +527,39 @@ defmodule Tightbeam.WorkspaceCleanup do
   end
 
   def process_session(config, db, key) do
-    previous = stored_report(db, key)
+    while_in_flight(key, fn ->
+      previous =
+        case owner_read(db, @report_of, [key]) do
+          [[raw]] -> decoded_report(raw)
+          [] -> %{}
+        end
 
+      case previous do
+        %{"released" => %{}} -> released_pass(key)
+        previous -> process_session(config, db, key, previous)
+      end
+    end)
+  end
+
+  # A released cleanup is left as it is: nothing runs and nothing is recorded.
+  defp released_pass(key) do
+    %{
+      status: "released",
+      session_key: key,
+      removed_count: 0,
+      removed_count_complete: true,
+      result_confirmed: true,
+      preserved_artifacts: [],
+      blockers: []
+    }
+  end
+
+  defp process_session(config, db, key, previous) do
     {report, cause_logged?} =
       try do
         session = Tightbeam.Org.get(db, key)
         hosts = Tightbeam.Placement.hosts(config.base_dir, db)
-        host = Map.fetch!(hosts, session.host)
+        host = session_host!(hosts, session.host)
         workspace = Tightbeam.Placement.workdir_path(config, session)
         root = Path.expand(archive_root(host))
 
@@ -542,7 +631,16 @@ defmodule Tightbeam.WorkspaceCleanup do
         key
       ])
 
-    current = decoded_report(raw_report)
+    case decoded_report(raw_report) do
+      %{"released" => %{}} ->
+        nil
+
+      current ->
+        record_unreleased_pass_in_txn(txn, key, report, previous, config, attempts, current)
+    end
+  end
+
+  defp record_unreleased_pass_in_txn(txn, key, report, previous, config, attempts, current) do
     completed? = report.status == "completed"
 
     # The scan only used the requests it saw at startup. Leave any newer request
@@ -608,11 +706,21 @@ defmodule Tightbeam.WorkspaceCleanup do
   hour later.
   """
   def process_history(config, db, key) do
-    {:ok, [[path]]} =
-      DB.query(db, "SELECT archivePath FROM retired_workspace_cleanup WHERE sessionKey=?1", [key])
+    while_in_flight(key, fn ->
+      case owner_read(
+             db,
+             "SELECT archivePath, #{@not_released} FROM retired_workspace_cleanup WHERE sessionKey=?1",
+             [key]
+           ) do
+        [[path, 1]] -> move_history(config, db, key, path)
+        [[_path, 0]] -> :released
+      end
+    end)
+  end
 
+  defp move_history(config, db, key, path) do
     session = Tightbeam.Org.get(db, key)
-    host = Map.fetch!(Tightbeam.Placement.hosts(config.base_dir, db), session.host)
+    host = session_host!(Tightbeam.Placement.hosts(config.base_dir, db), session.host)
     archive = path || archive_destination(host, key)
     history = harness_history(config, db, key, session.host, host)
 
@@ -631,7 +739,14 @@ defmodule Tightbeam.WorkspaceCleanup do
         runner = Map.get(config, :workspace_cleanup_runner) || (&system_runner/3)
         timeout = Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
 
-        case run_bounded(runner, invocation, script, script_input(%{}, history), timeout) do
+        case run_bounded(
+               runner,
+               invocation,
+               script,
+               script_input(%{}, history),
+               timeout,
+               {db, key}
+             ) do
           {output, 0} when is_binary(output) ->
             lines = String.split(output, "\n")
             if "M" in lines, do: {:ok, "A" in lines}, else: :retry
@@ -653,7 +768,7 @@ defmodule Tightbeam.WorkspaceCleanup do
 
             Txn.q(
               txn,
-              "UPDATE retired_workspace_cleanup SET report=?2, archivePath=COALESCE(archivePath,?3) WHERE sessionKey=?1",
+              "UPDATE retired_workspace_cleanup SET report=?2, archivePath=COALESCE(archivePath,?3) WHERE sessionKey=?1 AND #{@not_released}",
               [key, JSON.encode!(report), archive]
             )
           end)
@@ -674,10 +789,11 @@ defmodule Tightbeam.WorkspaceCleanup do
   end
 
   defp defer_history(db, key) do
-    DB.query(db, "UPDATE retired_workspace_cleanup SET nextAt=?2 WHERE sessionKey=?1", [
-      key,
-      System.system_time(:millisecond) + 3_600_000
-    ])
+    DB.query(
+      db,
+      "UPDATE retired_workspace_cleanup SET nextAt=?2 WHERE sessionKey=?1 AND #{@not_released}",
+      [key, System.system_time(:millisecond) + 3_600_000]
+    )
 
     :retry
   end
@@ -688,7 +804,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     {:ok, grouped} =
       DB.query(
         db,
-        "SELECT completed,COALESCE(reason,'cleanup pending'),COUNT(*) FROM retired_workspace_cleanup c LEFT JOIN sessions s ON s.sessionKey=c.sessionKey WHERE (completed=0 OR reason IS NOT NULL) AND (?1 IS NULL OR s.ownerUserId=?1) GROUP BY completed,reason ORDER BY completed,reason",
+        "SELECT completed,COALESCE(reason,'cleanup pending'),COUNT(*) FROM retired_workspace_cleanup c LEFT JOIN sessions s ON s.sessionKey=c.sessionKey WHERE (completed=0 OR reason IS NOT NULL) AND #{@not_released} AND (?1 IS NULL OR s.ownerUserId=?1) GROUP BY completed,reason ORDER BY completed,reason",
         [owner]
       )
 
@@ -699,7 +815,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         end),
       by_state:
         rows
-        |> Enum.reject(&(&1.cleanup == "completed"))
+        |> Enum.reject(&(&1.cleanup in ["completed", "released"]))
         |> Enum.frequencies_by(& &1.cleanup),
       sessions: Enum.map(rows, &Map.drop(&1, [:unrecorded, :losses])),
       reasons:
@@ -838,7 +954,8 @@ defmodule Tightbeam.WorkspaceCleanup do
            %{
              scan_only: false,
              history: Keyword.get(opts, :harness_history),
-             held_archive: Keyword.get(opts, :held_archive, false)
+             held_archive: Keyword.get(opts, :held_archive, false),
+             release_guard: {db, plan.session_key}
            }
          ) do
       {:ok, execution} ->
@@ -1022,7 +1139,7 @@ defmodule Tightbeam.WorkspaceCleanup do
       try do
         session = Tightbeam.Org.get(db, key)
         hosts = Tightbeam.Placement.hosts(config.base_dir, db)
-        host = Map.fetch!(hosts, session.host)
+        host = session_host!(hosts, session.host)
         workspace = Tightbeam.Placement.workdir_path(config, session)
 
         with {:ok, keep} <-
@@ -1126,7 +1243,29 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  defp status_from_row([1, attempts, _next, _reason, path, report], archived?) do
+  defp status_from_row([_completed, attempts, _next, _reason, path, raw_report] = row, archived?) do
+    case decoded_report(raw_report) do
+      %{"released" => %{} = released} = report ->
+        %{
+          cleanup: "released",
+          released: released_fields(released),
+          reasons: [],
+          blockers: [],
+          operator_action: nil,
+          archive_path: path,
+          unrecorded: Map.get(report, "unrecorded", []),
+          orphaned_worktrees: Map.get(report, "orphaned_worktrees", []),
+          losses: Map.get(report, "losses", []),
+          attempts: attempts,
+          next_attempt_at: nil
+        }
+
+      _report ->
+        unreleased_status(row, archived?)
+    end
+  end
+
+  defp unreleased_status([1, attempts, _next, _reason, path, report], archived?) do
     report = decoded_report(report)
     archived = Map.get_lazy(report, "archive_created", fn -> archived?.(path) end)
 
@@ -1144,7 +1283,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     }
   end
 
-  defp status_from_row([0, attempts, next_at, nil, path, raw_report], _archived?) do
+  defp unreleased_status([0, attempts, next_at, nil, path, raw_report], _archived?) do
     report = decoded_report(raw_report)
 
     %{
@@ -1159,7 +1298,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     }
   end
 
-  defp status_from_row([0, attempts, next_at, reason, path, report], _archived?) do
+  defp unreleased_status([0, attempts, next_at, reason, path, report], _archived?) do
     report = decoded_report(report)
 
     reasons =
@@ -1225,7 +1364,7 @@ defmodule Tightbeam.WorkspaceCleanup do
 
         {archive_path, hosts_read} =
           cond do
-            row.cleanup == "completed" or row.archive_path != nil ->
+            row.cleanup in ["completed", "released"] or row.archive_path != nil ->
               {row.archive_path, hosts_read}
 
             config == nil ->
@@ -1256,6 +1395,7 @@ defmodule Tightbeam.WorkspaceCleanup do
       for [_key, _name, _host, 1, _attempts, _next, _reason, path, report] <- rows,
           is_binary(path),
           not String.contains?(report || "", "\"archive_created\""),
+          not String.contains?(report || "", ~s("released":{)),
           into: MapSet.new(),
           do: path
 
@@ -1293,7 +1433,10 @@ defmodule Tightbeam.WorkspaceCleanup do
 
   defp projected_archive_from(_hosts, _host, _key), do: nil
 
-  @doc "Requeues an unfinished cleanup. All cleanup safeguards run again."
+  @doc """
+  Requeues an unfinished cleanup. All cleanup safeguards run again. A
+  released cleanup is answered with its release and stays released.
+  """
   def retry(db, key, by \\ "unknown") do
     result =
       DB.transaction(db, fn txn ->
@@ -1302,27 +1445,8 @@ defmodule Tightbeam.WorkspaceCleanup do
                "SELECT completed,report FROM retired_workspace_cleanup WHERE sessionKey=?1",
                [key]
              ) do
-          [[0, raw_report]] ->
-            requested_at = System.system_time(:millisecond)
-
-            report =
-              raw_report
-              |> decoded_report()
-              |> Map.put("retry_requested", %{"by" => by, "at" => requested_at})
-
-            requeue_in_txn(txn, key, report)
-
-            EventLog.lifecycle_in_txn(
-              txn,
-              "retired_workspace_cleanup_retry_requested",
-              key,
-              JSON.encode!(%{by: by, requested_at: requested_at})
-            )
-
-            :queued
-
-          [[1, _]] ->
-            :completed
+          [[completed, raw_report]] ->
+            retry_in_txn(txn, key, by, completed, decoded_report(raw_report))
 
           [] ->
             :missing
@@ -1334,6 +1458,16 @@ defmodule Tightbeam.WorkspaceCleanup do
         kick()
         %{ok: true, session_key: key, cleanup: "queued"}
 
+      {:ok, {:released, released}} ->
+        %{
+          code: "cleanup_released",
+          message:
+            "workspace cleanup was released to an operator outside Tightbeam; it is not retried",
+          session_key: key,
+          cleanup: "released",
+          released: released_fields(released)
+        }
+
       {:ok, :completed} ->
         %{code: "cleanup_already_completed", message: "workspace cleanup is already completed"}
 
@@ -1344,6 +1478,323 @@ defmodule Tightbeam.WorkspaceCleanup do
         Logger.warning("workspace cleanup retry failed (#{cleanup_error_class(error)})")
         %{code: "cleanup_retry_failed", message: Exception.message(error)}
     end
+  end
+
+  defp retry_in_txn(_txn, _key, _by, _completed, %{"released" => %{} = released}),
+    do: {:released, released}
+
+  defp retry_in_txn(_txn, _key, _by, 1, _report), do: :completed
+
+  defp retry_in_txn(txn, key, by, 0, report) do
+    requested_at = System.system_time(:millisecond)
+
+    requeue_in_txn(
+      txn,
+      key,
+      Map.put(report, "retry_requested", %{"by" => by, "at" => requested_at})
+    )
+
+    EventLog.lifecycle_in_txn(
+      txn,
+      "retired_workspace_cleanup_retry_requested",
+      key,
+      JSON.encode!(%{by: by, requested_at: requested_at})
+    )
+
+    :queued
+  end
+
+  # How many times a release counts its artifact records before it gives up
+  # because more than a batch keeps arriving while it counts.
+  @release_counts 3
+  @release_row_sql "SELECT completed,archivePath,report FROM retired_workspace_cleanup WHERE sessionKey=?1"
+
+  @doc """
+  Records that a retired session's workspace cleanup was done by an operator
+  outside Tightbeam, and stops Tightbeam's work on it: no cleanup pass, harness
+  history move, archive relocation or retry touches it again. Writes who, when
+  and why into the cleanup report, keeps its archive path for reference, and
+  touches no files.
+
+  Refused while a cleanup pass for the session runs, for a completed cleanup,
+  and while any artifact recorded in the workspace or its archive is still in
+  the workspace state: releasing would leave that record pointing at files
+  nobody keeps. Releasing a released cleanup answers with its release. Fails
+  if more artifact records than a batch keep arriving while it counts them.
+  """
+  def release(config, db, key, by, reason) do
+    # A released or completed cleanup stays so, and answers before the
+    # session's host is looked up: a release is replayed even after its host
+    # has left the registry.
+    result =
+      case owner_read(db, @release_row_sql, [key]) do
+        [] ->
+          {:ok, :missing}
+
+        [row] ->
+          case settled_cleanup(row) do
+            nil -> count_and_release(db, key, by, reason, release_scope(config, db, key), 1)
+            settled -> {:ok, settled}
+          end
+      end
+
+    case result do
+      {:ok, {:released, released, archive_path}} ->
+        %{
+          ok: true,
+          session_key: key,
+          cleanup: "released",
+          released: released_fields(released),
+          archive_path: archive_path
+        }
+
+      {:ok, :completed} ->
+        %{code: "cleanup_already_completed", message: "workspace cleanup is already completed"}
+
+      {:ok, :in_progress} ->
+        %{
+          code: "cleanup_in_progress",
+          message:
+            "workspace cleanup work for this session is still running; release it after it ends"
+        }
+
+      {:ok, {:artifacts_in_workspace, count}} ->
+        %{
+          code: "cleanup_artifacts_in_workspace",
+          message:
+            "#{count} in-workspace artifact record(s) still point into this session's workspace or archive; " <>
+              "releasing the cleanup would orphan them",
+          count: count
+        }
+
+      {:ok, :missing} ->
+        %{code: "cleanup_not_found", message: "no retired workspace cleanup row for session"}
+
+      {:ok, :recount} ->
+        release_failed(
+          RuntimeError.exception(
+            "artifact records kept being added while release counted them; try again"
+          )
+        )
+
+      {:error, error} ->
+        release_failed(error)
+    end
+  rescue
+    error -> release_failed(error)
+  end
+
+  # Artifact records are only added, and none returns to the workspace state,
+  # so the transaction re-reads only those added after the count began; the
+  # others are counted a page at a time before it. When more than a batch was
+  # added meanwhile, the transaction reads none of them and the count starts
+  # over, so it never holds the database for longer than one batch takes.
+  defp count_and_release(db, key, by, reason, scope, count) do
+    {:ok, [[counted_through]]} = DB.query(db, "SELECT COALESCE(max(rowid),0) FROM artifacts")
+    held = held_artifacts(db, scope)
+
+    result =
+      DB.transaction(db, fn txn ->
+        case Txn.q(txn, @release_row_sql, [key]) do
+          [row] ->
+            release_in_txn(txn, key, by, reason, row, fn ->
+              case held_artifacts_in_txn(txn, scope, counted_through) do
+                {:ok, added} -> MapSet.size(MapSet.union(held, added))
+                :recount -> :recount
+              end
+            end)
+
+          [] ->
+            :missing
+        end
+      end)
+
+    case result do
+      {:ok, :recount} when count < @release_counts ->
+        count_and_release(db, key, by, reason, scope, count + 1)
+
+      result ->
+        result
+    end
+  end
+
+  defp release_failed(error) do
+    Logger.warning("workspace cleanup release failed (#{cleanup_error_class(error)})")
+    %{code: "cleanup_release_failed", message: Exception.message(error)}
+  end
+
+  # Without its host, where a session's files and records lie cannot be told.
+  # The error names that host and nothing else of the registry: its message
+  # reaches the session's owner in cleanup reports, previews and replies.
+  defp session_host!(hosts, name) do
+    case Map.fetch(hosts, name) do
+      {:ok, host} -> host
+      :error -> raise ArgumentError, "the session's host #{name} is not configured"
+    end
+  end
+
+  # The session's route and the paths an artifact record of its cleanup can
+  # point into: its workspace and its archive, recorded or projected.
+  defp release_scope(config, db, key) do
+    session = Tightbeam.Org.get(db, key)
+    hosts = Tightbeam.Placement.hosts(config.base_dir, db)
+    host = session_host!(hosts, session.host)
+
+    {:ok, recorded} =
+      DB.query(db, "SELECT archivePath FROM retired_workspace_cleanup WHERE sessionKey=?1", [key])
+
+    roots =
+      [Tightbeam.Placement.workdir_path(config, session), archive_destination(host, key)]
+      |> Kernel.++(for [path] <- recorded, is_binary(path), do: path)
+      |> Enum.map(&Path.expand/1)
+      |> Enum.uniq()
+
+    %{host_name: session.host, host: host, hosts: hosts, roots: roots, batch: batch_size(config)}
+  end
+
+  # The in-workspace records a cleanup of the session would keep files for,
+  # by the planner's own test, in any of its roots.
+  defp held_artifacts(db, scope) do
+    for root <- scope.roots,
+        row <- in_workspace_rows(db, root, scope.batch),
+        held_in?(row, scope, root),
+        into: MapSet.new(),
+        do: row.artifact_id
+  end
+
+  defp held_artifacts_in_txn(txn, scope, counted_through) do
+    case Txn.q(txn, "SELECT COALESCE(max(rowid),0) FROM artifacts") do
+      [[added_through]] when added_through - counted_through > scope.batch ->
+        :recount
+
+      _ ->
+        roots = Enum.with_index(scope.roots, 2)
+
+        rows =
+          Txn.q(
+            txn,
+            """
+            SELECT artifactId, originPath, originHost, originWorkspace FROM artifacts
+            WHERE rowid > ?1 AND state='in-workspace'
+              AND (#{Enum.map_join(roots, " OR ", fn {_, n} -> may_lie_in(n) end)})
+            """,
+            [counted_through | scope.roots]
+          )
+
+        added =
+          for row <- Enum.map(rows, &artifact_row/1),
+              Enum.any?(scope.roots, &held_in?(row, scope, &1)),
+              into: MapSet.new(),
+              do: row.artifact_id
+
+        {:ok, added}
+    end
+  end
+
+  defp held_in?(row, scope, root),
+    do: kept_path(row, scope.host_name, scope.host, scope.hosts, root) != nil
+
+  # A released cleanup answers with its release; a completed one is refused.
+  defp settled_cleanup([completed, archive_path, raw_report]) do
+    case decoded_report(raw_report) do
+      %{"released" => released} when is_map(released) -> {:released, released, archive_path}
+      _ when completed == 1 -> :completed
+      _ -> nil
+    end
+  end
+
+  defp release_in_txn(txn, key, by, reason, [_, archive_path, raw_report] = row, count_held) do
+    cond do
+      settled = settled_cleanup(row) ->
+        settled
+
+      in_flight?(key) ->
+        :in_progress
+
+      true ->
+        case count_held.() do
+          :recount ->
+            :recount
+
+          0 ->
+            released = %{
+              "by" => by,
+              "at" => System.system_time(:millisecond),
+              "reason" => reason
+            }
+
+            Txn.q(
+              txn,
+              "UPDATE retired_workspace_cleanup SET completed=1,reason=NULL,report=?2 WHERE sessionKey=?1",
+              [key, JSON.encode!(Map.put(decoded_report(raw_report), "released", released))]
+            )
+
+            EventLog.lifecycle_in_txn(
+              txn,
+              "retired_workspace_cleanup_released",
+              key,
+              JSON.encode!(%{
+                by: by,
+                released_at: released["at"],
+                reason: reason,
+                archive_path: archive_path
+              })
+            )
+
+            {:released, released, archive_path}
+
+          count ->
+            {:artifacts_in_workspace, count}
+        end
+    end
+  end
+
+  defp released_fields(released),
+    do: %{by: released["by"], at: released["at"], reason: released["reason"]}
+
+  # Reads through the database owner, never a reader connection. Once the
+  # caller is marked running, a release either committed before this read,
+  # and the caller sees it, or begins its transaction after it and finds the
+  # mark (release/5); a reader connection could still show the row as it was
+  # before a release that is committing. A failed read raises, and the drain
+  # defers the pass, rather than guess whether the cleanup was released.
+  defp owner_read(db, sql, params) do
+    case DB.transaction(db, &Txn.q(&1, sql, params)) do
+      {:ok, rows} -> rows
+      {:error, error} -> raise error
+    end
+  end
+
+  # Marks the calling process as working on `key`'s cleanup while `fun` runs,
+  # so a release (which checks the marks inside its transaction) waits for it.
+  # Each command the work starts marks itself too (run_bounded/6). With no
+  # registry running, nothing is marked.
+  defp while_in_flight(key, fun) do
+    marked? = mark(key)
+
+    try do
+      fun.()
+    after
+      if marked?, do: unmark(key)
+    end
+  end
+
+  defp mark(key) do
+    match?({:ok, _}, Registry.register(@marks, {__MODULE__, key, self()}, nil))
+  rescue
+    ArgumentError -> false
+  end
+
+  defp unmark(key) do
+    Registry.unregister(@marks, {__MODULE__, key, self()})
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp in_flight?(key) do
+    Registry.select(@marks, [{{{__MODULE__, key, :_}, :_, :_}, [], [true]}]) != []
+  rescue
+    ArgumentError -> false
   end
 
   defp track_blocker_streak(summary, previous, config) do
@@ -1483,6 +1934,8 @@ defmodule Tightbeam.WorkspaceCleanup do
   def held_losses(db, key) do
     db |> stored_report(key) |> losses_on_hold()
   end
+
+  defp losses_on_hold(%{"released" => %{}}), do: []
 
   defp losses_on_hold(%{"losses" => losses, "blockers" => blockers}) when is_list(losses),
     do: if("uncaptured_work" in blockers, do: losses, else: [])
@@ -1677,38 +2130,31 @@ defmodule Tightbeam.WorkspaceCleanup do
          false <- contains_line_break?(workspace) do
       root = Path.expand(workspace)
 
-      rows =
-        db
-        |> artifact_pages(
-          """
-          SELECT artifactId, originPath, originHost, originWorkspace
-          FROM artifacts WHERE state='in-workspace'
-            AND (originWorkspace=?1 OR originPath=?1
-                 OR substr(originPath,1,length(?1)+1)=?1 || '/'
-                 OR instr(originPath,':' || ?1)>0)
-          """,
-          [root],
-          batch
-        )
-        |> Stream.map(fn [artifact_id, origin_path, origin_host, origin_workspace] ->
-          %{
-            artifact_id: artifact_id,
-            origin_path: origin_path,
-            origin_host: origin_host,
-            origin_workspace: origin_workspace
-          }
-        end)
-
-      Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->
-        case ArtifactOrigins.possible_location(row) do
-          :non_filesystem ->
+      db
+      |> in_workspace_rows(root, batch)
+      |> Enum.reduce_while({:ok, []}, fn row, {:ok, acc} ->
+        case kept_path(row, host_name, host, hosts, root) do
+          nil ->
             {:cont, {:ok, acc}}
 
-          {:ok, origin_host, origin_path} ->
-            protect_or_skip(row, origin_host, origin_path, host_name, host, hosts, root, acc)
+          relative ->
+            if contains_line_break?(relative) do
+              {:halt,
+               {:error,
+                %{
+                  reason: "artifact_path_unrepresentable",
+                  artifact_id: row.artifact_id,
+                  relative_path: relative
+                }}}
+            else
+              artifact = %{
+                artifact_id: row.artifact_id,
+                origin_path: row.origin_path,
+                relative_path: relative
+              }
 
-          {:error, _reason} ->
-            {:cont, {:ok, acc}}
+              {:cont, {:ok, [artifact | acc]}}
+            end
         end
       end)
       |> case do
@@ -1724,6 +2170,52 @@ defmodule Tightbeam.WorkspaceCleanup do
       end
     else
       _ -> {:error, %{reason: "workspace_path_invalid"}}
+    end
+  end
+
+  # The in-workspace records whose origin may lie in `root`, a page at a time.
+  defp in_workspace_rows(db, root, batch) do
+    db
+    |> artifact_pages(
+      """
+      SELECT artifactId, originPath, originHost, originWorkspace
+      FROM artifacts WHERE state='in-workspace' AND #{may_lie_in(1)}
+      """,
+      [root],
+      batch
+    )
+    |> Stream.map(&artifact_row/1)
+  end
+
+  # Whether a record's origin may lie in the root bound to parameter `n`: the
+  # SQL side of the test; kept_path/5 decides.
+  defp may_lie_in(n) do
+    """
+    (originWorkspace=?#{n} OR originPath=?#{n}
+     OR substr(originPath,1,length(?#{n})+1)=?#{n} || '/'
+     OR instr(originPath,':' || ?#{n})>0)
+    """
+  end
+
+  defp artifact_row([artifact_id, origin_path, origin_host, origin_workspace]) do
+    %{
+      artifact_id: artifact_id,
+      origin_path: origin_path,
+      origin_host: origin_host,
+      origin_workspace: origin_workspace
+    }
+  end
+
+  # Where in `root` a cleanup of `root` on this route finds the record's file:
+  # its path relative to `root`, or nil when the file lies elsewhere, on
+  # another route, or nowhere a filesystem names.
+  defp kept_path(row, host_name, host, hosts, root) do
+    with {:ok, origin_host, origin_path} <- ArtifactOrigins.possible_location(row),
+         relative when is_binary(relative) <- relative_inside(origin_path, root),
+         true <- is_nil(origin_host) or same_route?(origin_host, host_name, host, hosts) do
+      relative
+    else
+      _ -> nil
     end
   end
 
@@ -1785,36 +2277,6 @@ defmodule Tightbeam.WorkspaceCleanup do
         end
     end)
     |> Stream.concat()
-  end
-
-  defp protect_or_skip(row, origin_host, origin_path, host_name, host, hosts, root, acc) do
-    case relative_inside(origin_path, root) do
-      nil ->
-        {:cont, {:ok, acc}}
-
-      relative ->
-        if is_nil(origin_host) or same_route?(origin_host, host_name, host, hosts) do
-          if contains_line_break?(relative) do
-            {:halt,
-             {:error,
-              %{
-                reason: "artifact_path_unrepresentable",
-                artifact_id: row.artifact_id,
-                relative_path: relative
-              }}}
-          else
-            artifact = %{
-              artifact_id: row.artifact_id,
-              origin_path: row.origin_path,
-              relative_path: relative
-            }
-
-            {:cont, {:ok, [artifact | acc]}}
-          end
-        else
-          {:cont, {:ok, acc}}
-        end
-    end
   end
 
   defp same_route?(origin_host, host_name, target_host, hosts) do
@@ -1888,18 +2350,32 @@ defmodule Tightbeam.WorkspaceCleanup do
           {:error, %{reason: "retirement_host_unavailable"}}
         else
           response =
-            run_bounded(runner || (&system_runner/3), invocation, script, manifest, timeout_ms)
+            run_bounded(
+              runner || (&system_runner/3),
+              invocation,
+              script,
+              manifest,
+              timeout_ms,
+              Map.get(run, :release_guard)
+            )
 
           {:ok, execution_report(response)}
         end
     end
   end
 
-  defp run_bounded(runner, invocation, script, manifest, timeout_ms) do
+  # `guard` is {db, key} for a command on a retired session's files: the
+  # command marks itself for `key`, so a release waits for it until it ends,
+  # even if the process that started it ends first, and then checks the
+  # release itself (owner_read/3) before it runs, as a pass does. A release
+  # that committed before the mark existed is seen; one after it waits.
+  defp run_bounded(runner, invocation, script, manifest, timeout_ms, guard) do
     task =
       Task.Supervisor.async_nolink(Tightbeam.TurnTaskSupervisor, fn ->
         try do
-          {:runner_result, runner.(invocation, script, manifest)}
+          if released_once_marked?(guard),
+            do: {:runner_exception, "workspace cleanup was released"},
+            else: {:runner_result, runner.(invocation, script, manifest)}
         rescue
           error ->
             Logger.warning("Workspace cleanup runner failed (#{inspect(error.__struct__)})")
@@ -1939,6 +2415,18 @@ defmodule Tightbeam.WorkspaceCleanup do
 
         {:runner_timeout, timeout_ms}
     end
+  end
+
+  defp released_once_marked?(nil), do: false
+
+  defp released_once_marked?({db, key}) do
+    mark(key)
+
+    owner_read(
+      db,
+      "SELECT 1 FROM retired_workspace_cleanup WHERE sessionKey=?1 AND NOT (#{@not_released})",
+      [key]
+    ) != []
   end
 
   defp execution_report({output, status}) when is_binary(output) and is_integer(status) do

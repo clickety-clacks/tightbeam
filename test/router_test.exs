@@ -1085,6 +1085,32 @@ defmodule Tightbeam.Wire.RouterTest do
              JSON.decode!(response.resp_body)
   end
 
+  test "workspace-cleanup release carries its reason through agent dispatch", ctx do
+    handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    release = fn params ->
+      response =
+        dispatch_cli(ctx, "tbc_test", %{
+          verb: "workspace-cleanup",
+          asProcess: "release-test",
+          params: Map.put(params, :action, "release")
+        })
+
+      {response.status, JSON.decode!(response.resp_body)["error"]}
+    end
+
+    # With its reason the request reaches the session check; without one the
+    # handler names the missing reason.
+    assert {400, %{"code" => "cleanup_not_found"}} =
+             release.(%{sessionKey: "no-such-session", reason: "done by hand"})
+
+    assert {400, %{"code" => "invalid", "message" => message}} =
+             release.(%{sessionKey: "no-such-session"})
+
+    assert message =~ "reason"
+  end
+
   # Declared once: a verb added to the allow-list after the wire command description
   # existed must be described there, and strict. The earlier verbs are frozen by
   # hash, so the list cannot grow; a verb removed from the router simply drops out.

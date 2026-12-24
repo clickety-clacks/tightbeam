@@ -2,13 +2,34 @@ defmodule Tightbeam.WorkspaceCleanupTest do
   use Tightbeam.TestCase, async: false
   alias Tightbeam.{Artifacts, DB, Gateway, Model, Org, Placement, Schema, WorkspaceCleanup}
 
-  setup do
+  setup tags do
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+    name = :"cleanup_#{System.unique_integer([:positive])}"
 
-    db =
-      start_supervised!(
-        {DB, path: ":memory:", name: :"cleanup_#{System.unique_integer([:positive])}"}
-      )
+    # A file database reads SELECTs on separate connections, as production
+    # does; tag a test :file_db when that matters.
+    db_opts =
+      if tags[:file_db] do
+        dir =
+          Path.join(
+            System.tmp_dir!(),
+            "workspace-cleanup-db-#{System.unique_integer([:positive])}"
+          )
+
+        on_exit(fn -> File.rm_rf!(dir) end)
+        prepared = Tightbeam.GuardRuntimeFixture.prepare!(dir, "schema_shape_runtime.exs")
+
+        [
+          path: Path.join(prepared.base, "state.db"),
+          name: name,
+          guard_inputs: [],
+          payload_root: prepared.payload
+        ]
+      else
+        [path: ":memory:", name: name]
+      end
+
+    db = start_supervised!({DB, db_opts})
 
     :ok = Schema.ensure_all(db)
     base = Path.join(System.tmp_dir!(), "workspace-cleanup-#{System.unique_integer([:positive])}")
@@ -2948,6 +2969,1107 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
       assert detail =~ "workspace_cleanup_batch_size"
       assert File.read!(Path.join(ctx.workspace, "notes.txt")) == "kept"
+    end
+  end
+
+  describe "a cleanup released to an operator outside Tightbeam" do
+    setup do
+      start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+      :ok
+    end
+
+    defp release_call(ctx, user, params) do
+      Gateway.handlers(ctx.config)["workspace-cleanup"].(%{
+        origin: "user:#{user}",
+        principal: {:user, user},
+        params: Map.put(params, :action, "release")
+      })
+    end
+
+    defp cleanup_row(ctx, key \\ nil) do
+      {:ok, [row]} =
+        DB.query(
+          ctx.db,
+          "SELECT completed,nextAt,reason,archivePath,report,attempts FROM retired_workspace_cleanup WHERE sessionKey=?1",
+          [key || ctx.session.session_key]
+        )
+
+      row
+    end
+
+    # The failure mode a release is for: every attempt fails the same way
+    # and the cleanup is marked stuck.
+    defp stuck_cleanup(ctx) do
+      retire(ctx)
+      config = Map.put(ctx.config, :workspace_cleanup_stuck_attempts, 1)
+      runner = fn _invocation, _script, _input -> {"", 7} end
+      config = Map.put(config, :workspace_cleanup_runner, runner)
+
+      assert %{status: "incomplete"} =
+               WorkspaceCleanup.process_session(config, ctx.db, ctx.session.session_key)
+
+      assert %{cleanup: "blocked", blocker_state: "stuck"} =
+               WorkspaceCleanup.status(ctx.db, ctx.session.session_key)
+    end
+
+    test "the owner releases a stuck cleanup; it reads as released and nothing is touched",
+         ctx do
+      File.write!(Path.join(ctx.workspace, "notes.txt"), "left by the operator")
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+      [_, next_at, _, archive_path, _, attempts] = cleanup_row(ctx)
+      assert is_binary(archive_path)
+      reason = "cleaned outside Tightbeam from its rendered script"
+
+      assert %{
+               ok: true,
+               session_key: ^key,
+               cleanup: "released",
+               released: %{by: "user:owner", at: at, reason: ^reason},
+               archive_path: ^archive_path
+             } = release_call(ctx, "owner", %{session_key: key, reason: reason})
+
+      assert is_integer(at)
+      assert [1, ^next_at, nil, ^archive_path, stored, ^attempts] = cleanup_row(ctx)
+
+      assert %{"released" => %{"by" => "user:owner", "at" => ^at, "reason" => ^reason}} =
+               JSON.decode!(stored)
+
+      assert %{
+               cleanup: "released",
+               released: %{by: "user:owner", at: ^at, reason: ^reason},
+               reasons: [],
+               blockers: [],
+               archive_path: ^archive_path,
+               next_attempt_at: nil
+             } = WorkspaceCleanup.status(ctx.db, key)
+
+      handler = Gateway.handlers(ctx.config)["workspace-cleanup"]
+
+      assert %{cleanups: [%{session_key: ^key, cleanup: "released", archive_path: ^archive_path}]} =
+               handler.(%{
+                 origin: "user:owner",
+                 principal: {:user, "owner"},
+                 params: %{action: "status"}
+               })
+
+      assert %{count: 0, reasons: [], by_state: by_state} = WorkspaceCleanup.health(ctx.db)
+      assert by_state == %{}
+
+      {:ok, [[event]]} =
+        DB.query(
+          ctx.db,
+          "SELECT detail FROM lifecycle_events WHERE kind='retired_workspace_cleanup_released' AND subject=?1",
+          [key]
+        )
+
+      assert %{"by" => "user:owner", "released_at" => ^at, "reason" => ^reason} =
+               JSON.decode!(event)
+
+      # No file was touched: the workspace stays as the operator left it.
+      assert File.read!(Path.join(ctx.workspace, "notes.txt")) == "left by the operator"
+      refute File.exists?(archive_path)
+
+      # Releasing again answers with the same release and changes nothing.
+      assert %{ok: true, cleanup: "released", released: %{at: ^at, reason: ^reason}} =
+               release_call(ctx, "owner", %{session_key: key, reason: "a different reason"})
+
+      assert [1, ^next_at, nil, ^archive_path, ^stored, ^attempts] = cleanup_row(ctx)
+
+      # Retry and acknowledgement leave it released.
+      assert %{
+               code: "cleanup_released",
+               cleanup: "released",
+               released: %{by: "user:owner", reason: ^reason}
+             } =
+               handler.(%{
+                 origin: "user:owner",
+                 principal: {:user, "owner"},
+                 params: %{action: "retry", session_key: key}
+               })
+
+      assert {:error, :nothing_held} = WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
+      assert WorkspaceCleanup.held_losses(ctx.db, key) == []
+      assert [1, ^next_at, nil, ^archive_path, ^stored, ^attempts] = cleanup_row(ctx)
+    end
+
+    test "a released cleanup is never run again by a pass, the history move or relocation",
+         ctx do
+      report = Path.join(ctx.workspace, "report.md")
+      File.write!(report, "evidence")
+      row = artifact(ctx, report)
+      repo = init_repo(ctx.workspace, "repo")
+      commit(repo, "work.txt", "unpushed")
+      retire(ctx)
+      key = ctx.session.session_key
+
+      # Held work moves whole into the archive and its record moves with it.
+      assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+      archive = archive_of(ctx)
+      assert %{state: "archived", home: home} = Artifacts.get(ctx.db, row.artifact_id)
+      assert String.starts_with?(home, archive <> "/")
+
+      assert [_ | _] = WorkspaceCleanup.held_losses(ctx.db, key)
+
+      assert %{ok: true, cleanup: "released"} =
+               release_call(ctx, "owner", %{session_key: key, reason: "kept by hand"})
+
+      # The losses it held are the operator's now: none is held or acknowledged.
+      assert WorkspaceCleanup.held_losses(ctx.db, key) == []
+      assert {:error, :nothing_held} = WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
+
+      # As if its harness history had never moved: a history pass would be due.
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "UPDATE retired_workspace_cleanup SET nextAt=0, report=json_remove(report,'$.harness_history_moved') WHERE sessionKey=?1",
+          [key]
+        )
+
+      released_row = cleanup_row(ctx)
+
+      # Another finished cleanup whose history pass is due later.
+      {other, _} = child_session(ctx, "other-retired", nil)
+
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+          other.session_key
+        ])
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "UPDATE retired_workspace_cleanup SET completed=1, nextAt=1, report='{}' WHERE sessionKey=?1",
+          [other.session_key]
+        )
+
+      parent = self()
+
+      runner = fn invocation, script, input ->
+        send(parent, {:ran, script})
+        WorkspaceCleanup.system_runner(invocation, script, input)
+      end
+
+      config = Map.put(ctx.config, :workspace_cleanup_runner, runner)
+
+      # A direct pass and history move on it do nothing.
+      assert %{status: "released"} = WorkspaceCleanup.process_session(config, ctx.db, key)
+      assert :released = WorkspaceCleanup.process_history(config, ctx.db, key)
+      refute_received {:ran, _}
+      assert cleanup_row(ctx) == released_row
+
+      # Relocation to a newly configured archive leaves its archive in place.
+      stray = Path.join([ctx.base, "archive", "stray-entry"])
+      File.mkdir_p!(stray)
+      File.write!(Path.join(stray, "file"), "moves")
+      configured = Path.join(ctx.base, "configured-archive")
+      Application.put_env(:tightbeam, :archive_dir, configured)
+      on_exit(fn -> Application.delete_env(:tightbeam, :archive_dir) end)
+
+      worker = start_supervised!({WorkspaceCleanup, config: config})
+
+      for _ <- 1..3 do
+        send(worker, :drain)
+        :sys.get_state(worker)
+      end
+
+      # The drain ran: the other cleanup's history pass is done and the stray
+      # entry moved. The released cleanup's row, files and records are as they were.
+      assert [1, _, _, _, other_report, _] = cleanup_row(ctx, other.session_key)
+      assert %{"harness_history_moved" => true} = JSON.decode!(other_report)
+      assert File.read!(Path.join([configured, "stray-entry", "file"])) == "moves"
+      assert cleanup_row(ctx) == released_row
+      assert File.read!(home) == "evidence"
+      assert %{state: "archived", home: ^home} = Artifacts.get(ctx.db, row.artifact_id)
+      assert File.read!(Path.join(archive, "repo/work.txt")) == "unpushed"
+      refute File.exists?(Path.join(configured, Path.basename(archive)))
+    end
+
+    test "release is refused while artifact records still point into the workspace or archive",
+         ctx do
+      in_workspace = Path.join(ctx.workspace, "report.md")
+      File.write!(in_workspace, "evidence")
+      assert %{state: "in-workspace"} = artifact(ctx, in_workspace)
+      File.mkdir_p!(archive_of(ctx))
+      in_archive = Path.join(archive_of(ctx), "copied.md")
+      File.write!(in_archive, "copied by hand")
+      assert %{state: "in-workspace"} = artifact(ctx, in_archive)
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+      before = cleanup_row(ctx)
+
+      assert %{code: "cleanup_artifacts_in_workspace", count: 2} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+
+      assert cleanup_row(ctx) == before
+      assert %{cleanup: "blocked"} = WorkspaceCleanup.status(ctx.db, key)
+    end
+
+    test "release holds the database for a moment whatever the session recorded", ctx do
+      count = 50_000
+      seed_artifacts(ctx, count, "data/f#.json")
+      stuck_cleanup(ctx)
+      start_supervised!({Tightbeam.Diagnostics, notify: self()})
+
+      assert %{code: "cleanup_artifacts_in_workspace", count: ^count} =
+               WorkspaceCleanup.release(
+                 ctx.config,
+                 ctx.db,
+                 ctx.session.session_key,
+                 "user:owner",
+                 "done by hand"
+               )
+
+      # The records are counted a page at a time outside the transaction; at
+      # this size, counting them inside it held the database owner for over a
+      # tenth of a second.
+      callbacks =
+        for {:diagnostic, %{operation: "db.transaction", callback_ms: ms}} <- drain_mailbox(),
+            is_number(ms),
+            do: ms
+
+      assert callbacks != []
+      assert Enum.max(callbacks) < 50
+    end
+
+    # Forwards every call to the real database and tells the process that
+    # started it how long each transaction took. Right after the first paged
+    # read of artifacts it runs `late`, as another caller writing while a
+    # release counts would; after every such read while `late` answers :again.
+    # A one-argument `late` runs after every query instead, with its SQL.
+    defmodule LateRecordDB do
+      use GenServer
+
+      def start_link({db, late}),
+        do: GenServer.start_link(__MODULE__, {db, late, self()})
+
+      def init(state), do: {:ok, state}
+
+      def handle_call({:transaction, _} = request, _from, {db, late, test}) do
+        {ms, reply} = :timer.tc(fn -> GenServer.call(db, request, :infinity) end, :millisecond)
+        send(test, {:transaction_ms, ms})
+        {:reply, reply, {db, late, test}}
+      end
+
+      def handle_call({:query, sql, _} = request, _from, {db, late, test}) do
+        reply = GenServer.call(db, request, :infinity)
+
+        # A one-argument hook sees every query; the others run after a page.
+        late =
+          cond do
+            is_function(late, 1) ->
+              if late.(sql) == :again, do: late, else: nil
+
+            late != nil and String.contains?(sql, "ORDER BY artifactId LIMIT") ->
+              if late.() == :again, do: late, else: nil
+
+            true ->
+              late
+          end
+
+        {:reply, reply, {db, late, test}}
+      end
+
+      def handle_call(request, _from, {db, _, _} = state),
+        do: {:reply, GenServer.call(db, request, :infinity), state}
+    end
+
+    defp transaction_times do
+      receive do
+        {:transaction_ms, ms} -> [ms | transaction_times()]
+      after
+        0 -> []
+      end
+    end
+
+    test "release counts a record added while it counts, behind the page it has read", ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+      seed_artifacts(ctx, 3, "data/f#.json")
+
+      # Its id sorts before every seeded one, so no later page reaches it.
+      late = fn ->
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            """
+            INSERT INTO artifacts(artifactId, kind, title, createdBySession, workItemId, originPath,
+                                  recordedTurnEvidence, state, createdAt, updatedAt)
+            VALUES ('art_0000_late', 'data', 'late', ?1, 'cleanup-work', ?2, 'none', 'in-workspace', 1, 1)
+            """,
+            [key, Path.join(ctx.workspace, "late.md")]
+          )
+      end
+
+      {:ok, db} = LateRecordDB.start_link({ctx.db, late})
+      config = Map.put(ctx.config, :workspace_cleanup_batch_size, 1)
+
+      assert %{code: "cleanup_artifacts_in_workspace", count: 4} =
+               WorkspaceCleanup.release(config, db, key, "user:owner", "done by hand")
+
+      assert %{cleanup: "blocked"} = WorkspaceCleanup.status(ctx.db, key)
+    end
+
+    test "records other sessions add while a release counts do not lengthen its transaction",
+         ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+
+      # Another session's workspace records many artifacts meanwhile.
+      late = fn ->
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            """
+            WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < 30000)
+            INSERT INTO artifacts(artifactId, kind, title, createdBySession, workItemId, originPath,
+                                  recordedTurnEvidence, state, createdAt, updatedAt)
+            SELECT printf('art_other_%05d', i), 'data', 'other', ?1, 'cleanup-work',
+                   '/elsewhere/work/other/f' || i, 'none', 'in-workspace', 1, 1
+            FROM seq
+            """,
+            [key]
+          )
+      end
+
+      {:ok, db} = LateRecordDB.start_link({ctx.db, late})
+
+      assert %{ok: true, cleanup: "released"} =
+               WorkspaceCleanup.release(ctx.config, db, key, "user:owner", "done by hand")
+
+      assert Enum.max(transaction_times()) < 50
+    end
+
+    test "records this workspace gains while a release counts do not lengthen its transaction",
+         ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+
+      # Its own workspace gains many more records than one batch meanwhile.
+      late = fn ->
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            """
+            WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < 30000)
+            INSERT INTO artifacts(artifactId, kind, title, createdBySession, workItemId, originPath,
+                                  recordedTurnEvidence, state, createdAt, updatedAt)
+            SELECT printf('art_late_%05d', i), 'data', 'late', ?1, 'cleanup-work',
+                   ?2 || '/late/f' || i, 'none', 'in-workspace', 1, 1
+            FROM seq
+            """,
+            [key, ctx.workspace]
+          )
+      end
+
+      {:ok, db} = LateRecordDB.start_link({ctx.db, late})
+
+      assert %{code: "cleanup_artifacts_in_workspace", count: 30_000} =
+               WorkspaceCleanup.release(ctx.config, db, key, "user:owner", "done by hand")
+
+      assert Enum.max(transaction_times()) < 50
+    end
+
+    test "release counts only the records a cleanup would keep files for", ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "INSERT INTO hosts(name,ssh,baseDir) VALUES('remote-box','remote-box.example','/remote/base')"
+        )
+
+      # A sibling directory that only shares the workspace's name as a prefix,
+      # and the workspace's own path on another host: neither holds anything
+      # of this session's cleanup.
+      for {id, origin_path, origin_host} <- [
+            {"art_sibling", "remote-box:" <> ctx.workspace <> "-other/report.md", nil},
+            {"art_other_host", Path.join(ctx.workspace, "report.md"), "remote-box"}
+          ] do
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            """
+            INSERT INTO artifacts(artifactId, kind, title, createdBySession, workItemId, originPath,
+                                  originHost, recordedTurnEvidence, state, createdAt, updatedAt)
+            VALUES (?1, 'data', 'elsewhere', ?2, 'cleanup-work', ?3, ?4, 'none', 'in-workspace', 1, 1)
+            """,
+            [id, key, origin_path, origin_host]
+          )
+      end
+
+      assert %{ok: true, cleanup: "released"} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+    end
+
+    test "release counts records in an archive recorded apart from where it would go now",
+         ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+      recorded = Path.join([ctx.base, "moved-archives", Path.basename(archive_of(ctx))])
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "UPDATE retired_workspace_cleanup SET archivePath=?2 WHERE sessionKey=?1",
+          [key, recorded]
+        )
+
+      # One record in the archive where the cleanup would put it now, one in
+      # the archive the row recorded.
+      for {id, root} <- [{"art_projected", archive_of(ctx)}, {"art_recorded", recorded}] do
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            """
+            INSERT INTO artifacts(artifactId, kind, title, createdBySession, workItemId, originPath,
+                                  recordedTurnEvidence, state, createdAt, updatedAt)
+            VALUES (?1, 'data', 'copied', ?2, 'cleanup-work', ?3, 'none', 'in-workspace', 1, 1)
+            """,
+            [id, key, Path.join(root, "copied.md")]
+          )
+      end
+
+      assert %{code: "cleanup_artifacts_in_workspace", count: 2} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+    end
+
+    test "release of a cleanup whose host is no longer configured names only that host", ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE sessions SET host='old-machine' WHERE sessionKey=?1", [key])
+
+      assert %{code: "cleanup_release_failed", message: message} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+
+      assert message =~ "old-machine"
+      refute message =~ ctx.base
+      assert %{cleanup: "blocked"} = WorkspaceCleanup.status(ctx.db, key)
+    end
+
+    test "release gives up when records keep arriving faster than it counts them", ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+      counts = :counters.new(1, [])
+
+      # Every count meets two records in the workspace, one more than a
+      # batch, added just after it reads where it starts. After ten counts they stop,
+      # so a count without a limit ends too, with another answer.
+      late = fn sql ->
+        if String.contains?(sql, "max(rowid)") do
+          :counters.add(counts, 1, 1)
+          add_late_records(ctx, key)
+        end
+
+        if :counters.get(counts, 1) < 10, do: :again, else: :done
+      end
+
+      {:ok, db} = LateRecordDB.start_link({ctx.db, late})
+      config = Map.put(ctx.config, :workspace_cleanup_batch_size, 1)
+
+      assert %{code: "cleanup_release_failed", message: message} =
+               WorkspaceCleanup.release(config, db, key, "user:owner", "done by hand")
+
+      assert message =~ "kept being added"
+      assert :counters.get(counts, 1) == 3
+      assert %{cleanup: "blocked"} = WorkspaceCleanup.status(ctx.db, key)
+    end
+
+    defp add_late_records(ctx, key) do
+      for _ <- 1..2 do
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            """
+            INSERT INTO artifacts(artifactId, kind, title, createdBySession, workItemId, originPath,
+                                  recordedTurnEvidence, state, createdAt, updatedAt)
+            VALUES (?1, 'data', 'late', ?2, 'cleanup-work', ?3, 'none', 'in-workspace', 1, 1)
+            """,
+            [
+              "art_arriving_#{System.unique_integer([:positive])}",
+              key,
+              Path.join(ctx.workspace, "late-#{System.unique_integer([:positive])}.md")
+            ]
+          )
+      end
+    end
+
+    test "a cleanup completed while release counts stays completed", ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+
+      late = fn ->
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            "UPDATE retired_workspace_cleanup SET completed=1, reason=NULL WHERE sessionKey=?1",
+            [key]
+          )
+      end
+
+      {:ok, db} = LateRecordDB.start_link({ctx.db, late})
+
+      assert %{code: "cleanup_already_completed"} =
+               WorkspaceCleanup.release(ctx.config, db, key, "user:owner", "done by hand")
+
+      assert %{cleanup: "completed"} = WorkspaceCleanup.status(ctx.db, key)
+    end
+
+    test "a release that commits while another counts is the one kept", ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+
+      late = fn ->
+        %{ok: true} = WorkspaceCleanup.release(ctx.config, ctx.db, key, "user:first", "first")
+      end
+
+      {:ok, db} = LateRecordDB.start_link({ctx.db, late})
+
+      assert %{ok: true, released: %{by: "user:first"}} =
+               WorkspaceCleanup.release(ctx.config, db, key, "user:second", "second")
+
+      assert %{released: %{by: "user:first", reason: "first"}} =
+               WorkspaceCleanup.status(ctx.db, key)
+    end
+
+    test "a released cleanup answers with its release after its host leaves the registry",
+         ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+
+      assert %{ok: true, released: released} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE sessions SET host='old-machine' WHERE sessionKey=?1", [key])
+
+      assert %{ok: true, cleanup: "released", released: ^released} =
+               release_call(ctx, "owner", %{session_key: key, reason: "again"})
+    end
+
+    test "a pass or preview of a session whose host is no longer configured names only that host",
+         ctx do
+      retire(ctx)
+      key = ctx.session.session_key
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "INSERT INTO hosts(name,ssh,baseDir) VALUES('other-box','someone@private-host.example','/private/base')"
+        )
+
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE sessions SET host='gone-box' WHERE sessionKey=?1", [key])
+
+      report = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+      [preview] = WorkspaceCleanup.preview(ctx.config, ctx.db, [key])
+      [status] = WorkspaceCleanup.statuses(ctx.db, "owner", ctx.config, key)
+
+      for shown <- [inspect(report.blockers), inspect(preview), inspect(status)] do
+        assert shown =~ "gone-box"
+        refute shown =~ "private-host"
+        refute shown =~ "/private/base"
+      end
+
+      refute inspect(report.blockers) =~ ctx.base
+    end
+
+    test "a cleanup released before any pass lists no archive it never made", ctx do
+      retire(ctx)
+      key = ctx.session.session_key
+
+      assert %{ok: true, archive_path: nil} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+
+      assert [%{cleanup: "released", archive_path: nil}] =
+               WorkspaceCleanup.statuses(ctx.db, nil, ctx.config, key)
+
+      assert %{sessions: [%{cleanup: "released", archive_path: nil}]} =
+               WorkspaceCleanup.health(ctx.db, nil, ctx.config)
+
+      assert %{retired_sessions: [%{cleanup: "released", archive_path: nil}]} =
+               Gateway.handlers(ctx.config)["retire"].(%{
+                 origin: "user:owner",
+                 principal: {:user, "owner"},
+                 session_key: key,
+                 params: %{idempotency_key: "retire-again"}
+               })
+    end
+
+    test "release follows retry's authority and refuses a finished or unnamed cleanup", ctx do
+      key = ctx.session.session_key
+      reason = %{session_key: key, reason: "done by hand"}
+
+      assert %{code: "cleanup_not_found"} = release_call(ctx, "owner", reason)
+
+      stuck_cleanup(ctx)
+
+      for params <- [
+            %{session_key: key},
+            %{session_key: key, reason: "  "},
+            %{reason: "done by hand"},
+            %{session_key: "", reason: "done by hand"}
+          ] do
+        assert %{code: "invalid", message: "release requires a retired session key and a reason"} =
+                 release_call(ctx, "owner", params)
+      end
+
+      assert %{
+               code: "forbidden",
+               message: "only the session owner or an admin may release cleanup"
+             } =
+               release_call(ctx, "another-owner", reason)
+
+      assert %{code: "cleanup_not_found"} =
+               release_call(ctx, "owner", %{reason | session_key: "no-such-session"})
+
+      {:ok, _} =
+        DB.query(ctx.db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('root',1,1)")
+
+      assert %{ok: true, released: %{by: "user:root"}} = release_call(ctx, "root", reason)
+
+      # A cleanup Tightbeam finished is not released.
+      {done, _} = child_session(ctx, "finished-retired", nil)
+
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+          done.session_key
+        ])
+
+      assert %{status: "completed"} =
+               WorkspaceCleanup.process_session(ctx.config, ctx.db, done.session_key)
+
+      assert %{code: "cleanup_already_completed"} =
+               release_call(ctx, "owner", %{reason | session_key: done.session_key})
+
+      assert %{cleanup: "completed"} = WorkspaceCleanup.status(ctx.db, done.session_key)
+    end
+
+    test "release waits for a running pass of the same session", ctx do
+      retire(ctx)
+      key = ctx.session.session_key
+      parent = self()
+
+      runner = fn _invocation, _script, _input ->
+        send(parent, {:running, self()})
+
+        receive do
+          :go -> {"", 7}
+        end
+      end
+
+      worker =
+        start_supervised!(
+          {WorkspaceCleanup, config: Map.put(ctx.config, :workspace_cleanup_runner, runner)}
+        )
+
+      send(worker, :drain)
+      assert_receive {:running, pass}, 10_000
+
+      assert %{code: "cleanup_in_progress"} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+
+      refute match?(%{cleanup: "released"}, WorkspaceCleanup.status(ctx.db, key))
+      send(pass, :go)
+      :sys.get_state(worker)
+
+      assert %{ok: true, cleanup: "released"} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+    end
+
+    test "release waits for a pass that has started no command yet", ctx do
+      retire(ctx)
+      key = ctx.session.session_key
+      test = self()
+
+      # While the pass reads the session's artifacts to plan, before it starts
+      # any command, an owner asks for a release.
+      late = fn sql ->
+        if sql =~ "ORDER BY artifactId LIMIT" do
+          release =
+            WorkspaceCleanup.release(ctx.config, ctx.db, key, "user:owner", "done by hand")
+
+          send(test, {:release, release})
+          :done
+        else
+          :again
+        end
+      end
+
+      runner = fn _invocation, _script, _input ->
+        send(test, :command)
+        {"", 7}
+      end
+
+      {:ok, db} = LateRecordDB.start_link({ctx.db, late})
+      config = Map.put(ctx.config, :workspace_cleanup_runner, runner)
+      WorkspaceCleanup.process_session(config, db, key)
+      {:messages, messages} = Process.info(self(), :messages)
+
+      assert [{:release, %{code: "cleanup_in_progress"}} | _] =
+               Enum.filter(messages, &(match?({:release, _}, &1) or &1 == :command))
+
+      refute match?(%{cleanup: "released"}, WorkspaceCleanup.status(ctx.db, key))
+    end
+
+    test "a pass whose command starts while release counts keeps release waiting", ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+      test = self()
+
+      # Right after release's first paged read, after its precheck and before
+      # its transaction, a pass of the same session starts and its command is
+      # running before release goes on.
+      late = fn ->
+        hook = self()
+
+        runner = fn _invocation, _script, _input ->
+          send(hook, {:running, self()})
+
+          receive do
+            :go -> {"", 7}
+          end
+        end
+
+        config = Map.put(ctx.config, :workspace_cleanup_runner, runner)
+        pass = spawn(fn -> WorkspaceCleanup.process_session(config, ctx.db, key) end)
+
+        receive do
+          {:running, command} -> send(test, {:command, command, pass})
+        after
+          10_000 -> send(test, :never_ran)
+        end
+
+        :done
+      end
+
+      {:ok, db} = LateRecordDB.start_link({ctx.db, late})
+      result = WorkspaceCleanup.release(ctx.config, db, key, "user:owner", "done by hand")
+      assert_received {:command, command, pass}
+      watch = Process.monitor(pass)
+      send(command, :go)
+      assert_receive {:DOWN, ^watch, :process, _, _}, 10_000
+      assert %{code: "cleanup_in_progress"} = result
+    end
+
+    # Forwards every call to the real database. The first transaction after
+    # a paged read of artifacts (a release's) does its work and then waits
+    # for :commit before it commits.
+    defmodule HeldCommitDB do
+      use GenServer
+
+      def start_link({db, test}), do: GenServer.start_link(__MODULE__, {db, test, false})
+      def init(state), do: {:ok, state}
+
+      def handle_call({:transaction, fun}, _from, {db, test, true}) do
+        held = fn txn ->
+          result = fun.(txn)
+          send(test, {:writes_done, self()})
+
+          receive do
+            :commit -> result
+          end
+        end
+
+        {:reply, GenServer.call(db, {:transaction, held}, :infinity), {db, test, nil}}
+      end
+
+      def handle_call({:query, sql, _} = request, _from, {db, test, counted?}) do
+        # false until the paged read, then true until the held transaction, then nil.
+        counted? = if counted? == false, do: sql =~ "ORDER BY artifactId LIMIT", else: counted?
+        {:reply, GenServer.call(db, request, :infinity), {db, test, counted?}}
+      end
+
+      def handle_call(request, _from, {db, _, _} = state),
+        do: {:reply, GenServer.call(db, request, :infinity), state}
+    end
+
+    @tag :file_db
+    test "a pass that starts while a release commits leaves the workspace alone", ctx do
+      notes = Path.join(ctx.workspace, "notes.txt")
+      File.write!(notes, "kept by the operator")
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+      test = self()
+
+      runner = fn invocation, script, input ->
+        send(test, :ran)
+        WorkspaceCleanup.system_runner(invocation, script, input)
+      end
+
+      config = Map.put(ctx.config, :workspace_cleanup_runner, runner)
+      {:ok, held} = HeldCommitDB.start_link({ctx.db, self()})
+
+      release =
+        Task.async(fn ->
+          WorkspaceCleanup.release(config, held, key, "user:owner", "done by hand")
+        end)
+
+      # The release has found no pass running and written its row; it has
+      # not committed. A pass starts now.
+      assert_receive {:writes_done, owner}, 10_000
+      pass = Task.async(fn -> WorkspaceCleanup.process_session(config, ctx.db, key) end)
+
+      # Once the pass waits on the database owner, the release may commit.
+      assert wait_until(fn ->
+               match?({:message_queue_len, n} when n > 0, Process.info(owner, :message_queue_len))
+             end)
+
+      send(owner, :commit)
+      assert %{ok: true, cleanup: "released"} = Task.await(release, 10_000)
+      assert %{status: "released"} = Task.await(pass, 30_000)
+      refute_received :ran
+      assert File.read!(notes) == "kept by the operator"
+      assert %{cleanup: "released"} = WorkspaceCleanup.status(ctx.db, key)
+    end
+
+    @tag :file_db
+    test "a history move that starts while a release commits moves nothing", ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+      machine = Placement.local_host_name()
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "INSERT INTO harness_pointers(sessionKey,harnessSessionId,sourceSessionRef,harness,machine,reason,createdAt) VALUES(?1,'thread-1','ref','codex',?2,'created',1)",
+          [key, machine]
+        )
+
+      rollout =
+        Path.join([ctx.base, "homes", machine, "codex", "sessions", "rollout-1-thread-1.jsonl"])
+
+      File.mkdir_p!(Path.dirname(rollout))
+      File.write!(rollout, "thread")
+      {:ok, held} = HeldCommitDB.start_link({ctx.db, self()})
+
+      release =
+        Task.async(fn ->
+          WorkspaceCleanup.release(ctx.config, held, key, "user:owner", "done by hand")
+        end)
+
+      assert_receive {:writes_done, owner}, 10_000
+      move = Task.async(fn -> WorkspaceCleanup.process_history(ctx.config, ctx.db, key) end)
+
+      assert wait_until(fn ->
+               match?({:message_queue_len, n} when n > 0, Process.info(owner, :message_queue_len))
+             end)
+
+      send(owner, :commit)
+      assert %{ok: true, cleanup: "released"} = Task.await(release, 10_000)
+      assert :released = Task.await(move, 30_000)
+      assert File.read!(rollout) == "thread"
+    end
+
+    @tag :file_db
+    test "an archive move that starts while a release commits leaves the archive in place",
+         ctx do
+      stuck_cleanup(ctx)
+      key = ctx.session.session_key
+      archive = archive_of(ctx)
+      File.mkdir_p!(archive)
+      File.write!(Path.join(archive, "kept.txt"), "operator's copy")
+      configured = Path.join(ctx.base, "configured-archive")
+      Application.put_env(:tightbeam, :archive_dir, configured)
+      on_exit(fn -> Application.delete_env(:tightbeam, :archive_dir) end)
+      {:ok, held} = HeldCommitDB.start_link({ctx.db, self()})
+
+      release =
+        Task.async(fn ->
+          WorkspaceCleanup.release(ctx.config, held, key, "user:owner", "done by hand")
+        end)
+
+      assert_receive {:writes_done, owner}, 10_000
+      worker = start_supervised!({WorkspaceCleanup, config: ctx.config})
+      send(worker, :drain)
+
+      assert wait_until(fn ->
+               match?({:message_queue_len, n} when n > 0, Process.info(owner, :message_queue_len))
+             end)
+
+      send(owner, :commit)
+      assert %{ok: true, cleanup: "released"} = Task.await(release, 10_000)
+      :sys.get_state(worker)
+      assert File.read!(Path.join(archive, "kept.txt")) == "operator's copy"
+      refute File.exists?(Path.join([configured, Path.basename(archive), "kept.txt"]))
+    end
+
+    test "release waits for a cleanup command that outlived the worker which started it",
+         ctx do
+      retire(ctx)
+      key = ctx.session.session_key
+      parent = self()
+
+      runner = fn _invocation, _script, _input ->
+        send(parent, {:running, self()})
+
+        receive do
+          :go -> {"", 7}
+        end
+      end
+
+      worker =
+        start_supervised!(
+          {WorkspaceCleanup, config: Map.put(ctx.config, :workspace_cleanup_runner, runner)}
+        )
+
+      send(worker, :drain)
+      assert_receive {:running, command}, 10_000
+
+      # The worker dies mid-pass and its supervisor starts another; the
+      # command it started runs on, still changing the session's files.
+      watch = Process.monitor(worker)
+      Process.exit(worker, :kill)
+      assert_receive {:DOWN, ^watch, :process, ^worker, :killed}
+
+      assert wait_until(fn -> Process.whereis(WorkspaceCleanup) not in [nil, worker] end)
+      assert Process.alive?(command)
+
+      assert %{code: "cleanup_in_progress"} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+
+      watch = Process.monitor(command)
+      send(command, :go)
+      assert_receive {:DOWN, ^watch, :process, ^command, _}, 10_000
+
+      assert %{ok: true, cleanup: "released"} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+    end
+
+    test "two commands of one session from successive workers each keep release waiting",
+         ctx do
+      retire(ctx)
+      key = ctx.session.session_key
+      test = self()
+
+      runner = fn _invocation, _script, _input ->
+        send(test, {:running, self()})
+
+        receive do
+          :go -> {"", 7}
+        end
+      end
+
+      worker =
+        start_supervised!(
+          {WorkspaceCleanup, config: Map.put(ctx.config, :workspace_cleanup_runner, runner)}
+        )
+
+      kill_and_replace = fn worker ->
+        watch = Process.monitor(worker)
+        Process.exit(worker, :kill)
+        assert_receive {:DOWN, ^watch, :process, ^worker, :killed}
+        assert wait_until(fn -> Process.whereis(WorkspaceCleanup) not in [nil, worker] end)
+        Process.whereis(WorkspaceCleanup)
+      end
+
+      # Each worker dies mid-command and leaves its command running; the
+      # replacement takes the same due cleanup up again.
+      send(worker, :drain)
+      assert_receive {:running, first}, 10_000
+      replacement = kill_and_replace.(worker)
+      send(replacement, :drain)
+      assert_receive {:running, second}, 10_000
+      kill_and_replace.(replacement)
+
+      for command <- [first, second] do
+        assert %{code: "cleanup_in_progress"} =
+                 release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+
+        watch = Process.monitor(command)
+        send(command, :go)
+        assert_receive {:DOWN, ^watch, :process, ^command, _}, 10_000
+      end
+
+      assert %{ok: true, cleanup: "released"} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+    end
+
+    test "a command that starts with no mark covering it checks the release itself", ctx do
+      # Without the registry nothing is marked, as for a command whose worker
+      # died before the command marked itself. The cleanup is released after
+      # the pass has checked it and planned, just before the command starts.
+      stop_supervised!(Tightbeam.LaneRegistry)
+      notes = Path.join(ctx.workspace, "notes.txt")
+      File.write!(notes, "kept by the operator")
+      retire(ctx)
+      key = ctx.session.session_key
+      test = self()
+
+      runner = fn invocation, script, input ->
+        send(test, :ran)
+        WorkspaceCleanup.system_runner(invocation, script, input)
+      end
+
+      config = Map.put(ctx.config, :workspace_cleanup_runner, runner)
+
+      release = fn ->
+        assert %{ok: true, cleanup: "released"} =
+                 WorkspaceCleanup.release(config, ctx.db, key, "user:owner", "done by hand")
+      end
+
+      {:ok, db} = LateRecordDB.start_link({ctx.db, release})
+      WorkspaceCleanup.process_session(config, db, key)
+      refute_received :ran
+      assert File.read!(notes) == "kept by the operator"
+      assert %{cleanup: "released"} = WorkspaceCleanup.status(ctx.db, key)
+    end
+
+    test "a pass that ends after a release leaves the release in place", ctx do
+      # A pass is marked running for as long as it runs, so a release waits
+      # for it. Without the registry that holds the marks, as when a mark is
+      # lost, the pass runs unmarked and its record must still keep the release.
+      stop_supervised!(Tightbeam.LaneRegistry)
+      File.write!(Path.join(ctx.workspace, "notes.txt"), "notes")
+      retire(ctx)
+      key = ctx.session.session_key
+      parent = self()
+
+      runner = fn invocation, script, input ->
+        send(parent, {:running, self()})
+
+        receive do
+          :go -> WorkspaceCleanup.system_runner(invocation, script, input)
+        end
+      end
+
+      config = Map.put(ctx.config, :workspace_cleanup_runner, runner)
+      pass = Task.async(fn -> WorkspaceCleanup.process_session(config, ctx.db, key) end)
+      assert_receive {:running, runner_pid}, 10_000
+
+      assert %{ok: true, cleanup: "released"} =
+               release_call(ctx, "owner", %{session_key: key, reason: "done by hand"})
+
+      released = cleanup_row(ctx)
+      send(runner_pid, :go)
+      assert %{status: "completed"} = Task.await(pass, 30_000)
+      assert cleanup_row(ctx) == released
+      assert %{cleanup: "released"} = WorkspaceCleanup.status(ctx.db, key)
+    end
+  end
+
+  defp wait_until(check, tries \\ 500) do
+    cond do
+      check.() ->
+        true
+
+      tries == 0 ->
+        false
+
+      true ->
+        Process.sleep(10)
+        wait_until(check, tries - 1)
+    end
+  end
+
+  defp drain_mailbox do
+    receive do
+      message -> [message | drain_mailbox()]
+    after
+      0 -> []
     end
   end
 

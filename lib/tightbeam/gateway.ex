@@ -1270,8 +1270,35 @@ defmodule Tightbeam.Gateway do
                 WorkspaceCleanup.retry(db, p[:session_key], call.origin)
             end
 
+          "release" ->
+            session = Org.get(db, p[:session_key])
+
+            cond do
+              not is_binary(p[:session_key]) or p[:session_key] == "" or
+                not is_binary(p[:reason]) or String.trim(p[:reason]) == "" ->
+                %{
+                  code: "invalid",
+                  message: "release requires a retired session key and a reason"
+                }
+
+              is_nil(session) or session.state != "retired" ->
+                %{code: "cleanup_not_found", message: "no retired session cleanup for that key"}
+
+              not admin? and (is_nil(owner) or owner != session.owner_user_id) ->
+                %{
+                  code: "forbidden",
+                  message: "only the session owner or an admin may release cleanup"
+                }
+
+              true ->
+                WorkspaceCleanup.release(config, db, p[:session_key], call.origin, p[:reason])
+            end
+
           _ ->
-            %{code: "invalid", message: "workspace-cleanup action must be status or retry"}
+            %{
+              code: "invalid",
+              message: "workspace-cleanup action must be status, retry or release"
+            }
         end
       end,
       {"artifact-get", []} => fn call ->
@@ -13664,7 +13691,7 @@ defmodule Tightbeam.Gateway do
     status = WorkspaceCleanup.status(db, key) || %{cleanup: "queued", reasons: []}
 
     archive_path =
-      if status.cleanup == "completed",
+      if status.cleanup in ["completed", "released"],
         do: status[:archive_path],
         else: status[:archive_path] || WorkspaceCleanup.projected_archive(config, db, session)
 
