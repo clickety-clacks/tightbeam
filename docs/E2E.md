@@ -117,10 +117,16 @@ the map.
   On the Claude leg only, converse also signs a fresh install in through
   `tightbeam onboard anthropic` (a Claude subscription) and requires its first
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
-  when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
+  when it leaves none (as a macOS Keychain sign-in can). That session must then
+  answer on the token the sign-in left: from the file, and on macOS from a
+  Keychain. Claude Code on Linux keeps a login only in its file, so there the
+  no-file case ends at placement. claude.ai's browser
   sign-in is stood in for by a wrapper around the real `claude` CLI. Signing in
   again on a rejected shared login, with an API key and with a subscription,
   must mark its account signed in and run the messages held meanwhile.
+  A first Antigravity sign-in through `tightbeam onboard antigravity` must run a
+  session that answers from the login home the sign-in made; only `agy --login`
+  is stood in for, and the model takes a placeholder key, not the sign-in's token.
   It also holds Antigravity on a usage limit, once with provider accounts
   turned on after the hold (the upgrade order) and once with them on from the
   first start, restarts the gateway during the hold, and requires the held
@@ -183,9 +189,8 @@ the map.
   Pi has no scripted leg; the **pi-launch** area covers its turn, usage hold,
   account move and restart with provider accounts on. Antigravity is covered
   for a turn, a usage hold and a restart on the host's own login, and for a
-  move to an added account: the added account's Google sign-in is stood in for
-  by writing agy's placeholder token into the login home the gateway's
-  onboarding begins. `agy` keeps the turn that starts a command open until the
+  move to an added account, signed in with `tightbeam onboard antigravity` and
+  the same stand-in. `agy` keeps the turn that starts a command open until the
   command ends, so no background command outlives a turn to wake an old copy. None of these is
   covered for Cursor, which has no CLI or stand-in here.
 - **harklight**: the Harklight compatibility harness in
