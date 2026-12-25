@@ -500,7 +500,8 @@ leg whose credential is missing, rejected or out of quota is reported **not
 run** with the CLI's own message, prominently, and does not stop the run from
 passing. For Antigravity the message also carries the provider's answer from
 `agy`'s log (for example `invalid_grant`), because `agy` answers a refused
-sign-in by offering an interactive one.
+sign-in by offering an interactive one. A pinned `agy` that cannot be
+downloaded or fails its checksum is not a credential problem: that leg fails.
 
 Environment settings:
 

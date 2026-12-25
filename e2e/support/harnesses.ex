@@ -139,8 +139,9 @@ defmodule Tightbeam.E2E.Harnesses do
 
   @doc """
   Whether `harness` can run a real leg: its test credential is present and one
-  minimal request through its own CLI succeeds. Returns `{:ok, kind}` or
-  `{:not_run, reason}`.
+  minimal request through its own CLI succeeds. Returns `{:ok, kind}`,
+  `{:not_run, reason}` for a missing, rejected or out-of-quota credential, or
+  `{:error, reason}` when the pinned agy could not be installed.
   """
   def real_credential(harness, scratch) do
     with {:ok, kind} <- credentials(harness),
@@ -228,9 +229,10 @@ defmodule Tightbeam.E2E.Harnesses do
          "credential check through `#{harness.name}` did not answer within #{div(@probe_timeout_ms, 1000)}s"}
     end
   rescue
-    # The pinned agy could not be fetched or verified.
+    # The pinned agy could not be fetched or verified: not a credential
+    # problem, so the leg fails instead of being skipped.
     error in ExUnit.AssertionError ->
-      {:not_run, "the pinned agy could not be installed: #{Exception.message(error)}"}
+      {:error, "the pinned agy could not be installed: #{error.message}"}
   after
     work = Path.join(scratch, "probe-#{harness.name}")
     write_back_credential(harness, Path.join([work, "config", credential_path(harness.name)]))

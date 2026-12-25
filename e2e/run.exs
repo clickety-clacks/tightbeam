@@ -311,6 +311,7 @@ defmodule Tightbeam.E2E.Runner do
     case Harnesses.real_credential(h, run_root) do
       {:ok, _kind} -> :ok
       {:not_run, reason} -> {:not_run, reason, :no_credential}
+      {:error, reason} -> {:error, reason}
     end
   end
 
