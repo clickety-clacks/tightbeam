@@ -90,6 +90,70 @@ verify_real_setup() {
   return 1
 }
 
+# Starts real quick setup on a fresh account and interrupts it, as Ctrl-C
+# would, once setup has recorded Main in its receipt. After checking that it
+# stopped partway, runs the same command again through verify_real_setup.
+# The rerun must finish as a new user's setup does while keeping what the
+# interrupted run had created: the same pairing, administrator and Main, with
+# no second pairing and no second Main.
+verify_interrupted_setup() {
+  local scratch=$1 name=$2
+  shift 2
+  local base=${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam} log="$scratch/$name-interrupted.log"
+  local gateway=http://127.0.0.1:11373 pid status=0 main device admin token
+  test -n "$setup_model"
+  test ! -e "$base/setup.json"
+  setup_armed=1
+  # Job control gives setup its own process group, so the interrupt reaches
+  # every process setup started, as a terminal's Ctrl-C does.
+  set -m
+  "$@" --mode quick --yes >"$log" 2>&1 &
+  pid=$!
+  set +m
+  until jq -e '.main' "$base/setup.json" >/dev/null 2>&1; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      cat "$log"
+      echo "$name setup exited before it recorded Main." >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  kill -INT -- "-$pid"
+  wait "$pid" || status=$?
+  cat "$log"
+  if [ "$status" -eq 0 ]; then
+    echo "$name setup finished before it could be interrupted." >&2
+    return 1
+  fi
+  if kill -0 -- "-$pid" 2>/dev/null; then
+    echo "A process from the interrupted $name setup is still running." >&2
+    return 1
+  fi
+  if grep -Eq '^READY:|^Open Main in Chat' "$log"; then
+    echo "Interrupted $name setup reported a finished installation." >&2
+    return 1
+  fi
+  grep -F 'Pair this computer' "$log"
+  grep -F 'Create your main Tightbeam conversation' "$log"
+  main=$(jq -er .main "$base/setup.json")
+  device=$(jq -er .deviceId "$base/setup.json")
+  admin=$(jq -er .admin "$base/setup.json")
+  token=$(cat "$base/setup-device-token")
+
+  verify_real_setup "$scratch" "$name" "$@"
+  log="$scratch/$name-quick.log"
+  if grep -Eq 'Pair this computer|Create your main Tightbeam conversation' "$log"; then
+    echo "Rerun $name setup planned to pair again or create another Main." >&2
+    return 1
+  fi
+  jq -e --arg main "$main" --arg device "$device" --arg admin "$admin" \
+    '.main == $main and .deviceId == $device and .admin == $admin' "$base/setup.json" >/dev/null
+  test "$(cat "$base/setup-device-token")" = "$token"
+  curl -fsS -H "Authorization: Bearer $token" "$gateway/api/streams" |
+    jq -e '[.streams[] | select(.kind == "main")] | length == 1' >/dev/null
+  echo "Interrupted $name quick setup: the rerun kept its pairing and Main and finished."
+}
+
 # After verify_real_setup, runs setup again in a terminal with the real Claude
 # and Codex CLIs on PATH and no credentials, as for someone with both CLIs but
 # only one plan. Ctrl-C at each provider's sign-in must skip that provider,
@@ -184,7 +248,7 @@ verify_npx_setup() {
   assert_setup_plan "$scratch/npm-setup.log" "$scratch/npm-state"
   binary=$(find "$scratch/npm-home/.local/share/tightbeam-install" -path '*/bin/tightbeam' -type f)
   verify_setup_stamp "$(dirname "$(dirname "$binary")")" "$tag" "$commit"
-  verify_real_setup "$scratch" npx npx --yes --package "$package" tightbeam
+  verify_interrupted_setup "$scratch" npx npx --yes --package "$package" tightbeam
   if [ -n "$check_sign_in_interrupt" ]; then
     verify_sign_in_interrupt "$scratch" npx npx --yes --package "$package" tightbeam
   fi

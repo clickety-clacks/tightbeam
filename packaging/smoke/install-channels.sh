@@ -28,7 +28,7 @@ cat "$scratch/npx.log"
 if [ -f "$payload/setup-build.json" ]; then
   test "$npx_status" -eq 0
   assert_setup_plan "$scratch/npx.log" "$TIGHTBEAM_BASE_DIR"
-  verify_real_setup "$scratch" npx npx --yes --package "$scratch/$tarball" tightbeam
+  verify_interrupted_setup "$scratch" npx npx --yes --package "$scratch/$tarball" tightbeam
   remove_real_setup
 else
   test "$npx_status" -ne 0

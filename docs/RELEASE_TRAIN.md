@@ -94,7 +94,10 @@ Do not build a release candidate until all three gates hold.
    `installer-setup-darwin` on the macOS stage, runs a real
    `setup --mode quick --yes` through the staged npx package and then the
    staged Homebrew formula on a disposable hosted runner, with Pi and a local
-   fake model. For each, it checks that the user services run, Main exists,
+   fake model. The npx setup is first interrupted, as Ctrl-C would, once it
+   has recorded Main, and checked to have stopped partway; the same command
+   run again must finish and keep that pairing and Main, with no second
+   pairing or Main. For each, it checks that the user services run, Main exists,
    the Chat link setup prints opens, and Main answers a first message sent
    through Chat. It then runs setup again in a terminal with the real Claude
    and Codex CLIs and no credentials, presses Ctrl-C at each provider's
