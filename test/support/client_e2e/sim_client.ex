@@ -306,6 +306,18 @@ defmodule Tightbeam.ClientE2E.SimClient do
   end
 
   @doc """
+  Loses the change stream without closing it (see `WS.drop/1`): the app's
+  network going away. Safe to call on an already-closed client.
+  """
+  @spec drop(t()) :: t()
+  def drop(%__MODULE__{ws: nil} = client), do: client
+
+  def drop(%__MODULE__{ws: ws} = client) do
+    WS.drop(ws)
+    %{client | ws: nil, closed: true}
+  end
+
+  @doc """
   Sends a message over REST and returns the generated clientMessageId.
 
   The id shape is the wire contract (`c_` prefix or `invalid_message`), and it
@@ -402,16 +414,28 @@ defmodule Tightbeam.ClientE2E.SimClient do
   """
   @spec history(t(), String.t()) :: {:ok, [map()]} | {:error, term()}
   def history(client, session_key) do
+    with {:ok, pages} <- history_pages(client, session_key) do
+      {:ok,
+       pages
+       |> List.flatten()
+       |> Enum.uniq_by(& &1["id"])
+       |> Enum.sort_by(& &1["seq"])}
+    end
+  end
+
+  @doc """
+  The same walk as `history/2`, returning each response's items as the gateway
+  sent them, one list per response, with nothing merged or removed.
+  """
+  @spec history_pages(t(), String.t()) :: {:ok, [[map()]]} | {:error, term()}
+  def history_pages(client, session_key) do
     path = "/api/sessions/#{URI.encode(session_key, &URI.char_unreserved?/1)}/messages"
 
     with {:ok, items, page} <- history_page(client, path, []),
          {:ok, older} <-
            history_walk(client, path, page, "before", "oldestCursor", "hasMoreBefore"),
          {:ok, newer} <- history_walk(client, path, page, "after", "newestCursor", "hasMoreAfter") do
-      {:ok,
-       (older ++ items ++ newer)
-       |> Enum.uniq_by(& &1["id"])
-       |> Enum.sort_by(& &1["seq"])}
+      {:ok, older ++ [items] ++ newer}
     end
   end
 
@@ -426,7 +450,7 @@ defmodule Tightbeam.ClientE2E.SimClient do
     if page[more_key] == true and is_binary(page[cursor_key]) do
       with {:ok, items, next} <- history_page(client, path, [{direction, page[cursor_key]}]),
            {:ok, rest} <- history_walk(client, path, next, direction, cursor_key, more_key) do
-        {:ok, items ++ rest}
+        {:ok, [items | rest]}
       end
     else
       {:ok, []}

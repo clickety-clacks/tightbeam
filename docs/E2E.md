@@ -121,6 +121,9 @@ the map.
   to the other harness with `tightbeam tune`, and back with the request Chat
   sends: history and the assignment must survive, and the scripted model server
   must see each next turn come from the new harness's CLI.
+  J7 also loses the client's connection mid-turn while the gateway keeps
+  running: the client must reconnect without pairing again and find the reply
+  made while it was away exactly once, then get the next reply live.
   J5 matches observed assistant messages to stored rows by stream and server
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses
