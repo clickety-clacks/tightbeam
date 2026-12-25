@@ -890,6 +890,8 @@ jobs:
     needs: [metadata, proof-darwin]
     if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-darwin.result == 'success' && (needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true') }}
     runs-on: macos-15
+    # A normal run takes about five minutes; stop a hung run instead of holding the candidate.
+    timeout-minutes: 30
     env:
       SETUP_PLATFORM: darwin-aarch64
       HOMEBREW_NO_AUTO_UPDATE: "1"
