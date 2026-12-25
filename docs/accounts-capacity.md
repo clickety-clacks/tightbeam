@@ -13,6 +13,9 @@ credentials can also read these resources. With an organization credential,
 use `--as-user <userId>` to select the read principal, or `--as-process <name>`
 to use the default read principal.
 
+Rails can react to capacity crossing a threshold and to harnesses and accounts
+recovering; see [Rails on capacity and recovery](capacity-recovery-rails.md).
+
 ## Read capacity
 
 ```sh

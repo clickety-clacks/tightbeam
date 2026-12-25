@@ -361,6 +361,7 @@ defmodule Tightbeam.HarklightSend do
               result: HarklightMessageView.send_result(committed),
               message_id: item_id
             })
+            |> put_assigned_thread(committed)
             |> maybe_put_possible_contradictions(command, committed)
             |> put_message_type(request_type(request))
             |> progress_chat_notice(request)
@@ -405,6 +406,10 @@ defmodule Tightbeam.HarklightSend do
 
     unchanged_targets(result, request["message"]["supersedes"])
   end
+
+  # The Agent reports these only when the Server assigned the thread.
+  defp put_assigned_thread(result, committed),
+    do: Map.merge(result, Map.take(committed, ["thread", "thread_reminder"]))
 
   defp progress_chat_notice(result, %{"progress_chat_requested" => true}) do
     Map.put(
@@ -673,9 +678,10 @@ defmodule Tightbeam.HarklightSend do
              change: true,
              operations: ["send", "revise", "retract", "progress"]
            ) do
-        {:ok, _frame} ->
+        {:ok, committed} ->
           Map.merge(%{message_id: message, op_id: op_id}, no_subscription_effect())
           |> Map.merge(%{command: "settle", outcome: "committed"})
+          |> put_assigned_thread(committed)
 
         {:internal_error, operation, request_id} ->
           reason = HarklightFailures.log_error(operation, request_id, op_id)

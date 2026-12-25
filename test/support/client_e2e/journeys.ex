@@ -99,6 +99,17 @@ defmodule Tightbeam.ClientE2E.Journeys do
       substrate: "turn row `delivered`"
     },
     %{
+      journey: "J1",
+      step: "4b",
+      label: "image and file",
+      action:
+        "upload a PNG and a text file, post them together in Main, then download both from history",
+      client:
+        "the echo names both files; the assistant reports the text file's one-time contents; GET history marks both files delivered; GET /download returns each file's exact bytes and type",
+      substrate:
+        "the message row holds both attachment references; each file's latest delivery result is `delivered`; turn row `delivered`"
+    },
+    %{
       journey: "J2",
       step: "5",
       label: "create stream",
@@ -106,6 +117,17 @@ defmodule Tightbeam.ClientE2E.Journeys do
       client:
         "session.spawned for the new stream arrives on the EXISTING change stream (no reconnect); posting in it completes a turn",
       substrate: "sessions row exists with origin = the creating user"
+    },
+    %{
+      journey: "J2",
+      step: "5b",
+      label: "two people",
+      action:
+        "a second person's device asks to pair and the admin approves it; that person creates a chat; the admin and then the second person each post in it",
+      client:
+        "the device is refused with pair_pending until it is approved, then enrolls as a different user who is not an admin; both people receive both posts and both replies live, and both read the same four messages in history, with the same text and ids; each post carries the name its sender's Chat sent, which Chat shows once two people have posted; the two replies differ",
+      substrate:
+        "the second device row is `allowlisted` for its own user; both message rows carry the poster in `sender`, their display name in `submitter`, and the text posted; the reply rows hold the text both people received; both turn rows `delivered`"
     },
     %{
       journey: "J2",
@@ -201,6 +223,28 @@ defmodule Tightbeam.ClientE2E.Journeys do
         {:none, "a rendering assertion has no substrate row; 13b carries the substrate proof"}
     },
     %{
+      journey: "J6",
+      step: "13d",
+      label: "harness switch by tune",
+      action:
+        "with a conversation and an open assignment in Main, run `tightbeam tune --session <main> --harness <other> --model <model>`, then post again",
+      client:
+        "the change is accepted; GET /api/session-status reports the other harness; GET history still returns every earlier message unchanged; GET /api/assignments/:id shows the assignment open with the same holder; the next post is answered, and the reply names the new harness",
+      substrate:
+        "sessions.harness is the new harness; the assignment row is still `open` with the same holderKey; the following turn row is `delivered` and ran on the new harness"
+    },
+    %{
+      journey: "J6",
+      step: "13e",
+      label: "harness switch from Chat",
+      action:
+        "send the change Chat's model choice sends (POST /agent/dispatch verb tune, setting set_harness, as the person) back to the first harness, then post again",
+      client:
+        "the change is accepted; GET /api/session-status reports the other harness; GET history still returns every earlier message unchanged; GET /api/assignments/:id shows the assignment open with the same holder; the next post is answered, and the reply names the new harness",
+      substrate:
+        "sessions.harness is the new harness; the assignment row is still `open` with the same holderKey; the following turn row is `delivered` and ran on the new harness"
+    },
+    %{
       journey: "J7",
       step: "14",
       label: "restart resilience",
@@ -264,6 +308,25 @@ defmodule Tightbeam.ClientE2E.Journeys do
         "when" => %{"text" => "uname -s"},
         "reply" => %{"shell" => "uname -s"},
         "then" => %{"text" => "", "echo" => true}
+      },
+      %{
+        "id" => "J1 files",
+        "when" => %{"text" => "Read the attached file e2e-note.txt"},
+        "reply" => %{"shell" => "cat .tightbeam/attachments/*/*e2e-note.txt"},
+        "then" => %{"text" => "", "echo" => true}
+      }
+    ],
+    # Each rule needs the poster's name, as the agent's prompt carries it.
+    "J2" => [
+      %{
+        "id" => "J2 Alex",
+        "when" => %{"text" => "[from Alex]\n\nReply with exactly: HELLO ALEX"},
+        "reply" => %{"text" => "HELLO ALEX"}
+      },
+      %{
+        "id" => "J2 Robin",
+        "when" => %{"text" => "[from Robin]\n\nReply with exactly: HELLO ROBIN"},
+        "reply" => %{"text" => "HELLO ROBIN"}
       }
     ],
     "J3" => [
@@ -296,6 +359,20 @@ defmodule Tightbeam.ClientE2E.Journeys do
         "id" => "J5 DONE",
         "when" => %{"text" => "say exactly: DONE"},
         "reply" => %{"text" => "DONE"}
+      }
+    ],
+    # The first prompt after a switch can quote the conversation so far, so the
+    # later step's rule comes first.
+    "J6" => [
+      %{
+        "id" => "J6 after Chat switch",
+        "when" => %{"text" => "say exactly: SWITCHED BY CHAT"},
+        "reply" => %{"text" => "SWITCHED BY CHAT"}
+      },
+      %{
+        "id" => "J6 after tune",
+        "when" => %{"text" => "say exactly: SWITCHED BY TUNE"},
+        "reply" => %{"text" => "SWITCHED BY TUNE"}
       }
     ],
     "J7" => [
@@ -333,6 +410,16 @@ defmodule Tightbeam.ClientE2E.Journeys do
   def fake_model_rules(ids) do
     ids |> Enum.flat_map(&Map.get(@fake_model_rules, &1, [])) |> Enum.uniq_by(& &1["id"])
   end
+
+  # A 32x32 red square: small enough that a harness passes it on unchanged.
+  @image Base.decode64!(
+           "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mM4ISdHU8QwasGoBaMWjFow" <>
+             "asGoBaMWjFowasGoBaMWDBULACXLED1gHZEpAAAAAElFTkSuQmCC"
+         )
+
+  @doc "The PNG J1 sends, for a test that checks what the model was given."
+  @spec image() :: binary()
+  def image, do: @image
 
   @doc """
   Runs one journey, returning the updated context and its scorecard rows.
@@ -458,7 +545,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
           Scorecard.pass("4", "tool use", journey: "J1")
       end
 
-    {ctx, [converse, tool]}
+    {ctx, files} = j1_files(ctx)
+    {ctx, [converse, tool, files]}
   end
 
   # --- J2: lifecycle -----------------------------------------------------------
@@ -476,19 +564,23 @@ defmodule Tightbeam.ClientE2E.Journeys do
     session_key = get_in(created, ["stream", "sessionKey"]) || created["sessionKey"]
 
     if status not in [200, 201] or is_nil(session_key) do
+      {ctx, people} = j2_two_people(ctx)
+
       {ctx,
        [
          Scorecard.fail("5", "create stream", "POST /api/streams → #{status} #{inspect(created)}",
            journey: "J2"
          ),
+         people,
          Scorecard.incomplete("6", "rename stream", "no stream to rename", journey: "J2"),
          Scorecard.incomplete("7", "retire stream", "no stream to retire", journey: "J2")
        ]}
     else
       {ctx, create} = j2_create(ctx, watermark, session_key)
+      {ctx, people} = j2_two_people(ctx)
       {ctx, rename} = j2_rename(ctx, session_key)
       {ctx, retire} = j2_retire(ctx, session_key)
-      {ctx, [create, rename, retire]}
+      {ctx, [create, people, rename, retire]}
     end
   end
 
@@ -1263,7 +1355,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
         journey: "J6"
       )
 
-    {ctx, [new_row, compact_row, model_row, change_row, footer_row]}
+    {ctx, switch_rows} = j6_harness_switches(ctx)
+
+    {ctx, [new_row, compact_row, model_row, change_row, footer_row | switch_rows]}
   end
 
   # --- J7: restart resilience (SMOKE 14, 15) -----------------------------------
@@ -1787,6 +1881,251 @@ defmodule Tightbeam.ClientE2E.Journeys do
   end
 
   def decode_contract_gaps(_), do: ["<no session-status payload>"]
+
+  # Steps 13d and 13e: Main moves to another harness and back while it holds an
+  # open assignment. The way out is the CLI's `tune`; the way back is the
+  # request Chat's model choice makes.
+  defp j6_harness_switches(ctx) do
+    home = Substrate.session(ctx.base_dir, ctx.main_key)
+    {_status, options} = SimClient.get(ctx.client, "/api/org-options")
+    models = get_in(options, ["models", home["host"]]) || %{}
+
+    others =
+      for harness <- options["harnesses"] || [],
+          harness != home["harness"],
+          model = List.first(models[harness] || []),
+          do: {harness, model}
+
+    case open_assignment(ctx) do
+      {:error, reason} ->
+        {ctx,
+         [
+           j6_switch_fail("13d", "no assignment to hold across the switch: #{reason}"),
+           Scorecard.incomplete("13e", "harness switch from Chat", "no assignment was opened",
+             journey: "J6"
+           )
+         ]}
+
+      {:ok, assignment} ->
+        back = {
+          home["harness"],
+          %{
+            "model" => home["model"],
+            "context" => blank_to_nil(home["modelContext"]),
+            "effort" => blank_to_nil(home["thinkingLevel"])
+          }
+        }
+
+        {ctx, out_row} =
+          j6_switch(
+            ctx,
+            "13d",
+            others,
+            assignment,
+            &tune_by_cli/3,
+            "say exactly: SWITCHED BY TUNE"
+          )
+
+        {ctx, back_row} =
+          if out_row.status == :pass do
+            j6_switch(
+              ctx,
+              "13e",
+              [back],
+              assignment,
+              &tune_as_chat/3,
+              "say exactly: SWITCHED BY CHAT"
+            )
+          else
+            {ctx,
+             Scorecard.incomplete(
+               "13e",
+               "harness switch from Chat",
+               "step 13d did not leave Main on another harness",
+               journey: "J6"
+             )}
+          end
+
+        {ctx, [out_row, back_row]}
+    end
+  end
+
+  # Tries the targets in order: a harness this org is not signed in to refuses
+  # the change, and the next one is tried.
+  defp j6_switch(ctx, step, targets, assignment, change, prompt) do
+    {:ok, before} = SimClient.history(ctx.client, ctx.main_key)
+
+    outcome =
+      Enum.reduce_while(targets, {:refused, []}, fn {harness, model}, {:refused, refused} ->
+        case change.(ctx, harness, model) do
+          {:ok, %{"ok" => true}} ->
+            {:halt, {:ok, harness}}
+
+          {:ok, %{"code" => code}} when code in ~w(credential_unavailable host_unready) ->
+            {:cont, {:refused, ["#{harness}: #{code}" | refused]}}
+
+          other ->
+            {:halt, {:error, "the change to #{harness} was not accepted: #{inspect(other)}"}}
+        end
+      end)
+
+    case outcome do
+      {:ok, harness} ->
+        j6_after_switch(ctx, step, harness, before, assignment, prompt)
+
+      {:error, reason} ->
+        {ctx, j6_switch_fail(step, reason)}
+
+      {:refused, refused} ->
+        {ctx,
+         Scorecard.incomplete(
+           step,
+           j6_switch_label(step),
+           "no second harness on this host can take the session (#{Enum.join(refused, ", ")})",
+           journey: "J6"
+         )}
+    end
+  end
+
+  defp j6_after_switch(ctx, step, harness, before, assignment, prompt) do
+    status = await_status_harness(ctx, harness, System.monotonic_time(:millisecond) + 30_000)
+    stored = Substrate.session(ctx.base_dir, ctx.main_key)["harness"]
+    {:ok, kept} = SimClient.history(ctx.client, ctx.main_key)
+    {ctx, result} = observe_turn(ctx, ctx.main_key, prompt)
+    {:ok, later} = SimClient.history(ctx.client, ctx.main_key)
+    {_status, shown} = SimClient.get(ctx.client, "/api/assignments/#{assignment}")
+    row = Substrate.assignment(ctx.base_dir, assignment)
+    held = {"open", ctx.main_key}
+
+    error =
+      cond do
+        status != harness ->
+          "session-status shows #{inspect(status)}, not #{harness}"
+
+        stored != harness ->
+          "sessions.harness is #{inspect(stored)}, not #{harness}"
+
+        (lost = lost_messages(before, kept) ++ lost_messages(before, later)) != [] ->
+          "history lost or changed messages from before the switch: #{inspect(Enum.uniq(lost))}"
+
+        result.error ->
+          "the post after the switch: #{result.error}"
+
+        result.reply["harness"] != harness ->
+          "the reply names #{inspect(result.reply["harness"])}, not #{harness}"
+
+        result.turn["harness"] != harness ->
+          "the turn ran on #{inspect(result.turn["harness"])}, not #{harness}"
+
+        {shown["item"]["state"], shown["item"]["holderKey"]} != held ->
+          "GET /api/assignments/:id shows #{inspect(shown)}"
+
+        {row["state"], row["holderKey"]} != held ->
+          "the assignment row is #{inspect(row)}"
+
+        true ->
+          nil
+      end
+
+    if error,
+      do: {ctx, j6_switch_fail(step, error)},
+      else:
+        {ctx,
+         Scorecard.pass(step, j6_switch_label(step),
+           journey: "J6",
+           note: "answered by #{harness}"
+         )}
+  end
+
+  defp j6_switch_label("13d"), do: "harness switch by tune"
+  defp j6_switch_label("13e"), do: "harness switch from Chat"
+
+  defp j6_switch_fail(step, reason),
+    do: Scorecard.fail(step, j6_switch_label(step), reason, journey: "J6")
+
+  defp await_status_harness(ctx, harness, deadline) do
+    {_status, body} =
+      SimClient.get(ctx.client, "/api/session-status", sessionKey: ctx.main_key)
+
+    shown = get_in(body, ["display", "harness"])
+
+    if shown == harness or System.monotonic_time(:millisecond) >= deadline do
+      shown
+    else
+      Process.sleep(500)
+      await_status_harness(ctx, harness, deadline)
+    end
+  end
+
+  # The ids of `before` that `now` no longer has with the same role and text.
+  defp lost_messages(before, now) do
+    now = Map.new(now, &{&1["id"], {&1["role"], &1["content"]}})
+    for m <- before, now[m["id"]] != {m["role"], m["content"]}, do: m["id"]
+  end
+
+  defp open_assignment(ctx) do
+    params = %{"subject" => "Held across a harness switch", "effectKind" => "coordination"}
+
+    case dispatch(ctx, "assign", ctx.main_key, params) do
+      {:ok, result} ->
+        case result["id"] || get_in(result, ["assignment", "id"]) do
+          id when is_binary(id) -> {:ok, id}
+          _ -> {:error, "assign answered #{inspect(result)}"}
+        end
+
+      {:error, reason} ->
+        {:error, inspect(reason)}
+    end
+  end
+
+  # The packaged CLI, bound to this gateway by its base directory. Nothing the
+  # caller's shell says about another install reaches it.
+  defp tune_by_cli(ctx, harness, model) do
+    inherited =
+      for {name, _} <- System.get_env(),
+          String.starts_with?(name, ["TIGHTBEAM_", "RELEASE_"]),
+          do: {name, nil}
+
+    env =
+      Map.merge(Map.new(inherited), %{
+        "TIGHTBEAM_BASE_DIR" => ctx.base_dir,
+        "TIGHTBEAM_SESSION_DISCOVERY_ROOT" => ctx.base_dir
+      })
+
+    args =
+      ["tune", "--session", ctx.main_key, "--as-user", ctx.client.user_id] ++
+        ["--harness", harness, "--model", model["model"]] ++
+        if(effort = tune_effort(model), do: ["--effort", effort], else: [])
+
+    {out, code} =
+      System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
+        cd: ctx.base_dir,
+        stderr_to_stdout: true,
+        env: Map.to_list(env)
+      )
+
+    case JSON.decode(out) do
+      {:ok, body} when is_map(body) -> {:ok, body}
+      _ -> {:error, {code, out}}
+    end
+  end
+
+  defp tune_as_chat(ctx, harness, model) do
+    params =
+      %{"setting" => "set_harness", "harness" => harness, "model" => model["model"]}
+      |> then(&if(c = model["context"], do: Map.put(&1, "context", c), else: &1))
+      |> then(&if(e = tune_effort(model), do: Map.put(&1, "effort", e), else: &1))
+
+    dispatch(ctx, "tune", ctx.main_key, params)
+  end
+
+  # The effort a model row carries, or one the model offers.
+  defp tune_effort(%{"effort" => effort}) when is_binary(effort), do: effort
+
+  defp tune_effort(%{"efforts" => [_ | _] = efforts}),
+    do: if("medium" in efforts, do: "medium", else: hd(efforts))
+
+  defp tune_effort(_model), do: nil
 
   # --- J7 helpers -------------------------------------------------------------
 
@@ -2442,14 +2781,14 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
   # The ⌥ CLI path expressed over the gateway's own facade: /agent/dispatch with
   # the org cliToken, which is what `tb wake` posts.
-  defp wake(ctx, params) do
+  defp wake(ctx, params), do: dispatch(ctx, "wake", ctx.main_key, params)
+
+  # `/agent/dispatch` as the client's user, on `session_key` when the verb
+  # takes one.
+  defp dispatch(ctx, verb, session_key, params) do
     with {:ok, token} <- Substrate.cli_token(ctx.base_dir) do
-      body = %{
-        "verb" => "wake",
-        "sessionKey" => ctx.main_key,
-        "asUser" => ctx.client.user_id,
-        "params" => params
-      }
+      body = %{"verb" => verb, "asUser" => ctx.client.user_id, "params" => params}
+      body = if session_key, do: Map.put(body, "sessionKey", session_key), else: body
 
       case SimClient.post_json_as(ctx.client, token, "/agent/dispatch", body) do
         {200, response} -> {:ok, response["result"] || response}
@@ -2465,7 +2804,223 @@ defmodule Tightbeam.ClientE2E.Journeys do
     end
   end
 
+  # --- J1 helpers -------------------------------------------------------------
+
+  # Step 4b: a person sends an image and a text file in one message. Only an
+  # agent that was given the file can report the one-time text inside it.
+  defp j1_files(ctx) do
+    nonce = "note-#{System.unique_integer([:positive])}-#{System.os_time()}"
+    sent = [{"e2e-red.png", "image/png", @image}, {"e2e-note.txt", "text/plain", nonce <> "\n"}]
+
+    uploads =
+      Enum.map(sent, fn {name, type, bytes} -> SimClient.upload(ctx.client, name, type, bytes) end)
+
+    if Enum.all?(uploads, &match?({:ok, _}, &1)) do
+      attachments = Enum.map(uploads, &elem(&1, 1))
+
+      prompt =
+        "I attached a picture and a file. Read the attached file e2e-note.txt and reply with " <>
+          "exactly its contents and nothing else."
+
+      {ctx, result} = observe_turn(ctx, ctx.main_key, prompt, attachments)
+      error = result.error || j1_files_error(ctx, result, nonce, sent, attachments)
+
+      if error,
+        do: {ctx, Scorecard.fail("4b", "image and file", error, journey: "J1")},
+        else: {ctx, Scorecard.pass("4b", "image and file", journey: "J1")}
+    else
+      {ctx,
+       Scorecard.fail("4b", "image and file", "upload refused: #{inspect(uploads)}",
+         journey: "J1"
+       )}
+    end
+  end
+
+  defp j1_files_error(ctx, result, nonce, sent, attachments) do
+    cmid = result.client_message_id
+    ids = Enum.map(attachments, & &1["assetId"])
+    echo = result.frames |> Enum.find(&echo?(&1, cmid)) |> SimClient.message()
+    {:ok, history} = SimClient.history(ctx.client, ctx.main_key)
+    listed = Enum.find(history, &(&1["clientMessageId"] == cmid))["attachments"]
+    stored = Substrate.attachments(ctx.base_dir, cmid)
+    delivered = Substrate.attachment_outcomes(ctx.base_dir, cmid)
+
+    # What the person downloads is the file history lists, not the one sent.
+    downloads =
+      for {file, {_name, type, bytes}} <- Enum.zip(listed, sent),
+          got = SimClient.download(ctx.client, file["assetId"]),
+          got != {:ok, type, bytes},
+          do: {file["filename"], got}
+
+    cond do
+      Enum.map(echo["attachments"], & &1["assetId"]) != ids ->
+        "the echo names #{inspect(echo["attachments"])}, not the files sent"
+
+      not String.contains?(result.reply_text || "", nonce) ->
+        "the agent did not report the file's contents: #{inspect(result.reply_text)}"
+
+      Enum.map(listed, &{&1["assetId"], &1["filename"], &1["delivery"]["outcome"]}) !=
+          Enum.map(attachments, &{&1["assetId"], &1["filename"], "delivered"}) ->
+        "history lists #{inspect(listed)}"
+
+      Enum.map(stored, & &1["assetId"]) != ids ->
+        "the message row holds #{inspect(stored)}"
+
+      delivered != Map.new(ids, &{&1, "delivered"}) ->
+        "the stored delivery results are #{inspect(delivered)}"
+
+      downloads != [] ->
+        "downloads differ from what was sent: #{inspect(downloads)}"
+
+      true ->
+        nil
+    end
+  end
+
   # --- J2 helpers -------------------------------------------------------------
+
+  # Step 5b: two people in one chat. The chat belongs to the second person,
+  # who is not an admin, and the admin posts in it too.
+  defp j2_two_people(ctx) do
+    case j2_second_person(ctx) do
+      {:ok, second} ->
+        try do
+          j2_shared_chat(ctx, second)
+        after
+          SimClient.disconnect(second)
+        end
+
+      {:error, reason} ->
+        {ctx, j2_people_fail(reason)}
+    end
+  end
+
+  defp j2_second_person(ctx) do
+    device = "sim-second-#{System.unique_integer([:positive])}"
+    pair = fn -> SimClient.pair(ctx.host, ctx.port, device_id: device, claimed_name: "Robin") end
+
+    with {:pending, {:error, "pair_pending"}} <- {:pending, pair.()},
+         {:approve, {:ok, _}} <-
+           {:approve, dispatch(ctx, "approve-device", nil, %{"deviceId" => device})},
+         {:pair, {:ok, %{token: token}}} <- {:pair, pair.()},
+         {:connect, {:ok, second}} <-
+           {:connect,
+            SimClient.connect(ctx.host, ctx.port, token,
+              device_id: device,
+              cli_token: ctx.client.cli_token
+            )} do
+      row = Enum.find(Substrate.devices(ctx.base_dir), &(&1["deviceId"] == device))
+
+      if second.user_id != ctx.client.user_id and not second.is_admin and
+           row["status"] == "allowlisted" and row["userId"] == second.user_id do
+        {:ok, second}
+      else
+        SimClient.disconnect(second)
+
+        {:error,
+         "the second device enrolled as #{inspect({second.user_id, second.is_admin, row})}"}
+      end
+    else
+      {step, other} -> {:error, "the second person's #{step} answered #{inspect(other)}"}
+    end
+  end
+
+  defp j2_shared_chat(ctx, second) do
+    {status, created} =
+      SimClient.post_json(second, "/api/streams", %{
+        "displayName" => "Shared",
+        "idempotencyKey" => "client-e2e-shared-#{System.unique_integer([:positive])}"
+      })
+
+    case get_in(created, ["stream", "sessionKey"]) do
+      key when is_binary(key) ->
+        marks = {SimClient.mark(ctx.client), SimClient.mark(second)}
+
+        # Chat sends the name each person set on their own device.
+        first = SimClient.named(ctx.client, "Alex")
+        second = SimClient.named(second, "Robin")
+        texts = ["Reply with exactly: HELLO ALEX", "Reply with exactly: HELLO ROBIN"]
+        [first_text, second_text] = texts
+        {%{client: first}, first_post} = observe_turn(%{ctx | client: first}, key, first_text)
+        {%{client: second}, second_post} = observe_turn(%{ctx | client: second}, key, second_text)
+
+        first = SimClient.settle(first, ctx.settle_ms)
+        ctx = %{ctx | client: SimClient.named(first, nil)}
+
+        error =
+          first_post.error || second_post.error ||
+            j2_people_error(ctx, second, key, marks, Enum.zip([first_post, second_post], texts))
+
+        if error,
+          do: {ctx, j2_people_fail(error)},
+          else: {ctx, Scorecard.pass("5b", "two people", journey: "J2")}
+
+      _ ->
+        {ctx, j2_people_fail("the second person's POST /api/streams → #{status}")}
+    end
+  end
+
+  defp j2_people_error(ctx, second, key, {first_mark, second_mark}, posts) do
+    first = ctx.client
+    {:ok, first_history} = SimClient.history(first, key)
+    {:ok, second_history} = SimClient.history(second, key)
+    people = [{"user:" <> first.user_id, "Alex"}, {"user:" <> second.user_id, "Robin"}]
+
+    # Each post with its sender, the name Chat shows and its text, then the
+    # reply its own sender received.
+    expected =
+      for {{post, text}, {sender, name}} <- Enum.zip(posts, people),
+          cmid = post.client_message_id,
+          echo = post.frames |> Enum.find(&echo?(&1, cmid)) |> SimClient.message(),
+          part <- [
+            {:post, cmid, echo["id"], sender, name, text},
+            {:reply, cmid, post.reply["id"], post.reply["content"]}
+          ],
+          do: part
+
+    cmids = Enum.map(posts, fn {post, _text} -> post.client_message_id end)
+    replies = Enum.map(posts, fn {post, _text} -> post.reply["content"] end)
+
+    live = fn client, mark ->
+      client |> SimClient.frames_since(mark) |> Enum.map(&SimClient.message/1)
+    end
+
+    views = [
+      {"the first person's live messages", live.(first, first_mark)},
+      {"the second person's live messages", live.(second, second_mark)},
+      {"the first person's history", first_history},
+      {"the second person's history", second_history},
+      {"the message rows", Substrate.messages(ctx.base_dir, key)}
+    ]
+
+    if "" in replies or Enum.uniq(replies) != replies do
+      "the two replies cannot be told apart: #{inspect(replies)}"
+    else
+      Enum.find_value(views, fn {name, messages} ->
+        seen = messages |> Enum.flat_map(&conversation_part(&1, cmids)) |> Enum.uniq()
+        if seen != expected, do: "#{name} are #{inspect(seen)}, expected #{inspect(expected)}"
+      end)
+    end
+  end
+
+  # A post or reply of these posts' conversation, as `expected` above lists it.
+  defp conversation_part(%{"role" => "user", "clientMessageId" => cmid} = message, cmids) do
+    name = message["submitter"]["displayName"]
+
+    if cmid in cmids,
+      do: [{:post, cmid, message["id"], message["sender"], name, message["content"]}],
+      else: []
+  end
+
+  defp conversation_part(
+         %{"role" => "assistant", "replyToClientMessageId" => cmid} = message,
+         cmids
+       ),
+       do: if(cmid in cmids, do: [{:reply, cmid, message["id"], message["content"]}], else: [])
+
+  defp conversation_part(_message, _cmids), do: []
+
+  defp j2_people_fail(reason), do: Scorecard.fail("5b", "two people", reason, journey: "J2")
 
   defp j2_create(ctx, watermark, session_key) do
     {live, client} =
@@ -2645,10 +3200,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
   and what the substrate recorded. `error` is nil when every leg of J1's
   oracle held.
   """
-  @spec observe_turn(ctx(), String.t(), String.t()) :: {ctx(), map()}
-  def observe_turn(ctx, session_key, content) do
+  @spec observe_turn(ctx(), String.t(), String.t(), [map()]) :: {ctx(), map()}
+  def observe_turn(ctx, session_key, content, attachments \\ []) do
     watermark = SimClient.mark(ctx.client)
-    {:ok, client, cmid} = SimClient.post(ctx.client, session_key, content)
+    {:ok, client, cmid} = SimClient.post(ctx.client, session_key, content, attachments)
 
     # Wait for the frames that END the turn, then hand the whole SEQUENCE to
     # the oracle. Waiting per-frame from a shared watermark is what let a stale
@@ -2705,6 +3260,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
        client_message_id: cmid,
        frames: frames,
        watermark: watermark,
+       reply: reply,
        reply_text: reply && reply["content"],
        progress: progress,
        turn: turn,

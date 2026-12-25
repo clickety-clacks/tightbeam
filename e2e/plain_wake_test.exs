@@ -1,10 +1,13 @@
 defmodule Tightbeam.E2E.PlainWakeTest do
   # A program that brings messages to agents with plain `tightbeam wake` calls:
   # it may send one again after a lost answer, and the agent it names may have
-  # retired since. Every call is the packaged CLI against the packaged gateway.
+  # retired since. Agents also wait: for a fact, for their own turn to end, for
+  # another record, and for work they handed out. Every call is the packaged CLI
+  # against the packaged gateway.
   use Tightbeam.E2E.Case, area: "wakes", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.Substrate
+  alias Tightbeam.E2E.Scripted
 
   setup context do
     ctx = journey_ctx(context)
@@ -185,6 +188,120 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     assert_rows(ctx, rows)
   end
 
+  test "a fact wait fires on its own fact",
+       %{ctx: ctx, rows: rows, agent: agent} do
+    wait =
+      agent_cli!(
+        ctx,
+        agent,
+        ["wake", "--session", agent, "--prompt", "fact message", "--when-fact", "e2e.built"] ++
+          ["--when-scope", "mine"] ++ waiting()
+      )
+
+    assert_still_waiting(ctx, agent, wait, "fact message")
+
+    fact = ["condition", "--kind", "e2e.built", "--as-process", "builder", "--scope"]
+    cli!(ctx, fact ++ ["another"])
+    assert_still_waiting(ctx, agent, wait, "fact message")
+
+    cli!(ctx, fact ++ ["mine"])
+    assert await_turn(ctx, agent, "fact message")["content"] =~ "[woke: fact e2e.built/mine]"
+    assert_arrived_once(ctx, agent, "fact message")
+    assert_rows(ctx, rows)
+  end
+
+  test "an after-turn wait fires when the agent's turn ends",
+       %{ctx: ctx, rows: rows, lead: lead, agent: agent} do
+    work = assign!(ctx, lead, agent)
+    release = Path.join(ctx.sandbox.dir, "end-the-turn")
+
+    # The agent registers the wait from its own turn, which then goes on until
+    # the test ends it.
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "rules" => [
+        %{
+          "id" => "after-turn",
+          "when" => %{"text" => "take the first step"},
+          "reply" => %{
+            "shell" =>
+              "tightbeam wake --session '#{agent}' --assignment '#{work}' --after-turn " <>
+                "--wait-reason 'One step at a time' --prompt 'after-turn message' && " <>
+                "while [ ! -e '#{release}' ]; do sleep 0.2; done"
+          },
+          "then" => %{"text" => "First step done.", "echo" => true}
+        }
+      ],
+      "default" => %{"text" => "OK"}
+    })
+
+    cli!(
+      ctx,
+      ["wake", "--session", agent, "--prompt", "take the first step", "--as-process", "courier"]
+    )
+
+    waiting = "SELECT wakeId FROM wakes WHERE prompt='after-turn message'"
+    assert [wait] = await_rows(ctx, waiting), "the agent's turn registered no wait"
+
+    # The agent's turn is still going, so another agent's message is the one
+    # that shows the gateway delivering meanwhile.
+    assert_still_waiting(ctx, lead, wait, "after-turn message")
+    assert [%{"status" => "running"}] = turns(ctx, agent, "take the first step")
+
+    File.write!(release, "")
+    next = await_turn(ctx, agent, "after-turn message")
+    assert next["content"] =~ "path after-turn;"
+    assert [%{"status" => "delivered"} = first] = turns(ctx, agent, "take the first step")
+    assert next["startedAt"] >= first["endedAt"]
+    assert_arrived_once(ctx, agent, "after-turn message")
+    assert_rows(ctx, rows)
+  end
+
+  test "a wait on another record fires when that record gets there",
+       %{ctx: ctx, rows: rows, lead: lead, agent: agent} do
+    waiting_work = assign!(ctx, lead, agent)
+    awaited = assign!(ctx, ctx.main_key, lead)
+
+    predicate =
+      JSON.encode!(%{
+        "conditions" => [%{"fact" => "assignment.state", "op" => "eq", "value" => "closed"}],
+        "bindings" => %{"assignmentId" => awaited},
+        "resolverRef" => %{"kind" => "assignment", "id" => awaited}
+      })
+
+    wait =
+      agent_cli!(
+        ctx,
+        agent,
+        ["wake", "--session", agent, "--assignment", waiting_work, "--predicate", predicate] ++
+          ["--prompt", "record message"] ++ waiting()
+      )
+
+    # Progress changes the record without bringing it to the awaited state.
+    attest!(ctx, lead, awaited, "progress")
+    assert_still_waiting(ctx, agent, wait, "record message")
+
+    attest!(ctx, lead, awaited, "completion")
+    assert await_turn(ctx, agent, "record message")["content"] =~ "path success;"
+    assert_arrived_once(ctx, agent, "record message")
+    assert_rows(ctx, rows)
+  end
+
+  test "completing an assignment wakes the session that opened it",
+       %{ctx: ctx, rows: rows, lead: lead, agent: agent} do
+    work = assign!(ctx, lead, agent)
+    notice = "terminal-child-owner-notification%assignment_id=\"#{work}\""
+
+    attest!(ctx, agent, work, "progress")
+    deliver_meanwhile(ctx, lead)
+    assert wakes(ctx, notice) == []
+    assert turns(ctx, lead, notice) == []
+
+    attest!(ctx, agent, work, "completion")
+    assert await_turn(ctx, lead, notice)["content"] =~ ~s(outcome="completed")
+    assert_arrived_once(ctx, lead, notice)
+    assert_rows(ctx, rows)
+  end
+
   defp spawn!(ctx, name, caller) do
     spawned =
       cli!(
@@ -194,6 +311,64 @@ defmodule Tightbeam.E2E.PlainWakeTest do
       )
 
     spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+  end
+
+  # Far longer than the test, so a wait that fires did not run out.
+  defp waiting, do: ["--fallback-after", "6h", "--wait-reason", "Waiting for the e2e test"]
+
+  defp assign!(ctx, opener, holder),
+    do: agent_cli!(ctx, opener, ["assign", "--session", holder, "--subject", "E2E work"])["id"]
+
+  defp attest!(ctx, holder, assignment, kind),
+    do: agent_cli!(ctx, holder, ["attest", assignment, "--kind", kind, "--note", "E2E"])
+
+  # Has `session` run a turn on a message sent now, then checks the wait has
+  # not fired: a wait that had would be marked fired, even with its agent busy.
+  defp assert_still_waiting(ctx, session, %{"wakeId" => id}, text) do
+    deliver_meanwhile(ctx, session)
+
+    assert [%{"state" => "pending", "firedAt" => nil}] =
+             Substrate.query(
+               ctx.base_dir,
+               "SELECT state, firedAt FROM wakes WHERE wakeId='#{id}'"
+             )
+
+    assert Substrate.query(ctx.base_dir, "SELECT seq FROM turns WHERE prompt LIKE '%#{text}%'") ==
+             []
+  end
+
+  defp deliver_meanwhile(ctx, session) do
+    text = "meanwhile #{System.unique_integer([:positive])}."
+    cli!(ctx, ["wake", "--session", session, "--prompt", text, "--as-process", "courier"])
+    await_turn(ctx, session, text)
+  end
+
+  # Waits until the session has finished a turn on the message; returns the turn
+  # with the message as the agent got it.
+  defp await_turn(ctx, session, text, tries \\ 240) do
+    case turns(ctx, session, text) do
+      [%{"status" => "delivered"} = turn] ->
+        turn
+
+      unfinished when tries > 0 ->
+        assert Enum.all?(unfinished, &(&1["status"] in ["queued", "running"])),
+               "#{text}: #{inspect(unfinished)}"
+
+        Process.sleep(500)
+        await_turn(ctx, session, text, tries - 1)
+
+      unfinished ->
+        flunk("#{session} finished no turn on #{text}: #{inspect(unfinished)}")
+    end
+  end
+
+  defp turns(ctx, session, text) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT t.status, t.startedAt, t.endedAt, m.content FROM turns t " <>
+        "JOIN messages m ON m.id=t.messageId " <>
+        "WHERE t.sessionKey='#{session}' AND m.content LIKE '%#{text}%'"
+    )
   end
 
   # Waits for the message, then returns the one copy of it.
@@ -228,15 +403,38 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     )
   end
 
-  defp cli!(ctx, args) do
-    {out, code} = cli(ctx, args, false)
+  # Runs the command as the agent itself, with its own credential.
+  defp agent_cli!(ctx, session, args), do: cli!(ctx, args, session_dir(ctx, session))
+
+  # A session's workdir: the CLI finds the session's credential there.
+  defp session_dir(ctx, session) do
+    [%{"cliToken" => token}] =
+      Substrate.query(
+        ctx.base_dir,
+        "SELECT cliToken FROM sessions WHERE sessionKey='#{session}'"
+      )
+
+    name = :crypto.hash(:sha256, session) |> Base.encode16(case: :lower) |> binary_part(0, 12)
+    dir = Path.join([ctx.sandbox.dir, "agents", name])
+    File.mkdir_p!(dir)
+
+    File.write!(
+      Path.join(dir, ".tightbeam-session"),
+      JSON.encode!(%{url: "http://127.0.0.1:#{ctx.port}", token: token, sessionKey: session})
+    )
+
+    dir
+  end
+
+  defp cli!(ctx, args, dir \\ nil) do
+    {out, code} = cli(ctx, args, false, dir)
     assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
     JSON.decode!(out)
   end
 
-  defp cli(ctx, args, stderr_to_stdout \\ true) do
+  defp cli(ctx, args, stderr_to_stdout \\ true, dir \\ nil) do
     System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
-      cd: ctx.sandbox.dir,
+      cd: dir || ctx.sandbox.dir,
       stderr_to_stdout: stderr_to_stdout,
       env: cli_env(ctx)
     )

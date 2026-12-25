@@ -45,6 +45,34 @@ in this directory checks this as the `scratch_only` operation: it runs the harne
 `.tightbeam-session` and fails the cell if the decoy's listener is contacted.
 Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
 
+## Cells: the action and the reusable workflow
+
+`action.yml` (and `.github/workflows/harklight-compat.yml`, which calls it) runs one cell: one Tightbeam,
+one Agent and one Server. Its `scenarios` input (`scenarios` in the workflow) is a comma-separated list,
+`compat` by default; each scenario is a separate harness run in the same cell:
+
+- `compat`: the compatibility set above, with `--legacy-dir`.
+- `agent-upgrade`: the in-place upgrade (`--baseline-agent-binary`) from this cell's Agent to the
+  current Agent release and back. It needs `agent-release` to be an older Agent release tag; otherwise
+  its row is `not_run`.
+- `incompatibility`: the reports described under Opt-in scenarios, with the Agent 0.1 release that
+  `fetch.sh --legacy` downloads as `--mismatch-agent-binary`.
+- any other name: that opt-in scenario (`--scenario NAME`), for example `direct-sends` or `shared-feed`.
+
+`cell.json` keeps one entry per scenario in `scenarios` (`name`, `passed`, the number of operations and
+those not passing) and every operation in `operations`, each with its `scenario`. The compatibility set
+keeps its operation names; another scenario's operations are named `<scenario>/<operation>`. The decoy
+check (`scratch_only`) covers the whole cell. A cell passes only when every scenario passed, and
+`supportEvidence` is true only when the cell ran `compat`. `declare.mjs` lists a version as supported
+from cells whose `compat` scenario and `scratch_only` check passed; the other scenarios are report rows
+and never remove a version (Harklight Release's ruling; a change to this rule goes back to the release
+owners). A cell that runs only `incompatibility` never counts.
+
+Tightbeam's release candidate runs Agent {previous, current} × Server {previous, current}, and the
+Agent it ships against both Servers, each with `compat,direct-sends,shared-feed`; the previous-Agent
+cells add `agent-upgrade`. One more cell runs `incompatibility`; its label does not start with
+`candidate-`, so publishing does not read it. Every cell is report only.
+
 ## Opt-in scenarios
 
 `--scenario NAME` runs one long scenario instead of the compatibility set, with its own operations.
@@ -66,10 +94,11 @@ The compatibility cells never run these.
   stopped (never opened, an unservable saved position, and an earlier conversation that opens only by
   `harklight-retry`), the person sends Chat and answers before the gateway starts. Each waiting Chat and each
   waiting answer reaches the sending session exactly once, the earlier conversation shows nothing before its
-  retry, and a further restart replays neither. For a conversation whose listener is down while the person answers,
-  `harklight-listener-restore` is accepted (`requested`, listener `active` or `restoring`) and the waiting answer
-  reaches the session exactly once. The gateway also restarts unavailable listeners when it starts, so the
-  scenario does not require that the answer arrive only after the restore. The Server runs with
+  retry, and a further restart replays neither. An answer waiting when the gateway restarts is delivered once by the
+  gateway's own startup recovery. With the gateway running, a conversation whose listener cannot start (the Agent
+  refuses `listen` for it until the gateway's retries have backed off past a minute) gets no turn for the person's
+  answer; once the Agent works again, its session's `harklight-listener-restore` (`requested`) starts the listener
+  at once and the answer arrives exactly once, well before the gateway's next retry would. The Server runs with
   `ATTENTION_SERVER_TEST_PROGRESS_REMINDER_MS`, so a Progress message not updated by its due time (half a minute)
   gives its sender exactly one reminder wake, which the gateway acknowledges. With two open decision requests and
   no briefing for either, `harklight-briefings-catchup --limit 1` admits one and stages the other, and
@@ -84,7 +113,11 @@ The compatibility cells never run these.
   its key and journal and completes when the Server is back.
 - `threads` (about two minutes): `harklight-send --thread` stores the value on the message exactly as given,
   and the message keeps it when it is revised, when its Progress is updated, when the person answers it, and
-  when its send lost the response and was settled.
+  when its send lost the response and was settled. A send without `--thread`, and the settlement of one
+  that lost its response, report the thread the Server assigned as a top-level `thread` with the Agent's
+  `thread_reminder` naming it; a send with `--thread` reports neither. Against a Server older than 0.2.95,
+  which assigns no thread, the result carries neither; an Agent older than 0.2.52 does not report the
+  assigned thread, so its `send.thread` and `settle.thread` rows fail and name both versions.
 - `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
   `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
@@ -109,6 +142,52 @@ The compatibility cells never run these.
   question, the scenario verifies it in the person inbox and answers it.
   This scenario uses the actual bundled Agent, which must match `--agent-binary`; it does not
   replace it with the compatibility recording shim.
+- `accounts` (about five minutes, needs Agent 0.2.30 or newer and the released Server's
+  `--stack-fixture`): the gateway's own connection is made with `tightbeam harklight-agent setup --server`,
+  approved in the browser, in identity and state directories its environment names outside the Tightbeam base,
+  with no CA or port override. A second Server person and a second Tightbeam user follow. That user runs `tightbeam
+  harklight-connect` against the self-hosted Server, the person approves it in the browser, and the user
+  chooses it with `harklight-default` and records it with `user-account-add harklight`. A session of that user
+  finds the account in `tightbeam user-accounts` and sends to it: the message is in that person's feed and not
+  the gateway owner's, and the person's Chat and answer each wake that session exactly once. The user's send
+  without `--account` reaches that person, the gateway owner's send without `--account` still reaches the owner,
+  and the gateway process is the same throughout. After a gateway restart, and then after a Server restart,
+  with no other action, Chat on the conversation opened before reaches its session once and new sends on both
+  connections round-trip. Reset A wipes the Tightbeam base and keeps the Agent identity, Reset B deletes
+  Tightbeam's Agent identity and state and the Server owner revokes that connection; after each, the documented
+  steps alone (`add-user`, `onboard`, `spawn`; for Reset B the same `tightbeam harklight-agent setup --server`
+  and a gateway start) make a send's Chat and answer wake the sender once again.
+- `decision-relay` (about eight minutes, needs Agent 0.2.30 or newer and the released Server's
+  `--stack-fixture`): the decision requests Tightbeam files while every coordinator is held go to the owner's
+  Harklight through the bundled relay. Two admin users each get a session of a `deliverator` archetype on pi,
+  and the fake model answers both with a used-up plan, so Tightbeam holds the pi route and files a request per
+  admin, five minutes apart. With no Harklight connection the relay says it is off and sends nothing. After
+  `tightbeam harklight-agent setup --server` and a gateway restart, the open request reaches the owner's inbox,
+  still exactly once after another restart. The owner's tap is recorded once as the ruling (one
+  `escalation-ruled` fact, by the relay program, Harklight result `applied`); the raiser of these requests is
+  Tightbeam itself, so no session is woken. The next request still goes out after gateway and Server restarts.
+  Moved with `TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT` to a named account set up the same way, the relay
+  sends that request from the named connection, takes the default connection's message down, and records the
+  tap there once (Harklight result `applied` again). **Not covered yet:** that tapping "retry now" starts the
+  retry. Tightbeam offers that choice only for Claude and Codex routes, which this harness does not run yet;
+  a follow-up adds it.
+- `agent-upgrade` (a few minutes, needs `--baseline-agent-binary`): the in-place upgrade from the
+  baseline Agent to `--agent-binary` and back, the same checks the compatibility set adds when given a
+  baseline.
+- `incompatibility` (about twenty minutes): three gateways, each with a Main session seeded the way
+  `tightbeam setup` seeds it. In the first two, the Agent under test answers `--version` with 9.9.9, a
+  version outside any compatibility statement, and does everything else itself: Main gets exactly one
+  "untested Agent" FYI, across a gateway restart that asks the Agent its version again, no incompatibility report, and Chat and an answer
+  still reach the session. One runs with the listener's defaults (`incompat.untested_notice_default`),
+  the other with `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true` (`incompat.untested_notice`). The default row,
+  and `incompat.mismatch_report`'s check that the report names the Agent's version, are red for a
+  Tightbeam package without work item wi_121753a8 (PR #1655, on main, not yet in a release): before it,
+  the default listener does not ask the Agent its version. In the third, a conversation is opened with the Agent under test, then the
+  installed Agent is replaced by one that runs `listen` with `--mismatch-agent-binary` (the real Agent
+  0.1.16, which refuses the listener's flags) and everything else with the Agent under test. After a
+  gateway restart Main gets exactly one incompatibility report (a blocker) naming the refused flag, and
+  ten minutes later the conversation's receiver gets its stopped-listening notice carrying the Agent's
+  own refusal text, which shows in that session's transcript.
 - `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:
@@ -118,7 +197,8 @@ The compatibility cells never run these.
   the foreground, with the service manager's commands stood in for) delivers each Chat and answer. An Agent before
   0.2.51 hands it to `tightbeam harklight-capture`; 0.2.51 and newer, when the gateway advertises
   `wake-successor-v1`, send a keyed plain wake (`tightbeam wake --key [device id, event]`) to the sending session.
-  Each event's delivery is read from the gateway's own records and must be the one the Agent that started the
+  Each event's delivery is read from the gateway's own records (exactly one wake, to the intended session and no
+  other, checked when it arrives and again at the end of the run) and must be the one the Agent that started the
   conversation uses: a conversation started on the older Agent keeps capture after the Agent is upgraded in place
   to the newer, whose new conversations use keyed wakes, and the same keyed wake sent again returns the first
   wake and makes no second turn. Chat wakes the sender once and a reply sent as the delivery says (the command

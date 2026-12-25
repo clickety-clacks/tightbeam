@@ -5,17 +5,26 @@
 defmodule Tightbeam.E2E.ConverseTest do
   use Tightbeam.E2E.Case, area: "converse"
 
-  test "J1 converse and tool use", context do
+  alias Tightbeam.ClientE2E.Journeys
+  alias Tightbeam.E2E.Scripted
+
+  test "J1 converse, tool use, image and file", context do
     ctx = journey_ctx(context)
-    {ctx, rows} = walk(ctx, ["J0", "J1"])
+    image = Base.encode64(Journeys.image())
+    {ctx, rows} = walk(ctx, ["J0", "J1"], %{"probes" => %{"image" => image}})
     assert_rows(ctx, rows)
+
+    # The harness gave the model the picture itself.
+    requests = Enum.filter(Scripted.requests(ctx.sandbox.scripted), &(&1["rule"] == "J1 files"))
+    assert requests != []
+    assert Enum.all?(requests, &(&1["probes"] == ["image"])), inspect(requests)
   end
 end
 
 defmodule Tightbeam.E2E.StreamsTest do
   use Tightbeam.E2E.Case, area: "streams"
 
-  test "J2 create, rename and retire a stream", context do
+  test "J2 create, share, rename and retire a stream", context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0", "J2"])
     assert_rows(ctx, rows)
@@ -55,10 +64,23 @@ end
 defmodule Tightbeam.E2E.SlashCommandsTest do
   use Tightbeam.E2E.Case, area: "slash-commands"
 
-  test "J6 slash text and model change", context do
+  alias Tightbeam.E2E.Scripted
+
+  # The model API each harness's CLI calls, as the scripted server logs it.
+  @apis %{"claude" => "anthropic", "codex" => "responses"}
+
+  test "J6 slash text, model change and harness switches", context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0", "J6"])
     assert_rows(ctx, rows)
+
+    # Each switched turn's model request came from the other harness's CLI.
+    own = @apis[ctx.leg.harness]
+    [other] = Map.values(@apis) -- [own]
+    requests = Scripted.requests(ctx.sandbox.scripted)
+    served = fn rule -> for(r <- requests, r["rule"] == rule, uniq: true, do: r["api"]) end
+    assert served.("J6 after tune") == [other]
+    assert served.("J6 after Chat switch") == [own]
   end
 end
 

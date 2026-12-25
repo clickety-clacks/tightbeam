@@ -2,14 +2,21 @@
 #   tightbeam rule set --role <anchor-role> --file e2e-on-code-completion.toml
 # It covers assignments opened inside that role's subtree. Requires the
 # subtree_rules feature flag and the uncle-enzo bundle, which declares the
-# two attest mementos it reads.
+# attest memento it reads.
+#
+# A code assignment completes only when a separate E2E-modification agent has
+# answered for its end-to-end tests, or the builder says why the change has no
+# behavior to test. The separate agent holds an assignment opened with
+# `--reviews <builder's assignment>` and files a verdict on it: `e2e-updated` or
+# `no-e2e-needed`. The builder's own verdicts do not count.
 [[rule]]
 name = "e2e-on-code-completion"
 verb = "attest"
-text = "Say which end-to-end test this code change added or changed, or why it needs none: add --memento uncle-enzo/e2e-updated=<e2e tests you added or changed> or --memento uncle-enzo/no-e2e-needed=<reason> to the completion attest."
+external_producer = true
+text = "A separate E2E-modification agent (role e2e-mod-<product>:<slug>) must answer for this change's end-to-end tests before it completes. Open its assignment with --reviews <this assignment>; it files --kind verdict --verdict e2e-updated (or no-e2e-needed) there, then you complete this one. If the change has no behavior to test (docs, chore, refactor, release upload), add --memento uncle-enzo/no-e2e-needed=<reason> to this completion instead."
 deny_when = [
   { fact = "attest.kind", op = "eq", value = "completion" },
   { fact = "assignment.effect_kind", op = "eq", value = "code" },
-  { fact = "call.has_memento.uncle-enzo/e2e-updated", op = "eq", value = false },
   { fact = "call.has_memento.uncle-enzo/no-e2e-needed", op = "eq", value = false },
+  { fact = "assignment.independent_verdict_kinds", op = "not_in", value = ["e2e-updated", "no-e2e-needed"] },
 ]

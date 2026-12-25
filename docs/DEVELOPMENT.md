@@ -73,7 +73,12 @@ the same package bytes, candidate manifest, candidate provenance and
 `SHA256SUMS`. The top-level `workflow` field binds the candidate run; the
 planned release tag in that provenance is metadata only. Neither a Git tag nor
 a GitHub Release is created before the soak. The macOS test, package and proof
-jobs run independently when a runner is available. After both platforms pass,
+jobs run independently when a runner is available, followed by the macOS
+installer setup job. Both installer setup jobs run a real quick setup through
+the staged npx and Homebrew commands and check that Main answers a first Chat
+message. The npx setup is interrupted partway first and must finish when run
+again, keeping its pairing and Main. The PR installer smoke runs the same
+interrupted setup against the latest published release. Publication accepts only a successful candidate run. After both platforms pass,
 the unsuffixed proof and stage artifacts contain both platforms for publication.
 
 Staging and publication verify that the exact candidate is still in the

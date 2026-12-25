@@ -125,6 +125,10 @@ tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
   --type fyi --title "Product update" --thread "$HARKLIGHT_THREAD"
 ```
 
+If you omit `--thread`, Harklight Server 0.2.95 or later assigns one. The output
+then has the assigned ID in `thread` and a `thread_reminder` to pass it with
+`--thread` on follow-ups about the same topic.
+
 Keep the value where you will find it again, such as your work record. Use a new
 value for a new idea. A message keeps its thread when it is revised, updated or
 answered, so only `harklight-send` takes `--thread`. Tightbeam passes the value

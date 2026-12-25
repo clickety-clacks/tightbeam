@@ -90,6 +90,22 @@ Do not build a release candidate until all three gates hold.
    top-level `workflow` URL and binds the candidate run, workflow SHA, source
    commit, planned release tag and proof-manifest hash. The macOS test,
    package and proof jobs run independently when a runner is available.
+   Each installer setup job, `installer-setup` on the Linux stage and
+   `installer-setup-darwin` on the macOS stage, runs a real
+   `setup --mode quick --yes` through the staged npx package and then the
+   staged Homebrew formula on a disposable hosted runner, with Pi and a local
+   fake model. The npx setup is first interrupted, as Ctrl-C would, once it
+   has recorded Main, and checked to have stopped partway; the same command
+   run again must finish and keep that pairing and Main, with no second
+   pairing or Main. For each, it checks that the user services run, Main exists,
+   the Chat link setup prints opens, and Main answers a first message sent
+   through Chat. It then runs setup again in a terminal with the real Claude
+   and Codex CLIs and no credentials, presses Ctrl-C at each provider's
+   sign-in as a terminal does, and checks that setup skips that provider,
+   keeps the terminal, reaches the Tour Guide welcome and returns. It removes
+   the install before the next. Publication accepts
+   only a successful candidate run, so both platforms' setup results are known
+   before a release is published.
    Once both platforms pass, the unsuffixed `release-candidate-proof-<sha>`
    and `release-candidate-stage-<sha>` artifacts contain both platforms for
    later publication.

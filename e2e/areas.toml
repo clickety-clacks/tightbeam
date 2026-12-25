@@ -50,6 +50,9 @@ paths = [
   "lib/tightbeam/harness_health/**",
   "lib/tightbeam/rate_limit_reset.ex",
   "lib/tightbeam/capacity/**",
+  "lib/tightbeam/row_reactions/capacity_events.ex",
+  "docs/saved-rules/capacity-*.toml",
+  "docs/saved-rules/harness-recovered.toml",
 ]
 
 [area.streams]
@@ -154,6 +157,13 @@ paths = [
   "compat/harklight/**",
   "e2e/harklight_test.exs",
   "e2e/support/harklight.ex",
+  "lib/tightbeam/decision_relay*.ex",
+  "cli/src/decision_relay.rs",
+  "lib/tightbeam/people_*.ex",
+  "packaging/relay-source/**",
+  "packaging/relay-runtime/**",
+  "packaging/relay-payload.py",
+  "packaging/stage-optional-relay.sh",
 ]
 
 [area.workspace-cleanup]
@@ -198,6 +208,28 @@ guidance = [
   "priv/kungfu/**",
 ]
 
+[area.first-run]
+# The first-run journey (e2e/first_run_test.exs): a fresh installation signs in
+# through the packaged CLI, Main gets its Tour Guide, `onboard --first-run`
+# starts the welcome, the Tour Guide offers and learns Uncle Enzo only once the
+# person agrees, creates the project's exec, and its Chat link opens that exec.
+paths = [
+  "lib/tightbeam/first_run_tour.ex",
+  "lib/tightbeam/main_session.ex",
+  "lib/tightbeam/identity.ex",
+  "cli/src/first_run.rs",
+  "cli/src/first_run_prompt.md",
+  "cli/src/setup.mjs",
+  "cli/src/ceremonies.rs",
+  "cli/src/onboard_emit.rs",
+  "priv/tour-guide-seed/**",
+  "priv/kungfu/uncle-enzo/**",
+  "priv/skills/tightbeam-onboarding/**",
+  "e2e/first_run_test.exs",
+  "e2e/support/first_run.ex",
+  "e2e/support/chat.ex",
+]
+
 [area.archetype-sandbox]
 # An archetype's [sandbox] is enforced, and a host that cannot enforce it refuses
 # (e2e/archetype_sandbox_test.exs, docs/SANDBOX.md). Linux hosts need bubblewrap
@@ -232,9 +264,14 @@ paths = [
 [area.satellite-cli]
 # The CLI copy the gateway installs in <base>/bin knows its release build, so
 # update-clients run from it replaces a satellite CLI on an older build of the
-# same version (e2e/satellite_cli_build_test.exs). No harness leg is needed.
+# same version (e2e/satellite_cli_build_test.exs). It also brings a satellite's
+# old adapters to the pins, and a Claude agent answers there. No harness leg is
+# needed.
 paths = [
   "cli/src/ceremonies.rs",
+  "lib/tightbeam/spinup.ex",
+  "lib/tightbeam/harness/claude.ex",
+  "lib/tightbeam/harness/codex.ex",
   "e2e/satellite_cli_build_test.exs",
   "e2e/support/satellite.ex",
 ]
@@ -266,10 +303,13 @@ paths = [
 ]
 
 [area.rules]
-# Facts that organization-written rules read, on real sessions through the
-# packaged CLI (e2e/vendor_rules_test.exs).
+# Facts that organization-written rules read, rails that refuse a tool call and
+# rules saved while the gateway runs, on real sessions through the packaged CLI
+# (e2e/vendor_rules_test.exs).
 paths = [
   "lib/tightbeam/rules.ex",
+  "lib/tightbeam/rails.ex",
+  "lib/tightbeam/saved_rules.ex",
   "lib/tightbeam/rule_fact_catalog.ex",
   "priv/rule_facts.json",
   "docs/saved-rules/cross-vendor-review-*.toml",
@@ -277,10 +317,12 @@ paths = [
 ]
 
 [area.workdir-other-disk]
-# An agent whose workdir is on another disk (e2e/workdir_other_disk_test.exs).
+# An agent whose workdir is on another disk, and an agent's recorded artifact
+# kept on a small disk (e2e/workdir_other_disk_test.exs).
 paths = [
   "lib/tightbeam/placement.ex",
   "lib/tightbeam/harness/support.ex",
+  "lib/tightbeam/artifact_blob_store.ex",
   "e2e/workdir_other_disk_test.exs",
 ]
 

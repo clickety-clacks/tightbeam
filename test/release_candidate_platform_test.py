@@ -551,7 +551,8 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
         self.assertIn('platform: darwin-aarch64', jobs['test-darwin'])
         self.assertIn('steps: *candidate-test-steps', jobs['test-darwin'])
         self.assertIn('steps: *candidate-package-steps', jobs['package-darwin'])
-        self.assertIn('verify_staged_setup_entrypoints "$PWD/candidate-stage" linux-x86_64', jobs['installer-setup'])
+        self.assertIn('SETUP_PLATFORM: linux-x86_64', jobs['installer-setup'])
+        self.assertIn('verify_staged_setup_entrypoints "$PWD/candidate-stage" "$SETUP_PLATFORM"', jobs['installer-setup'])
         # The final complete artifact names must stay unsuffixed.
         from exact_head_ci_test import evaluate
         suffix = "env.PROOF_PLATFORM != 'all' && format('-{0}', env.PROOF_PLATFORM) || ''"
