@@ -869,13 +869,14 @@ jobs:
           name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}-${{ env.SETUP_PLATFORM }}
           path: candidate-stage
 
+      # Homebrew prepends its bin directory to PATH. Select Node 24 afterward.
+      - uses: Homebrew/actions/setup-homebrew@main
+        if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
+
       - uses: actions/setup-node@v4
         if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
         with:
           node-version: "24"
-
-      - uses: Homebrew/actions/setup-homebrew@main
-        if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
 
       - name: Run real quick setup through the staged npm and Homebrew commands
         if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
