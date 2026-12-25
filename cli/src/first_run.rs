@@ -309,6 +309,7 @@ fn welcome_prompt(chat: &Url, gateway: &Url, fact_kind: &str) -> String {
     PROMPT
         .trim_end()
         .replace("{{chat_root}}", chat.as_str())
+        // Older prompt text names the Gateway; the Tuner link does not need it.
         .replace(
             "{{gateway_origin}}",
             &gateway.origin().ascii_serialization(),
@@ -547,7 +548,6 @@ mod tests {
         let prompt = welcome_prompt(&chat, &gateway, kind);
         assert!(!prompt.contains("{{"));
         assert!(prompt.contains(chat.as_str()));
-        assert!(prompt.contains(&gateway.origin().ascii_serialization()));
         assert!(prompt.contains(&format!("tightbeam condition --kind {kind} --scope")));
         assert!(!prompt.contains("--key"));
     }
