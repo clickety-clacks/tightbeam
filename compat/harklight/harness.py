@@ -2176,22 +2176,25 @@ def agent_version(w, binary):
 
 class DirectAgent:
     """harklight-agent as a person installs it: its accounts and state in the home directory and its
-    reply service running. Only the service manager's commands are stood in for."""
+    reply service running. Only the service manager's commands are stood in for, unless `service`
+    is set: then setup installs and starts the reply service in the machine's real systemd user manager."""
 
-    def __init__(self, g, binary=None, name="home"):
-        self.g, self.name = g, name
+    def __init__(self, g, binary=None, name="home", service=False):
+        self.g, self.name, self.systemd = g, name, service
         self.home, self.items, self.answers = f"{g.d}/{name}", [], []
         # How each conversation's events reach Tightbeam, decided by the Agent that started it.
         self.transports, self.devices = {}, {}
         self.bin_dir = f"{self.home}/bin"
         os.makedirs(self.bin_dir)
-        for cmd, text in (("systemctl", "exit 0"), ("loginctl", "echo yes")):
+        for cmd, text in () if service else (("systemctl", "exit 0"), ("loginctl", "echo yes")):
             with open(f"{self.bin_dir}/{cmd}", "w") as f:
                 f.write(f"#!/bin/sh\n{text}\n")
             os.chmod(f"{self.bin_dir}/{cmd}", 0o755)
         self.install(binary or g.w.agent)
+        # systemctl --user reaches the user manager through these.
+        manager = {k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if service and k in os.environ}
         self.env = g.w.base_env(HOME=self.home, TIGHTBEAM_BASE_DIR=g.base,
-                                PATH=f"{self.bin_dir}:{g.w.tb_dir}/bin:/usr/bin:/bin")
+                                PATH=f"{self.bin_dir}:{g.w.tb_dir}/bin:/usr/bin:/bin", **manager)
         rc, out, err = g.w.run([g.w.TB, "gateway-version"], env=self.env, cwd=self.home)
         self.gateway_keyed = "wake-successor-v1" in ((parse(out) or {}).get("features") or [])
         data = f"{self.home}/.local/share/harklight-agent"
@@ -2211,7 +2214,8 @@ class DirectAgent:
                         self.devices[account or "default"] = found.group(1)
             rc, out, err = self.run(account, "setup")
             assert rc == 0, f"harklight-agent setup failed: {(out + err)[-600:]}"
-        self.start()
+        if not service:
+            self.start()
 
     def install(self, binary):
         """Puts `binary` where the installed harklight-agent is, as an upgrade replaces it."""
@@ -2227,6 +2231,9 @@ class DirectAgent:
                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
 
     def stop(self):
+        if self.systemd:
+            self.run(None, "service", "uninstall")
+            return
         self.service.terminate()
         self.service.wait(30)
 
@@ -2678,6 +2685,106 @@ def direct_cases(g, direct):
     for op, case in (("direct.tightbeam_send", tightbeam_open), ("direct.chat", chat), ("direct.answer", answer), ("direct.retired_before", retired_before),
                      ("direct.retired_after", retired_after), ("direct.gateway_down", gateway_down), ("direct.service_restart", service_restart),
                      ("direct.lost_send", lost_send), ("direct.no_listener", no_listener), ("direct.tightbeam_send", tightbeam_answer)):
+        step(R, op, case)
+
+
+# ---------------------------------------------------------------- the reply service under real systemd
+DIRECT_SERVICE_REQUIRED = ["direct_service.setup", "direct_service.answer", "direct_service.restart"]
+REPLY_UNIT = "harklight-agent-replies.service"
+
+
+def scenario_direct_service(w):
+    """The Agent's reply service as setup installs it beside Tightbeam, in the machine's real systemd
+    user manager. Run it only on a disposable Linux machine with an SSH server, from a login session
+    (not from a user service): it installs a user unit, restarts the user manager and logs in again
+    over SSH to this machine with a throwaway key."""
+    g = Gateway(w, "direct-service", ["TIGHTBEAM_DEFAULT_HARNESS=pi", "TIGHTBEAM_DEFAULT_MODEL=fake/echo"])
+    g.start()
+    direct = None
+    try:
+        g.setup_org()
+        direct = DirectAgent(g, service=True)
+        direct_service_cases(g, direct)
+    finally:
+        if direct:
+            direct.stop()
+        g.stop()
+
+
+def direct_service_cases(g, direct):
+    R, answered = g.R, []
+
+    def sh(*argv):
+        return g.w.run(list(argv), env=direct.env, cwd=direct.home)
+
+    def manager():
+        out = sh("systemctl", "show", f"user@{os.getuid()}.service", "--property=MainPID", "--value")[1].strip()
+        return int(out or 0)
+
+    def service_pid():
+        rc, out, _ = sh("systemctl", "--user", "show", REPLY_UNIT, "--property=MainPID", "--value")
+        return int(out.strip() or 0) if rc == 0 else 0
+
+    def setup():
+        # DirectAgent ran setup for both accounts with no input and required it to succeed.
+        unit = f"{direct.home}/.config/systemd/user/{REPLY_UNIT}"
+        enabled = sh("systemctl", "--user", "is-enabled", REPLY_UNIT)[1].strip()
+        R.check("direct_service.setup", os.path.isfile(unit) and enabled == "enabled",
+                f"setup installed the systemd user unit={os.path.isfile(unit)} enabled={enabled}")
+        pid = service_pid()
+        cgroup = open(f"/proc/{pid}/cgroup").read() if pid else ""
+        R.check("direct_service.setup", f"/user@{os.getuid()}.service/" in cgroup and os.getsid(pid) != os.getsid(0),
+                f"the reply service runs under the user manager, apart from any shell: pid={pid} cgroup={cgroup.strip()}")
+
+    def answer(op, label):
+        """A message the session sends with its own harklight-agent; the person answers, and the session
+        is woken exactly once."""
+        rc, d = direct.request(g.key, f"direct service {label}")
+        h, item = d.get("session_handle"), d.get("item_id")
+        if not needs(R, [op], "the message to answer", item):
+            return
+        prc, _, raw = g.person("answer", "--item-id", item, "--request-revision", "1", "--choice", "choice-1")
+        got = direct_wait(g, h, is_terminal(item), 90)
+        answered.append((h, item))
+        R.check(op, prc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
+                f"person answer {label}: rc={prc}, turns carrying it={len(got)}" + ("" if prc == 0 else " " + raw))
+
+    def log_in_again():
+        """A new login session for this user: SSH to this machine with a throwaway key."""
+        import pwd
+        home = pwd.getpwuid(os.getuid()).pw_dir
+        key = f"{g.d}/login-key"
+        g.w.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key])
+        public = open(key + ".pub").read()
+        os.makedirs(f"{home}/.ssh", mode=0o700, exist_ok=True)
+        authorized = f"{home}/.ssh/authorized_keys"
+        with open(authorized, "a") as f:
+            f.write(public)
+        os.chmod(authorized, 0o600)
+        try:
+            return g.w.run(["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+                            "-o", "UserKnownHostsFile=/dev/null", "localhost", "true"], env=dict(direct.env, HOME=home))[0]
+        finally:
+            kept = [line for line in open(authorized) if line != public]
+            with open(authorized, "w") as f:
+                f.writelines(kept)
+
+    def restart():
+        # Restart the user session: the user manager exits, and a new login starts it again.
+        before, pid = manager(), service_pid()
+        sh("systemctl", "--user", "exit")
+        stopped = g.wait(lambda: manager() != before and not os.path.exists(f"/proc/{pid}"), 60)
+        rc = log_in_again()
+        back = g.wait(lambda: manager() not in (0, before) and service_pid() not in (0, pid), 90)
+        if not R.check("direct_service.restart", stopped and rc == 0 and back,
+                       f"user manager stopped={bool(stopped)} login again rc={rc} service back={bool(back)}"):
+            return
+        answer("direct_service.restart", "after the restart")
+        turns = {item: sum(is_terminal(item)(e) for e in direct_events(g, h)) for h, item in answered}
+        R.check("direct_service.restart", turns and set(turns.values()) == {1}, f"turns carrying each answer={turns}")
+
+    for op, case in (("direct_service.setup", setup), ("direct_service.answer", lambda: answer("direct_service.answer", "before the restart")),
+                     ("direct_service.restart", restart)):
         step(R, op, case)
 
 
@@ -3206,6 +3313,7 @@ LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": 
         "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr),
         "setup-naming": (SETUP_NAMING_REQUIRED, scenario_setup_naming)}
 LONG["direct-sends"] = (DIRECT_REQUIRED, scenario_direct)
+LONG["direct-service"] = (DIRECT_SERVICE_REQUIRED, scenario_direct_service)
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
 LONG["refused-receipt"] = (REFUSED_RECEIPT_REQUIRED, scenario_refused_receipt)
 LONG["threads"] = (THREADS_REQUIRED, scenario_threads)
