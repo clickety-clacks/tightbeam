@@ -93,6 +93,11 @@ defmodule Tightbeam.E2E.PlainWakeTest do
       assert_arrived_once(ctx, agent, text)
     end
 
+    # gateway-version: the probe that picks between wake and capture asks the
+    # same gateway.
+    assert %{"features" => features} = cli!(ctx, ["gateway-version"], home)
+    assert "wake-successor-v1" in features
+
     # harklight-capture: the gateway the base dir names judges the envelope.
     path = Path.join(ctx.sandbox.dir, "capture-envelope")
     File.write!(path, JSON.encode!(%{version: 0}))

@@ -2787,8 +2787,8 @@ where
     endpoint_from_gateway_file(&path)
 }
 
-/// Discovery for a command a program runs on its own behalf (`--as-process`, and
-/// `harklight-capture`, which always is one).
+/// Discovery for the calls a delivering program makes on its own behalf:
+/// `harklight-capture`, `wake --as-process`, and `gateway-version`.
 ///
 /// Such a program names its gateway with `TIGHTBEAM_BASE_DIR`; it is not a session, and
 /// a `.tightbeam-session` file that happens to sit in its working directory or above it
@@ -2815,10 +2815,18 @@ where
     discover_with(get_env, cwd, home_dir)
 }
 
+// The calls a delivering program makes: capture, its own keyed wake, and the
+// version probe it uses to choose between them, which must agree on one gateway.
 fn process_attributed(command: &Command) -> bool {
-    matches!(command, Command::HarklightCapture { .. })
-        || command_identity(command)
-            .is_some_and(|identity| matches!(identity, Identity::Process(_)))
+    matches!(
+        command,
+        Command::HarklightCapture { .. }
+            | Command::GatewayVersion
+            | Command::Wake {
+                identity: Identity::Process(_),
+                ..
+            }
+    )
 }
 
 fn explicit_endpoint_with<F>(get_env: F) -> Result<Option<Endpoint>, String>

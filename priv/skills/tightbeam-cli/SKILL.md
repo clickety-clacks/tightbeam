@@ -67,7 +67,7 @@ The Harklight Agent service invokes `tightbeam harklight-capture --session <full
 in the receiving gateway's normal authenticated CLI context. It writes exactly one v1
 envelope as a UTF-8 JSON object to stdin and closes stdin.
 
-Capture, and any command run with `--as-process`, reaches the gateway that
+Capture, `wake --as-process` and `gateway-version` reach the gateway that
 `TIGHTBEAM_BASE_DIR` names when it is set, even if a `.tightbeam-session` file sits in
 the working directory or above it. `TIGHTBEAM_URL` with `TIGHTBEAM_TOKEN` still wins.
 
