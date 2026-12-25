@@ -92,7 +92,7 @@ class CommandError extends Error {}
 function run(file, args, options = {}) {
   const result = command(file, args, { stdio: 'inherit', ...options });
   if (result.status !== 0) {
-    throw new CommandError(`${path.basename(file)} failed: ${commandFailure(result)}`);
+    throw Object.assign(new CommandError(`${path.basename(file)} failed: ${commandFailure(result)}`), { signal: result.signal });
   }
   return result.stdout;
 }
@@ -274,6 +274,7 @@ function service(kind, mode) {
       }
     },
     // An upgrade stops the service, changes what it runs, and launches it again.
+    // Returns the signal that interrupted the command, if one did.
     stop() {
       if (!mac) {
         try {
@@ -283,10 +284,11 @@ function service(kind, mode) {
           while (/^ActiveState=deactivating$|^Job=[1-9]/m.test(command('systemctl',
             [...systemctl, 'show', linuxName, '--property=ActiveState,Job']).stdout ?? '')) sleepSync(250);
           if (this.process().pid) throw error;
+          return error.signal;
         }
-        return;
+        return undefined;
       }
-      if (!loaded()) return;
+      if (!loaded()) return undefined;
       // bootout reports status 36 while a gateway that is finishing its turns
       // is still stopping; the label disappears once it has stopped.
       const [program, ...args] = [...(system ? ['sudo'] : []), 'launchctl', 'bootout', target];
@@ -296,6 +298,7 @@ function service(kind, mode) {
         if (Date.now() >= deadline) throw new Error(`launchctl could not stop ${target}${result.stderr ? `: ${result.stderr.trim()}` : ''}.`);
         sleepSync(250);
       }
+      return result.signal;
     },
     replace(contents, scratch) {
       if (system) {
@@ -1619,7 +1622,7 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
       const check = () => { if (interrupted) throw new Error('The upgrade was interrupted.'); };
       try {
         console.log('Stopping Tightbeam and backing up its database.');
-        gateway.stop();
+        if (gateway.stop()) interrupted = true;
         check();
         await backUp(receipt.tag);
         check();
@@ -1628,8 +1631,10 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
         gateway.launch();
         await gatewayAnswers(gateway, receipt, version, () => interrupted);
       } catch (error) {
-        // Ctrl-C can end a command before its signal is handled here.
-        await new Promise((resolve) => { setImmediate(resolve); });
+        // Ctrl-C can end a command before this process handles the signal. The
+        // command says so, except through sudo, so give the signal a moment too.
+        await delay(200);
+        if (error.signal) interrupted = true;
         console.error(`The upgrade to ${named(release.tag)} failed: ${interrupted ? 'The upgrade was interrupted.' : error.message}`);
         console.log(`Putting Tightbeam ${named(receipt.tag)} back.`);
         if (!interrupted) receipt.failed = release.tag;
