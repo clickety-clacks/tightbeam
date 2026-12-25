@@ -23,6 +23,26 @@ remember_messages() {
   jq -e 'length >= 2' "$scratch/messages.json" >/dev/null
 }
 
+system_unit=/etc/systemd/system/tightbeam.service
+
+# Adds an administrator's own setting to the Linux system service.
+add_drop_in() {
+  sudo mkdir -p "$system_unit.d"
+  printf '[Service]\nEnvironment=UPGRADE_SMOKE_SETTING=kept\n' | sudo tee "$system_unit.d/50-test.conf" >/dev/null
+  sudo systemctl daemon-reload
+  cp "$system_unit" "$scratch/unit"
+  cp "$system_unit.d/50-test.conf" "$scratch/drop-in"
+}
+
+# Both files are as they were, and the running gateway has the setting.
+assert_drop_in_kept() {
+  local pid
+  cmp "$scratch/unit" "$system_unit" && cmp "$scratch/drop-in" "$system_unit.d/50-test.conf" || return 1
+  pid=$(systemctl show tightbeam.service --property=MainPID --value)
+  sudo cat "/proc/$pid/environ" | tr '\0' '\n' | grep -Fx UPGRADE_SMOKE_SETTING=kept ||
+    fail 'The running gateway does not have the drop-in setting.'
+}
+
 # The staged release in DIR runs, with every message from before, the same
 # sign-in, and Main still answering through Chat.
 assert_running() {
@@ -39,6 +59,7 @@ assert_running() {
   main_messages | jq -e --slurpfile before "$scratch/messages.json" \
     '$before[0] - [.items[] | {id, role, content, replyToClientMessageId}] == []' >/dev/null ||
     fail "$tag lost or changed messages." || return 1
+  if [ -e "$scratch/drop-in" ]; then assert_drop_in_kept || return 1; fi
   say_in_chat "Hello from $tag" 'setup fixture reply' || return 1
   remember_messages
   echo "$tag runs, with its data, and Main answers in Chat."
@@ -83,6 +104,7 @@ verify_npx_upgrade() {
   installs="$HOME/.local/share/tightbeam-install"
   verify_real_setup "$scratch" published-npx npx --yes tightbeam@latest
   remember_messages
+  if [ "$setup_mode" = full ] && [ "$(uname -s)" = Linux ]; then add_drop_in; fi
 
   npx_staged "$candidate" 2>&1 | tee "$log"
   if grep -Eq 'Choose quick or full|Install yes or no' "$log"; then fail 'The upgrade asked a question.'; fi
@@ -123,6 +145,7 @@ verify_npx_upgrade() {
     assert_tags 'The builds directory' "$kept" $(jq -r .tag "$HOME"/.local/share/tightbeam/builds/*/setup-build.json)
   fi
   assert_tags 'The backup directory' "$(release_tag "$candidate")" $(ls "$base/upgrade-backups")
+  rm -f "$scratch/drop-in"
   remove_real_setup
   echo "npx upgraded a $setup_mode installation of the published release in place."
 }

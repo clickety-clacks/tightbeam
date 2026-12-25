@@ -211,7 +211,7 @@ remove_real_setup() {
   if [ "$(uname -s)" = Linux ]; then
     if [ -e /etc/systemd/system/tightbeam.service ]; then
       sudo systemctl disable --now tightbeam.service || true
-      sudo rm -f /etc/systemd/system/tightbeam.service
+      sudo rm -rf /etc/systemd/system/tightbeam.service /etc/systemd/system/tightbeam.service.d
       sudo systemctl daemon-reload
     fi
     for unit in tightbeam-upgrade.path tightbeam-upgrade.service tightbeam-chat-release-watch.timer tightbeam-chat.service tightbeam.service; do

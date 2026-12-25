@@ -115,7 +115,8 @@ Do not build a release candidate until all three gates hold.
    database, and the candidate must come back with its data. The second must
    install, and older releases must be gone. The npx journey runs in quick mode,
    where Main starts the last upgrade itself, and in full mode, where the last
-   upgrade is killed partway and the same command finishes it. In the Homebrew
+   upgrade is killed partway and the same command finishes it. On Linux, full
+   mode also keeps the unit file and an administrator's drop-in for it. In the Homebrew
    journey, `brew upgrade` alone must install both later packages, and no
    service or link may name a versioned Homebrew directory. Publication accepts
    only a successful candidate run, so both platforms' setup results are known
