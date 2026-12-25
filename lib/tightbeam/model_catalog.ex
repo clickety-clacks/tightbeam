@@ -24,6 +24,7 @@ defmodule Tightbeam.ModelCatalog do
   require Logger
 
   alias Tightbeam.{
+    Credentials,
     ErrorDiagnostic,
     Harness,
     Id,
@@ -547,7 +548,7 @@ defmodule Tightbeam.ModelCatalog do
   end
 
   defp background_cast({:account_changed, host, harness}, state),
-    do: {:noreply, force_rederive(state, {host, harness})}
+    do: {:noreply, Enum.reduce(account_keys(host, harness), state, &force_rederive(&2, &1))}
 
   defp background_cast({:credential_transition, host, provider, fact_id}, state) do
     keys = credential_keys(host, provider)
@@ -570,6 +571,18 @@ defmodule Tightbeam.ModelCatalog do
       end)
 
     {:noreply, state}
+  end
+
+  # A harness that borrows the account's sign-in lists its models too.
+  defp account_keys(host, harness) do
+    provider = Harness.parse!(harness).credential_provider()
+
+    [
+      {host, harness}
+      | Enum.filter(credential_keys(host, provider), fn {_host, name} ->
+          Harness.borrows_sign_ins?(Harness.parse!(name))
+        end)
+    ]
   end
 
   defp credential_keys(host, provider) do
@@ -1167,6 +1180,7 @@ defmodule Tightbeam.ModelCatalog do
       base_dir: host_config.base_dir,
       host_name: host,
       host_config: host_config,
+      accounts: account_config(state),
       options: state.options
     }
   end
@@ -1359,14 +1373,29 @@ defmodule Tightbeam.ModelCatalog do
 
   # A borrowed sign-in counts only when it is a kind the borrower can use.
   defp provider_onboarding_status(module, state, provider, host) do
-    status = credential_status(state, provider, host)
-    fixed = Harness.borrows_sign_ins?(module) && Harness.fixed_credential_kind(module)
+    if Harness.borrows_sign_ins?(module) and provider != named_provider(module) do
+      case Credentials.borrowed_slot(account_config(state), host, provider) do
+        "shared" ->
+          status = credential_status(state, provider, host)
+          kind = status == :onboarded && credential_kind(state, provider, host)
 
-    if (status == :onboarded and fixed) && provider != named_provider(module) &&
-         credential_kind(state, provider, host) != fixed,
-       do: {:needs_onboarding, :missing},
-       else: status
+          if kind && kind != Harness.fixed_credential_kind(module),
+            do: {:needs_onboarding, :missing},
+            else: status
+
+        nil ->
+          {:needs_onboarding, :missing}
+
+        _added ->
+          :onboarded
+      end
+    else
+      credential_status(state, provider, host)
+    end
   end
+
+  defp account_config(state),
+    do: %{db: state.db, provider_accounts_enabled: provider_accounts?(state)}
 
   defp named_provider(module) do
     if function_exported?(module, :named_credential_provider, 0),

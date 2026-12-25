@@ -40,6 +40,8 @@ function places(home) {
     XDG_CACHE_HOME: path.join(home, 'cache'),
   };
 }
+const authFile = home => path.join(places(home).XDG_DATA_HOME, 'opencode', 'auth.json');
+
 function childEnv(home) {
   const env = {};
   // Settings OpenCode would take from the gateway's own environment.
@@ -59,6 +61,7 @@ function childEnv(home) {
 // An API key from another harness's sign-in file. A subscription sign-in is
 // not one, and `metadata` is the authority on which of the two a file holds.
 function apiKey(source) {
+  if (!source.file) return null;
   if (source.metadata && readJson(source.metadata)?.kind !== 'api_key') return null;
   const bytes = readText(source.file);
   if (!bytes) return null;
@@ -69,13 +72,21 @@ function apiKey(source) {
   return text(value);
 }
 
+// A provider can put the key it refused in its answer.
+function mask(value, keys) {
+  return keys.reduce((result, key) => result.split(key).join('[REDACTED]'), value);
+}
+
 async function localProvider(record) {
   const headers = record.apiKey ? { authorization: `Bearer ${record.apiKey}` } : {};
   const response = await fetch(`${record.endpoint}/models`, {
     headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const body = await response.text();
-  if (!response.ok) throw Object.assign(new Error(body.slice(0, 500)), { status: response.status });
+  if (!response.ok) {
+    const keys = record.apiKey ? [record.apiKey] : [];
+    throw Object.assign(new Error(mask(body, keys).slice(0, 500)), { status: response.status });
+  }
   let listed;
   try { listed = JSON.parse(body).data; } catch { listed = null; }
   const models = {};
@@ -94,7 +105,6 @@ async function compose(spec) {
   const xdg = places(home);
   const configDir = path.join(xdg.XDG_CONFIG_HOME, 'opencode');
   const configFile = path.join(configDir, 'opencode.json');
-  const authFile = path.join(xdg.XDG_DATA_HOME, 'opencode', 'auth.json');
   const previous = readJson(configFile)?.provider ?? {};
   const auth = {};
   const provider = {};
@@ -114,18 +124,24 @@ async function compose(spec) {
     const record = readJson(path.join(spec.local, file));
     const name = path.basename(file, '.json');
     if (record?.name !== name || !text(record.endpoint)) return;
+    // The name can also be that of a provider above, which is another one.
+    const id = spec.sources.some(source => source.id === name) ? name + spec.localSuffix : name;
     let models;
     try { models = await localProvider(record); }
     catch (error) {
-      errors[name] = { status: error.status ?? null, message: String(error.cause?.code ?? error.message) };
+      errors[id] = { status: error.status ?? null, message: String(error.cause?.code ?? error.message) };
       // An endpoint that is down for the moment keeps the models it had.
-      models = previous[name]?.models;
+      models = previous[id]?.models;
       if (!models) return;
     }
     const baseURL = record.endpoint.endsWith('/v1') ? record.endpoint : `${record.endpoint}/v1`;
-    provider[name] = { name, npm: '@ai-sdk/openai-compatible', options: { baseURL }, models };
+    provider[id] = {
+      name, npm: '@ai-sdk/openai-compatible', options: { baseURL }, models,
+      // OpenCode adds its own list for a name it knows.
+      whitelist: Object.keys(models),
+    };
     // A keyless endpoint still needs a value, or OpenCode leaves it out.
-    auth[name] = { type: 'api', key: text(record.apiKey) ?? 'local' };
+    auth[id] = { type: 'api', key: text(record.apiKey) ?? 'local' };
   }));
 
   const config = {
@@ -143,7 +159,7 @@ async function compose(spec) {
     agent: { title: { disable: true } },
   };
   write(configFile, JSON.stringify(config, null, 2), 0o600);
-  write(authFile, JSON.stringify(auth), 0o600);
+  write(authFile(home), JSON.stringify(auth), 0o600);
 
   // OpenCode installs its plugin types from npm beside any plugin, and waits for
   // that before it starts. The plugin needs none, so say they are there.
@@ -211,6 +227,7 @@ async function check(spec) {
       const error = composed.errors[provider]?.message;
       return error ? { ...composed, outcome: 'failed', error } : { ...composed, outcome: 'uncheckable', error: `no API key for ${provider}` };
     }
+    const keys = Object.values(readJson(authFile(home))).map(entry => entry.key);
     const configDir = path.join(places(home).XDG_CONFIG_HOME, 'opencode');
     const configFile = path.join(configDir, 'opencode.json');
     const config = readJson(configFile);
@@ -224,7 +241,7 @@ async function check(spec) {
     const events = path.join(home, 'events.jsonl');
     fs.writeFileSync(events, '', { mode: 0o600 });
     const env = childEnv(home);
-    env.TIGHTBEAM_OPENCODE_PLUGIN = JSON.stringify({ events, original: {} });
+    env.TIGHTBEAM_OPENCODE_PLUGIN = JSON.stringify({ events, auth: authFile(home), original: {} });
     const args = ['run', '--model', spec.model, '--agent', 'check', '--title', 'check', 'Reply with OK.'];
     const child = spawn('opencode', args, { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
@@ -244,7 +261,7 @@ async function check(spec) {
     }
     if (expired) return { ...composed, outcome: 'inconclusive', error: 'the check timed out' };
     if (status === 0) return { ...composed, outcome: 'succeeded', error: null };
-    return { ...composed, outcome: 'uncheckable', error: output.trim() };
+    return { ...composed, outcome: 'uncheckable', error: mask(output.trim(), keys) };
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 }
 
@@ -264,12 +281,8 @@ function acp(spec) {
   fs.mkdirSync(path.dirname(events), { recursive: true });
   fs.writeFileSync(events, '', { mode: 0o600 });
   const env = childEnv(home);
-  env.TIGHTBEAM_OPENCODE_PLUGIN = JSON.stringify({ events, original });
+  env.TIGHTBEAM_OPENCODE_PLUGIN = JSON.stringify({ events, auth: authFile(home), original });
   const child = spawn('opencode', ['acp'], { cwd: home, env, stdio: ['pipe', 'pipe', 'inherit'] });
-
-  const keys = Object.values(readJson(path.join(home, 'data', 'opencode', 'auth.json')) ?? {})
-    .map(entry => entry.key).filter(key => key && key !== 'local');
-  const mask = value => keys.reduce((result, key) => result.split(key).join('[REDACTED]'), String(value ?? ''));
 
   let offset = 0;
   let server = null;
@@ -286,23 +299,23 @@ function acp(spec) {
 
   function turnError(failure) {
     if (failure.type === 'limit') {
-      const message = mask(failure.message);
+      const message = failure.message;
       return {
         code: -32603, message: `OpenCode stopped at a provider limit: ${message}`,
         data: {
-          errorKind: 'opencode_provider_limit', plan: failure.plan, provider: failure.provider,
+          errorKind: 'opencode_provider_limit', provider: failure.provider,
           resetAt: failure.resetAt, finalError: message,
         },
       };
     }
     const data = failure.error?.data ?? {};
-    const message = mask(data.message ?? failure.error?.name ?? 'unknown error').slice(0, 1000);
+    const message = String(data.message ?? failure.error?.name ?? 'unknown error').slice(0, 1000);
     return {
       code: -32603, message: `OpenCode turn failed: ${message}`,
       data: {
         errorKind: 'opencode_turn_failed', errorName: failure.error?.name ?? null,
         statusCode: data.statusCode ?? null, finalError: message,
-        responseBody: data.responseBody ? mask(data.responseBody).slice(0, 2000) : null,
+        responseBody: data.responseBody?.slice(0, 2000) ?? null,
         retryAfter: data.responseHeaders?.['retry-after'] ?? null,
       },
     };

@@ -1721,7 +1721,8 @@ defmodule Tightbeam.Placement do
         host_name: host,
         sh: sh,
         cli_bin: Map.get(config, :cli_bin, Path.join(config.base_dir, "bin")),
-        default_model: Map.get(config, :default_model)
+        default_model: Map.get(config, :default_model),
+        accounts: Map.take(config, [:provider_accounts_enabled, :db])
       },
       Map.get(config, :harness_target_overrides, %{})
     )

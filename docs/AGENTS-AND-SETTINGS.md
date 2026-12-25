@@ -390,15 +390,19 @@ already has:
 | --- | --- | --- |
 | `anthropic/…` | The machine's default Anthropic API key | `tightbeam onboard anthropic --api-key` |
 | `openai/…` | The machine's default OpenAI API key | `tightbeam onboard openai --api-key` |
-| `opencode-go/…` | The machine's OpenCode Go API key | `tightbeam onboard opencode-go --api-key` |
+| `opencode-go/…` | The OpenCode Go API key of the account Pi uses | `tightbeam onboard opencode-go --api-key` |
 | `<name>/…` | A local OpenAI-compatible provider, such as Ollama, LM Studio, llama-server, vLLM or MLX | `tightbeam onboard local-openai --name <name> --endpoint <url>` |
 
 - **Subscriptions are not used.** A Claude or ChatGPT subscription signs in Claude
   or Codex, not OpenCode. Anthropic does not allow its subscription in other
   programs. OpenCode can sign in to ChatGPT, but it would renew the same login that
   Codex renews, and each renewal ends the other's. API use is billed separately.
-- **One key per provider.** An account added with `--account` is used by its own
-  harness only.
+- **One key per provider.** For Anthropic and OpenAI that is the machine's default
+  key, because an added account is a subscription. For OpenCode Go it is the key
+  of the account selected for Pi, added or default. After you select another
+  account, OpenCode uses its key from the next time it starts on that host.
+- **A local provider named `openai` or `anthropic`** keeps that name, and its models
+  are `openai@local/…` or `anthropic@local/…` in OpenCode, beside the cloud ones.
 - **Nothing else changes.** Each provider still belongs to the harness it signs in.
   OpenCode never becomes the default harness by itself while another harness is
   installed, and a request that names only a model goes to the harness it went

@@ -85,6 +85,42 @@ defmodule Tightbeam.Credentials do
     verified_login_home(pointer, slot_home)
   end
 
+  @doc """
+  The slot whose API key a harness that borrows `provider`'s sign-in uses on
+  `host`. That is the account serving the owner when an added account can hold a
+  key, and otherwise the machine's default, unless that was turned off or removed.
+  """
+  @spec borrowed_slot(map(), String.t(), provider()) :: String.t() | nil
+  def borrowed_slot(config, host, provider) do
+    if Map.get(config, :provider_accounts_enabled, false) do
+      alias Tightbeam.{ProviderAccountRows, ProviderAccounts}
+
+      db = Map.get(config, :db, Tightbeam.DB)
+      harness = Harness.account_module(provider).wire_name()
+      serving = ProviderAccounts.serving(db, harness, host)
+      account = serving && ProviderAccountRows.get(db, serving["accountId"])
+
+      if account && harness in Harness.plan_key_harnesses() do
+        account["slot"]
+      else
+        case ProviderAccountRows.for_slot(db, host, harness, "shared") do
+          %{"enabled" => false} -> nil
+          %{"loginState" => "removed"} -> nil
+          _ -> "shared"
+        end
+      end
+    else
+      "shared"
+    end
+  end
+
+  @doc "The home that holds the API key `borrowed_slot/3` names."
+  @spec borrowed_home(map(), map(), provider()) :: String.t() | nil
+  def borrowed_home(config, target, provider) do
+    if slot = borrowed_slot(config, target.host_name, provider),
+      do: resolved_home(config, target, Harness.account_module(provider).id(), slot)
+  end
+
   defp verified_login_home(%{epoch: epoch, path: path}, slot_home)
        when is_binary(epoch) and is_binary(path) do
     if Path.basename(epoch) == epoch and epoch not in ["", ".", ".."] and

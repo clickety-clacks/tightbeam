@@ -123,8 +123,14 @@ defmodule Tightbeam.Harness.OpenCode do
   defp provider(name) do
     case Launcher.providers() do
       %{^name => provider} -> provider
-      _ -> if Providers.validate_name(name) == {:ok, name}, do: :local_openai
+      _ -> if local_name(name), do: :local_openai
     end
+  end
+
+  # The local provider an OpenCode provider name stands for.
+  defp local_name(id) do
+    name = Launcher.local_name(id)
+    if Launcher.local_id(name) == id and Providers.validate_name(name) == {:ok, name}, do: name
   end
 
   @impl true
@@ -137,9 +143,9 @@ defmodule Tightbeam.Harness.OpenCode do
   @impl true
   def route_credential_names(%Model{family: family}, :local_openai, evidence)
       when is_binary(family) do
-    [name | _] = String.split(family, "/", parts: 2)
+    name = family |> String.split("/", parts: 2) |> hd() |> local_name()
 
-    if provider(name) == :local_openai and configured?(evidence, name),
+    if name && configured?(evidence, name),
       do: {:ok, [name <> ".json"]},
       else: :error
   end
@@ -298,7 +304,7 @@ defmodule Tightbeam.Harness.OpenCode do
   defp provider_names(session) do
     base_dir = Map.get(session, :base_dir) || get_in(session, [:host_config, :base_dir])
     local = if is_binary(base_dir), do: Providers.list(base_dir), else: []
-    Map.keys(Launcher.providers()) ++ local
+    Map.keys(Launcher.providers()) ++ Enum.map(local, &Launcher.local_id/1)
   end
 
   @impl true
@@ -446,7 +452,7 @@ defmodule Tightbeam.Harness.OpenCode do
       ) do
     %{
       class: "rate-limit-dead",
-      account_quota?: data["plan"] == true,
+      account_quota?: true,
       adapter_retry?: true,
       reset_at: data["resetAt"]
     }

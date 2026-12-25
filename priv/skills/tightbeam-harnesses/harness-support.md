@@ -43,10 +43,10 @@ The conformance suite covers its adapter; the rest was run with OpenCode 1.19.6.
 | CAP-009/010/011 credentials | borrowed API keys | The launcher reads other harnesses' API keys on that host. No subscription, no onboarding of its own. |
 | CAP-013 usage telemetry | parity | ACP `usage_update`. |
 | CAP-014 compaction | `DIV-COMPACTION-OPENCODE-UNPROJECTED` | OpenCode compacts, without an event Tightbeam projects. |
-| CAP-017 failures | typed turn failures | `opencode_provider_limit` with the provider's reset, `opencode_turn_failed` with its status. |
+| CAP-017 failures | typed turn failures | `opencode_provider_limit` for a used-up OpenCode plan, with its reset when the provider gave one, `opencode_turn_failed` with its status. |
 | CAP-018 credential liveness | unknown | The harness that owns a key proves it. |
 | CAP-019 quota usage | unsupported | API keys and local endpoints report no subscription quota. |
-| CAP-020 provider accounts | none | Always the machine's default keys. |
+| CAP-020 provider accounts | none | The machine's default Anthropic and OpenAI keys, and the OpenCode Go key of the account serving Pi. |
 | CAP-021 archetype sandbox | sibling conversations hidden; fresh conversation on entering or leaving | Its private home keeps its own `opencode.db`. |
 | Recovery check | own check | `recovery_check/4` asks the held model for one word in a throwaway home. |
 | Parent-attributed subagent markers | `DIV-OPENCODE-ACP-NO-SUBAGENT-EVENT` | No start or stop event. |

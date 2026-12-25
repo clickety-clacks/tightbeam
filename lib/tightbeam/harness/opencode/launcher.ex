@@ -23,6 +23,8 @@ defmodule Tightbeam.Harness.OpenCode.Launcher do
     {:opencode_go, "opencode-go", ["opencode-go", "key"], false}
   ]
 
+  @local_suffix "@local"
+
   @timeout_ms 60_000
 
   def source, do: @source
@@ -30,6 +32,16 @@ defmodule Tightbeam.Harness.OpenCode.Launcher do
   @doc "The providers with one API key per machine, by OpenCode's name."
   def providers,
     do: Map.new(@sources, fn {provider, id, _field, _metadata?} -> {id, provider} end)
+
+  @doc """
+  OpenCode's name for a local provider: its own, unless it is also the name of one
+  of `providers/0`. A local provider's name cannot hold the `@` that tells the two
+  apart.
+  """
+  def local_id(name), do: if(is_map_key(providers(), name), do: name <> @local_suffix, else: name)
+
+  @doc "The local provider OpenCode's name `id` stands for; reverses `local_id/1`."
+  def local_name(id), do: String.replace_suffix(id, @local_suffix, "")
 
   @doc "Write OpenCode's configuration and sign-ins into `home`."
   def compose(target, home), do: run(target, home, "compose")
@@ -94,11 +106,12 @@ defmodule Tightbeam.Harness.OpenCode.Launcher do
     %{
       home: home,
       local: Providers.providers_dir(base_dir),
+      localSuffix: @local_suffix,
       sources:
         for {provider, id, field, metadata?} <- @sources do
           %{
             id: id,
-            file: Credentials.credential_path(base_dir, target.host_name, provider),
+            file: key_file(target, provider),
             metadata:
               if(metadata?,
                 do: Credentials.metadata_path(base_dir, target.host_name, provider, "shared")
@@ -110,6 +123,11 @@ defmodule Tightbeam.Harness.OpenCode.Launcher do
       identitySkill: Tightbeam.Harness.OpenCode.identity_skill_name(),
       sessionSkills: Tightbeam.Harness.OpenCode.skills_path()
     }
+  end
+
+  defp key_file(target, provider) do
+    home = Credentials.borrowed_home(Map.get(target, :accounts, %{}), target, provider)
+    home && Credentials.credential_path(home, provider)
   end
 
   defp test_base_url(id) do

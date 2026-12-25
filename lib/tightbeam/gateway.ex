@@ -12872,8 +12872,21 @@ defmodule Tightbeam.Gateway do
 
   defp validate_credential(_config, %{account_slot: "acct_" <> _}, _machine), do: :ok
 
-  defp validate_credential(config, %{credential_provider: provider}, machine),
-    do: check_credential(config, provider, machine)
+  defp validate_credential(config, %{credential_provider: provider} = routed, machine) do
+    if borrows_added_account?(config, routed, machine),
+      do: :ok,
+      else: check_credential(config, provider, machine)
+  end
+
+  # A harness that borrows its sign-ins can be using an added account's key.
+  defp borrows_added_account?(config, %{harness: harness, credential_provider: provider}, machine) do
+    config = Map.put_new(config, :db, gateway_db(config))
+
+    provider != :local_openai and Harness.borrows_sign_ins?(Harness.parse!(harness)) and
+      match?("acct_" <> _, Tightbeam.Credentials.borrowed_slot(config, machine, provider))
+  end
+
+  defp borrows_added_account?(_config, _routed, _machine), do: false
 
   defp spawn_credential_incident(config, db, host, harness, run_as) do
     case TerminalCredentialFailure.get_open(db, host, harness) do

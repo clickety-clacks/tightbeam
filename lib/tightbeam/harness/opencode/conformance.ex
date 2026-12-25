@@ -16,7 +16,6 @@ defmodule Tightbeam.Harness.OpenCode.Conformance do
       "OpenCode stopped at a provider limit: Weekly usage limit reached. It will reset in 3 days. To continue using this model now, enable usage from your available balance - https://opencode.ai/workspace//go",
     "data" => %{
       "errorKind" => "opencode_provider_limit",
-      "plan" => true,
       "provider" => "opencode-go",
       "resetAt" => 1_798_496_542_925,
       "finalError" => "Weekly usage limit reached. It will reset in 3 days."

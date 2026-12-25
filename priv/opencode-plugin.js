@@ -14,13 +14,18 @@ for (const [name, value] of Object.entries(launch?.original ?? {})) {
   if (value === null) delete process.env[name]
   else process.env[name] = value
 }
-const report = (event) => {
-  if (launch) appendFileSync(launch.events, JSON.stringify(event) + "\n")
-}
 
-// OpenCode's own backoff stays under a minute. A longer wait is one the provider
-// asked for: hours or days, during which the turn would say nothing.
-const LONGEST_WAIT_MS = 60_000
+// A provider can put the key it refused in its answer, so no key is written down.
+const keys = launch
+  ? Object.values(JSON.parse(readFileSync(launch.auth, "utf8")))
+      .map((entry) => entry.key)
+      .filter((key) => key !== "local")
+  : []
+const mask = (_name, value) =>
+  typeof value === "string" ? keys.reduce((text, key) => text.split(key).join("[REDACTED]"), value) : value
+const report = (event) => {
+  if (launch) appendFileSync(launch.events, JSON.stringify(event, mask) + "\n")
+}
 
 // The names Tightbeam's rails match on.
 const TOOLS = { bash: "Bash", edit: "Edit", write: "Write", read: "Read" }
@@ -82,17 +87,17 @@ export const Tightbeam = async ({ client, directory, serverUrl }) => {
     event: async ({ event }) => {
       const { sessionID, status, error } = event.properties ?? {}
       if (event.type === "session.error" && sessionID) report({ type: "error", sessionID, error })
-      if (event.type !== "session.status" || status?.type !== "retry") return
-      const asked = status.next - Date.now() > LONGEST_WAIT_MS
-      if (!status.action && !asked) return
+      // OpenCode waits out a used-up plan for hours or days, and says nothing
+      // meanwhile. It names an action for that and for no other retry.
+      if (event.type !== "session.status" || status?.type !== "retry" || !status.action) return
       report({
         type: "limit",
         sessionID,
         message: status.message,
-        plan: Boolean(status.action),
-        provider: status.action?.provider ?? null,
-        // Otherwise it is only when OpenCode would try again.
-        resetAt: asked ? status.next : null,
+        provider: status.action.provider,
+        // The message leaves the time out when the provider gave none, and then
+        // `next` is only when OpenCode would try again.
+        resetAt: /reset in \w/.test(status.message) ? status.next : null,
       })
       await client.session.abort({ path: { id: sessionID } })
     },

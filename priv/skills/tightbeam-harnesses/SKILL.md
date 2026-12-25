@@ -12,8 +12,8 @@ Claude or Codex. The Cursor rows below state only a local contract or a named
 divergence. No live Cursor turn or recorded smoke leg has run yet.
 
 OpenCode is available on a host when `opencode` is on its `PATH`. It has no
-sign-in of its own and uses the machine's default Anthropic, OpenAI and OpenCode Go API
-keys and the named local providers. It never uses a Claude or ChatGPT
+sign-in of its own and uses the machine's default Anthropic and OpenAI API keys, the
+OpenCode Go key of the account serving Pi, and the named local providers. It never uses a Claude or ChatGPT
 subscription. Its model names are `provider/model`.
 
 The full proof table lives in `harness-support.md`.
@@ -122,7 +122,7 @@ The full proof table lives in `harness-support.md`.
   and Antigravity run their vendor's own sign-in, for the machine default too;
   Pi banks an OpenCode Go key read from stdin. Adapters also name how an API
   key is checked and staged, and any local-only launch work. OpenCode has no
-  accounts and always uses the machine's default keys. Cursor keeps one
+  accounts of its own; it uses the OpenCode Go key of the account serving Pi. Cursor keeps one
   API key per machine under `DIV-CURSOR-MACHINE-WIDE-API-KEY`. With
   `account-switching` on for a harness (off by default), unpinned Claude,
   Codex, Pi and Antigravity sessions move to another account when theirs runs

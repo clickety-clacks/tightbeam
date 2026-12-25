@@ -66,7 +66,9 @@ defmodule Tightbeam.Harness.OpenCode.Catalog do
     [{name, %{"status" => status, "message" => message}}] = Map.to_list(errors)
 
     reason = if status, do: {:http_status, status, message}, else: {:unreachable, message}
-    {:catalog_provider_failed, :local_openai, {:local_openai_catalog_failed, name, reason}}
+
+    {:catalog_provider_failed, :local_openai,
+     {:local_openai_catalog_failed, Launcher.local_name(name), reason}}
   end
 
   defp empty_reason(%{"errors" => errors}) when map_size(errors) > 1,
