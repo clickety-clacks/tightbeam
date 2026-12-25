@@ -889,7 +889,7 @@ jobs:
   # only, by the release owner's ruling: every cell runs on ubuntu-24.04, a failing cell shows red, but
   # nothing else in this workflow (proof, upload, publishing) needs these jobs and report_only keeps the
   # run's conclusion, so the candidate is still built, uploaded and soaked. Publishing reads the
-  # passing candidate-* cells from this run for the release's compatibility line.
+  # candidate-* cells from this run whose compatibility set passed for the release's compatibility line.
   harklight-compat-window:
     needs: [metadata, proof-linux]
     if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
@@ -1021,3 +1021,13 @@ jobs:
             (($expected[0] - map(.label))[] | "::warning title=Harklight compatibility (report only)::\(.) wrote no result")
           ' reported.json
           [[ -n "${WINDOW_CELLS:-}" ]] || echo "::warning title=Harklight compatibility (report only)::the Agent and Server windows could not be read; the Agent × Server cells did not run"
+
+  # The candidate's people relay against Harklight Server {previous, current}. Flag only too.
+  people-relay:
+    needs: [metadata, proof-linux]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
+    uses: ./.github/workflows/people-relay.yml
+    with:
+      harness_ref: ${{ github.workflow_sha }}
+      tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+      report_only: true

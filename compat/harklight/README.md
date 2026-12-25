@@ -133,8 +133,9 @@ The compatibility cells never run these.
   "untested Agent" FYI, across a gateway restart that asks the Agent its version again, no incompatibility report, and Chat and an answer
   still reach the session. One runs with the listener's defaults (`incompat.untested_notice_default`),
   the other with `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true` (`incompat.untested_notice`). The default row,
-  and `incompat.mismatch_report`'s check that the report names the Agent's version, are red until
-  Tightbeam work item wi_121753a8 ships: the default listener does not ask the Agent its version yet. In the third, a conversation is opened with the Agent under test, then the
+  and `incompat.mismatch_report`'s check that the report names the Agent's version, are red for a
+  Tightbeam package without work item wi_121753a8 (PR #1655, on main, not yet in a release): before it,
+  the default listener does not ask the Agent its version. In the third, a conversation is opened with the Agent under test, then the
   installed Agent is replaced by one that runs `listen` with `--mismatch-agent-binary` (the real Agent
   0.1.16, which refuses the listener's flags) and everything else with the Agent under test. After a
   gateway restart Main gets exactly one incompatibility report (a blocker) naming the refused flag, and

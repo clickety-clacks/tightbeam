@@ -2777,7 +2777,8 @@ INCOMPATIBILITY_REPORT = "Harklight incompatibility report"
 OUTAGE_NOTICE_S = 10 * 60
 # Shown if the default listener's untested-Agent notice is missing again.
 DEFAULT_LISTENER_GAP = ("the default per-conversation listener did not ask the Agent its version, so it could not tell Main "
-                        "the Agent is untested (fixed by asking on every listener start, PR #1655)")
+                        "the Agent is untested; the fix (PR #1655, work item wi_121753a8) is on main, so a Tightbeam "
+                        "release without it fails here until a release contains it")
 REFUSAL = re.compile(r"unexpected argument '--[\w-]+' found")
 INCOMPATIBILITY_REQUIRED = ["incompat.untested_notice", "incompat.untested_notice_default", "incompat.untested_unblocked",
                             "incompat.mismatch_report", "incompat.mismatch_refusal"]

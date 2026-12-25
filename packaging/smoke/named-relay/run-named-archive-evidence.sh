@@ -4,7 +4,8 @@ umask 077
 
 archive=$(realpath "$1")
 smoke=$(realpath "$2")
-case "${3-}" in
+server_archive=$(realpath "$3")
+case "${4-}" in
   '') export E2E_FAIL_AFTER_WATCHER_READY=0 ;;
   --fail-after-watcher-ready) export E2E_FAIL_AFTER_WATCHER_READY=1 ;;
   *) exit 64 ;;
@@ -39,23 +40,34 @@ export E2E_CLEANUP_TARGETS="$sandbox/cleanup-targets"
 export RELAY_FAULT_SCRIPT="$driver/tightbeam-fault"
 export RELAY_ARCHIVE="$archive" RELAY_GATEWAY_SMOKE="$smoke" RELAY_ARCHIVE_DRIVER="$driver/named-archive-runtime.py"
 
-server=harklight-server-0.2.34-linux-x86_64.tar.gz
-gh release download v0.2.34 --repo clickety-clacks/harklight-server --dir server \
-  --pattern "$server" --pattern SHA256SUMS
-printf '%s  %s\n' \
-  72650dbc9ddebaeb9e8410491d5c458400dcbe49f4a2ce9275c408a83bf5aad3 server/"$server" |
-  sha256sum --strict --check
+mkdir server
+cp "$server_archive" server/
+printf 'Server archive %s SHA-256 %s\n' "$(basename "$server_archive")" \
+  "$(sha256sum <"$server_archive" | cut -d ' ' -f 1)"
 # The relay runs the Agent this package carries.
 mkdir bundle
 tar -xzf "$archive" -C bundle tightbeam/libexec/harklight-agent
-for disabled in 0 1; do
-  run="$sandbox/run-$disabled"
+run_variant() {
+  local run="$sandbox/run-$1"
   mkdir "$run"
   cp -R server bundle "$run/"
-  (
-    cd "$run"
-    export E2E_GROUPS_DISABLED=$disabled
-    bash "$driver/setup-release.sh" bash "$driver/enroll-and-test.sh"
-  )
+  cd "$run"
+  export E2E_GROUPS_DISABLED=$1
+  bash "$driver/setup-release.sh" bash "$driver/enroll-and-test.sh"
+}
+# Groups on, and groups off until a restart: each has its own Server, gateway and state, so they run
+# together. The failure fixture stops in the first and never needs the second.
+variants=(0 1)
+[[ $E2E_FAIL_AFTER_WATCHER_READY == 1 ]] && variants=(0)
+pids=()
+for disabled in "${variants[@]}"; do
+  (run_variant "$disabled") >"$sandbox/variant-$disabled.log" 2>&1 &
+  pids+=("$!")
 done
+result=0
+for index in "${!variants[@]}"; do
+  wait "${pids[$index]}" || result=$?
+  cat "$sandbox/variant-${variants[$index]}.log"
+done
+(( result == 0 )) || exit "$result"
 echo "Disposable stock Server and archive group acceptance completed."

@@ -2,7 +2,7 @@ name: Harklight compatibility
 
 # One cell of the Tightbeam × Harklight Agent × Harklight Server compatibility matrix.
 # Release workflows call this once per cell (Tightbeam's release candidate, the Agent's release) and
-# compute their compatibility line from the cells that passed (compat/harklight/declare.mjs). A job
+# compute their compatibility line from the cells whose compatibility set passed (compat/harklight/declare.mjs). A job
 # that cannot call a workflow (the Server's single publish job) uses the action in compat/harklight
 # directly. Each input comes either from a workflow artifact in the calling run or from a public
 # release, and is checked against its SHA256SUMS. The harness in compat/harklight runs a real Server

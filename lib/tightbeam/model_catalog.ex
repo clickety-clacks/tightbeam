@@ -45,10 +45,6 @@ defmodule Tightbeam.ModelCatalog do
   # on the hour rather than on every catalog pass.
   @sign_in_renewal_retry_ms :timer.hours(1)
 
-  defguardp credential_probe_failure?(reason)
-            when is_tuple(reason) and tuple_size(reason) == 2 and
-                   elem(reason, 0) in [:needs_onboarding, :credential_status_unavailable]
-
   @type freshness :: :fresh | :stale
   @type usable_health :: freshness() | {:incomplete, freshness(), pos_integer()}
   @type health :: usable_health() | {:unavailable, term()}
@@ -1441,16 +1437,28 @@ defmodule Tightbeam.ModelCatalog do
 
   # Reads retry credential failures on a shorter interval than the catalog TTL.
   # A credential-present event bypasses the interval via a forced refresh.
-  defp expired?(%{reason: reason, attempted_at: attempted_at}, now, _ttl)
-       when credential_probe_failure?(reason),
-       do: now - attempted_at >= @credential_retry_ms
+  defp expired?(cache, now, ttl) do
+    cond do
+      credential_probe_failure?(cache.reason) -> now - cache.attempted_at >= @credential_retry_ms
+      cache.derived_at -> now - cache.derived_at >= ttl
+      cache.attempted_at -> now - cache.attempted_at >= ttl
+      true -> true
+    end
+  end
 
-  defp expired?(%{derived_at: nil, attempted_at: nil}, _now, _ttl), do: true
+  defp credential_probe_failure?({:needs_onboarding, _reason}), do: true
+  defp credential_probe_failure?({:credential_status_unavailable, _detail}), do: true
 
-  defp expired?(%{derived_at: nil, attempted_at: attempted_at}, now, ttl),
-    do: now - attempted_at >= ttl
+  # `Tightbeam.Credentials.kind/2` timed out: its server is busy with a host
+  # that is not answering.
+  defp credential_probe_failure?(
+         {:diagnosed,
+          {:exit, {:timeout, {GenServer, :call, [_server, {:kind, _provider}, _timeout]}}},
+          _diagnostic}
+       ),
+       do: true
 
-  defp expired?(cache, now, ttl), do: now - cache.derived_at >= ttl
+  defp credential_probe_failure?(_reason), do: false
 
   defp now_ms(%{now: now}), do: now.()
 
