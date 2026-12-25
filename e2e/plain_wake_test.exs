@@ -1,10 +1,13 @@
 defmodule Tightbeam.E2E.PlainWakeTest do
   # A program that brings messages to agents with plain `tightbeam wake` calls:
   # it may send one again after a lost answer, and the agent it names may have
-  # retired since. Every call is the packaged CLI against the packaged gateway.
+  # retired since. Agents also wait: for a fact, for their own turn to end, for
+  # another record, and for work they handed out. Every call is the packaged CLI
+  # against the packaged gateway.
   use Tightbeam.E2E.Case, area: "wakes", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.Substrate
+  alias Tightbeam.E2E.Scripted
 
   setup context do
     ctx = journey_ctx(context)
@@ -185,6 +188,118 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     assert_rows(ctx, rows)
   end
 
+  test "a fact wait fires on its own fact",
+       %{ctx: ctx, rows: rows, agent: agent} do
+    wait =
+      cli!(
+        ctx,
+        ["wake", "--session", agent, "--prompt", "fact message", "--when-fact", "e2e.built"] ++
+          ["--when-scope", "mine"] ++ waiting() ++ ["--as", "e2e:worker"]
+      )
+
+    assert_still_waiting(ctx, agent, wait, "fact message")
+
+    fact = ["condition", "--kind", "e2e.built", "--as-process", "builder", "--scope"]
+    cli!(ctx, fact ++ ["another"])
+    assert_still_waiting(ctx, agent, wait, "fact message")
+
+    cli!(ctx, fact ++ ["mine"])
+    assert await_turn(ctx, agent, "fact message")["content"] =~ "[woke: fact e2e.built/mine]"
+    assert_arrived_once(ctx, agent, "fact message")
+    assert_rows(ctx, rows)
+  end
+
+  test "an after-turn wait fires when the agent's turn ends",
+       %{ctx: ctx, rows: rows, lead: lead, agent: agent} do
+    work = assign!(ctx, "e2e:worker", "e2e:lead")
+    release = Path.join(ctx.sandbox.dir, "end-the-turn")
+
+    # The agent registers the wait from its own turn, which then goes on until
+    # the test ends it.
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "rules" => [
+        %{
+          "id" => "after-turn",
+          "when" => %{"text" => "take the first step"},
+          "reply" => %{
+            "shell" =>
+              "tightbeam wake --session '#{agent}' --assignment '#{work}' --after-turn " <>
+                "--wait-reason 'One step at a time' --prompt 'after-turn message' && " <>
+                "while [ ! -e '#{release}' ]; do sleep 0.2; done"
+          },
+          "then" => %{"text" => "First step done.", "echo" => true}
+        }
+      ],
+      "default" => %{"text" => "OK"}
+    })
+
+    cli!(
+      ctx,
+      ["wake", "--session", agent, "--prompt", "take the first step", "--as-process", "courier"]
+    )
+
+    waiting = "SELECT wakeId FROM wakes WHERE prompt='after-turn message'"
+    assert [wait] = await_rows(ctx, waiting), "the agent's turn registered no wait"
+
+    # The agent's turn is still going, so another agent's message is the one
+    # that shows the gateway delivering meanwhile.
+    assert_still_waiting(ctx, lead, wait, "after-turn message")
+    assert [%{"status" => "running"}] = turns(ctx, agent, "take the first step")
+
+    File.write!(release, "")
+    next = await_turn(ctx, agent, "after-turn message")
+    assert next["content"] =~ "path after-turn;"
+    assert [%{"status" => "delivered"} = first] = turns(ctx, agent, "take the first step")
+    assert next["startedAt"] >= first["endedAt"]
+    assert_arrived_once(ctx, agent, "after-turn message")
+    assert_rows(ctx, rows)
+  end
+
+  test "a wait on another record fires when that record gets there",
+       %{ctx: ctx, rows: rows, user: user, agent: agent} do
+    waiting_work = assign!(ctx, "e2e:worker", "e2e:lead")
+    awaited = assign!(ctx, "e2e:lead", user)
+
+    predicate =
+      JSON.encode!(%{
+        "conditions" => [%{"fact" => "assignment.state", "op" => "eq", "value" => "closed"}],
+        "bindings" => %{"assignmentId" => awaited},
+        "resolverRef" => %{"kind" => "assignment", "id" => awaited}
+      })
+
+    wait =
+      cli!(
+        ctx,
+        ["wake", "--session", agent, "--assignment", waiting_work, "--predicate", predicate] ++
+          ["--prompt", "record message"] ++ waiting() ++ ["--as", "e2e:worker"]
+      )
+
+    # Progress changes the record without bringing it to the awaited state.
+    attest!(ctx, awaited, "progress", "e2e:lead")
+    assert_still_waiting(ctx, agent, wait, "record message")
+
+    attest!(ctx, awaited, "completion", "e2e:lead")
+    assert await_turn(ctx, agent, "record message")["content"] =~ "path success;"
+    assert_arrived_once(ctx, agent, "record message")
+    assert_rows(ctx, rows)
+  end
+
+  test "completing an assignment wakes the session that opened it",
+       %{ctx: ctx, rows: rows, lead: lead} do
+    work = assign!(ctx, "e2e:worker", "e2e:lead")
+    notice = "terminal-child-owner-notification%assignment_id=\"#{work}\""
+
+    attest!(ctx, work, "progress", "e2e:worker")
+    deliver_meanwhile(ctx, lead)
+    assert wakes(ctx, notice) == []
+    assert turns(ctx, lead, notice) == []
+
+    attest!(ctx, work, "completion", "e2e:worker")
+    assert await_turn(ctx, lead, notice)["content"] =~ ~s(outcome="completed")
+    assert_arrived_once(ctx, lead, notice)
+    assert_rows(ctx, rows)
+  end
+
   defp spawn!(ctx, name, caller) do
     spawned =
       cli!(
@@ -194,6 +309,73 @@ defmodule Tightbeam.E2E.PlainWakeTest do
       )
 
     spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+  end
+
+  # Far longer than the test, so a wait that fires did not run out.
+  defp waiting, do: ["--fallback-after", "6h", "--wait-reason", "Waiting for the e2e test"]
+
+  defp assign!(ctx, holder, opener) do
+    opener = if is_list(opener), do: opener, else: ["--as", opener]
+
+    assigned =
+      cli!(
+        ctx,
+        ["assign", "--role", holder, "--subject", "E2E work"] ++ opener
+      )
+
+    assigned["id"] || get_in(assigned, ["assignment", "id"])
+  end
+
+  defp attest!(ctx, assignment, kind, holder),
+    do: cli!(ctx, ["attest", assignment, "--kind", kind, "--note", "E2E", "--as", holder])
+
+  # Has `session` run a turn on a message sent now, then checks the wait has
+  # not fired: a wait that had would be marked fired, even with its agent busy.
+  defp assert_still_waiting(ctx, session, %{"wakeId" => id}, text) do
+    deliver_meanwhile(ctx, session)
+
+    assert [%{"state" => "pending", "firedAt" => nil}] =
+             Substrate.query(
+               ctx.base_dir,
+               "SELECT state, firedAt FROM wakes WHERE wakeId='#{id}'"
+             )
+
+    assert Substrate.query(ctx.base_dir, "SELECT seq FROM turns WHERE prompt LIKE '%#{text}%'") ==
+             []
+  end
+
+  defp deliver_meanwhile(ctx, session) do
+    text = "meanwhile #{System.unique_integer([:positive])}."
+    cli!(ctx, ["wake", "--session", session, "--prompt", text, "--as-process", "courier"])
+    await_turn(ctx, session, text)
+  end
+
+  # Waits until the session has finished a turn on the message; returns the turn
+  # with the message as the agent got it.
+  defp await_turn(ctx, session, text, tries \\ 240) do
+    case turns(ctx, session, text) do
+      [%{"status" => "delivered"} = turn] ->
+        turn
+
+      unfinished when tries > 0 ->
+        assert Enum.all?(unfinished, &(&1["status"] in ["queued", "running"])),
+               "#{text}: #{inspect(unfinished)}"
+
+        Process.sleep(500)
+        await_turn(ctx, session, text, tries - 1)
+
+      unfinished ->
+        flunk("#{session} finished no turn on #{text}: #{inspect(unfinished)}")
+    end
+  end
+
+  defp turns(ctx, session, text) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT t.status, t.startedAt, t.endedAt, m.content FROM turns t " <>
+        "JOIN messages m ON m.id=t.messageId " <>
+        "WHERE t.sessionKey='#{session}' AND m.content LIKE '%#{text}%'"
+    )
   end
 
   # Waits for the message, then returns the one copy of it.
