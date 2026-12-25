@@ -315,7 +315,15 @@ the map.
   (stood in for) refuses the agent and says why, without holding up other agents
   on the host,
   and with the flag off the manifest is refused. The host needs `bwrap` and
-  `socat`. The module has no tests on macOS, which has **archetype-sandbox-macos**.
+  `socat`. A sandboxed Claude agent also runs on a satellite, a second base
+  directory behind its own `sshd` on the same machine: launched over ssh, it must
+  reach the gateway by an address that is not loopback and run a turn, reach
+  neither that address directly nor the gateway's files nor the satellite's
+  account homes, come back after a gateway restart, and leave no process once
+  retired. That test's gateway runs beside its scripted model server without the
+  loopback-only network sandbox, which could reach neither the satellite's `sshd`
+  nor the advertised address. On macOS the satellite test belongs to
+  **archetype-sandbox-macos**, and the area's other tests do not run.
   **pi-launch** runs the same kind of probe from a Pi agent over a
   real network, with the sandbox runtime installed by the gateway,
   both on the gateway's host and from an added account on a satellite.
@@ -351,9 +359,10 @@ the map.
   directory behind its own `sshd` on the same machine: it must reach the gateway
   by an address that is not loopback, come back after a gateway restart, and be
   refused only once the satellite itself has no sign-in file. The same leg runs a
-  sandboxed Antigravity agent, on the pinned `agy` with a placeholder key. The
-  modules have no tests on Linux. **pi-launch** covers Pi, on macOS too. Cursor is
-  not covered.
+  sandboxed Antigravity agent, on the pinned `agy` with a placeholder key. Apart
+  from the satellite test, which **archetype-sandbox** runs on Linux without its
+  Keychain part, the modules have no tests on Linux. **pi-launch** covers Pi, on
+  macOS too. Cursor is not covered.
 - **pi-launch**: needs no harness leg. The packaged gateway boots with its
   base directory under a package.json that says `"type": "module"`, and a Pi
   agent spawned there answers a turn. Its model is the e2e fake model on
