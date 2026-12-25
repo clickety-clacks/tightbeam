@@ -2809,8 +2809,8 @@ where
     if let Some(endpoint) = explicit_endpoint_with(&get_env)? {
         return Ok(endpoint);
     }
-    if let Some(base_dir) = get_env("TIGHTBEAM_BASE_DIR").filter(|value| !value.is_empty()) {
-        return discover_from(Path::new(&base_dir));
+    if let Some(base_dir) = crate::base_dir::named_with(&get_env) {
+        return discover_from(&base_dir);
     }
     discover_with(get_env, cwd, home_dir)
 }
