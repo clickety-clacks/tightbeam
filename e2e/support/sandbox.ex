@@ -16,8 +16,10 @@ defmodule Tightbeam.E2E.Sandbox do
 
   The model source decides what goes into the sandbox's harness home: a
   real leg gets the harness's test credential from `TB_E2E_KEYS` (same host;
-  only a refreshed Codex sign-in is copied back, and real Codex legs on a
-  sign-in run one at a time so two copies never refresh the same token); a
+  only a refreshed Codex or Antigravity sign-in is copied back, and real legs
+  on one run one at a time so two copies never refresh the same token). A real
+  Antigravity leg runs the pinned agy with Antigravity turned on and the
+  sign-in in a private native home; a
   scripted leg gets the scripted model server's placeholder
   credential, environment and seeded files (`Tightbeam.E2E.ModelSource`).
   Evidence of a failed test is kept by `Tightbeam.E2E.Recorder`; a passed test's directory is removed.
@@ -374,14 +376,17 @@ defmodule Tightbeam.E2E.Sandbox do
     sandbox = %{sandbox | credential_holder: hold_credential(h)}
     :ets.insert(@table, {sandbox.key, sandbox})
 
-    place_credential!(sandbox, Path.join(h.keys_dir, Harnesses.credential_file(h.name)), h.kind)
-
     env =
-      ModelSource.real_leg_env(config.scripted, %{
-        dir: sandbox.dir,
-        harness: h.name,
-        test: sandbox.slug
-      })
+      place_credential!(
+        sandbox,
+        Path.join(h.keys_dir, Harnesses.credential_file(h.name)),
+        h.kind
+      ) ++
+        ModelSource.real_leg_env(config.scripted, %{
+          dir: sandbox.dir,
+          harness: h.name,
+          test: sandbox.slug
+        })
 
     %{sandbox | source_env: env}
   end
@@ -407,6 +412,28 @@ defmodule Tightbeam.E2E.Sandbox do
     end
   end
 
+  # Antigravity's sign-in lives in its native profile, not the credential
+  # store: a private native home beside the base, used by the pinned agy.
+  # Returns the gateway environment that turns Antigravity on there.
+  defp place_credential!(%{harness: %{name: "antigravity"}} = sandbox, source_file, _kind) do
+    native = antigravity_home(sandbox)
+
+    for dir <- [native, Path.join(native, ".gemini"), Path.join(native, ".gemini/antigravity-cli")] do
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o700)
+    end
+
+    target = Path.join(native, Harnesses.credential_path("antigravity"))
+    File.cp!(source_file, target)
+    File.chmod!(target, 0o600)
+
+    [
+      {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
+      {"TIGHTBEAM_ANTIGRAVITY_CLI", Tightbeam.E2E.Antigravity.install!()},
+      {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native}
+    ]
+  end
+
   # homes/<machine>/<harness>/<credential file> plus the same home's metadata,
   # which records the credential kind (docs/ONBOARDING.md).
   defp place_credential!(%{harness: h, base: base}, source_file, kind) do
@@ -420,23 +447,26 @@ defmodule Tightbeam.E2E.Sandbox do
       Path.join([home, ".tightbeam", "credential.json"]),
       JSON.encode!(%{"onboarded" => true, "kind" => kind})
     )
+
+    []
   end
+
+  defp antigravity_home(sandbox), do: Path.expand(Path.join(sandbox.dir, "antigravity-home"))
 
   # A Codex ChatGPT sign-in's refresh token is single-use, so real Codex legs
   # on one take turns: the holder process keeps a run-wide lock from placement
-  # until the sandbox's copy has been written back at teardown.
-  @credential_lock :tightbeam_e2e_codex_sign_in
-
-  defp hold_credential(%{name: "codex", kind: "subscription"}) do
+  # until the sandbox's copy has been written back at teardown. Antigravity's
+  # sign-in is written back the same way.
+  defp hold_credential(%{name: name, kind: "subscription"}) when name in ["codex", "antigravity"] do
     parent = self()
 
     holder =
       spawn(fn ->
-        :global.set_lock({@credential_lock, self()})
+        :global.set_lock({{:tightbeam_e2e_sign_in, name}, self()})
         send(parent, {:credential_held, self()})
 
         receive do
-          :release -> :global.del_lock({@credential_lock, self()})
+          :release -> :global.del_lock({{:tightbeam_e2e_sign_in, name}, self()})
         end
       end)
 
@@ -449,12 +479,17 @@ defmodule Tightbeam.E2E.Sandbox do
 
   defp return_credential(%{credential_holder: nil}), do: :ok
 
-  defp return_credential(%{credential_holder: holder, harness: h, base: base}) do
-    used = Path.join([base, "homes", E2E.machine(), h.name, Harnesses.credential_file(h.name)])
-    Harnesses.write_back_credential(h, used)
+  defp return_credential(%{credential_holder: holder, harness: h} = sandbox) do
+    Harnesses.write_back_credential(h, used_credential(sandbox))
   after
     send(holder, :release)
   end
+
+  defp used_credential(%{harness: %{name: "antigravity"}} = sandbox),
+    do: Path.join(antigravity_home(sandbox), Harnesses.credential_path("antigravity"))
+
+  defp used_credential(%{harness: h, base: base}),
+    do: Path.join([base, "homes", E2E.machine(), h.name, Harnesses.credential_file(h.name)])
 
   # The packaged CLI, where the gateway's catalog preflight looks for it.
   defp place_cli!(%{base: base, package: package}) do

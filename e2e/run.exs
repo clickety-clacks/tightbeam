@@ -123,14 +123,18 @@ defmodule Tightbeam.E2E.Runner do
 
     # Scripted legs are the default for every area. Real signed-in legs run
     # only in `full`: one real turn per harness with its test credential.
+    # Antigravity has only the real leg.
+    scripted_names =
+      for h <- harnesses, h.available == :ok, Harnesses.scripted?(h.name), do: h.name
+
     scripted =
-      if Enum.any?(harnesses, &(&1.available == :ok)),
+      if scripted_names != [],
         do:
           ModelSource.prepare(%{
             package_dir: package.dir,
             run_root: run_root,
             machine: E2E.machine(),
-            harnesses: for(h <- harnesses, h.available == :ok, do: h.name),
+            harnesses: scripted_names,
             npm_cache: Path.join(run_root, "npm-cache")
           }),
         else: {:not_run, "no harness available"}
@@ -141,7 +145,8 @@ defmodule Tightbeam.E2E.Runner do
     legs =
       for h <- harnesses,
           source <- ["scripted", "real"],
-          source == "scripted" or selection.kind == "full" do
+          (source == "scripted" and Harnesses.scripted?(h.name)) or
+            (source == "real" and selection.kind == "full") do
         status =
           with :ok <- h.available,
                :ok <- leg_ready(source, h, scripted, run_root) do
@@ -186,7 +191,7 @@ defmodule Tightbeam.E2E.Runner do
         real =
           Enum.find(legs, &(&1.harness == h.name and &1.source == "real" and &1.status == :run))
 
-        if real, do: %{h | kind: real_kind(h)}, else: h
+        if real, do: %{h | kind: Harnesses.kind(h)}, else: h
       end)
 
     for leg <- legs do
@@ -278,7 +283,8 @@ defmodule Tightbeam.E2E.Runner do
                package_dir: previous.dir,
                run_root: root,
                machine: E2E.machine(),
-               harnesses: for(h <- harnesses, h.available == :ok, do: h.name),
+               harnesses:
+                 for(h <- harnesses, h.available == :ok, Harnesses.scripted?(h.name), do: h.name),
                npm_cache: Path.join(run_root, "npm-cache")
              }) do
           {:ok, scripted} -> {:ok, %{package: previous, scripted: scripted}}
@@ -305,6 +311,7 @@ defmodule Tightbeam.E2E.Runner do
     case Harnesses.real_credential(h, run_root) do
       {:ok, _kind} -> :ok
       {:not_run, reason} -> {:not_run, reason, :no_credential}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -313,13 +320,6 @@ defmodule Tightbeam.E2E.Runner do
 
   defp scripted_descriptor({:ok, run}), do: run
   defp scripted_descriptor(_), do: nil
-
-  defp real_kind(h) do
-    case File.read(Path.join(h.keys_dir, "kind")) do
-      {:ok, kind} -> String.trim(kind)
-      _ -> nil
-    end
-  end
 
   # Areas that have tests: the `area:` of every `use Tightbeam.E2E.Case`.
   defp tested_areas(files) do
