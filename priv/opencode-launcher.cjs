@@ -318,6 +318,14 @@ function acp(spec) {
   }
 
   const requests = new Map();
+  // OpenCode announces a changed setting and then answers the request that changed
+  // it with the same settings. The answer to the next request can overtake the
+  // announcement, which would then bring the older settings back.
+  function answered(message) {
+    if (message.params?.update?.sessionUpdate !== 'config_option_update') return false;
+    return [...requests.values()].some(request =>
+      request.method === 'session/set_config_option' && request.params?.sessionId === message.params.sessionId);
+  }
   async function reply(message) {
     const request = requests.get(message.id);
     if (!request) return message;
@@ -379,6 +387,7 @@ function acp(spec) {
       let out = line;
       let message = null;
       try { message = JSON.parse(line); } catch { process.stderr.write(line + '\n'); return; }
+      if (answered(message)) return;
       if (message.id !== undefined && !message.method) out = JSON.stringify(await reply(message));
       process.stdout.write(out + '\n');
     });
