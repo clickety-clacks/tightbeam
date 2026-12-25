@@ -124,9 +124,9 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
   @doc """
   A harness-health incident resolved, expired, or had its shared admission
   fence lifted while it stayed open. The first of these fires once per
-  incident, and for a usage-limit incident once per park of its route.
+  incident, and for a usage-limit incident once per limit hit that held it.
   """
-  def harness_incident_recovered_in_txn(txn, incident_id, reason, at, lifted_fence \\ nil) do
+  def harness_incident_recovered_in_txn(txn, incident_id, reason, at) do
     if listened?(txn, @harness) do
       with [[harness, host, failure_class, opened_at]] <-
              Txn.q(
@@ -134,8 +134,7 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
                "SELECT harness,host,failureClass,openedAt FROM harness_health_incidents WHERE id=?1",
                [incident_id]
              ),
-           episode when is_binary(episode) <-
-             incident_episode(txn, incident_id, failure_class, harness, host, lifted_fence) do
+           episode = incident_episode(txn, incident_id, failure_class) do
         hold_owner = Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, incident_id)
 
         harness_event(txn, %{
@@ -160,49 +159,33 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
   end
 
   # A usage-limit incident stays open across its reset, and a limit hit after
-  # the reset parks the route again under the same incident. Each park is
-  # its own episode, named by the park fence's generation, which every new
-  # park draws afresh. A lift reports the fence it deleted. A resolution
-  # while the route is parked reports the standing fence; once no fence
-  # stands, every earlier park of this incident was reported when it was
-  # lifted, so a resolution then fires only if none was.
-  defp incident_episode(
-         _txn,
-         incident_id,
-         "rate-limit-dead",
-         _harness,
-         _host,
-         {:fence, generation}
-       ),
-       do: "harness-health:#{incident_id}:#{generation}"
-
-  defp incident_episode(txn, incident_id, "rate-limit-dead", harness, host, nil) do
-    case Txn.q(txn, "SELECT generation FROM harness_park_fences WHERE adapterKey=?1", [
-           "#{harness}:shared@#{host}"
-         ]) do
-      [[generation]] ->
-        "harness-health:#{incident_id}:#{generation}"
-
-      [] ->
-        prefix = "harness-recovered:harness-health:#{incident_id}"
-
-        if Txn.q(
-             txn,
-             "SELECT 1 FROM row_reaction_events WHERE eventId=?1 OR eventId LIKE ?2 LIMIT 1",
-             [prefix, prefix <> ":%"]
-           ) == [],
-           do: "harness-health:" <> incident_id
+  # the reset holds the route again under the same incident. Each limit hit
+  # is a failure observation on the incident, so the newest one names the
+  # current arming: a lift and a later resolution of one arming fire once,
+  # and an arming after a new limit hit fires again. A park with no new limit
+  # hit behind it (a process closing) names no new arming.
+  defp incident_episode(txn, incident_id, "rate-limit-dead") do
+    case Txn.q(
+           txn,
+           """
+           SELECT id FROM harness_health_observations
+           WHERE incidentId=?1 AND evidenceKind<>'normal-turn-success'
+           ORDER BY rowid DESC LIMIT 1
+           """,
+           [incident_id]
+         ) do
+      [[observation_id]] -> "harness-health:#{incident_id}:#{observation_id}"
+      [] -> "harness-health:" <> incident_id
     end
   end
 
-  defp incident_episode(_txn, incident_id, _class, _harness, _host, _lifted),
-    do: "harness-health:" <> incident_id
+  defp incident_episode(_txn, incident_id, _class), do: "harness-health:" <> incident_id
 
   @doc """
   A shared route's admission fence was deleted. Every rate-limit incident
   still open on that route has had its hold lifted.
   """
-  def fence_lifted_in_txn(txn, adapter_key, generation, reason) do
+  def fence_lifted_in_txn(txn, adapter_key, reason) do
     with [harness, host] <- String.split(adapter_key, ":shared@", parts: 2),
          true <- listened?(txn, @harness) do
       Txn.q(
@@ -214,13 +197,7 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
         [harness, host]
       )
       |> Enum.each(fn [id] ->
-        harness_incident_recovered_in_txn(
-          txn,
-          id,
-          reason,
-          System.system_time(:millisecond),
-          {:fence, generation}
-        )
+        harness_incident_recovered_in_txn(txn, id, reason, System.system_time(:millisecond))
       end)
     end
 

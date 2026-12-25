@@ -53,7 +53,8 @@ not again. If a turn hits the limit again after the reset (one window
 reset while another is still used up), the route is parked again under the
 same outage; that is a new episode, and its own lift or resolution fires
 again. This holds whether the hold is lifted by its reset time or by an
-account's reset trial. The existing `harness_health_hold` event and the
+account's reset trial. A park with no new limit hit behind it, such as a
+process closing, is not a new episode. The existing `harness_health_hold` event and the
 `harness-recovery-main-wake` rail are unchanged.
 
 `harness_recovered` reports one outage ending, not that the harness can run
