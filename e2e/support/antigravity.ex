@@ -12,10 +12,11 @@ defmodule Tightbeam.E2E.Antigravity do
   The pinned agy release for this platform, fetched once per run from its pinned
   URL (outside the sandbox) and checked against the checksums in
   priv/antigravity/releases.json, as the gateway's own provisioning does.
+  `root` is the run's scratch root; the run configuration's by default.
   """
-  def install! do
+  def install!(root \\ E2E.config().run_root) do
     release = release!()
-    dir = Path.join([E2E.config().run_root, "antigravity-cli", release["version"]])
+    dir = Path.join([root, "antigravity-cli", release["version"]])
     agy = Path.join(dir, "agy")
 
     :global.trans({__MODULE__, :install}, fn ->
@@ -119,15 +120,18 @@ defmodule Tightbeam.E2E.Antigravity do
   end
 
   defp release! do
+    pinned() || flunk("no pinned agy release with a download for #{inspect(platform())}")
+  end
+
+  @doc "The pinned agy release with a download for this platform, or nil."
+  def pinned do
     releases =
       Path.expand("../../priv/antigravity/releases.json", __DIR__)
       |> File.read!()
       |> JSON.decode!()
 
     platform = platform()
-
-    Enum.find(releases, &(&1["platform"] == platform and Map.has_key?(&1, "url"))) ||
-      flunk("no pinned agy release with a download for #{platform}")
+    Enum.find(releases, &(&1["platform"] == platform and Map.has_key?(&1, "url")))
   end
 
   defp platform do
@@ -137,7 +141,7 @@ defmodule Tightbeam.E2E.Antigravity do
       {{:unix, :linux}, cpu} when cpu in ["x86_64", "amd64"] -> "linux_x86_64"
       {{:unix, :linux}, cpu} when cpu in ["aarch64", "arm64"] -> "linux_arm64"
       {{:unix, :darwin}, cpu} when cpu in ["aarch64", "arm64"] -> "darwin_arm64"
-      other -> flunk("no pinned agy for #{inspect(other)}")
+      other -> other
     end
   end
 

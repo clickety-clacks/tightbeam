@@ -60,7 +60,7 @@ Run setup from a shell whose `PATH` contains the installed harness CLIs. Setup r
 | Codex | `CODEX_PATH` if set; otherwise the copy bundled with the Codex adapter. Setup sets `CODEX_PATH` to the `codex` found on `PATH` when you have not set it. | `CODEX_PATH=<absolute path to codex>` when running setup, or on a host with `tightbeam host-env-set --host <host> --harness codex 'CODEX_PATH=<absolute path>' --as-user <adminUserId>`. |
 | Antigravity | Off unless `TIGHTBEAM_ANTIGRAVITY_INTERACTIVE=true`. Tightbeam then downloads and verifies its own pinned `agy`, unless both explicit paths are set. | `TIGHTBEAM_ANTIGRAVITY_INTERACTIVE=true`, plus both `TIGHTBEAM_ANTIGRAVITY_CLI=<absolute path to agy>` and `TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME=<absolute path to its profile directory>` to use an installed `agy`. Setting only one of the two paths is refused. |
 
-After either install, we recommend learning [Uncle Enzo](docs/AGENTS-AND-SETTINGS.md#archetypes-and-kungfu), Tightbeam’s primary kungfu bundle.
+After either install, open Tightbeam to get started. Agents can [learn kungfu](docs/AGENTS-AND-SETTINGS.md#archetypes-and-kungfu), such as Uncle Enzo for software projects.
 
 ## Documentation
 

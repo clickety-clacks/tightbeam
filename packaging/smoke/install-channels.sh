@@ -2,6 +2,8 @@
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/verify-setup-entrypoints.sh"
+# The target is the latest published release, which may predate setup's Tuner links.
+published_setup_links=1
 
 repo=clickety-clacks/tightbeam
 target=${TARGET_TAG:-$(gh api "repos/$repo/releases/latest" --jq .tag_name)}
@@ -28,7 +30,7 @@ cat "$scratch/npx.log"
 if [ -f "$payload/setup-build.json" ]; then
   test "$npx_status" -eq 0
   assert_setup_plan "$scratch/npx.log" "$TIGHTBEAM_BASE_DIR"
-  verify_real_setup "$scratch" npx npx --yes --package "$scratch/$tarball" tightbeam
+  verify_interrupted_setup "$scratch" npx npx --yes --package "$scratch/$tarball" tightbeam
   remove_real_setup
 else
   test "$npx_status" -ne 0

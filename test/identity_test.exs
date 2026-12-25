@@ -234,8 +234,11 @@ defmodule Tightbeam.IdentityTest do
              %{
                name: "uncle-enzo",
                purpose:
-                 "Run your organization with executives who hold your intent and talk to you, and deliverators who own getting each feature or concern delivered.",
+                 "Build, fix, review and ship software with a team of agents: run your organization with executives who hold your intent and talk to you, and deliverators who own getting each feature or concern delivered.",
                phrases: [
+                 "I want agents to build or maintain software for me.",
+                 "Help me build an app, a site, a script or a tool.",
+                 "I want agents to fix, review or ship code in my repository.",
                  "I want one agent to talk to, and I don't want it buried in status traffic.",
                  "My coordinators spend more time messaging each other than shipping.",
                  "I want each feature to have one owner who sees it through.",

@@ -1,36 +1,87 @@
 defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
-  # A sandboxed Claude agent on a Mac that is not the gateway's: launched over
-  # ssh, it reaches the gateway by the address the gateway advertises, and
-  # whether its sign-in is readable is decided by that Mac, not the gateway's.
+  # A sandboxed Claude agent on a machine that is not the gateway's: launched
+  # over ssh, it reaches the gateway by the address the gateway advertises and is
+  # held to its archetype's grants there. On a Mac, whether its sign-in is
+  # readable is decided by that Mac, not the gateway's.
   #
-  # The Mac is a second base directory behind its own sshd on this machine.
+  # The machine is a second base directory behind its own sshd on this machine.
+  # On Linux its test belongs to the archetype-sandbox area instead.
   use Tightbeam.E2E.Case, area: "archetype-sandbox-macos", harnesses: ["claude"]
 
-  if :os.type() == {:unix, :darwin} do
+  if :os.type() in [{:unix, :darwin}, {:unix, :linux}] do
     import Tightbeam.E2E.Accounts
 
     alias Tightbeam.ClientE2E.Substrate
+    alias Tightbeam.E2E
     alias Tightbeam.E2E.{ArchetypeSandbox, Sandbox, Satellite}
 
-    @moduletag timeout: 20 * 60_000
-    @moduletag stands_in: "Anthropic endpoints, the Claude browser sign-in and its Keychain entry"
+    @mac :os.type() == {:unix, :darwin}
 
-    test "a sandboxed agent runs over ssh, and only its own Mac's sign-in counts", context do
+    @moduletag timeout: 20 * 60_000
+
+    if @mac do
+      @moduletag stands_in:
+                   "Anthropic endpoints, the Claude browser sign-in and its Keychain entry"
+
+      test "a sandboxed agent runs over ssh, and only its own Mac's sign-in counts", context do
+        {ctx, rows, satellite, placed} = runs_over_ssh!(context)
+
+        # That Mac's sign-in moves to its Keychain. The gateway's has a file still.
+        homes = Path.join(satellite.base, "homes/satellite/claude/.tightbeam/login-homes")
+        assert [login] = Path.wildcard(homes <> "/*/.credentials.json", match_dot: true)
+        claude_keychain_only!(login, shared())
+
+        refused = spawn!(ctx, "refused", placed.("sandboxed"))
+        wake(ctx, refused, "B")
+        assert await(fn -> said(ctx, refused) =~ "[turn failed]" end), failure(ctx, "not refused")
+        assert said(ctx, refused) =~ "Claude can't start in this archetype's sandbox on satellite"
+
+        open = spawn!(ctx, "open", placed.("open"))
+        wake(ctx, open, "C")
+        answered!(ctx, open, "C")
+        assert_rows(ctx, rows)
+      end
+    else
+      @moduletag stands_in: "Anthropic endpoints and the Claude browser sign-in"
+
+      @tag area: "archetype-sandbox"
+      test "a sandboxed agent runs over ssh, held to its grants there", context do
+        {ctx, rows, _satellite, _placed} = runs_over_ssh!(context)
+        assert_rows(ctx, rows)
+      end
+    end
+
+    # The scripted network sandbox on Linux has only a loopback of its own, and a
+    # new one at each gateway start, so the satellite's sshd and the advertised
+    # address are out of its reach. There the gateway runs beside its scripted
+    # model server without it, as it does on macOS.
+    defp source_opts do
+      if @mac, do: [], else: [scripted: %{E2E.config().scripted | netns: false}]
+    end
+
+    # Launches the sandboxed agent over ssh, probes what it reaches, restarts the
+    # gateway and retires it. Returns the context, J0's rows, the satellite and
+    # the arguments that place an archetype's agent there.
+    defp runs_over_ssh!(context) do
       address = address()
 
       ctx =
-        journey_ctx(context, fn ctx ->
-          {[{"PATH", path}], env} = ctx |> sign_in_shared!() |> Enum.split_with(&path?/1)
-          satellite = Satellite.start!(path |> String.split(":") |> hd())
-          send(self(), {:satellite, satellite})
+        journey_ctx(
+          context,
+          fn ctx ->
+            {[{"PATH", path}], env} = ctx |> sign_in_shared!() |> Enum.split_with(&path?/1)
+            satellite = Satellite.start!(path |> String.split(":") |> hd())
+            send(self(), {:satellite, satellite})
 
-          env ++
-            [
-              ArchetypeSandbox.flag(),
-              {"PATH", satellite.bin <> ":" <> path},
-              {"TIGHTBEAM_ADVERTISED_URL", "http://#{address}:#{ctx.sandbox.port}"}
-            ]
-        end)
+            env ++
+              [
+                ArchetypeSandbox.flag(),
+                {"PATH", satellite.bin <> ":" <> path},
+                {"TIGHTBEAM_ADVERTISED_URL", "http://#{address}:#{ctx.sandbox.port}"}
+              ]
+          end,
+          source_opts()
+        )
 
       assert_received {:satellite, satellite}
       {ctx, rows} = walk(ctx, ["J0"])
@@ -72,7 +123,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
           gateway_address: "grep -F '#{address}' .tightbeam-session",
           no_proxy: "curl -sS -m 20 --noproxy '*' http://#{address}:#{ctx.sandbox.port}/version",
           gateway_files: "ls '#{ctx.base_dir}'",
-          account_home: "ls '#{satellite.base}/homes'"
+          account_home: account_home(satellite)
         )
 
       assert ArchetypeSandbox.passed(results) == ~w(gateway gateway_address),
@@ -86,21 +137,7 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
       assert processes(satellite) != []
       cli!(ctx, ["retire", "--session", agent])
       assert await(fn -> processes(satellite) == [] end), failure(ctx, "still running")
-
-      # That Mac's sign-in moves to its Keychain. The gateway's has a file still.
-      homes = Path.join(satellite.base, "homes/satellite/claude/.tightbeam/login-homes")
-      assert [login] = Path.wildcard(homes <> "/*/.credentials.json", match_dot: true)
-      claude_keychain_only!(login, shared())
-
-      refused = spawn!(ctx, "refused", placed.("sandboxed"))
-      wake(ctx, refused, "B")
-      assert await(fn -> said(ctx, refused) =~ "[turn failed]" end), failure(ctx, "not refused")
-      assert said(ctx, refused) =~ "Claude can't start in this archetype's sandbox on satellite"
-
-      open = spawn!(ctx, "open", placed.("open"))
-      wake(ctx, open, "C")
-      answered!(ctx, open, "C")
-      assert_rows(ctx, rows)
+      {ctx, rows, satellite, placed}
     end
 
     defp path?({name, _value}), do: name == "PATH"
@@ -116,6 +153,21 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
             do: address |> :inet.ntoa() |> to_string()
 
       List.first(found) || flunk("this machine has no address besides its loopback")
+    end
+
+    # The satellite's account homes. On Linux the sandbox shows the folders above
+    # what it binds in, and the agent's own conversation, which Claude keeps by
+    # its workdir in the shared account's home: anything else there that is not a
+    # folder, a link included, is reached.
+    defp account_home(satellite) do
+      homes = Path.join(satellite.base, "homes")
+
+      if @mac,
+        do: "ls '#{homes}'",
+        else: """
+        own="#{homes}/satellite/claude/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
+        find '#{homes}' ! -type d ! -path "$own/*" | grep .\
+        """
     end
 
     defp probe!(ctx, satellite, agent, checks) do
@@ -147,7 +199,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
       |> Enum.map_join("\n", & &1["content"])
     end
 
-    # Every process of the agent's sandbox names what it was granted there.
+    # Every process of the agent's sandbox names what it was granted there, in the
+    # `tightbeam sandbox-exec` command it runs under, bwrap's on Linux included.
     defp processes(satellite) do
       {out, 0} = System.cmd("ps", ["-A", "-ww", "-o", "command="])
 

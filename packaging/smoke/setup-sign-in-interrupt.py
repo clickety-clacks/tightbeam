@@ -6,10 +6,10 @@ Usage: setup-sign-in-interrupt.py COMMAND [ARG...]
 The command runs as the foreground job of a new pseudo-terminal, as it would
 from a shell. When a provider's sign-in starts, this writes Ctrl-C to the
 terminal, so the terminal interrupts the whole foreground job. Setup must say
-it skipped that provider, keep the terminal for its next step and go on to
-the Tour Guide welcome. The welcome waits for the user's project and says to
-press Ctrl-C to leave setup; this does, and setup must then return. Setup's
-output goes to stdout. Exits 0 only when every check passed.
+it skipped that provider, keep the terminal for its next step and carry on to
+its end: an earlier setup already sent the Tour Guide's welcome, so setup
+prints its closing line and returns (npx may then end by the earlier
+SIGINT). Setup's output goes to stdout. Exits 0 only when every check passed.
 """
 
 import os
@@ -26,7 +26,8 @@ DEADLINE = time.monotonic() + 1200
 VENDOR = re.compile(r"(^|/)(claude|codex)(\.js)?$|/@anthropic-ai/claude-code/|/@openai/codex/")
 SETUP = "--input-type=module"
 # The terminal echoes ^C, so the line may not start with the message.
-TOUR_GUIDE = "Open Tightbeam Chat (Tour Guide):"
+CLOSING = "Open Tightbeam to get started:"
+# The welcome's wait; this setup must not start a second welcome.
 LEAVE = "Press Ctrl-C to leave setup."
 SKIPPED = re.compile(r"Skipped (\S+) because credential onboarding did not complete")
 
@@ -110,22 +111,15 @@ def main():
     if pid == 0:
         os.execvp(sys.argv[1], sys.argv[1:])
     interrupted = []
-    left = False
     open_terminal = True
     while open_terminal:
         if time.monotonic() > DEADLINE:
             os.killpg(pid, signal.SIGKILL)
             fail("setup did not finish in time")
         open_terminal = pump(fd, 1)
-        if not left and LEAVE in text():
-            if not interrupted:
-                fail("setup reached the Tour Guide without offering a provider sign-in")
-            if not setup_in_foreground(pid):
-                fail("at the Tour Guide, setup is not running in the terminal's foreground job")
-            print("\nsign-in interrupt: reached the Tour Guide; pressing Ctrl-C to leave setup", file=sys.stderr)
-            os.write(fd, b"\x03")
-            left = True
-            continue
+        if LEAVE in text():
+            os.killpg(pid, signal.SIGKILL)
+            fail("setup started the Tour Guide welcome again instead of finishing")
         tree = descendants(pid)
         sign_ins = [row for row in processes() if row[0] in tree and is_sign_in(row[3])]
         if not sign_ins:
@@ -151,13 +145,12 @@ def main():
     code = os.waitstatus_to_exitcode(status)
     if not interrupted:
         fail("no provider sign-in started")
-    if TOUR_GUIDE not in text() or not left:
-        fail(f"setup exited with status {code} without reaching the Tour Guide welcome")
-    # Ctrl-C at the welcome ends the whole foreground job, setup included.
+    if CLOSING not in text():
+        fail(f"setup exited with status {code} without reaching its closing line")
+    # npx passes the earlier Ctrl-C on once setup has ended, so it may end by SIGINT.
     if code not in (0, 130, -signal.SIGINT):
-        fail(f"setup exited with status {code} after leaving the Tour Guide welcome")
-    print(f"\nsign-in interrupt: skipped {', '.join(skipped())}; reached the Tour Guide; "
-          f"setup returned status {code}", file=sys.stderr)
-
+        fail(f"setup reached its closing line but exited with status {code}")
+    print(f"\nsign-in interrupt: skipped {', '.join(skipped())}; setup reached its closing line "
+          f"and returned status {code}", file=sys.stderr)
 
 main()

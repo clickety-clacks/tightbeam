@@ -1377,6 +1377,8 @@ COMMANDS:
       --thread marks the messages about one idea or piece of work. Make one UUID for it and pass that
       value on every message about it, with the same sender ID; use a new value for a new idea. The
       message keeps it when revised, updated or answered. It is passed to Harklight unchanged.
+      Without --thread, Harklight assigns one: the output shows it as thread, with a thread_reminder
+      to pass it on follow-ups.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
@@ -1817,10 +1819,11 @@ COMMANDS:
       reported and passed over. Run it again to continue or to pick those up;
       sessions that are already current are passed quickly.
   onboard --first-run [--check]
-      Open Chat to the Tour Guide and start the welcome on a fresh installation.
-      Wait up to 30 minutes to open the project's Chat tab. Ctrl-C leaves the
-      welcome marked complete. --check exits 0 when onboarding is pending,
-      without changing anything.
+      Start the welcome on a fresh installation and print the Tour Guide's
+      Tuner link. At a terminal, also open it in the browser and wait up to 30
+      minutes to open the project's tab; Ctrl-C leaves the welcome marked
+      complete. --check exits 0 when onboarding is pending, without changing
+      anything.
   onboard openai|anthropic [--api-key] [--owner <user>]
       Run this machine's model-provider credential onboarding flow. Without
       --api-key this is the interactive subscription ceremony. With it the flow is

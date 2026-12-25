@@ -41,7 +41,10 @@ Each harness leg gets its model replies from one of two sources:
   legs are reported **not run**.
 - **real**: the harness uses its test credential against the provider. Only
   `full` runs real legs: one real signed-in turn per harness, with the
-  provider's real catalog and credential check. The turn's traffic passes
+  provider's real catalog and credential check. Antigravity has a real leg
+  only (no scripted one): the pinned `agy` release, downloaded and checked
+  like the gateway's own, with Antigravity turned on and its Google sign-in
+  in a private native home. The turn's traffic passes
   through a recorder, and the result reports drift between the real and
   scripted replies under `drift`; drift never fails the run.
 
@@ -118,6 +121,9 @@ the map.
   to the other harness with `tightbeam tune`, and back with the request Chat
   sends: history and the assignment must survive, and the scripted model server
   must see each next turn come from the new harness's CLI.
+  J7 also loses the client's connection mid-turn while the gateway keeps
+  running: the client must reconnect without pairing again and find the reply
+  made while it was away exactly once, then get the next reply live.
   J5 matches observed assistant messages to stored rows by stream and server
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses
@@ -254,31 +260,50 @@ the map.
   the packaged `tightbeam onboard anthropic`. Seeding Main
   (`POST /api/setup/main-session`) must create the Tour Guide as Main's child,
   with the `tour-guide` archetype and role. With the gateway ready for turns,
-  the packaged `tightbeam onboard --first-run` must print and open a Tour Guide
-  link into Chat and start the welcome. The person reads the conversation over
+  the packaged `tightbeam onboard --first-run`, run on a pseudo-terminal as a
+  person runs setup, must print and open the Tour Guide's link, exactly
+  `<chat>/tuner?session=<key>` with the key percent-encoded, print
+  `Bookmark <chat>/tuner to find your agents again.`, and start the welcome. The person reads the conversation over
   the gateway's REST wire and writes through Chat. The welcome must name the
-  Tour Guide, Main, kungfu and Uncle Enzo and ask something, with Uncle Enzo not
-  yet learned. Told the person wants to do software development, the Tour Guide
-  must offer Uncle Enzo, and it must be learned only after they agree. Once the
+  Tour Guide and Main, ask something, and not pitch Uncle Enzo (naming it as one
+  example of a kungfu is allowed), with Uncle Enzo not yet learned. The person
+  then names a goal that is not software, which must get no Uncle Enzo offer;
+  asks for software, which must get the offer; declines it; makes the same
+  software ask to Main, which must offer it too; and asks the Tour Guide for
+  software again, which must get the offer again. Uncle Enzo must be learned
+  only after the person agrees. Once the
   person names a project, a session with the `uncle-enzo.exec` archetype must
   exist, and the project-ready fact, filed by the Tour Guide, must name it. The
-  Tour Guide's Markdown link must open exactly that session on this gateway.
+  Tour Guide's Markdown link must open exactly that session: Tuner opened on
+  it, or the single conversation on this gateway.
   The waiting `onboard --first-run` must finish and print and open the exec's
-  chat. Then the link must work: Chat serves its page and opens the exec's
+  Tuner link. Then the link must work: Chat serves its page and opens the exec's
   conversation, and a message sent through Chat gets the exec's reply. Links
   are followed in the real Tightbeam Chat server, from the Chat release marked
   latest (checked against its `SHA256SUMS`, as setup checks it), run on a free
   port with the variables setup gives it. claude.ai's browser sign-in and the
-  person's web browser are stood in for. On the scripted model, the Tour
+  person's web browser are stood in for. A second scripted test runs
+  `onboard --first-run` without a terminal, as a coding agent runs setup: it
+  must finish at once with exit 0 without waiting for the project, print the
+  Tour Guide's Tuner link and the bookmark line, open no browser, and the
+  Tour Guide must still receive the welcome and answer it. A third (case 6)
+  has the provider refuse the welcome turn, so the turn fails; the person's
+  first message must then get the general welcome. On the scripted model, the Tour
   Guide's work is its own shell tool calls to the packaged CLI (`learn`,
-  `spawn`, `condition`), and the model request for the welcome must carry the
-  installer's welcome (with the Chat root, the gateway and the project-ready
-  fact's kind), the Tour Guide's guidance and the Uncle Enzo bundle
-  description (the scripted server's `probes`). Like setup, the test takes
+  `spawn`, `condition`), and the conversation's checks show only its
+  plumbing. What the models were given is checked instead (the scripted
+  server's `probes`): the model request for the welcome must carry the
+  installer's general welcome (with the Chat root and the project-ready
+  fact's kind), the Tour Guide's guidance with its tour for a person who
+  writes first and its software offer, and the Uncle Enzo bundle description;
+  Main's answer to the software ask must carry Main's software offer; and in
+  case 6 the request for the person's first message must carry the tour. Like setup, the test takes
   whichever Chat release is marked latest, so a new Chat release can change
-  its result. In `full`, a real Tour Guide
-  holds the conversation: the person answers what it asked, and outcomes are
-  judged rather than wording.
+  its result. In `full`, a real Tour Guide and Main hold the conversation,
+  where the offer checks show the behaviour; after the yes the person answers
+  what the Tour Guide asked, and outcomes are judged rather than wording. A
+  second real test runs case 6 with no welcome sent: the real Tour Guide's
+  answer to the person's first message must be the general welcome.
 - **workspace-cleanup**: retired-session storage through the packaged CLI.
   A retired workspace holding unpushed work, a linked worktree made before the
   workspace moved and one whose repository is gone moves whole into its
@@ -312,7 +337,15 @@ the map.
   (stood in for) refuses the agent and says why, without holding up other agents
   on the host,
   and with the flag off the manifest is refused. The host needs `bwrap` and
-  `socat`. The module has no tests on macOS, which has **archetype-sandbox-macos**.
+  `socat`. A sandboxed Claude agent also runs on a satellite, a second base
+  directory behind its own `sshd` on the same machine: launched over ssh, it must
+  reach the gateway by an address that is not loopback and run a turn, reach
+  neither that address directly nor the gateway's files nor the satellite's
+  account homes, come back after a gateway restart, and leave no process once
+  retired. That test's gateway runs beside its scripted model server without the
+  loopback-only network sandbox, which could reach neither the satellite's `sshd`
+  nor the advertised address. On macOS the satellite test belongs to
+  **archetype-sandbox-macos**, and the area's other tests do not run.
   **pi-launch** runs the same kind of probe from a Pi agent over a
   real network, with the sandbox runtime installed by the gateway,
   both on the gateway's host and from an added account on a satellite.
@@ -348,9 +381,10 @@ the map.
   directory behind its own `sshd` on the same machine: it must reach the gateway
   by an address that is not loopback, come back after a gateway restart, and be
   refused only once the satellite itself has no sign-in file. The same leg runs a
-  sandboxed Antigravity agent, on the pinned `agy` with a placeholder key. The
-  modules have no tests on Linux. **pi-launch** covers Pi, on macOS too. Cursor is
-  not covered.
+  sandboxed Antigravity agent, on the pinned `agy` with a placeholder key. Apart
+  from the satellite test, which **archetype-sandbox** runs on Linux without its
+  Keychain part, the modules have no tests on Linux. **pi-launch** covers Pi, on
+  macOS too. Cursor is not covered.
 - **pi-launch**: needs no harness leg. The packaged gateway boots with its
   base directory under a package.json that says `"type": "module"`, and a Pi
   agent spawned there answers a turn. Its model is the e2e fake model on
@@ -480,14 +514,25 @@ $TB_E2E_KEYS/claude/.credentials.json   Claude Code credential
 $TB_E2E_KEYS/claude/kind                subscription or api_key
 $TB_E2E_KEYS/codex/auth.json            Codex credential
 $TB_E2E_KEYS/codex/kind                 subscription or api_key
+$TB_E2E_KEYS/antigravity/antigravity-oauth-token
+                                        Antigravity's Google sign-in
 ```
 
-These are used only by real legs, and only read. Use test accounts only.
+The Antigravity file is the one the pinned `agy` writes at
+`$HOME/.gemini/antigravity-cli/antigravity-oauth-token` when a test Google
+account signs in with `agy acp --login --disable-telemetry`, run from a scratch
+`HOME` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. It needs no `kind` file.
+
+These are used only by real legs, and only read, except that a refreshed
+Codex or Antigravity sign-in is written back in place. Use test accounts only.
 Before a run with real legs, each harness makes one minimal request through
 its own CLI, from a scratch home with a scratch copy of the credential. A real
 leg whose credential is missing, rejected or out of quota is reported **not
 run** with the CLI's own message, prominently, and does not stop the run from
-passing.
+passing. For Antigravity the message also carries the provider's answer from
+`agy`'s log (for example `invalid_grant`), because `agy` answers a refused
+sign-in by offering an interactive one. A pinned `agy` that cannot be
+downloaded or fails its checksum is not a credential problem: that leg fails.
 
 Environment settings:
 

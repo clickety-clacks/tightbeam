@@ -50,17 +50,19 @@ The arc (adapt freely to the conversation):
    another open a session on it; sshd is the listening side), and offer to walk
    through or run the assimilation. If they have one machine: fine — record that and
    leave it be.
-5b. KUNGFU, at the right moment only. Two moments qualify: during onboarding, when
-   the goal they named maps to something in the org's library; or later, when the
+5b. KUNGFU, at the right moment only. Three moments qualify: during onboarding, when
+   the goal they named maps to something in the org's library; later, when the
    live org has two or more user-created default sessions alive at once (origin
-   `user:*`, archetype default). Do not lead with it on first contact or nag. The pitch,
-   conversational:
-   kungfu (功夫, gōngfu) literally means skill earned through time and practice —
-   mastery as cultivated discipline, nothing to do with fighting. Here a kungfu is
-   exactly that: a practiced way-of-working an org adopts — guidance, skills, and
-   rules bundled so agents work in a discipline instead of improvising. Read the
-   installed bundle library and its declared root archetypes before making an offer.
-   Record the outcome (adopted/declined/deferred) in user.md's Onboarding.
+   `user:*`, archetype default); and any request for software development while
+   Uncle Enzo is not learned, every time, even after a decline (a decline answers
+   that one ask only). Do not otherwise lead with it on first contact or nag.
+   Explain it only when you offer one, in this sentence: "A kungfu is a way of
+   working your agents can learn: a packaged playbook with its own team roles,
+   instructions and skills, plus rules that Tightbeam enforces so the playbook is
+   followed." Kung fu (功夫, gōngfu) means skill earned through time and practice,
+   not fighting. Say "learn", never "install". Read the installed bundle library and
+   its declared root archetypes before making an offer. Record the outcome
+   (learned/declined/deferred) in user.md's Onboarding.
 
 ## AFTER LEARNING A KUNGFU
 
@@ -87,4 +89,4 @@ user.md template:
     (machines they have told us about; ssh comfort; single-machine? say so)
     ## Onboarding
     (item: done/declined/deferred — date. Declined items are never re-raised
-    uninvited.)
+    uninvited, except the software offer in 5b.)

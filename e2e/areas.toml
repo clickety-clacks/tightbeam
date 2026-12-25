@@ -232,8 +232,9 @@ paths = [
 
 [area.archetype-sandbox]
 # An archetype's [sandbox] is enforced, and a host that cannot enforce it refuses
-# (e2e/archetype_sandbox_test.exs, docs/SANDBOX.md). Linux hosts need bubblewrap
-# and socat.
+# (e2e/archetype_sandbox_test.exs, docs/SANDBOX.md), on this host and on a
+# satellite over ssh (e2e/archetype_sandbox_satellite_test.exs). Linux hosts
+# need bubblewrap and socat.
 paths = [
   "lib/tightbeam/sandbox.ex",
   "lib/tightbeam/archetypes.ex",
@@ -242,7 +243,9 @@ paths = [
   "lib/tightbeam/harness/**",
   "cli/src/sandbox/**",
   "e2e/archetype_sandbox_test.exs",
+  "e2e/archetype_sandbox_satellite_test.exs",
   "e2e/support/archetype_sandbox.ex",
+  "e2e/support/satellite.ex",
 ]
 
 [area.pi-launch]

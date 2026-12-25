@@ -524,7 +524,7 @@ function providerActions(host, variables, receipt) {
       const metadata = native ? undefined : jsonFile(path.join(base, 'homes', host, harness, '.tightbeam', file));
       return [{
         harness, enabled, provider: entry.command, key, subscription, daemon_credential, native,
-        endpoint: endpoint_env && env[endpoint_env], namespaceEnv: row.setup_namespace_env,
+        endpoint: endpoint_env && env[endpoint_env], endpointEnv: endpoint_env, namespaceEnv: row.setup_namespace_env,
         needed: native ? receipt?.nativeOnboarded?.[harness] !== true :
           !metadata?.onboarded || metadata.terminal === true,
       }];
@@ -792,7 +792,8 @@ async function setup() {
     add(writeChatMap, 'Connect local Chat over loopback and recognize the advertised gateway address as an alias.');
     add(writeChat || startChat, `Start local Tightbeam Chat as a user service.${logoutNote}`);
     add(readiness || pending.length, 'Check whether this installation can run a turn.');
-    add(interactiveWelcome && needsFirstRun, 'Open Tightbeam Chat and start the welcome with your Tour Guide.');
+    add(needsFirstRun, interactiveWelcome ? 'Open Tightbeam Chat and start the welcome with your Tour Guide.'
+      : 'Start the welcome with your Tour Guide and print a link to it.');
     for (const line of [...install, ...notes]) console.log(`- ${line}`);
     if (flags.dryRun || !install.length) return;
     if (!flags.yes && !['yes', 'y'].includes(await ask(answers, 'Install yes or no'))) {
@@ -995,8 +996,9 @@ async function setup() {
         const target = await getJson(`${chatUrl}/chat-config.json`, undefined, undefined, reportFailure);
         return target?.sessionKey === state.main && target?.gateway === chatOrigin;
       }, 'Chat did not serve the installed Main conversation. Check its service log.');
-      const mainLink = new URL(chatUrl);
-      mainLink.search = new URLSearchParams({ gateway: chatOrigin, session: state.main });
+      // Tuner opened on one conversation lists every agent, so a closed tab is not a dead end.
+      const tuner = new URL('/tuner', chatUrl);
+      const tunerLink = (session) => `${tuner}?session=${encodeURIComponent(session)}`;
       const credential = fs.readFileSync(credentials, 'utf8');
       const checkReadiness = (reportFailure = (reason) => console.error(`Could not read gateway readiness: ${reason}`)) => getJson(`${localOrigin}/api/setup-readiness`, credential, 8000, reportFailure);
       let report = await checkReadiness();
@@ -1019,18 +1021,36 @@ async function setup() {
       } else {
         console.log('NOT READY: Tightbeam could not read the gateway readiness check.');
       }
-      if (state.ready && welcomePending(targetCli, onboardingEnv)) {
-        if (interactiveWelcome) {
-          const welcome = command(targetCli, ['onboard', '--first-run'], {
-            cwd: home, env: onboardingEnv, stdio: 'inherit',
-          });
-          if (welcome.status === 0) return;
-          console.error(`Tour Guide welcome did not complete: ${commandFailure(welcome)}`);
-        } else {
-          console.log('To start the Tour Guide welcome, run tightbeam setup again in an interactive terminal.');
+      if (!state.ready) {
+        // No agent can answer, so a chat link is not a next step yet.
+        const harness = variables.TIGHTBEAM_DEFAULT_HARNESS;
+        const provider = usableEnabled.find((item) => item.harness === harness) ?? usableEnabled[0];
+        // An unreadable readiness check says nothing about sign-in, so rerunning setup is the repair.
+        if (!report || !provider) {
+          console.log('Tightbeam could not confirm that your agents can answer. Run tightbeam setup again.');
+          return;
         }
+        // The same sign-in setup runs, with the key read from its variable, as onboard --api-key requires.
+        const { key, subscription, daemon_credential, endpoint, endpointEnv } = provider;
+        const pipeKey = key && (env[key] || !(subscription || daemon_credential || endpoint));
+        const repair = [`tightbeam onboard ${provider.provider} --as-user ${state.admin}`];
+        if (endpoint) repair.push(`--name local --endpoint "$${endpointEnv}"`);
+        if (pipeKey) repair.push('--api-key');
+        else if (daemon_credential) repair.push('--daemon-credential');
+        console.log(`To let your agents answer, run: ${pipeKey ? `printenv ${key} | ` : ''}${repair.join(' ')}`);
+        console.log('Then run tightbeam setup again.');
+        return;
       }
-      console.log(`Open Main in Chat to get started with Uncle Enzo, the recommended kungfu: ${mainLink}`);
+      if (welcomePending(targetCli, onboardingEnv)) {
+        // Without a terminal the welcome is still sent; it prints the Tour Guide's link and finishes.
+        const welcome = command(targetCli, ['onboard', '--first-run'], {
+          cwd: home, env: onboardingEnv, stdio: 'inherit',
+        });
+        if (welcome.status === 0) return;
+        console.error(`Tour Guide welcome did not complete: ${commandFailure(welcome)}`);
+      }
+      console.log(`Open Tightbeam to get started: ${tunerLink(state.main)}`);
+      console.log(`Bookmark ${tuner} to find your agents again.`);
     } catch (error) {
       setupFailed = true;
       if (removedQuick && state.gatewayFile) {

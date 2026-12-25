@@ -104,6 +104,18 @@ defmodule Tightbeam.ClientE2E.WS do
     :ok
   end
 
+  @doc """
+  Loses the connection: resets the TCP socket without a CLOSE frame, as a
+  dropped network does, so the gateway sees an abnormal end rather than a
+  close handshake. Always returns :ok.
+  """
+  @spec drop(t()) :: :ok
+  def drop(%__MODULE__{socket: socket}) do
+    _ = :inet.setopts(socket, linger: {true, 0})
+    _ = :gen_tcp.close(socket)
+    :ok
+  end
+
   # --- handshake --------------------------------------------------------------
 
   defp upgrade_request(host, port, path) do

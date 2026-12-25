@@ -8,6 +8,14 @@ defmodule Tightbeam.E2E.Harnesses do
       $TB_E2E_KEYS/claude/kind                subscription | api_key
       $TB_E2E_KEYS/codex/auth.json            Codex credential
       $TB_E2E_KEYS/codex/kind                 subscription | api_key
+      $TB_E2E_KEYS/antigravity/antigravity-oauth-token
+                                              Antigravity's Google sign-in, as the
+                                              pinned agy saves it (no `kind`: it
+                                              has only this one kind of sign-in)
+
+  Antigravity has a real leg only: its CLI is the pinned agy release
+  (`Tightbeam.E2E.Antigravity.install!/1`), not one on PATH, and it has no
+  scripted leg (`scripted?/1`).
 
   Before a run with real legs (`full`), each harness with credentials makes
   one tiny real request through its own CLI. That request checks the outside dependency, not
@@ -22,35 +30,71 @@ defmodule Tightbeam.E2E.Harnesses do
 
   alias Tightbeam.ClientE2E.LegGateway
 
-  @tested ~w(claude codex)
+  @tested ~w(claude codex antigravity)
+
+  # Harnesses with a real leg and no scripted one.
+  @real_only ~w(antigravity)
 
   # Cheapest model each harness can run a turn with. Override per host with
   # TB_E2E_MODEL_<HARNESS> / TB_E2E_EFFORT_<HARNESS>.
   @defaults %{
     "claude" => {"claude-haiku-5-5", "medium"},
-    "codex" => {"gpt-5.6-luna", "medium"}
+    "codex" => {"gpt-5.6-luna", "medium"},
+    "antigravity" => {"auto", "medium"}
   }
 
-  @credential_file %{"claude" => ".credentials.json", "codex" => "auth.json"}
+  @credential_file %{
+    "claude" => ".credentials.json",
+    "codex" => "auth.json",
+    "antigravity" => "antigravity-oauth-token"
+  }
+
+  # Where each CLI keeps its credential inside its home.
+  @credential_path %{
+    "claude" => ".credentials.json",
+    "codex" => "auth.json",
+    "antigravity" => ".gemini/antigravity-cli/antigravity-oauth-token"
+  }
 
   @probe_timeout_ms 180_000
 
   @doc "The harnesses the e2e suite tests."
   def tested, do: @tested
 
-  @doc "Credential file name inside a harness home."
+  @doc "Whether `name` has scripted legs. Antigravity has only a real leg."
+  def scripted?(name), do: name not in @real_only
+
+  @doc "Credential file name in `$TB_E2E_KEYS/<harness>/`."
   def credential_file(name), do: Map.fetch!(@credential_file, name)
 
+  @doc "Where the credential lives inside the CLI's own home."
+  def credential_path(name), do: Map.fetch!(@credential_path, name)
+
   @doc """
-  Copies a used Codex ChatGPT sign-in back to `$TB_E2E_KEYS/codex/auth.json`
-  when it changed. Codex refresh tokens are single-use: once a copy refreshes,
-  the stored file's refresh token is spent and the next run cannot sign in.
-  The replace is atomic and the file stays mode 0600. Any other harness or
-  credential kind is left alone.
+  The credential kind of a harness's test credential: Antigravity's is always
+  a subscription sign-in; the others say theirs in `$TB_E2E_KEYS/<harness>/kind`.
+  Nil when that file is missing.
   """
-  def write_back_credential(%{name: "codex", kind: "subscription", keys_dir: dir}, used)
-      when is_binary(dir) do
-    stored = Path.join(dir, credential_file("codex"))
+  def kind(%{name: "antigravity"}), do: "subscription"
+
+  def kind(%{keys_dir: dir}) do
+    case File.read(Path.join(dir, "kind")) do
+      {:ok, kind} -> String.trim(kind)
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Copies a used Codex ChatGPT sign-in, or Antigravity's Google sign-in, back
+  to `$TB_E2E_KEYS` when it changed. Codex refresh tokens are single-use: once
+  a copy refreshes, the stored file's refresh token is spent and the next run
+  cannot sign in. agy rewrites its sign-in file when it refreshes it, so a
+  rotated token is kept the same way. The replace is atomic and the file stays
+  mode 0600. Any other harness or credential kind is left alone.
+  """
+  def write_back_credential(%{name: name, kind: "subscription", keys_dir: dir}, used)
+      when name in ["codex", "antigravity"] and is_binary(dir) do
+    stored = Path.join(dir, credential_file(name))
 
     with {:ok, new} <- File.read(used),
          {:ok, old} <- File.read(stored),
@@ -70,7 +114,8 @@ defmodule Tightbeam.E2E.Harnesses do
   @doc """
   Every tested harness with `:name`, `:cli_version`, `:model`, `:effort` and
   `:keys_dir`, plus `:available` (`:ok` or `{:not_run, reason}`): whether
-  this host can run it at all (CLI on PATH, not excluded).
+  this host can run it at all (CLI on PATH, or for Antigravity a pinned agy
+  release for this platform; not excluded).
   """
   def resolve do
     keys = System.get_env("TB_E2E_KEYS")
@@ -83,7 +128,7 @@ defmodule Tightbeam.E2E.Harnesses do
         name: name,
         model: model,
         effort: effort,
-        cli_version: cli_version(name),
+        cli_version: if(name == "antigravity", do: agy_version(), else: cli_version(name)),
         kind: nil,
         keys_dir: keys && Path.join(keys, name)
       }
@@ -94,8 +139,9 @@ defmodule Tightbeam.E2E.Harnesses do
 
   @doc """
   Whether `harness` can run a real leg: its test credential is present and one
-  minimal request through its own CLI succeeds. Returns `{:ok, kind}` or
-  `{:not_run, reason}`.
+  minimal request through its own CLI succeeds. Returns `{:ok, kind}`,
+  `{:not_run, reason}` for a missing, rejected or out-of-quota credential, or
+  `{:error, reason}` when the pinned agy could not be installed.
   """
   def real_credential(harness, scratch) do
     with {:ok, kind} <- credentials(harness),
@@ -112,6 +158,9 @@ defmodule Tightbeam.E2E.Harnesses do
       else: {:not_run, "excluded by TB_E2E_HARNESSES=#{only}"}
   end
 
+  defp cli_present(%{cli_version: nil, name: "antigravity"}),
+    do: {:not_run, "no pinned agy release with a download for this platform"}
+
   defp cli_present(%{cli_version: nil, name: name}),
     do: {:not_run, "`#{name}` CLI is not on PATH"}
 
@@ -125,6 +174,9 @@ defmodule Tightbeam.E2E.Harnesses do
     cond do
       not File.regular?(file) ->
         {:not_run, "no test credential at $TB_E2E_KEYS/#{name}/#{credential_file(name)}"}
+
+      name == "antigravity" ->
+        {:ok, "subscription"}
 
       true ->
         case File.read(Path.join(dir, "kind")) do
@@ -141,7 +193,7 @@ defmodule Tightbeam.E2E.Harnesses do
   defp probe(harness, scratch) do
     work = Path.join(scratch, "probe-#{harness.name}")
     File.mkdir_p!(work)
-    {cmd, args, env} = probe_command(harness, work)
+    {cmd, args, env} = probe_command(harness, work, scratch)
 
     # stdin is closed: `codex exec` otherwise waits on it for more prompt.
     port =
@@ -150,7 +202,8 @@ defmodule Tightbeam.E2E.Harnesses do
         :exit_status,
         :stderr_to_stdout,
         args: ["-c", ~s(exec "$@" < /dev/null), "probe", cmd | args],
-        env: Enum.map(env, fn {k, v} -> {to_charlist(k), if(v, do: to_charlist(v), else: false)} end),
+        env:
+          Enum.map(env, fn {k, v} -> {to_charlist(k), if(v, do: to_charlist(v), else: false)} end),
         cd: work
       ])
 
@@ -162,7 +215,8 @@ defmodule Tightbeam.E2E.Harnesses do
 
       {:exit, out, code} ->
         {:not_run,
-         "credential check through `#{harness.name}` failed (exit #{code}): #{tail(out)}"}
+         "credential check through `#{harness.name}` failed (exit #{code}): " <>
+           failure_detail(harness, out, work)}
 
       :timeout ->
         # Stop the CLI before its credential is written back, so a refresh it
@@ -174,9 +228,14 @@ defmodule Tightbeam.E2E.Harnesses do
         {:not_run,
          "credential check through `#{harness.name}` did not answer within #{div(@probe_timeout_ms, 1000)}s"}
     end
+  rescue
+    # The pinned agy could not be fetched or verified: not a credential
+    # problem, so the leg fails instead of being skipped.
+    error in ExUnit.AssertionError ->
+      {:error, "the pinned agy could not be installed: #{error.message}"}
   after
     work = Path.join(scratch, "probe-#{harness.name}")
-    write_back_credential(harness, Path.join([work, "config", credential_file(harness.name)]))
+    write_back_credential(harness, Path.join([work, "config", credential_path(harness.name)]))
     File.rm_rf(work)
   end
 
@@ -193,24 +252,24 @@ defmodule Tightbeam.E2E.Harnesses do
   # directory is a scratch copy holding only the credential, so the CLI's
   # working state never lands in $TB_E2E_KEYS. Only a refreshed Codex sign-in
   # is copied back (`write_back_credential/2`).
-  defp probe_command(h, work) do
+  defp probe_command(h, work, scratch) do
     home = Path.join(work, "home")
     tmp = Path.join(work, "tmp")
     config = Path.join(work, "config")
     for dir <- [home, tmp, config], do: File.mkdir_p!(dir)
-    base = [{"HOME", home}, {"TMPDIR", tmp}]
-    {cmd, args, env} = probe_cli(h, config)
+    {cmd, args, env} = probe_cli(h, config, scratch)
+    base = Enum.reject([{"HOME", home}, {"TMPDIR", tmp}], &List.keymember?(env, elem(&1, 0), 0))
     {cmd, args, base ++ env}
   end
 
-  defp probe_cli(%{name: "claude", kind: "api_key"} = h, config) do
+  defp probe_cli(%{name: "claude", kind: "api_key"} = h, config, _scratch) do
     key = h.keys_dir |> Path.join(credential_file("claude")) |> File.read!() |> String.trim()
 
     {"claude", ["-p", "Reply with the single word OK.", "--model", h.model],
      [{"CLAUDE_CONFIG_DIR", config}, {"ANTHROPIC_API_KEY", key}, {"CLAUDE_CODE_OAUTH_TOKEN", nil}]}
   end
 
-  defp probe_cli(%{name: "claude"} = h, config) do
+  defp probe_cli(%{name: "claude"} = h, config, _scratch) do
     copy_credential!(h, config)
 
     {"claude", ["-p", "Reply with the single word OK.", "--model", h.model],
@@ -221,19 +280,72 @@ defmodule Tightbeam.E2E.Harnesses do
      ]}
   end
 
-  defp probe_cli(%{name: "codex"} = h, config) do
+  defp probe_cli(%{name: "codex"} = h, config, _scratch) do
     copy_credential!(h, config)
 
     {"codex", ["exec", "--skip-git-repo-check", "-m", h.model, "Reply with the single word OK."],
      [{"CODEX_HOME", config}, {"OPENAI_API_KEY", nil}]}
   end
 
+  # The pinned agy in print mode, with the scratch config directory as its home
+  # and its sign-in read from file storage, as the gateway runs it. Its log
+  # goes beside the probe, for the provider's answer to a refused sign-in.
+  defp probe_cli(%{name: "antigravity"} = h, config, scratch) do
+    for dir <- [".gemini", ".gemini/antigravity-cli"] do
+      File.mkdir_p!(Path.join(config, dir))
+      File.chmod!(Path.join(config, dir), 0o700)
+    end
+
+    File.chmod!(config, 0o700)
+    copy_credential!(h, config)
+
+    {Tightbeam.E2E.Antigravity.install!(scratch),
+     [
+       "-p",
+       "Reply with the single word OK.",
+       "--model",
+       h.model,
+       "--log-file",
+       Path.join(Path.dirname(config), "agy.log")
+     ],
+     [
+       {"HOME", config},
+       {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true"},
+       {"AGY_CLI_DISABLE_AUTO_UPDATE", "true"}
+     ]}
+  end
+
   defp copy_credential!(h, config) do
-    file = credential_file(h.name)
-    target = Path.join(config, file)
-    File.cp!(Path.join(h.keys_dir, file), target)
+    target = Path.join(config, credential_path(h.name))
+    File.cp!(Path.join(h.keys_dir, credential_file(h.name)), target)
     File.chmod!(target, 0o600)
   end
+
+  # agy answers a refused sign-in by offering an interactive one, so its
+  # output is the sign-in link and a timeout; the provider's answer is in its
+  # log.
+  defp failure_detail(%{name: "antigravity"}, out, work) do
+    printed = out |> String.split("\n") |> Enum.reject(&(&1 =~ "https://")) |> Enum.join("\n")
+
+    provider =
+      case File.read(Path.join(work, "agy.log")) do
+        {:ok, log} ->
+          Regex.scan(
+            ~r/\] ((?:token refresh failed|keyringAuth: saved token invalid|Unknown auth method)[^\n]*)/,
+            log,
+            capture: :all_but_first
+          )
+          |> List.flatten()
+          |> List.last()
+
+        _ ->
+          nil
+      end
+
+    if(provider, do: "agy log: " <> provider <> " / ", else: "") <> tail(printed)
+  end
+
+  defp failure_detail(_harness, out, _work), do: tail(out)
 
   defp tail(out) do
     out
@@ -249,6 +361,13 @@ defmodule Tightbeam.E2E.Harnesses do
 
     {System.get_env("TB_E2E_MODEL_#{upper}") || model,
      System.get_env("TB_E2E_EFFORT_#{upper}") || effort}
+  end
+
+  defp agy_version do
+    case Tightbeam.E2E.Antigravity.pinned() do
+      %{"version" => version} -> "agy #{version} (pinned)"
+      nil -> nil
+    end
   end
 
   @doc "`<cli> --version`, or nil when the CLI is absent."
