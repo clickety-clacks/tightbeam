@@ -57,7 +57,7 @@ if (process.env.UPGRADE_CASE) {
     if (verb === 'enable' && scenario === 'no watcher') return { status: 1 };
     if (verb === 'stop' && scenario === 'stopping') {
       // Ctrl-C ends systemctl while the gateway is still finishing its turns.
-      process.emit('SIGINT');
+      process.kill(process.pid, 'SIGINT');
       draining = 2;
       return { status: null, signal: 'SIGINT' };
     }
@@ -76,7 +76,10 @@ if (process.env.UPGRADE_CASE) {
         db.close();
         fs.writeFileSync(`${database}-shm`, 'stale');
         fs.writeFileSync(path.join(base, 'build-owner.json'), 'new');
-        if (scenario === 'interrupted') process.emit('SIGTERM');
+        if (scenario === 'interrupted') {
+          process.kill(process.pid, 'SIGINT');
+          return { status: null, signal: 'SIGINT' };
+        }
       }
     }
     return { status: 0 };
@@ -267,7 +270,7 @@ if (process.env.UPGRADE_CASE) {
     assert.match(seen.stderr, /The upgrade was interrupted/);
     assert.deepEqual(seen.commands, ['stop tightbeam', 'start tightbeam', `runs ${oldTag}`]);
     assert.deepEqual(seen.rows, [{ title: 'kept' }]);
-    assert.equal(seen.receipt.upgrade, undefined);
+    assert.deepEqual([seen.receipt.upgrade, seen.receipt.failed], [undefined, undefined]);
   }
 
   // Pruning leaves what setup did not make.

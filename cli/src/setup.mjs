@@ -1628,7 +1628,9 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
         gateway.launch();
         await gatewayAnswers(gateway, receipt, version, () => interrupted);
       } catch (error) {
-        console.error(`The upgrade to ${named(release.tag)} failed: ${error.message}`);
+        // Ctrl-C can end a command before its signal is handled here.
+        await new Promise((resolve) => { setImmediate(resolve); });
+        console.error(`The upgrade to ${named(release.tag)} failed: ${interrupted ? 'The upgrade was interrupted.' : error.message}`);
         console.log(`Putting Tightbeam ${named(receipt.tag)} back.`);
         if (!interrupted) receipt.failed = release.tag;
         try {
