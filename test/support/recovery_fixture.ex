@@ -10,10 +10,12 @@ defmodule Tightbeam.RecoveryFixture do
     ^arena = Path.absname(arena)
     @marker = File.read!(Path.join(arena, ".soak-arena"))
 
-    # Ordinary startup checks every registered harness before credentials.
+    # Ordinary startup checks every npm adapter before credentials.
     # Preplace accepted package shapes; non-fixture executables fail closed.
     placeholders =
-      for module <- Tightbeam.Harness.all(), module != Tightbeam.Harness.Fixture do
+      for module <- Tightbeam.Harness.all(),
+          module != Tightbeam.Harness.Fixture,
+          Tightbeam.Harness.npm_adapter?(module) do
         %{input: %{profile: profile}} =
           Enum.find(module.conformance_vectors()["ensure_adapter"], &(&1.case == "local_present"))
 

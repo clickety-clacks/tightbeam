@@ -83,14 +83,16 @@ export const Tightbeam = async ({ client, directory, serverUrl }) => {
       const { sessionID, status, error } = event.properties ?? {}
       if (event.type === "session.error" && sessionID) report({ type: "error", sessionID, error })
       if (event.type !== "session.status" || status?.type !== "retry") return
-      if (!status.action && status.next - Date.now() <= LONGEST_WAIT_MS) return
+      const asked = status.next - Date.now() > LONGEST_WAIT_MS
+      if (!status.action && !asked) return
       report({
         type: "limit",
         sessionID,
         message: status.message,
         plan: Boolean(status.action),
         provider: status.action?.provider ?? null,
-        resetAt: status.next,
+        // Otherwise it is only when OpenCode would try again.
+        resetAt: asked ? status.next : null,
       })
       await client.session.abort({ path: { id: sessionID } })
     },

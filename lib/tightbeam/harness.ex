@@ -48,6 +48,9 @@ defmodule Tightbeam.Harness do
   @host_programs for row <- @registry_rows,
                      row["adapter"] == "host-program",
                      do: Map.fetch!(@registered_modules, String.to_atom(row["id"]))
+  @spawn_probe_rails for row <- @registry_rows,
+                         row["spawn_probe_rails"] == true,
+                         do: row["id"]
   @bundle_checklist Enum.map_join(@bundle["obligations"], "\n", fn obligation ->
                       "- `#{obligation["id"]}` — #{obligation["title"]}: " <>
                         obligation["description"]
@@ -495,6 +498,14 @@ defmodule Tightbeam.Harness do
   @doc "Whether this probe must leave recovery to a real turn at the provider reset."
   @callback recovery_by_reset?(String.t() | nil) :: boolean()
   @optional_callbacks recovery_by_reset?: 1
+
+  @doc """
+  Run this harness's own recovery check: one small request to `model` with the sign-in in
+  `home`. A harness without it uses the shared check, or has none.
+  """
+  @callback recovery_check(map(), String.t(), String.t(), pos_integer()) ::
+              {:succeeded, nil} | {:failed | :inconclusive | :uncheckable, String.t()}
+  @optional_callbacks recovery_check: 4
 
   @callback records_tool_calls?() :: boolean()
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
@@ -955,6 +966,10 @@ defmodule Tightbeam.Harness do
   """
   @spec borrows_sign_ins?(module()) :: boolean()
   def borrows_sign_ins?(module), do: module in @borrowers
+
+  @doc "Whether a harness runs the rails whose check is `spawn-probe`."
+  @spec spawn_probe_rails?(atom() | String.t()) :: boolean()
+  def spawn_probe_rails?(harness), do: to_string(harness) in @spawn_probe_rails
 
   @doc "The known harnesses with sign-ins of their own, in registry order."
   @spec sign_in_owners() :: [module()]

@@ -86,8 +86,6 @@ find({
 my $rails = 'lib/tightbeam/rails.ex';
 open my $rails_file, '<:raw', $rails or die "Cannot read $rails: $!";
 my $source = do { local $/; <$rails_file> };
-# The spawn-probe rule requires this exact inline guard.
-$source =~ s{defp enabled_for_harness\?\(\%\{check: "spawn-probe"\}, harness\)\s+when harness in \[:codex, :pi, "codex", "pi"\],\s+do: true}{};
 scan($rails, $source);
 if ($source =~ /case[[:space:]]+(?:[[:alnum:]_]+\.)?harness[[:space:]]+do/) {
     die "harness identity dispatch escaped into rails implementation\n";

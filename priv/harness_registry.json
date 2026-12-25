@@ -19,6 +19,7 @@
     "wire_name": "codex",
     "install_package": "@agentclientprotocol/codex-acp",
     "cli_binary": "codex",
+    "spawn_probe_rails": true,
     "process_markers": ["codex-acp"],
     "setup_order": 20,
     "setup_namespace_env": "TIGHTBEAM_DISABLE_LOCAL_CODEX",
@@ -49,6 +50,7 @@
     "install_package": "pi-acp",
     "optional": true,
     "cli_binary": "pi",
+    "spawn_probe_rails": true,
     "process_markers": ["pi-acp"],
     "setup_order": 30,
     "providers": [
@@ -86,6 +88,7 @@
     "optional": true,
     "borrows_sign_ins": true,
     "cli_binary": "opencode",
+    "spawn_probe_rails": true,
     "process_markers": ["tightbeam-launch-opencode.cjs"],
     "providers": []
   }

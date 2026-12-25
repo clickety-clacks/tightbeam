@@ -37,17 +37,26 @@ defmodule Tightbeam.Harness.OpenCode.Launcher do
   @doc "Write them, and list the models OpenCode offers with them."
   def catalog(target, home), do: run(target, home, "catalog")
 
-  defp run(target, home, mode) do
+  @doc "Ask `model` for one word, in a home of the check's own."
+  def check(target, home, model, timeout_ms) do
+    # Stop OpenCode there before giving up on the answer here.
+    options = %{model: model, timeoutMs: max(timeout_ms - 5_000, 1_000)}
+    run(target, home, "check", options, timeout_ms)
+  end
+
+  defp run(target, home, mode, options \\ %{}, timeout_ms \\ @timeout_ms) do
+    spec = Map.merge(spec(target, home), options)
+
     # The launcher comes in on stdin, so a host needs nothing installed first.
     script =
       "exec 2>&1\nPATH=#{path(target)}; export PATH\n" <>
         "command -v opencode >/dev/null || exit 127\n" <>
         "printf %s #{Base.encode64(@source)} | base64 -d | " <>
-        "node - #{mode} #{Support.shell_quote(JSON.encode!(spec(target, home)))}"
+        "node - #{mode} #{Support.shell_quote(JSON.encode!(spec))}"
 
     command = Support.catalog_probe_argv(target.host_config.ssh, script)
 
-    case Support.bounded_run(target.sh, command, @timeout_ms) do
+    case Support.bounded_run(target.sh, command, timeout_ms) do
       {:ok, {output, 0}} -> decode(output)
       {:ok, {_output, 127}} -> {:error, {:executable_not_found, "opencode"}}
       {:ok, {output, _exit}} when is_binary(output) -> {:error, {:launcher_failed, text(output)}}

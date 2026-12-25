@@ -569,11 +569,8 @@ defmodule Tightbeam.Rails do
       "echo \"[gate: #{statute.name}] archetype scope check failed (status $status).\" >&2; exit 2; fi; "
   end
 
-  defp enabled_for_harness?(%{check: "spawn-probe"}, harness)
-       when harness in [:codex, :pi, "codex", "pi"],
-       do: true
-
-  defp enabled_for_harness?(%{check: "spawn-probe"}, _harness), do: false
+  defp enabled_for_harness?(%{check: "spawn-probe"}, harness),
+    do: Tightbeam.Harness.spawn_probe_rails?(harness)
 
   defp enabled_for_harness?(_statute, _harness), do: true
 

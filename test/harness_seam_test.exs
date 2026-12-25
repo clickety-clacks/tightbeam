@@ -65,7 +65,7 @@ defmodule Tightbeam.HarnessSeamTest do
 
       assert row
              |> Map.drop(
-               ~w(module enabled setup_order setup_namespace_env providers adapter optional borrows_sign_ins)
+               ~w(module enabled setup_order setup_namespace_env providers adapter optional borrows_sign_ins spawn_probe_rails)
              ) ==
                JSON.decode!(module.wire_projection())
 

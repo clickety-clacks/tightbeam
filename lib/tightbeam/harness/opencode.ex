@@ -374,6 +374,25 @@ defmodule Tightbeam.Harness.OpenCode do
   @impl true
   def fetch_catalog(state), do: Catalog.fetch(state)
 
+  # OpenCode answers a tune while a turn runs; the next model request uses it.
+  @impl true
+  def running_model_tuning_supported?, do: true
+
+  @impl true
+  def records_tool_calls?, do: true
+
+  @impl true
+  def recovery_check(target, home, model, timeout_ms) do
+    case Launcher.check(target, home, model, timeout_ms) do
+      {:ok, %{"outcome" => "succeeded"}} -> {:succeeded, nil}
+      {:ok, %{"outcome" => "failed", "error" => error}} -> {:failed, error}
+      {:ok, %{"outcome" => "inconclusive", "error" => error}} -> {:inconclusive, error}
+      {:ok, %{"error" => error}} -> {:uncheckable, error}
+      {:error, {:executable_not_found, name}} -> {:uncheckable, "`#{name}` is not on its PATH"}
+      {:error, {:launcher_failed, detail}} -> {:inconclusive, detail}
+    end
+  end
+
   # --- sandbox -----------------------------------------------------------------
 
   # The launch writes the sign-ins and settings into the private home itself.

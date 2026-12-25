@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-// Runs OpenCode for Tightbeam. Three modes, each given one JSON specification:
+// Runs OpenCode for Tightbeam. Four modes, each given one JSON specification:
 //
 //   compose  write OpenCode's configuration and sign-ins into its private home
 //   catalog  compose, then print the models OpenCode offers with them
+//   check    ask one model for one word, to learn whether it answers again
 //   acp      run `opencode acp`, adding what its ACP replies leave out
 //
 // The sign-ins belong to other harnesses on this host. compose reads the API
 // keys from their files and never writes to those files.
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
@@ -186,6 +188,62 @@ async function catalog(spec) {
   return { ...composed, models };
 }
 
+// --- check -------------------------------------------------------------------
+
+function readEvents(file, offset) {
+  const bytes = fs.readFileSync(file);
+  const end = Math.max(bytes.lastIndexOf(10) + 1, offset);
+  const events = bytes.subarray(offset, end).toString('utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+  return { events, offset: end };
+}
+
+// It runs in a home of its own, so it leaves the sessions' history alone.
+async function check(spec) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tightbeam-opencode-check-'));
+  try {
+    const composed = await compose({ ...spec, home });
+    const [provider] = spec.model.split('/');
+    if (!composed.providers.includes(provider)) {
+      const error = composed.errors[provider]?.message;
+      return error ? { ...composed, outcome: 'failed', error } : { ...composed, outcome: 'uncheckable', error: `no API key for ${provider}` };
+    }
+    const configDir = path.join(places(home).XDG_CONFIG_HOME, 'opencode');
+    const configFile = path.join(configDir, 'opencode.json');
+    const config = readJson(configFile);
+    config.agent.check = { mode: 'primary', prompt: 'Answer in one word.', permission: { '*': 'deny' } };
+    write(configFile, JSON.stringify(config), 0o600);
+    // The sessions' plugin, which says when OpenCode is waiting out a limit.
+    const plugin = path.join('plugin', 'tightbeam.js');
+    write(path.join(configDir, plugin),
+      fs.readFileSync(path.join(places(spec.home).XDG_CONFIG_HOME, 'opencode', plugin)), 0o600);
+
+    const events = path.join(home, 'events.jsonl');
+    fs.writeFileSync(events, '', { mode: 0o600 });
+    const env = childEnv(home);
+    env.TIGHTBEAM_OPENCODE_PLUGIN = JSON.stringify({ events, original: {} });
+    const args = ['run', '--model', spec.model, '--agent', 'check', '--title', 'check', 'Reply with OK.'];
+    const child = spawn('opencode', args, { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output = (output + chunk).slice(-4000); });
+    let expired = false;
+    const timer = setTimeout(() => { expired = true; child.kill('SIGKILL'); }, spec.timeoutMs);
+    const status = await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', resolve);
+    });
+    clearTimeout(timer);
+
+    const failure = readEvents(events, 0).events.findLast(event => event.type !== 'loaded');
+    if (failure) {
+      const error = failure.message ?? failure.error?.data?.message ?? failure.error?.name;
+      return { ...composed, outcome: 'failed', error: String(error) };
+    }
+    if (expired) return { ...composed, outcome: 'inconclusive', error: 'the check timed out' };
+    if (status === 0) return { ...composed, outcome: 'succeeded', error: null };
+    return { ...composed, outcome: 'uncheckable', error: output.trim() };
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}
+
 // --- acp ---------------------------------------------------------------------
 
 function real(directory) {
@@ -213,16 +271,13 @@ function acp(spec) {
   let server = null;
   const loaded = new Set();
   const failures = new Map();
-  function readEvents() {
-    const bytes = fs.readFileSync(events);
-    const end = bytes.lastIndexOf(10) + 1;
-    if (end <= offset) return;
-    for (const line of bytes.subarray(offset, end).toString('utf8').split('\n').filter(Boolean)) {
-      const event = JSON.parse(line);
+  function noteEvents() {
+    const read = readEvents(events, offset);
+    offset = read.offset;
+    for (const event of read.events) {
       if (event.type === 'loaded') { loaded.add(real(event.directory)); server = event.server; }
       else failures.set(event.sessionID, event);
     }
-    offset = end;
   }
 
   function turnError(failure) {
@@ -265,7 +320,7 @@ function acp(spec) {
     const request = requests.get(message.id);
     if (!request) return message;
     requests.delete(message.id);
-    readEvents();
+    noteEvents();
     const sessionID = request.params?.sessionId;
     if (request.method === 'session/prompt') {
       const failure = failures.get(sessionID);
@@ -308,7 +363,7 @@ function acp(spec) {
     const message = JSON.parse(line);
     if (message.method && message.id !== undefined) {
       requests.set(message.id, message);
-      if (message.method === 'session/prompt') { readEvents(); failures.delete(message.params?.sessionId); }
+      if (message.method === 'session/prompt') { noteEvents(); failures.delete(message.params?.sessionId); }
     }
     child.stdin.write(line + '\n');
   });
@@ -346,7 +401,7 @@ async function main() {
   const spec = JSON.parse(argument);
   process.umask(0o077);
   if (mode === 'acp') return acp(spec);
-  const result = mode === 'catalog' ? await catalog(spec) : await compose(spec);
+  const result = await { compose, catalog, check }[mode](spec);
   process.stdout.write(JSON.stringify(result) + '\n');
 }
 main().catch(error => { console.error(`OpenCode ${process.argv[2]} failed: ${error.message}`); process.exitCode = 1; });
