@@ -252,7 +252,9 @@ end
 defmodule Tightbeam.E2E.CoreRealTest do
   # The real legs: one signed-in turn per harness with its test credential,
   # the provider's real catalog and the real credential check (the gateway's
-  # boot readiness verdict). Only `full` runs these.
+  # boot readiness verdict). Only `full` runs these. Claude and Codex run
+  # their CLIs from PATH; Antigravity runs the pinned agy release with its
+  # Google sign-in in a private native home, and has no scripted leg.
   use Tightbeam.E2E.Case, area: "core", source: "real"
 
   alias Tightbeam.ClientE2E.Journeys

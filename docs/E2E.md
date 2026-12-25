@@ -41,7 +41,10 @@ Each harness leg gets its model replies from one of two sources:
   legs are reported **not run**.
 - **real**: the harness uses its test credential against the provider. Only
   `full` runs real legs: one real signed-in turn per harness, with the
-  provider's real catalog and credential check. The turn's traffic passes
+  provider's real catalog and credential check. Antigravity has a real leg
+  only (no scripted one): the pinned `agy` release, downloaded and checked
+  like the gateway's own, with Antigravity turned on and its Google sign-in
+  in a private native home. The turn's traffic passes
   through a recorder, and the result reports drift between the real and
   scripted replies under `drift`; drift never fails the run.
 
@@ -480,14 +483,24 @@ $TB_E2E_KEYS/claude/.credentials.json   Claude Code credential
 $TB_E2E_KEYS/claude/kind                subscription or api_key
 $TB_E2E_KEYS/codex/auth.json            Codex credential
 $TB_E2E_KEYS/codex/kind                 subscription or api_key
+$TB_E2E_KEYS/antigravity/antigravity-oauth-token
+                                        Antigravity's Google sign-in
 ```
 
-These are used only by real legs, and only read. Use test accounts only.
+The Antigravity file is the one the pinned `agy` writes at
+`$HOME/.gemini/antigravity-cli/antigravity-oauth-token` when a test Google
+account signs in with `agy acp --login --disable-telemetry`, run from a scratch
+`HOME` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. It needs no `kind` file.
+
+These are used only by real legs, and only read, except that a refreshed
+Codex or Antigravity sign-in is written back in place. Use test accounts only.
 Before a run with real legs, each harness makes one minimal request through
 its own CLI, from a scratch home with a scratch copy of the credential. A real
 leg whose credential is missing, rejected or out of quota is reported **not
 run** with the CLI's own message, prominently, and does not stop the run from
-passing.
+passing. For Antigravity the message also carries the provider's answer from
+`agy`'s log (for example `invalid_grant`), because `agy` answers a refused
+sign-in by offering an interactive one.
 
 Environment settings:
 
