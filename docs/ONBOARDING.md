@@ -246,6 +246,11 @@ The credential belongs to its account's harness home on the owning host:
   config directory. The config directory used during sign-in is kept after
   onboarding so the same Keychain entry remains available.
 - Pi uses `auth.json` in its home.
+- OpenCode has no credential of its own. At each launch the host's launcher reads
+  the API keys above and the local providers, and writes OpenCode's private
+  configuration and `data/opencode/auth.json` (mode 0600) in its home. It never
+  writes to another harness's file, and skips a subscription sign-in. No key
+  passes through the gateway.
 - kind metadata: `homes/<machine>/<harness>/.tightbeam/credential.json` with
   `"onboarded": true` AND `"kind": "subscription" | "api_key"`.
 

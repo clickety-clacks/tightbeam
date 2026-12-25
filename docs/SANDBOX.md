@@ -57,7 +57,7 @@ archetype without `[sandbox]` runs as it always has.
 A change takes effect when the agent's harness next starts. Publishing a
 manifest that adds or removes `[sandbox]` moves the archetype's agents in or out
 at their next turn. Claude and Pi agents keep their conversations. Codex,
-Antigravity and Cursor agents start a fresh one each way.
+Antigravity, Cursor and OpenCode agents start a fresh one each way.
 
 ## What a sandboxed agent has without any grant
 
@@ -141,15 +141,15 @@ weaker or behave differently:
 - **Unix sockets** work only in the agent's own temporary directory.
 - **Listening on a port is refused**, so an agent cannot run a development server
   or reach one of its own on loopback. Antigravity cannot start without local
-  ports: an Antigravity agent can listen, and can also reach every service on
-  that Mac's loopback.
+  ports, and neither can OpenCode: their agents can listen, and can also reach
+  every service on that Mac's loopback.
 - **Watching files for changes fails**, with "too many open files" from Node.js.
   A tool that rebuilds on change needs its polling mode, and Claude does not
   notice a changed settings file until it starts again.
 - **Terminals.** A command that asks for a terminal of its own fails. Codex
   usually runs it again without one. Antigravity needs one for every command, so
   an Antigravity agent can also open that user's other terminal windows.
-- **Not proven yet.** Claude, Codex, Antigravity and Pi have run in this sandbox,
+- **Not proven yet.** Claude, Codex, Antigravity, Pi and OpenCode have run in this sandbox,
   against stand-in models. Cursor agents have not.
 - **Certificates.** Apple's own `curl` and `python3` cannot verify some sites'
   certificates, even when the domain is granted.
@@ -182,7 +182,8 @@ A sign-in the harness renews is kept in step while the agent runs: Claude, Codex
 and Antigravity. A renewal inside reaches the account's own file, but only the
 token values do. An agent can therefore read its account's sign-in, and could
 write tokens that do not work or belong to another account, for every agent on
-the account. Pi's sign-in and Cursor's key are never written back.
+the account. Pi's sign-in, Cursor's key and the keys OpenCode uses are never
+written back. An OpenCode agent can read every key OpenCode has on that host.
 
 A sandboxed agent sees none of the account's other conversations, and keeps its own
 when it restarts:
@@ -190,7 +191,7 @@ when it restarts:
 | Harness | Where a sandboxed agent's conversations are | On entering or leaving a sandbox |
 | --- | --- | --- |
 | Claude, Pi | In the account's folder, with only its own visible | It keeps its conversation. |
-| Codex, Antigravity, Cursor | In its private home | It starts a fresh one. |
+| Codex, Antigravity, Cursor, OpenCode | In its private home | It starts a fresh one. |
 
 When the agent retires, its conversations move into its
 workspace archive like any other agent's, and then its private home is removed.

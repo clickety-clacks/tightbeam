@@ -372,6 +372,46 @@ in or restrict which account an agent uses. Never put a password, key, token
 or other secret in it. `tightbeam accounts` is separate: it manages model
 provider logins.
 
+## OpenCode
+
+OpenCode is available on a host when `opencode` and Node.js are on the gateway's
+`PATH` there. Install it with `npm install -g opencode-ai`; on a satellite, on
+that machine. Tightbeam does not install or update it. The tests run
+version 1.19.6. Start an agent on it with `--harness opencode`, for example:
+
+```sh
+tightbeam spawn --display "Reviewer" --harness opencode --model anthropic/claude-haiku-5-5 --effort high
+```
+
+It has no sign-in of its own. At each start Tightbeam gives it what that host
+already has:
+
+| Models | What OpenCode uses | Added with |
+| --- | --- | --- |
+| `anthropic/…` | The machine's default Anthropic API key | `tightbeam onboard anthropic --api-key` |
+| `openai/…` | The machine's default OpenAI API key | `tightbeam onboard openai --api-key` |
+| `opencode-go/…` | The machine's OpenCode Go API key | `tightbeam onboard opencode-go --api-key` |
+| `<name>/…` | A local OpenAI-compatible provider, such as Ollama, LM Studio, llama-server, vLLM or MLX | `tightbeam onboard local-openai --name <name> --endpoint <url>` |
+
+- **Subscriptions are not used.** A Claude or ChatGPT subscription signs in Claude
+  or Codex, not OpenCode. Anthropic does not allow its subscription in other
+  programs. OpenCode can sign in to ChatGPT, but it would renew the same login that
+  Codex renews, and each renewal ends the other's. API use is billed separately.
+- **One key per provider.** An account added with `--account` is used by its own
+  harness only.
+- **Nothing else changes.** Each provider still belongs to the harness it signs in.
+  OpenCode never becomes the default harness by itself while another harness is
+  installed, and a request that names only a model goes to the harness it went
+  to before. `TIGHTBEAM_DEFAULT_HARNESS=opencode` makes it the default.
+- **Models and efforts** are the ones OpenCode lists for those keys, with its own
+  names. If you name no effort, OpenCode uses the first one it lists for the
+  model, which for some OpenAI models is `none`.
+- **Your own OpenCode setup is left alone.** Tightbeam runs OpenCode with a private
+  configuration, history and cache in its base directory.
+- **Limits and rejected keys.** A used-up plan or a rejected key on one provider
+  holds OpenCode on that host, whichever provider an agent uses. The recovery
+  check asks the held model again and lifts the hold when it answers.
+
 ## Antigravity terminal commands
 
 The Antigravity launch uses native review prompts with the vendor terminal sandbox disabled. For a permission request from the active session and workspace, Tightbeam runs the applicable Rails gates before using its shared ACP approval handler. This does not provide operating-system filesystem or network isolation.

@@ -110,7 +110,8 @@ an hour.
   `TIGHTBEAM_ANTIGRAVITY_INTERACTIVE=true` in its environment. If you set
   `TIGHTBEAM_ANTIGRAVITY_CLI`, replace that binary yourself.
 - **Pi and Cursor** sign in with API keys (Pi: OpenCode Go and local
-  providers), which do not expire, and answer `no_renewal`.
+  providers), which do not expire, and answer `no_renewal`. OpenCode uses
+  API keys only and answers the same.
 
 Codex and Claude renewals run as the sign-in home's account writer: they are
 refused while the harness runs in that home, which renews its own sign-in, and
@@ -152,7 +153,7 @@ it as rejected, without a new sign-in:
   reports `CREDENTIAL_MISSING` while the profile still needs `agy` sign-in.
   Registration runs when the gateway starts and again on each capacity refresh
   cycle, so a host registered or provisioned later appears without a restart.
-- **Pi and Cursor** have no subscription quota to report.
+- **Pi, Cursor and OpenCode** have no subscription quota to report.
 
 ## Connect an API client
 

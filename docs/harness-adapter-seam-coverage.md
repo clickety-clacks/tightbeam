@@ -146,6 +146,23 @@ harness, and that no harness asks to write the home other sessions use.
 `Tightbeam.Sandbox` builds the launch from the answers and never matches on a
 harness.
 
+## Registry facts about a harness
+
+The gateway asks the registry, not the harness's name, how a harness is installed
+and signed in. A row in `priv/harness_registry.json` may say:
+
+- `"adapter": "host-program"`: it runs a program from the host's `PATH` and
+  needs no npm adapter. The optional `adapter_path/1` callback names the program.
+- `"optional": true`: a host without it has no setup problem.
+- `"borrows_sign_ins": true`: it uses the API keys other harnesses hold. It
+  never owns a provider, a login account or a sign-in flow. It is not the implied default
+  while a harness that owns a sign-in is installed, and a model both offer
+  goes to the owner. A host without its program shows no readiness row or warning.
+- `"spawn_probe_rails": true`: it runs rails whose check is `spawn-probe`.
+
+`recovery_check/4` is optional. A harness that has it runs its own check when a
+usage-limit hold is retried, instead of the shared Claude and Codex check.
+
 ## Findings
 
 Every discovered production coupling maps to a required seam operation,
