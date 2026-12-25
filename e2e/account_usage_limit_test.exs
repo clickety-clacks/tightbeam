@@ -226,10 +226,10 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     told!(ctx, main, @harness_back, 2)
     settled!(ctx, [{main, @harness_back, 2}])
 
-    # On Claude, whose refusal names its reset: usage is still out when the
-    # first reset passes, a turn hits the limit again and the hold is armed
-    # again; usage returns before the next reset. Each armed hold that ends is
-    # its own episode, so the owner's Main is told twice.
+    # On Claude, whose refusal names its reset: the limit is hit again right
+    # after the first reset, so the hold is armed again, and is over at the
+    # second. Each armed hold that ends is its own episode, so the owner's Main
+    # is told twice.
     if ctx.leg.harness == "claude" do
       hold!(ctx, other, "G", "H", rearm: true)
       told!(ctx, main, @harness_back, 4)
@@ -255,25 +255,21 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   end
 
   # The shared login runs out with two agents' messages waiting, so the harness
-  # is held. Usage returns once the hold opens. Claude's refusal names a reset
-  # well after that, so its hold is lifted at the reset and then resolved by
-  # the turns that run. With `rearm: true` usage stays out past the first
-  # reset, so a turn hits the limit again and the hold is armed again, and
-  # returns before the next. `usage_back` runs once usage is back, and gets
-  # whether the usage-limit hold has ended. Both messages are answered.
+  # is held. Claude's refusal names a whole-minute reset at least 90 seconds on,
+  # and its usage returns then, so the hold is lifted at the reset and resolved
+  # by the turns that run. With `rearm: true` the limit is hit again at once
+  # after that reset, with a second reset a minute later, so the hold is
+  # armed again and lifted again. Codex names no reset: its usage returns once
+  # the hold opens. `usage_back` runs then, and gets whether the usage-limit
+  # hold has ended. Both messages are answered.
   defp hold!(ctx, other, letter, other_letter, opts \\ []) do
     held = Enum.count(holds(ctx), &(&1 == "resolved"))
-    out_at = out!(ctx)
+    out_at = out!(ctx, if(opts[:rearm], do: [90, 150], else: [90]))
     wake(ctx, other, other_letter)
     ctx = post(ctx, letter)
     assert await(fn -> "open" in holds(ctx) end), failure(ctx, "no hold")
     Keyword.get(opts, :while_held, fn -> :ok end).()
-
-    if opts[:rearm] do
-      assert await(fn -> rearmed?(ctx, out_at) end), failure(ctx, "the hold was not armed again")
-    end
-
-    script!(ctx, [])
+    if ctx.leg.harness != "claude", do: script!(ctx, [])
 
     ended? = fn ->
       lifted_at_reset(ctx, out_at) != [] or
@@ -284,6 +280,9 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
 
     assert await(fn -> Enum.count(holds(ctx), &(&1 == "resolved")) == held + 1 end),
            failure(ctx, "still on hold")
+
+    if opts[:rearm], do: assert(rearmed?(ctx, out_at), failure(ctx, "not armed again"))
+    script!(ctx, [])
 
     # A notice that a refused message could not run can be answered too.
     for {session, letter} <- [{ctx.main_key, letter}, {other, other_letter}] do
@@ -304,11 +303,20 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     """) != []
   end
 
-  # The shared login is out of usage until 90 seconds from now (on Claude, which
-  # reports when it resets). Returns when it ran out.
-  defp out!(ctx) do
+  # The shared login is out of usage: on Claude until the last of the given
+  # times from now, each rounded up to a whole minute; on Codex until the test
+  # says. Returns when it ran out.
+  defp out!(ctx, resets_in) do
     at = System.system_time(:millisecond)
-    script!(ctx, [shared()], [], %{"claude_account_reset_after_seconds" => %{shared() => 90}})
+
+    if ctx.leg.harness == "claude" do
+      now = div(at, 1_000)
+      resets = for seconds <- resets_in, do: div(now + seconds + 59, 60) * 60
+      script!(ctx, [], [], %{"claude_account_resets_at" => %{shared() => resets}})
+    else
+      script!(ctx, [shared()])
+    end
+
     at
   end
 

@@ -74,6 +74,13 @@ account by its account id, a Claude one by its access token, which starts with
 their usage reads 100 percent. "used_percent" maps other accounts, named the
 same way, to the percent their usage reads; any other reads 1 percent.
 
+A Claude refusal and usage reading name when the account resets: by default
+"claude_reset_after_seconds" from now ("claude_account_reset_after_seconds"
+per account), rounded up to a whole minute. "claude_account_resets_at" maps a
+Claude account to whole-minute reset times (epoch seconds, ascending): the
+account is out of usage until the last, its refusals naming the next to come.
+Each but the last is a reset after which the limit is hit again at once.
+
 A rule matches when its "when.text" occurs in the latest user-authored text of
 the request. The first matching rule wins; otherwise "default" applies.
 
@@ -122,7 +129,7 @@ import os
 import sys
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -460,24 +467,37 @@ class Handler(BaseHTTPRequestHandler):
         return self.headers.get("chatgpt-account-id") or (token if token.startswith("e2e-") else None)
 
     def _used_up(self):
-        return self._account() in self.script.get("used_up", [])
+        resets = self._claude_resets_at()
+        return self._account() in self.script.get("used_up", []) or (
+            bool(resets) and time.time() < resets[-1])
+
+    def _claude_resets_at(self):
+        return self.script.get("claude_account_resets_at", {}).get(self._account(), [])
 
     def _used_percent(self):
         if self._used_up():
             return 100
         return self.script.get("used_percent", {}).get(self._account(), 1)
 
-    # When a Claude account's usage window resets, in seconds from now. Its usage
-    # reading and its refusals agree.
-    def _claude_reset_after(self):
-        return self.script.get("claude_account_reset_after_seconds", {}).get(
+    # When a Claude account's usage window resets, in epoch seconds. Its usage
+    # reading and its refusals agree. Claude states a reset only to the minute
+    # ("resets 6:51pm"), and Tightbeam lifts the hold at the start of the minute
+    # it states. The real Claude resets we have read fall on whole hours, so
+    # every reset here falls on a whole minute: the limit really is over when
+    # Tightbeam lifts the hold, never up to a minute after.
+    def _claude_reset_at(self):
+        resets = self._claude_resets_at()
+        if resets:
+            return next((at for at in resets if at > time.time()), resets[-1])
+        after = self.script.get("claude_account_reset_after_seconds", {}).get(
             self._account(), self.script.get("claude_reset_after_seconds", 3600))
+        return -(-int(time.time() + after) // 60) * 60
 
     def _claude_account_read(self, path):
         self._record("account-read", reply_kind="200")
         if path.endswith("/profile"):
             return self._json(200, {"subscription_status": "active"})
-        resets = datetime.now(timezone.utc) + timedelta(seconds=self._claude_reset_after())
+        resets = datetime.fromtimestamp(self._claude_reset_at(), timezone.utc)
         return self._json(200, {"five_hour": {
             "utilization": self._used_percent(), "resets_at": resets.isoformat()}})
 
@@ -561,7 +581,7 @@ class Handler(BaseHTTPRequestHandler):
             rule, reply = "default", self.script["default"]
         if reply.get("usage_limit") or self._used_up():
             self._record("anthropic", req, rule, "usage_limit")
-            resets = str(int(time.time()) + self._claude_reset_after())
+            resets = str(self._claude_reset_at())
             return self._json(429, {"type": "error", "error": {
                 "type": "rate_limit_error", "message": "This request would exceed your account's rate limit."}}, {
                 "anthropic-ratelimit-unified-status": "rejected",
