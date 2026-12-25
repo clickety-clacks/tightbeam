@@ -1377,6 +1377,8 @@ COMMANDS:
       --thread marks the messages about one idea or piece of work. Make one UUID for it and pass that
       value on every message about it, with the same sender ID; use a new value for a new idea. The
       message keeps it when revised, updated or answered. It is passed to Harklight unchanged.
+      Without --thread, Harklight assigns one: the output shows it as thread, with a thread_reminder
+      to pass it on follow-ups.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).

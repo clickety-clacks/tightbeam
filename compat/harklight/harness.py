@@ -2910,16 +2910,33 @@ THREADS_REQUIRED = ["send.thread", "revise.thread", "progress.thread", "answer.t
 
 
 def threads(g):
-    """--thread reaches the Server as given, and no revise, Progress update or answer drops it."""
+    """--thread reaches the Server as given, and no revise, Progress update or answer drops it. A send
+    without --thread reports the thread the Server assigned, and the Agent's reminder to pass it on, at
+    the top level of its result; a send with --thread reports neither."""
     R = g.R
 
     def kept(op, item, changed, what):
         got = (g.item(item)[0].get("message") or {}).get("thread")
         R.check(op, changed and got == THREAD, f"{what}: changed={changed} server thread={got!r}")
 
+    def assigned(op, d, changed, what):
+        # Tightbeam copies the Agent's thread and thread_reminder unchanged. A Server that assigns no
+        # thread (before 0.2.95) stores none, and then the result carries neither; an Agent before 0.2.52
+        # does not report the assigned thread, so the result misses the one the Server stored.
+        # The person's read hides a thread while its message is alone in it, so read it as the sender.
+        got = ((parse(g.cli("message-get", "--item-id", d.get("messageId"))[1]) or {}).get("message") or {}).get("thread") if changed else None
+        out, reminder = d.get("thread"), d.get("thread_reminder")
+        ok = changed and out == got and (reminder is None if got is None else isinstance(reminder, str) and got in reminder)
+        R.check(op, ok, f"{what}: changed={changed} server thread={got!r} result thread={out!r} thread_reminder={reminder!r}"
+                        f" (Server {R.versions.get('server')}, Agent {R.versions.get('agent')})")
+
     ok, d, raw = g.send("--type", "request", "--title", "threaded", "--choices-json", CHOICES, "--thread", THREAD)
     item = d.get("messageId")
     kept("send.thread", item, ok, "request" + ("" if ok else " " + raw))
+    R.check("send.thread", ok and "thread" not in d and "thread_reminder" not in d,
+            f"request with --thread: result keys thread={'thread' in d} thread_reminder={'thread_reminder' in d}")
+    ok, d, raw = g.send("--type", "fyi", "--title", "unthreaded")
+    assigned("send.thread", d, ok, "fyi without --thread" + ("" if ok else " " + raw))
     if needs(R, ["revise.thread"], "the request with a thread", item):
         rc, d, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "threaded, revised")
         title = (g.item(item)[0].get("message") or {}).get("title")
@@ -2942,6 +2959,13 @@ def threads(g):
         rc, d, raw = g.tb("harklight-settle", "--op-id", op)
         kept("settle.thread", d.get("messageId"), first == "outcome_unknown" and rc == 0 and d.get("outcome") == "committed",
              f"send with lost response: first={first}, settle rc={rc} outcome={d.get('outcome')}" + ("" if rc == 0 else " " + raw))
+    with g.w.proxy:
+        ok, d, raw = g.send("--type", "fyi", "--title", "lost unthreaded send", "--body", BIG)
+    first, op = d.get("outcome"), d.get("opId")
+    if needs(R, ["settle.thread"], "the send without --thread with a lost response", op):
+        rc, d, raw = g.tb("harklight-settle", "--op-id", op)
+        assigned("settle.thread", d, first == "outcome_unknown" and rc == 0 and d.get("outcome") == "committed",
+                 f"send without --thread with lost response: first={first}, settle rc={rc} outcome={d.get('outcome')}" + ("" if rc == 0 else " " + raw))
 
 
 def scenario_threads(w):

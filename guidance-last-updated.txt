@@ -37,3 +37,4 @@
 # 2026-12-21: Updated the Cursor installation pin in docs/ONBOARDING.md.
 # 2026-12-24: Updated the Cursor installation pin and fingerprints in docs/ONBOARDING.md and the Codex adapter version in the harness support skill.
 # 2026-12-24: Updated the Codex adapter version in the harness support skill to 2.18.0.
+# 2026-12-25: Described the thread and thread_reminder that harklight-send returns when --thread is omitted.
