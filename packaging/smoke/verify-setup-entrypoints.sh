@@ -8,6 +8,10 @@ setup_armed=
 # Set by a smoke of an already published release, which may predate setup's
 # Tuner links; packages built from this checkout always get the Tuner checks.
 published_setup_links=
+# Set by the candidate and published-release smokes, whose package is built
+# from this checkout. The PR installer smoke runs a published release that may
+# predate what this checks, so it leaves it unset.
+check_sign_in_interrupt=
 
 # Setup installs Pi as Main's harness against the local fake model. Real setup
 # changes this account's home and user service manager, so it runs only on a
@@ -102,6 +106,23 @@ verify_real_setup() {
   return 1
 }
 
+# After verify_real_setup, runs setup again in a terminal with the real Claude
+# and Codex CLIs on PATH and no credentials, as for someone with both CLIs but
+# only one plan. Ctrl-C at each provider's sign-in must skip that provider,
+# and setup must carry on in the foreground to its end. The setup before it
+# already sent the Tour Guide's welcome, so this one ends with its closing line. The CLIs stay off PATH elsewhere, so the journey above still models
+# a new user with no harness CLIs.
+verify_sign_in_interrupt() {
+  local scratch=$1 name=$2
+  shift 2
+  if [ ! -d "$scratch/sign-in-clis" ]; then
+    npm install --silent --prefix "$scratch/sign-in-clis" @anthropic-ai/claude-code @openai/codex
+  fi
+  PATH="$scratch/sign-in-clis/node_modules/.bin:$PATH" \
+    python3 "$smoke_dir/setup-sign-in-interrupt.py" "$@" --mode quick --yes | tee "$scratch/$name-sign-in.log"
+  echo "Real $name setup in a terminal: Ctrl-C at each provider's sign-in skipped it, and setup carried on to its end."
+}
+
 # Removes a quick install as docs/OPERATING.md describes, so the next entry
 # point starts fresh.
 remove_real_setup() {
@@ -159,6 +180,9 @@ verify_brew_setup() {
     "$prefix/bin/tightbeam" setup --mode quick --dry-run >"$scratch/brew-setup.log"
   assert_setup_plan "$scratch/brew-setup.log" "$scratch/brew-state"
   PATH="$node_bin:$PATH" verify_real_setup "$scratch" Homebrew "$prefix/bin/tightbeam" setup
+  if [ -n "$check_sign_in_interrupt" ]; then
+    PATH="$node_bin:$PATH" verify_sign_in_interrupt "$scratch" Homebrew "$prefix/bin/tightbeam" setup
+  fi
   remove_real_setup
 }
 
@@ -177,6 +201,9 @@ verify_npx_setup() {
   binary=$(find "$scratch/npm-home/.local/share/tightbeam-install" -path '*/bin/tightbeam' -type f)
   verify_setup_stamp "$(dirname "$(dirname "$binary")")" "$tag" "$commit"
   verify_real_setup "$scratch" npx npx --yes --package "$package" tightbeam
+  if [ -n "$check_sign_in_interrupt" ]; then
+    verify_sign_in_interrupt "$scratch" npx npx --yes --package "$package" tightbeam
+  fi
   remove_real_setup
 }
 
@@ -189,6 +216,7 @@ verify_public_setup_entrypoints() (
   version=$(jq -er .version "$manifest")
   tag=$(jq -er .tightbeamRelease "$manifest")
   prepare_setup_smoke "$scratch"
+  check_sign_in_interrupt=1
   verify_npx_setup "tightbeam@$version" "$scratch" "$tag" "$commit"
   brew install "$formula"
   prefix=$(brew --prefix --installed "$formula")
@@ -204,6 +232,7 @@ verify_staged_setup_entrypoints() (
   tag=$(jq -er .tag "$stage/release-provenance.json")
   commit=$(jq -er .commit "$stage/release-provenance.json")
   prepare_setup_smoke "$scratch"
+  check_sign_in_interrupt=1
   node packaging/prepare-install-channels.mjs "$tag" "$stage/SHA256SUMS" "$scratch" "$platform"
   jq -e '.engines.node == ">=24"' "$scratch/npm/package.json" >/dev/null
   tarball=$(npm pack "$scratch/npm" --pack-destination "$scratch" --silent)
