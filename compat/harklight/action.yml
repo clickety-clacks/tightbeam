@@ -35,7 +35,8 @@ inputs:
     description: >-
       Comma-separated scenarios to run, each a separate harness run reported as its own rows. "compat" is
       the compatibility set; any other name is a harness scenario (harness.py --scenario), for example
-      direct-sends or shared-feed. "agent-upgrade" upgrades in place from this cell's Agent to the
+      direct-sends or shared-feed. "direct-sends" also fetches the other Agent of the support window.
+      "agent-upgrade" upgrades in place from this cell's Agent to the
       current Agent release and back, so it runs only when agent-release is an older release tag.
       "incompatibility" checks the reports of an untested Agent and of a listener the Agent refuses.
     default: compat
@@ -115,7 +116,9 @@ runs:
         AGENT_BINARY: ${{ steps.inputs.outputs.agent_binary }}
         SERVER_TARBALL: ${{ steps.inputs.outputs.server_file }}
         PERSON_BINARY: ${{ steps.inputs.outputs.person_binary }}
+        AGENT_VERSION: ${{ steps.inputs.outputs.agent_version }}
         SCENARIOS: ${{ inputs.scenarios }}
+        GITHUB_TOKEN: ${{ github.token }}
       run: |
         set +e
         # A decoy Tightbeam session workdir around the run: $WORK carries a .tightbeam-session naming a
@@ -171,6 +174,20 @@ runs:
               tar -xzf "$(ls "$WORK"/legacy/harklight-agent-0.1.*-x86_64-unknown-linux-gnu.tar.gz | head -n 1)" -C "$WORK/mismatch"
               args+=(--scenario incompatibility --agent-binary "$AGENT_BINARY" \
                 --mismatch-agent-binary "$(find "$WORK/mismatch" -name harklight-agent -type f | head -n 1)") ;;
+            direct-sends)
+              # The other Agent of the support window: the newest release in it that is not this cell's
+              # Agent, as the e2e suite picks it (e2e/support/harklight.ex other_agent/2).
+              other=$(node "$GITHUB_ACTION_PATH/window.mjs" harklight-agent |
+                jq -r --arg v "$AGENT_VERSION" '[.[].version] | reverse | map(select(. != $v)) | first // empty')
+              binary=""
+              if [[ -n "$other" ]] && bash "$GITHUB_ACTION_PATH/fetch.sh" --agent "$other" "$WORK/other-agent" >&2; then
+                tar -xzf "$WORK"/other-agent/harklight-agent-*.tar.gz -C "$WORK/other-agent"
+                binary=$(find "$WORK/other-agent" -name harklight-agent -type f | head -n 1)
+              fi
+              if [[ -z "$binary" ]]; then
+                echo "::error title=Harklight compatibility::direct-sends could not fetch the other Agent of the support window (${other:-none found})"
+              fi
+              args+=(--scenario direct-sends --agent-binary "$AGENT_BINARY" --baseline-agent-binary "$binary") ;;
             *)
               args+=(--scenario "$scenario" --agent-binary "$AGENT_BINARY") ;;
           esac
