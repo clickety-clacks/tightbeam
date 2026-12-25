@@ -19,8 +19,6 @@ defmodule Tightbeam.E2E.ClaudeSubscriptionSignInTest do
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{ClaudeKeychain, Sandbox, Scripted}
 
-  @macos? :os.type() == {:unix, :darwin}
-
   @tag stands_in: "claude.ai's browser sign-in (the claude CLI's auth login and auth status)"
   test "subscription sign-in, then readiness, then the first session answers", context do
     sign_in_then_place(context, :file)
@@ -109,7 +107,7 @@ defmodule Tightbeam.E2E.ClaudeSubscriptionSignInTest do
     session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
     assert is_binary(session), "spawn returned no session: #{out}"
 
-    if login == :file or @macos?, do: assert_answers_on(ctx, session, user, token(login))
+    if login == :file or macos?(), do: assert_answers_on(ctx, session, user, token(login))
 
     assert_rows(ctx, rows)
   end
@@ -192,7 +190,7 @@ defmodule Tightbeam.E2E.ClaudeSubscriptionSignInTest do
 
     # Claude finds `security` on PATH. Exit 36 is a locked Keychain, which has it
     # keep a login in its file.
-    if login == :keychain and @macos? do
+    if login == :keychain and macos?() do
       ClaudeKeychain.create!(dir)
     else
       security = Path.join(dir, "security")
@@ -224,19 +222,21 @@ defmodule Tightbeam.E2E.ClaudeSubscriptionSignInTest do
 
   # Claude moves a login it renews into the Keychain and removes the file, so an
   # expired one, renewed by the real CLI, leaves the login where Claude saves it.
-  if @macos? do
-    defp leave_login(:keychain, dir, real) do
-      service = Path.expand("sandbox/claude_sign_in_service.py", __DIR__)
+  defp leave_login(:keychain, dir, real) do
+    service = Path.expand("sandbox/claude_sign_in_service.py", __DIR__)
 
+    if macos?() do
       save_login("e2e-expired", 946_684_800_000) <>
         """
           printf '%s\\n' '{"hasCompletedOnboarding":true}' > "$CLAUDE_CONFIG_DIR/.claude.json"
           python3 -I '#{service}' --log '#{dir}/requests.log' -- '#{real}' plugin list || exit 1
         """
+    else
+      ""
     end
-  else
-    defp leave_login(:keychain, _dir, _real), do: ""
   end
+
+  defp macos?, do: :os.type() == {:unix, :darwin}
 
   defp save_login(token, expires_at) do
     login =
