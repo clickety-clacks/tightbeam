@@ -354,6 +354,11 @@ the map.
   Run from that copy, `assimilate` ships the CLI to a satellite with its
   marker, and `update-clients` replaces a satellite CLI on an older build of
   the same version, then reports it already current.
+  A satellite left on old ACP adapters is brought to this gateway's pins by
+  `update-clients`, on its disk and in the command's report. An ordinary Claude
+  agent placed there then answers a turn through the updated adapter, without
+  the gateway installing one of its own. The real Claude CLI and adapter run on
+  the machine's own network; the model and the API-key check are scripted.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json

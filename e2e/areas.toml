@@ -254,9 +254,14 @@ paths = [
 [area.satellite-cli]
 # The CLI copy the gateway installs in <base>/bin knows its release build, so
 # update-clients run from it replaces a satellite CLI on an older build of the
-# same version (e2e/satellite_cli_build_test.exs). No harness leg is needed.
+# same version (e2e/satellite_cli_build_test.exs). It also brings a satellite's
+# old adapters to the pins, and a Claude agent answers there. No harness leg is
+# needed.
 paths = [
   "cli/src/ceremonies.rs",
+  "lib/tightbeam/spinup.ex",
+  "lib/tightbeam/harness/claude.ex",
+  "lib/tightbeam/harness/codex.ex",
   "e2e/satellite_cli_build_test.exs",
   "e2e/support/satellite.ex",
 ]
