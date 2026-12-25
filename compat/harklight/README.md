@@ -66,10 +66,11 @@ The compatibility cells never run these.
   stopped (never opened, an unservable saved position, and an earlier conversation that opens only by
   `harklight-retry`), the person sends Chat and answers before the gateway starts. Each waiting Chat and each
   waiting answer reaches the sending session exactly once, the earlier conversation shows nothing before its
-  retry, and a further restart replays neither. For a conversation whose listener is down while the person answers,
-  `harklight-listener-restore` is accepted (`requested`, listener `active` or `restoring`) and the waiting answer
-  reaches the session exactly once. The gateway also restarts unavailable listeners when it starts, so the
-  scenario does not require that the answer arrive only after the restore. The Server runs with
+  retry, and a further restart replays neither. An answer waiting when the gateway restarts is delivered once by the
+  gateway's own startup recovery. With the gateway running, a conversation whose listener cannot start (the Agent
+  refuses `listen` for it until the gateway's retries have backed off past a minute) gets no turn for the person's
+  answer; once the Agent works again, its session's `harklight-listener-restore` (`requested`) starts the listener
+  at once and the answer arrives exactly once, well before the gateway's next retry would. The Server runs with
   `ATTENTION_SERVER_TEST_PROGRESS_REMINDER_MS`, so a Progress message not updated by its due time (half a minute)
   gives its sender exactly one reminder wake, which the gateway acknowledges. With two open decision requests and
   no briefing for either, `harklight-briefings-catchup --limit 1` admits one and stages the other, and
@@ -118,7 +119,8 @@ The compatibility cells never run these.
   the foreground, with the service manager's commands stood in for) delivers each Chat and answer. An Agent before
   0.2.51 hands it to `tightbeam harklight-capture`; 0.2.51 and newer, when the gateway advertises
   `wake-successor-v1`, send a keyed plain wake (`tightbeam wake --key [device id, event]`) to the sending session.
-  Each event's delivery is read from the gateway's own records and must be the one the Agent that started the
+  Each event's delivery is read from the gateway's own records (exactly one wake, to the intended session and no
+  other, checked when it arrives and again at the end of the run) and must be the one the Agent that started the
   conversation uses: a conversation started on the older Agent keeps capture after the Agent is upgraded in place
   to the newer, whose new conversations use keyed wakes, and the same keyed wake sent again returns the first
   wake and makes no second turn. Chat wakes the sender once and a reply sent as the delivery says (the command

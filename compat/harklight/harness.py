@@ -1388,14 +1388,30 @@ def waiting_answer(g, op, how):
     return (h, item, text) if chat and answer else None
 
 
+def listener_pids(g, h):
+    """This run's listener processes for the conversation `h`."""
+    out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
+    pids = []
+    for line in out.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if " listen " in f" {args} " and h in args:
+            try:
+                if f"={g.d}/".encode() in open(f"/proc/{pid}/environ", "rb").read():
+                    pids.append(int(pid))
+            except OSError:
+                continue
+    return pids
+
+
 def listener_restore(g):
-    """With an answer waiting when the gateway restarts, the session's harklight-listener-restore is accepted for its
-    conversation and the answer reaches the session exactly once. (The gateway itself starts the listeners of its
-    unfinished conversations at startup, so the answer may arrive before the restore; the restore must not repeat it.)"""
+    """(a) With an answer waiting when the gateway restarts, the gateway's own startup recovery delivers it exactly
+    once. (b) With the gateway running, a conversation whose listener cannot start is left unavailable with nothing
+    listening; the person's answer then reaches nobody until the session runs harklight-listener-restore, after
+    which it arrives exactly once."""
     R, op = g.R, "pending_answer.listener_restore"
-    ok, d, raw = g.send("--type", "request", "--title", "pending answer restore", "--choices-json", CHOICES)
+    ok, d, raw = g.send("--type", "request", "--title", "pending answer startup", "--choices-json", CHOICES)
     h, item = d.get("handle"), d.get("messageId")
-    if not needs(R, [op], "the request to restore", h, item):
+    if not needs(R, [op], "the request for startup recovery", h, item):
         return
     placed = g.wait(lambda: g.db("SELECT rev FROM harklight_feed_checkpoints WHERE handle=?", (h,)), 60)
     g.stop()
@@ -1403,14 +1419,55 @@ def listener_restore(g):
     if not R.check(op, rc == 0, f"person answer rc={rc} {raw}"):
         return
     g.start()
-    rc, d, raw = g.tb("harklight-listener-restore", "--handle", h)
-    state = d.get("listenerState") or d.get("listener_state")
     g.wait_event(h, is_terminal(item), 90)
     time.sleep(15)
     answer = [e for e in g.events(h) if is_terminal(item)(e)]
-    R.check(op, rc == 0 and d.get("outcome") == "requested" and state in ("active", "restoring") and len(answer) == 1,
-            f"checkpoint placed={bool(placed)}, restore rc={rc} outcome={d.get('outcome')} listener={state}, "
-            f"answer turns={len(answer)}" + ("" if rc == 0 else " " + raw))
+    R.check(op, bool(placed) and len(answer) == 1, f"startup recovery: checkpoint placed={bool(placed)}, answer turns={len(answer)}")
+
+    ok, d, raw = g.send("--type", "request", "--title", "pending answer restore", "--choices-json", CHOICES)
+    h, item = d.get("handle"), d.get("messageId")
+    if not needs(R, [op], "the request to restore", h, item):
+        return
+    g.wait(lambda: g.db("SELECT rev FROM harklight_feed_checkpoints WHERE handle=?", (h,)) and listener_pids(g, h), 60)
+    # The conversation's listener cannot start: the Agent refuses `listen` for it, so the gateway's own retries
+    # fail and back off. Everything else the gateway runs is unchanged.
+    real, held = g.agent, f"{g.d}/listen-held-harklight-agent"
+    with open(held, "w") as f:
+        f.write(f"#!/bin/bash\ncase \" $* \" in *\" listen \"*'{h}'*) echo 'listen held for the restore check' >&2; exit 1;; esac\n"
+                f"exec '{real}' \"$@\"\n")
+    os.chmod(held, 0o755)
+    attempts = lambda: sum(1 for line in open(g.calls_log) if line.startswith("start - listen ") and h in line)
+    g.use(held)
+    try:
+        for pid in listener_pids(g, h):
+            os.kill(pid, signal.SIGKILL)
+        tried = attempts()
+        # Long enough for the gateway's retry gap to grow past a minute.
+        g.wait(lambda: attempts() - tried >= 7, 240, every=5)
+        state = (g.db("SELECT state, COALESCE(lastError, '') FROM harklight_wake_handles WHERE handle=?", (h,)) or [("", "")])[0]
+        failed = attempts() - tried
+        if not R.check(op, failed >= 7 and not listener_pids(g, h),
+                       f"listener held down with the gateway running: failed starts={failed}, state={state[0]}, listening={listener_pids(g, h)}"):
+            return
+        rc, _, raw = g.person("answer", "--item-id", item, "--request-revision", "1", "--choice", "choice-1")
+        if not R.check(op, rc == 0, f"person answer rc={rc} {raw}"):
+            return
+        time.sleep(20)
+        before = [e for e in g.events(h) if is_terminal(item)(e)]
+    finally:
+        g.use(real)
+    starts = attempts()
+    asked = time.time()
+    rc, d, raw = g.tb("harklight-listener-restore", "--handle", h)
+    restored = d.get("listenerState") or d.get("listener_state")
+    got = g.wait_event(h, is_terminal(item), 30)
+    took = time.time() - asked
+    time.sleep(15)
+    answer = [e for e in g.events(h) if is_terminal(item)(e)]
+    R.check(op, not before and rc == 0 and d.get("outcome") == "requested" and attempts() > starts and bool(got) and len(answer) == 1,
+            f"answer turns before the restore={len(before)}, restore rc={rc} outcome={d.get('outcome')} listener={restored}, "
+            f"listener started by it={attempts() > starts}, answer arrived {took:.0f}s after it, answer turns={len(answer)}"
+            + ("" if rc == 0 else " " + raw))
 
 
 def progress_reminder(g):
@@ -2314,9 +2371,46 @@ def keyed_wakes(g, handle):
         "WHERE i.operation='wake' AND i.idempotencyKey LIKE '[%' AND w.prompt LIKE ?", (f"%{handle}%",))]
 
 
-def delivered_as(g, op, direct, ev, recipient):
+def event_wakes(g, ev):
+    """Every wake the gateway made for this event, to any session: (recipient, wake id) from the wakes whose prompt
+    carries the conversation and the event, and from the capture delivery records."""
+    h, e = ev["session_handle"], ev["event_id"]
+    # A notice batch (w_nb_*) carries its source wakes' text to the same session; it is not another delivery.
+    rows = g.db("SELECT sessionKey, wakeId FROM wakes WHERE prompt LIKE ? AND prompt LIKE ? AND wakeId NOT LIKE 'w\\_nb\\_%' ESCAPE '\\'",
+                (f"%{h}%", f'%"{e}"%'))
+    rows += g.db("SELECT w.sessionKey, w.wakeId FROM harklight_wake_deliveries d JOIN wakes w ON w.wakeId=d.wakeId "
+                 "WHERE d.handle=? AND d.eventId=?", (h, e))
+    return sorted(set(rows))
+
+
+def one_wake(g, ev, recipient):
+    wakes = event_wakes(g, ev)
+    return len({wid for _, wid in wakes}) == 1 and {s for s, _ in wakes} == {recipient}, wakes
+
+
+def direct_recheck(g):
+    """At the end, each delivered event still has exactly one wake, to the session it was meant for: no late or
+    second delivery to it or to any other session."""
+    time.sleep(15)
+    by_op = {}
+    for op, ev, recipient in g.direct_delivered:
+        ok, wakes = one_wake(g, ev, recipient)
+        by_op.setdefault(op, []).append((ok, ev["event_id"], len(wakes), sorted({s == recipient for s, _ in wakes})))
+    for op, results in by_op.items():
+        bad = [r[1:] for r in results if not r[0]]
+        g.R.check(op, not bad, f"at the end, events with exactly one wake to the intended session: {len(results) - len(bad)}/{len(results)}"
+                               + (f"; not: {bad}" if bad else ""))
+
+
+def delivered_as(g, op, direct, ev, recipient, case_op=None):
     """The gateway's own records say how this event arrived, and it is how the Agent that started the
-    conversation delivers: a keyed plain wake keyed [device id, event] to the sender, or a capture."""
+    conversation delivers: a keyed plain wake keyed [device id, event] to the sender, or a capture. Either way the
+    event has exactly one wake, to the intended session, and nothing went to any other session."""
+    if not hasattr(g, "direct_delivered"):
+        g.direct_delivered = []
+    g.direct_delivered.append((case_op or op, ev, recipient))
+    single, wakes = one_wake(g, ev, recipient)
+    g.R.check(case_op or op, single, f"event {ev['event_id']}: wakes for it, by recipient={[(s == recipient, w) for s, w in wakes]}")
     h = ev["session_handle"]
     expected = direct.transports.get(h)
     keyed = keyed_wakes(g, h)
@@ -2344,7 +2438,7 @@ def direct_chat(g, op, direct, handle, item, key=None, send=None, seconds=90, tr
     if not R.check(op, rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
                    f"person chat: rc={rc}, turns carrying it={len(got)}" + ("" if rc == 0 else " " + raw)):
         return None
-    delivered_as(g, transport_op, direct, got[0], key or g.key)
+    delivered_as(g, transport_op, direct, got[0], key or g.key, case_op=op)
     handed = g.wait(lambda: [e for e in g.item(item)[1] if e.get("text") == text and (e.get("delivery") or {}).get("outcome") == "handed"], 30)
     R.check(op, bool(handed), f"the person sees the chat handed={bool(handed)}")
     body = f"direct-reply-{uuid.uuid4().hex[:8]}"
@@ -2365,7 +2459,7 @@ def direct_answer(g, op, direct, h, item, transport_op="direct.transport"):
                    f"person answer: rc={rc}, turns carrying it={len(got)}" + ("" if rc == 0 else " " + raw)):
         return
 
-    delivered_as(g, transport_op, direct, got[0], g.key)
+    delivered_as(g, transport_op, direct, got[0], g.key, case_op=op)
 
     def outcome():
         message = (parse(direct.run("direct", "message-get", "--item-id", item)[1]) or {}).get("message") or {}
@@ -2445,6 +2539,7 @@ def scenario_direct(w):
             agents.append(upgraded)
             # The retirement cases run on the older Agent's delivery in the first gateway and the newer's in the second.
             direct_upgrade(g, upgraded, newer, main, retire_after=i == 1)
+            direct_recheck(g)
         finally:
             for agent in agents:
                 agent.stop()
