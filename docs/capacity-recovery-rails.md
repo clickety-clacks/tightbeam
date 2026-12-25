@@ -49,12 +49,13 @@ only when a rail selects it, so ordinary readings store nothing.
 
 A usage-limit episode can lift its hold at the reset and resolve later, after a
 recovery check or a turn succeeds. `harness_recovered` fires at the first and
-not again. If a turn hits the limit again after the reset (one window
-reset while another is still used up), the route is parked again under the
-same outage; that is a new episode, and its own lift or resolution fires
-again. This holds whether the hold is lifted by its reset time or by an
-account's reset trial. A park with no new limit hit behind it, such as a
-process closing, is not a new episode. The existing `harness_health_hold` event and the
+not again. A new episode begins when the limit is hit again: if a turn
+hits the limit after the reset (one window reset while another is still used
+up), the outage stays open and its next lift or resolution fires again, even
+if that resolution comes before the new reset. This holds whether the hold is
+lifted by its reset time or by an account's reset trial. Several sessions
+hitting the limit during one hold are one episode. A park with no new limit
+hit behind it, such as a process closing, is not a new episode. The existing `harness_health_hold` event and the
 `harness-recovery-main-wake` rail are unchanged.
 
 `harness_recovered` reports one outage ending, not that the harness can run
