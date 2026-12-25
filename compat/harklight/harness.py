@@ -2249,7 +2249,7 @@ class DirectAgent:
         self.g, self.name, self.systemd = g, name, service
         # launchd loads LaunchAgents at login only from the user's own home, so on macOS the service runs
         # with the user's real home, as a person's setup does; the installed Agent stays in scratch.
-        launchd = service and sys.platform == "darwin"
+        self.launchd = launchd = service and sys.platform == "darwin"
         self.home = pwd.getpwuid(os.getuid()).pw_dir if launchd else f"{g.d}/{name}"
         self.items, self.answers = [], []
         # How each conversation's events reach Tightbeam, decided by the Agent that started it.
@@ -2267,7 +2267,8 @@ class DirectAgent:
                                 PATH=f"{self.bin_dir}:{g.w.tb_dir}/bin:/usr/bin:/bin", **manager)
         rc, out, err = g.w.run([g.w.TB, "gateway-version"], env=self.env, cwd=self.home)
         self.gateway_keyed = "wake-successor-v1" in ((parse(out) or {}).get("features") or [])
-        data = f"{self.home}/.local/share/harklight-agent"
+        data = f"{self.home}/Library/Application Support/Harklight/Agent" if launchd else f"{self.home}/.local/share/harklight-agent"
+        self.data = data
         for account, directory in ((None, data), ("direct", f"{data}/accounts/direct")):
             enrolled = f"{g.d}/enrolled-{name}-{account or 'default'}"
             g.w.enroll(enrolled, f"compat {g.name} {name} {account or 'default'}")
@@ -2303,6 +2304,9 @@ class DirectAgent:
     def stop(self):
         if self.systemd:
             self.run(None, "service", "uninstall")
+            if self.launchd:
+                # The accounts this run put in the user's real home.
+                shutil.rmtree(self.data, ignore_errors=True)
             return
         self.service.terminate()
         self.service.wait(30)
