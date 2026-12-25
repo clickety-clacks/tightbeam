@@ -365,6 +365,21 @@ defmodule Tightbeam.ClientE2E.SimClient do
     end
   end
 
+  @doc "Downloads an uploaded file with the device bearer; returns its type and exact bytes."
+  @spec download(t(), String.t()) :: {:ok, String.t(), binary()} | {:error, term()}
+  def download(client, asset_id) do
+    path = "/download/" <> URI.encode(asset_id, &URI.char_unreserved?/1)
+
+    case http_raw(client.host, client.port, client.token, :get, path, nil) do
+      {200, headers, bytes} ->
+        {_, type} = List.keyfind(headers, ~c"content-type", 0, {nil, ~c""})
+        {:ok, to_string(type), bytes}
+
+      {status, _headers, body} ->
+        {:error, {status, body}}
+    end
+  end
+
   @doc """
   The session's whole transcript over `GET /api/sessions/:key/messages`, in
   seq order: what Chat reads to rebuild a timeline after reconnecting.
@@ -504,6 +519,13 @@ defmodule Tightbeam.ClientE2E.SimClient do
     do: http(client.host, client.port, client.token, method, path, body)
 
   defp http(host, port, token, method, path, body) do
+    case http_raw(host, port, token, method, path, body) do
+      {0, _headers, error} -> {0, error}
+      {status, _headers, response} -> {status, decode_body(response)}
+    end
+  end
+
+  defp http_raw(host, port, token, method, path, body) do
     _ = Application.ensure_all_started(:inets)
     url = ~c"http://#{host}:#{port}#{path}"
     # The sim client is a CLI client and the wire refuses one that will not say what
@@ -521,11 +543,11 @@ defmodule Tightbeam.ClientE2E.SimClient do
       end
 
     case :httpc.request(method, request, [{:timeout, @http_timeout_ms}], body_format: :binary) do
-      {:ok, {{_version, status, _reason}, _headers, response}} ->
-        {status, decode_body(response)}
+      {:ok, {{_version, status, _reason}, headers, response}} ->
+        {status, headers, response}
 
       {:error, reason} ->
-        {0, %{"error" => %{"code" => "transport", "message" => inspect(reason)}}}
+        {0, [], %{"error" => %{"code" => "transport", "message" => inspect(reason)}}}
     end
   end
 
