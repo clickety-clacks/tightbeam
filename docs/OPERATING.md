@@ -25,7 +25,11 @@ release files are under `~/.local/share/tightbeam` in quick mode and
 `~/.local/share/tightbeam-chat`. On Linux, Chat also has settings in
 `~/.config/tightbeam-chat/server.env` and an hourly release check,
 `tightbeam-chat-release-watch.timer` and its `.service`, under
-`~/.config/systemd/user`; disable the timer before removing them. Remove the
+`~/.config/systemd/user`; disable the timer before removing them. A quick
+install from Homebrew also has a watcher that upgrades Tightbeam after each
+`brew upgrade`: `com.tightbeam.upgrade.plist` under `~/Library/LaunchAgents` on
+macOS, or `tightbeam-upgrade.path` and its `.service` under
+`~/.config/systemd/user` on Linux. Disable it before removing its files. Remove the
 release files belonging to the installation you're removing.
 
 If you installed with Homebrew, uninstall the formula to remove its copy.
@@ -37,6 +41,13 @@ Keep your base directory if you want to retain your installation's identity,
 credentials, sessions, and work records. It defaults to `~/.tightbeam`.
 Check your configured base directory before removing any program files so
 you can preserve your data.
+
+[Upgrades](UPGRADE.md#installations-made-by-tightbeam-setup) keep the running
+release and the one before it, and remove older ones from
+`~/.local/share/tightbeam/builds` and `~/.local/share/tightbeam-install`. They
+leave `/opt/tightbeam/builds` alone. In the base directory, `upgrade-backups`
+holds the database as it was before the last upgrade, and `upgrade.log` holds
+the output of background upgrades.
 
 ## Edit an included guidance file
 

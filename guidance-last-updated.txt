@@ -3,6 +3,7 @@
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-25
+# 2026-12-25: Added `tightbeam upgrade` to the operator skill.
 # 2026-12-25: Described in the CLI skill and CLI help that harklight-capture, wake --as-process and gateway-version use TIGHTBEAM_BASE_DIR over a stray .tightbeam-session.
 # 2026-12-25: Rewrote the Tour Guide's welcome and the Tour Guide, Main and onboarding skill guidance for the general welcome, the software offer of Uncle Enzo, the kungfu explanation and Tuner links.
 # 2026-12-25: Checked guidance for setup's Tuner links, its welcome without a terminal and its not-ready ending; no shipped guidance describes setup's closing lines (the onboarding guidance changes carry the agents' link recipe).

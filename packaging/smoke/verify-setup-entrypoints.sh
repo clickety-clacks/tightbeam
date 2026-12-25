@@ -12,6 +12,8 @@ published_setup_links=
 # from this checkout. The PR installer smoke runs a published release that may
 # predate what this checks, so it leaves it unset.
 check_sign_in_interrupt=
+# The mode verify_real_setup installs.
+setup_mode=quick
 
 # Setup installs Pi as Main's harness against the local fake model. Real setup
 # changes this account's home and user service manager, so it runs only on a
@@ -40,23 +42,25 @@ prepare_setup_smoke() {
   fi
 }
 
-# Runs real quick setup through the given command, then checks what a new user
-# gets: the user services run, Main exists, the Chat link setup prints opens,
+# Runs real setup (quick unless setup_mode says full) through the given command,
+# then checks what a new user gets: the services run, Main exists, the Chat link setup prints opens,
 # and Main answers a first message sent the way Chat sends it.
 verify_real_setup() {
   local scratch=$1 name=$2
   shift 2
-  local base=${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam} log="$scratch/$name-quick.log"
-  local gateway=http://127.0.0.1:11373 chat=http://127.0.0.1:4178 main token link session config body id
+  local base=${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam} log="$scratch/$name-$setup_mode.log"
+  local gateway=http://127.0.0.1:11373 chat=http://127.0.0.1:4178 main token link session config
   test -n "$setup_model"
   setup_armed=1
-  "$@" --mode quick --yes | tee "$log"
+  "$@" --mode "$setup_mode" --yes | tee "$log"
   grep -q '^READY:' "$log"
   test -x "$HOME/.local/bin/tightbeam"
   if [ "$(uname -s)" = Linux ]; then
-    systemctl --user is-active tightbeam.service tightbeam-chat.service
+    systemctl --user is-active tightbeam-chat.service
+    if [ "$setup_mode" = full ]; then systemctl is-active tightbeam.service; else systemctl --user is-active tightbeam.service; fi
   else
-    launchctl print "gui/$(id -u)/com.tightbeam.gateway" >/dev/null
+    if [ "$setup_mode" = full ]; then sudo launchctl print system/com.tightbeam.gateway >/dev/null
+    else launchctl print "gui/$(id -u)/com.tightbeam.gateway" >/dev/null; fi
     launchctl print "gui/$(id -u)/com.tightbeam.chat" >/dev/null
   fi
 
@@ -86,23 +90,36 @@ verify_real_setup() {
   config=$(curl -fsS "$chat/chat-config.json")
   jq -e --arg main "$main" '.sessionKey == $main' <<<"$config" >/dev/null
 
+  say_in_chat 'Hello from setup smoke' 'setup fixture reply' || return 1
+  echo "Real $name $setup_mode setup: services running, Main created, Chat link opens, first message answered."
+}
+
+# Prints Main's messages.
+main_messages() {
+  local base=${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam}
+  curl -fsS -H "Authorization: Bearer $(cat "$base/setup-device-token")" \
+    "http://127.0.0.1:11373/api/sessions/$(jq -r '.main | @uri' "$base/setup.json")/messages"
+}
+
+# Sends Main a message the way Chat does and waits for the expected answer.
+say_in_chat() {
+  local text=$1 answer=$2 chat=http://127.0.0.1:4178 config id body
   # Chat's browser client posts through its server, which adds the signed-in person.
+  config=$(curl -fsS "$chat/chat-config.json")
   id="c_$(node -p 'crypto.randomUUID()')"
-  body=$(jq -cn --arg main "$main" --arg id "$id" --arg device "$(jq -er .deviceId <<<"$config")" \
-    '{verb: "post", sessionKey: $main,
-      params: {clientMessageId: $id, deviceId: $device, content: "Hello from setup smoke", attachments: []}}')
+  body=$(jq -c --arg id "$id" --arg text "$text" \
+    '{verb: "post", sessionKey: .sessionKey,
+      params: {clientMessageId: $id, deviceId: .deviceId, content: $text, attachments: []}}' <<<"$config")
   curl -fsS -H "origin: $chat" -H 'content-type: application/json' --data "$body" "$chat/__chat/agent/dispatch" >/dev/null
-  local messages="$gateway/api/sessions/$(jq -rn --arg main "$main" '$main | @uri')/messages"
   for _ in $(seq 180); do
-    if curl -fsS -H "Authorization: Bearer $token" "$messages" | jq -e --arg id "$id" \
-        'any(.items[]; .replyToClientMessageId == $id and (.content | tostring | contains("setup fixture reply")))' >/dev/null; then
-      echo "Real $name quick setup: services running, Main created, Chat link opens, first message answered."
+    if main_messages | jq -e --arg id "$id" --arg answer "$answer" \
+        'any(.items[]; .replyToClientMessageId == $id and (.content | tostring | contains($answer)))' >/dev/null; then
       return 0
     fi
     sleep 1
   done
-  echo "Main did not answer the first Chat message after $name setup." >&2
-  curl -sS -H "Authorization: Bearer $token" "$messages" >&2 || true
+  echo "Main did not answer \"$text\" sent through Chat." >&2
+  main_messages >&2 || true
   return 1
 }
 
@@ -187,24 +204,34 @@ verify_sign_in_interrupt() {
   echo "Real $name setup in a terminal: Ctrl-C at each provider's sign-in skipped it, and setup carried on to its end."
 }
 
-# Removes a quick install as docs/OPERATING.md describes, so the next entry
+# Removes an install as docs/OPERATING.md describes, so the next entry
 # point starts fresh.
 remove_real_setup() {
   local unit
   if [ "$(uname -s)" = Linux ]; then
-    for unit in tightbeam-chat-release-watch.timer tightbeam-chat.service tightbeam.service; do
+    if [ -e /etc/systemd/system/tightbeam.service ]; then
+      sudo systemctl disable --now tightbeam.service || true
+      sudo rm -rf /etc/systemd/system/tightbeam.service /etc/systemd/system/tightbeam.service.d
+      sudo systemctl daemon-reload
+    fi
+    for unit in tightbeam-upgrade.path tightbeam-upgrade.service tightbeam-chat-release-watch.timer tightbeam-chat.service tightbeam.service; do
       systemctl --user disable --now "$unit" 2>/dev/null || true
     done
-    rm -f "$HOME"/.config/systemd/user/{tightbeam.service,tightbeam-chat.service,tightbeam-chat-release-watch.service,tightbeam-chat-release-watch.timer}
+    rm -f "$HOME"/.config/systemd/user/{tightbeam.service,tightbeam-upgrade.path,tightbeam-upgrade.service,tightbeam-chat.service,tightbeam-chat-release-watch.service,tightbeam-chat-release-watch.timer}
     # Setup links the Node that runs Chat here when the link is absent.
     rm -f "$HOME/.local/bin/node"
     systemctl --user daemon-reload
   else
-    for unit in gateway chat; do
+    if [ -e /Library/LaunchDaemons/com.tightbeam.gateway.plist ]; then
+      sudo launchctl bootout system/com.tightbeam.gateway || true
+      sudo rm -f /Library/LaunchDaemons/com.tightbeam.gateway.plist
+    fi
+    for unit in upgrade gateway chat; do
       launchctl bootout "gui/$(id -u)/com.tightbeam.$unit" 2>/dev/null || true
       rm -f "$HOME/Library/LaunchAgents/com.tightbeam.$unit.plist"
     done
   fi
+  if [ -e /opt/tightbeam ]; then sudo rm -rf /opt/tightbeam; fi
   rm -rf "${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam}" "$HOME/.local/share/tightbeam" "$HOME/.local/share/tightbeam-chat" \
     "$HOME/.config/tightbeam-chat" "$HOME/.local/share/tightbeam-install" "$HOME/.local/bin/tightbeam"
   for _ in $(seq 60); do
@@ -288,22 +315,10 @@ verify_public_setup_entrypoints() (
   verify_brew_setup "$prefix" "$scratch"
 )
 
-verify_staged_setup_entrypoints() (
-  set -euo pipefail
-  local stage=$1 platform=${2:-all} scratch tag commit tarball prefix tap=local/setup-candidate
-  scratch=$(mktemp -d)
-  trap 'end_setup_smoke; rm -rf "$scratch"' EXIT
-  tag=$(jq -er .tag "$stage/release-provenance.json")
-  commit=$(jq -er .commit "$stage/release-provenance.json")
-  prepare_setup_smoke "$scratch"
-  check_sign_in_interrupt=1
-  node packaging/prepare-install-channels.mjs "$tag" "$stage/SHA256SUMS" "$scratch" "$platform"
-  jq -e '.engines.node == ">=24"' "$scratch/npm/package.json" >/dev/null
-  tarball=$(npm pack "$scratch/npm" --pack-destination "$scratch" --silent)
-
-  # Serve staged bytes at the installer's expected URLs without a public release.
-  # The launcher still parses SHA256SUMS, verifies the archive and runs setup.
-  cat >"$scratch/staged-downloads.mjs" <<'JS'
+# Serve staged bytes at the installer's expected URLs without a public release.
+# The launcher still parses SHA256SUMS, verifies the archive and runs setup.
+write_staged_downloads() {
+  cat >"$1/staged-downloads.mjs" <<'JS'
 import { openAsBlob } from 'node:fs';
 import { join } from 'node:path';
 const prefix = 'https://github.com/clickety-clacks/tightbeam/releases/download/' +
@@ -319,12 +334,11 @@ globalThis.fetch = async (url, ...args) => {
   return new Response(await openAsBlob(join(process.env.STAGED_RELEASE_DIR, asset)));
 };
 JS
-  STAGED_RELEASE_TAG="$tag" STAGED_RELEASE_DIR="$stage" NODE_OPTIONS="--import=$scratch/staged-downloads.mjs" \
-    verify_npx_setup "$scratch/$tarball" "$scratch" "$tag" "$commit"
+}
 
-  # Keep the generated formula and archive hashes, replacing only asset URLs.
-  mkdir -p "$scratch/tap/Formula"
-  node --input-type=module - "$stage" "$scratch/tightbeam.rb" >"$scratch/tap/Formula/tightbeam.rb" <<'JS'
+# Keeps the generated formula and archive hashes, replacing only asset URLs.
+staged_formula() {
+  node --input-type=module - "$1" "$2" <<'JS'
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -334,6 +348,27 @@ process.stdout.write(readFileSync(formula, 'utf8').replace(
   (_, asset) => pathToFileURL(join(stage, asset)).href
 ));
 JS
+}
+
+verify_staged_setup_entrypoints() (
+  set -euo pipefail
+  local stage=$1 platform=${2:-all} scratch tag commit tarball prefix tap=local/setup-candidate
+  scratch=$(mktemp -d)
+  trap 'end_setup_smoke; rm -rf "$scratch"' EXIT
+  tag=$(jq -er .tag "$stage/release-provenance.json")
+  commit=$(jq -er .commit "$stage/release-provenance.json")
+  prepare_setup_smoke "$scratch"
+  check_sign_in_interrupt=1
+  node packaging/prepare-install-channels.mjs "$tag" "$stage/SHA256SUMS" "$scratch" "$platform"
+  jq -e '.engines.node == ">=24"' "$scratch/npm/package.json" >/dev/null
+  tarball=$(npm pack "$scratch/npm" --pack-destination "$scratch" --silent)
+
+  write_staged_downloads "$scratch"
+  STAGED_RELEASE_TAG="$tag" STAGED_RELEASE_DIR="$stage" NODE_OPTIONS="--import=$scratch/staged-downloads.mjs" \
+    verify_npx_setup "$scratch/$tarball" "$scratch" "$tag" "$commit"
+
+  mkdir -p "$scratch/tap/Formula"
+  staged_formula "$stage" "$scratch/tightbeam.rb" >"$scratch/tap/Formula/tightbeam.rb"
   git init -q -b main "$scratch/tap"
   git -C "$scratch/tap" add Formula/tightbeam.rb
   git -C "$scratch/tap" -c user.name=CI -c user.email=ci@example.invalid commit -qm 'Stage candidate formula'
@@ -342,4 +377,6 @@ JS
   prefix=$(brew --prefix --installed "$tap/tightbeam")
   verify_setup_stamp "$prefix/libexec" "$tag" "$commit"
   verify_brew_setup "$prefix" "$scratch"
+  brew uninstall "$tap/tightbeam"
+  brew untap "$tap"
 )
