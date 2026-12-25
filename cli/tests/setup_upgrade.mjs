@@ -22,7 +22,8 @@ if (process.env.UPGRADE_CASE) {
   const database = path.join(base, 'state.db');
   const record = (entry) => fs.appendFileSync(log, `${entry}\n`);
   const build = () => JSON.parse(fs.readFileSync(path.join(current, 'setup-build.json'), 'utf8'));
-  let running = scenario !== 'killed';
+  let running = !['killed', 'stopped'].includes(scenario);
+  let draining = 0;
   let starts = 0;
   let pid = 100;
   Object.defineProperty(process, 'platform', { value: 'linux' });
@@ -46,8 +47,19 @@ if (process.env.UPGRADE_CASE) {
     if (file === 'npx') { record(`npx ${args.join(' ')}`); return { status: 0 }; }
     assert.equal(file, 'systemctl', `unexpected ${file} ${args}`);
     const verb = args[1];
+    if (verb === 'show' && args.some((arg) => arg.includes('ActiveState'))) {
+      if (draining) draining -= 1;
+      else running = false;
+      return { status: 0, stdout: `ActiveState=${running ? 'deactivating' : 'inactive'}\nJob=${running ? 7 : 0}\n` };
+    }
     if (verb === 'show') return { status: 0, stdout: `MainPID=${running ? pid : 0}\nNRestarts=${starts}\n` };
     record(`${verb} ${args.slice(2).join(' ')}`.trim());
+    if (verb === 'stop' && scenario === 'stopping') {
+      // Ctrl-C ends systemctl while the gateway is still finishing its turns.
+      process.emit('SIGINT');
+      draining = 2;
+      return { status: null, signal: 'SIGINT' };
+    }
     if (verb === 'stop') running = false;
     if (verb === 'start') {
       running = true;
@@ -57,7 +69,9 @@ if (process.env.UPGRADE_CASE) {
       if (build().tag === newTag) {
         // A first start migrates the database and takes ownership of it.
         const db = new DatabaseSync(database);
-        db.exec('ALTER TABLE work ADD COLUMN migrated');
+        if (!db.prepare("SELECT 1 FROM pragma_table_info('work') WHERE name = 'migrated'").get()) {
+          db.exec('ALTER TABLE work ADD COLUMN migrated');
+        }
         db.close();
         fs.writeFileSync(`${database}-shm`, 'stale');
         fs.writeFileSync(path.join(base, 'build-owner.json'), 'new');
@@ -147,7 +161,8 @@ if (process.env.UPGRADE_CASE) {
       current: path.basename(fs.readlinkSync(at('.local/share/tightbeam/current'))),
       unit: fs.readFileSync(at(unit), 'utf8'),
       owner: fs.readFileSync(at('state/build-owner.json'), 'utf8'),
-      builds: list(builds), downloads: list(downloads).map((name) => name.slice(0, 5)), backups: list('state/upgrade-backups'),
+      builds: list(builds), downloads: list(downloads).map((name) => name.slice(0, 5)), backups: fs.statSync(at('state/upgrade-backups')).isDirectory() ? list('state/upgrade-backups') : [],
+      oldBackup: fs.existsSync(at('state/upgrade-backups/v0.0.9+5')) ? list('state/upgrade-backups/v0.0.9+5') : [],
       state: list('state'),
     };
     fs.chmodSync(at(builds), 0o700);
@@ -164,7 +179,7 @@ if (process.env.UPGRADE_CASE) {
     assert.equal(seen.commands.at(-1), `runs ${oldTag}`, label);
     assert.equal(seen.receipt.tag, oldTag, label);
     assert.equal(seen.receipt.upgrade, undefined, label);
-    assert.deepEqual(seen.backups, ['v0.0.9+5'], label);
+    assert.deepEqual(seen.backups.filter((name) => !name.startsWith('replaced-')), ['v0.0.9+5'], label);
     assert.match(seen.stderr, /Tightbeam 0\.1\.0\+10 is running again with its data\. The service log: journalctl --user -u tightbeam/, label);
   };
 
@@ -231,6 +246,43 @@ if (process.env.UPGRADE_CASE) {
     assert.deepEqual(seen.receipt, { ...JSON.parse(seen.before), failed: newTag });
   }
 
+  // So does one that leaves nothing to write a backup to, or to clean up.
+  {
+    const seen = run('works', ['upgrade'], ({ at }) => {
+      fs.rmSync(at('state/upgrade-backups'), { recursive: true });
+      fs.writeFileSync(at('state/upgrade-backups'), 'a file');
+    });
+    assert.equal(seen.status, 1);
+    assert.deepEqual(seen.commands, ['stop tightbeam', 'start tightbeam', `runs ${oldTag}`]);
+    assert.match(seen.stderr, /Could not clean up after the upgrade: Error \(ENOTDIR\)[^]*is running again with its data/);
+    assert.deepEqual([seen.receipt.tag, seen.receipt.upgrade], [oldTag, undefined]);
+  }
+
+  // Ctrl-C during the stop ends systemctl but not the stop, so the old build is started once it has stopped.
+  {
+    const seen = run('stopping', ['upgrade']);
+    assert.equal(seen.status, 1);
+    assert.match(seen.stderr, /The upgrade was interrupted/);
+    assert.deepEqual(seen.commands, ['stop tightbeam', 'start tightbeam', `runs ${oldTag}`]);
+    assert.deepEqual(seen.rows, [{ title: 'kept' }]);
+    assert.equal(seen.receipt.upgrade, undefined);
+  }
+
+  // Pruning leaves what setup did not make.
+  {
+    const strange = `${builds}/${commit('d')}`;
+    const seen = run('works', ['upgrade'], ({ write }) => {
+      write(`${strange}/notes`, 'mine');
+      write(`${downloads}/${'5'.repeat(64)}`, 'mine');
+      write('state/upgrade-backups/v0.0.9+5/notes', 'mine');
+    });
+    assert.equal(seen.status, 0, seen.stderr);
+    assert.deepEqual(seen.builds, [commit('a'), commit('b'), commit('d')]);
+    assert.deepEqual(seen.downloads, ['11111', '33333', '44444', '55555', 'notes']);
+    assert.deepEqual(seen.backups, ['v0.0.9+5', oldTag]);
+    assert.deepEqual(seen.oldBackup, ['notes']);
+  }
+
   // Trouble while getting ready never touches the running installation.
   {
     const seen = run('works', ['upgrade'], ({ at }) => fs.chmodSync(at('.local/share/tightbeam/builds'), 0o500));
@@ -239,28 +291,53 @@ if (process.env.UPGRADE_CASE) {
     assert.equal(seen.receiptText, seen.before);
   }
 
-  // An upgrade that was killed after it switched builds is undone, then done again.
+  // Leaves an upgrade as a kill does, once it switched builds or before that.
+  const killed = (done, change) => ({ at, write, makeBuild }) => {
+    const receipt = JSON.parse(fs.readFileSync(at('state/setup.json'), 'utf8'));
+    const target = at(builds, commit('b'));
+    makeBuild(`${builds}/${commit('b')}`, newTag, 'b');
+    write('state/setup.json', JSON.stringify({ ...receipt,
+      upgrade: { version: '0.2.0', tag: newTag, target, previous: at(builds, commit('a')) } }));
+    const backup = `state/upgrade-backups/${oldTag}`;
+    write(`${backup}/build-owner.json`, 'old');
+    if (!done) {
+      write(`${backup}/state.db`, 'half a copy');
+      return;
+    }
+    const link = at('.local/share/tightbeam/current');
+    fs.rmSync(link);
+    fs.symlinkSync(target, link);
+    const db = new DatabaseSync(at('state/state.db'));
+    db.exec(`VACUUM INTO '${at(backup, 'state.db')}'; ${change}`);
+    db.close();
+    write('state/build-owner.json', 'new');
+  };
+
+  // The new build does not start: it is undone, then tried again. Its database is kept, in case it was used.
   {
-    const seen = run('killed', ['upgrade'], ({ at, write, makeBuild }) => {
-      const receipt = JSON.parse(fs.readFileSync(at('state/setup.json'), 'utf8'));
-      const target = at('.local/share/tightbeam/builds', commit('b'));
-      makeBuild(`.local/share/tightbeam/builds/${commit('b')}`, newTag, 'b');
-      write('state/setup.json', JSON.stringify({ ...receipt,
-        upgrade: { version: '0.2.0', tag: newTag, target, previous: at('.local/share/tightbeam/builds', commit('a')) } }));
-      const link = at('.local/share/tightbeam/current');
-      fs.rmSync(link);
-      fs.symlinkSync(target, link);
-      // Its backup holds everything; the database is half migrated.
-      const backup = `state/upgrade-backups/${oldTag}`;
-      write(`${backup}/build-owner.json`, 'old');
-      const db = new DatabaseSync(at('state/state.db'));
-      db.exec(`VACUUM INTO '${at(backup, 'state.db')}'; DROP TABLE work;`);
-      db.close();
-      write('state/build-owner.json', 'new');
-    });
+    const seen = run('killed', ['upgrade'], killed(true, 'DELETE FROM work;'));
     restored(seen, 'killed');
-    assert.deepEqual(seen.commands, ['stop tightbeam', 'start tightbeam', `runs ${oldTag}`, ...upgradeCommands,
-      'stop tightbeam', 'start tightbeam', `runs ${oldTag}`]);
+    assert.deepEqual(seen.commands, ['start tightbeam', `runs ${newTag}`, 'stop tightbeam', 'start tightbeam', `runs ${oldTag}`,
+      ...upgradeCommands, 'stop tightbeam', 'start tightbeam', `runs ${oldTag}`]);
+    assert.equal(seen.backups.filter((name) => name.startsWith('replaced-')).length, 1);
+    assert.match(seen.stdout, /The database it left is kept in .*\/upgrade-backups\/replaced-\d+\./);
+  }
+
+  // The new build ran, was used and was stopped: it starts again with that work.
+  {
+    const seen = run('stopped', ['upgrade', '--if-installed'], killed(true, "INSERT INTO work VALUES ('since');"));
+    assert.equal(seen.status, 0, seen.stderr);
+    assert.deepEqual(seen.commands, ['start tightbeam', `runs ${newTag}`]);
+    assert.deepEqual(seen.rows.map(({ title }) => title), ['kept', 'since']);
+    assert.deepEqual([seen.receipt.tag, seen.receipt.upgrade], [newTag, undefined]);
+  }
+
+  // Killed before the switch: the database was never the new build's, so it stays.
+  {
+    const seen = run('stopped', ['upgrade'], killed(false));
+    assert.equal(seen.status, 0, seen.stderr);
+    assert.deepEqual(seen.commands, ['stop tightbeam', 'start tightbeam', `runs ${oldTag}`, ...upgradeCommands]);
+    assert.deepEqual(seen.rows, [{ title: 'kept', migrated: null }]);
   }
 
   // A dry run prints the plan and changes nothing.
@@ -330,12 +407,12 @@ if (process.env.UPGRADE_CASE) {
     assert.equal(seen.program, 'as released');
   }
 
-  // A versioned Homebrew Node path in the service file becomes Homebrew's stable one.
+  // Versioned Homebrew paths in the service file become Homebrew's stable ones, before the service stops.
   {
-    const seen = run('works', [], ({ write }) =>
-      write('.config/systemd/user/tightbeam.service', 'Environment="PATH=/brew/Cellar/node/24.1.0/bin:/usr/bin"\n'));
+    const seen = run('works', [], ({ write }) => write('.config/systemd/user/tightbeam.service',
+      'Environment="PATH=/brew/Cellar/node/24.1.0/bin:/brew/Cellar/tightbeam/0.1.18_10/bin:/usr/bin"\n'));
     assert.equal(seen.status, 0, seen.stderr);
-    assert.equal(seen.unit, 'Environment="PATH=/brew/opt/node/bin:/usr/bin"\n');
-    assert.deepEqual(seen.commands, ['stop tightbeam', 'daemon-reload', 'start tightbeam', `runs ${newTag}`]);
+    assert.equal(seen.unit, 'Environment="PATH=/brew/opt/node/bin:/brew/opt/tightbeam/bin:/usr/bin"\n');
+    assert.deepEqual(seen.commands, ['daemon-reload', ...upgradeCommands]);
   }
 }

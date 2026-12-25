@@ -33,6 +33,11 @@ release, its database and its service come back. The command then says so,
 names the service log and exits with an error. Your service settings stay as
 setup wrote them.
 
+If the upgrade itself is killed, run it again. It starts the new release if that
+was already in place, with everything done since. If the new release does not
+start, the previous one comes back with its backup, and the database the new
+one left is kept in `<base_dir>/upgrade-backups/replaced-<time>/`.
+
 If other machines are registered, the last line names them: update each as in
 [Refreshing satellite CLIs](#refreshing-satellite-clis).
 

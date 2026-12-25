@@ -47,7 +47,21 @@ function installedBase() {
 // Homebrew deletes a formula's versioned directory when it upgrades it. Its opt
 // link always names the installed version, so services and links use that.
 function stable(text) {
-  return text.replace(/\/Cellar\/(node(?:@\d+)?)\/[^/:<"]+/g, '/opt/$1');
+  return text.replace(/\/Cellar\/([^/:<"]+)\/[^/:<"]+/g, '/opt/$1');
+}
+
+// Replaces a file in one step, so a full disk or a kill leaves the old one.
+function replaceFile(file, contents) {
+  const exists = fs.existsSync(file);
+  const mode = exists ? fs.statSync(file).mode & 0o777 : 0o644;
+  if (exists) file = fs.realpathSync(file);
+  const staging = `${file}.setup-${randomUUID()}`;
+  try {
+    fs.writeFileSync(staging, contents, { mode });
+    fs.renameSync(staging, file);
+  } finally {
+    fs.rmSync(staging, { force: true });
+  }
 }
 
 function command(file, args, options = {}) {
@@ -222,7 +236,7 @@ function service(kind, mode) {
       execute('install', ['-m', '0644', source, file]);
     } else {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, contents);
+      replaceFile(file, contents);
     }
   };
   const bootstrap = (reload) => bootstrapLaunchd({
@@ -262,7 +276,14 @@ function service(kind, mode) {
     // An upgrade stops the service, changes what it runs, and launches it again.
     stop() {
       if (!mac) {
-        execute('systemctl', [...systemctl, 'stop', linuxName]);
+        try {
+          execute('systemctl', [...systemctl, 'stop', linuxName]);
+        } catch (error) {
+          // Ctrl-C ends systemctl, not the stop it asked for. Wait for that.
+          while (/^ActiveState=deactivating$|^Job=[1-9]/m.test(command('systemctl',
+            [...systemctl, 'show', linuxName, '--property=ActiveState,Job']).stdout ?? '')) sleepSync(250);
+          if (this.process().pid) throw error;
+        }
         return;
       }
       if (!loaded()) return;
@@ -270,14 +291,21 @@ function service(kind, mode) {
       // is still stopping; the label disappears once it has stopped.
       const [program, ...args] = [...(system ? ['sudo'] : []), 'launchctl', 'bootout', target];
       const result = command(program, args, { stdio: ['inherit', 'inherit', 'pipe'] });
-      const deadline = Date.now() + (result.status === 0 || result.status === 36 ? 180000 : 0);
+      const deadline = Date.now() + (result.status === 0 || result.status === 36 || result.signal ? 180000 : 0);
       while (loaded()) {
         if (Date.now() >= deadline) throw new Error(`launchctl could not stop ${target}${result.stderr ? `: ${result.stderr.trim()}` : ''}.`);
         sleepSync(250);
       }
     },
     replace(contents, scratch) {
-      write(contents, scratch);
+      if (system) {
+        const source = path.join(scratch, path.basename(file));
+        fs.writeFileSync(source, contents);
+        execute('install', ['-m', '0644', source, `${file}.new`]);
+        execute('mv', ['-f', `${file}.new`, file]);
+      } else {
+        replaceFile(file, contents);
+      }
       if (!mac) execute('systemctl', [...systemctl, 'daemon-reload']);
     },
     launch() {
@@ -315,7 +343,8 @@ const unitArgument = (value) => unitLiteral(value.replaceAll('$', () => '$$'));
 const unitEnvironment = (variables) => Object.entries(variables)
   .map(([key, value]) => `Environment=${unitLiteral(`${key}=${value}`)}`).join('\n');
 
-function serviceContents(kind, mode, binary, args, variables, workingDir) {
+function serviceContents(kind, mode, binary, args, environment, workingDir) {
+  const variables = Object.fromEntries(Object.entries(environment).map(([key, value]) => [key, stable(String(value))]));
   const system = kind === 'gateway' && mode === 'full';
   if (mac) {
     const logBase = path.join(base, kind);
@@ -1302,11 +1331,23 @@ async function gatewayAnswers(gateway, receipt, version, interrupted = () => fal
   }
 }
 
+// Removes a backup an upgrade made, and nothing else that is in its directory.
+function removeBackup(directory) {
+  for (const name of ['state.db', 'state.db-journal', 'state.db-wal', 'state.db-shm', 'build-owner.json']) {
+    fs.rmSync(path.join(directory, name), { force: true });
+  }
+  try {
+    fs.rmdirSync(directory);
+  } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+  }
+}
+
 // Runs with the service stopped, so the copy holds everything Tightbeam accepted.
 async function backUp(tag) {
   if (!fs.existsSync(database)) throw new Error('The database is missing.');
   const directory = path.join(backups, tag);
-  fs.rmSync(directory, { recursive: true, force: true });
+  removeBackup(directory);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const { DatabaseSync, backup } = await sqlite();
   const source = new DatabaseSync(database);
@@ -1318,25 +1359,69 @@ async function backUp(tag) {
   if (fs.existsSync(owner)) fs.copyFileSync(owner, path.join(directory, 'build-owner.json'));
 }
 
-// Puts back the build, database and service an upgrade replaced.
-async function rollBack(receipt, gateway) {
-  if (receipt.upgrade) {
-    gateway.stop();
-    selectBuild(receipt.mode, receipt.upgrade.previous);
-    const directory = path.join(backups, receipt.tag);
-    if (fs.existsSync(path.join(directory, 'state.db'))) {
-      for (const suffix of ['-wal', '-shm']) fs.rmSync(`${database}${suffix}`, { force: true });
-      if (fs.existsSync(path.join(directory, 'build-owner.json'))) fs.copyFileSync(path.join(directory, 'build-owner.json'), owner);
-      else fs.rmSync(owner, { force: true });
-      fs.renameSync(path.join(directory, 'state.db'), database);
+// Moves the backup back into place. Only renames, so a full disk cannot stop it,
+// and a restore that was cut short continues where it was.
+function restoreDatabase(directory, keep) {
+  const copy = path.join(directory, 'state.db');
+  const ownerCopy = path.join(directory, 'build-owner.json');
+  if (fs.existsSync(copy)) {
+    if (keep) {
+      const kept = path.join(backups, `replaced-${Date.now()}`);
+      fs.mkdirSync(kept, { mode: 0o700 });
+      for (const suffix of ['', '-wal', '-shm']) {
+        if (fs.existsSync(`${database}${suffix}`)) fs.linkSync(`${database}${suffix}`, path.join(kept, `state.db${suffix}`));
+      }
+      console.log(`The new version may have been used before it stopped. The database it left is kept in ${kept}.`);
     }
-    delete receipt.upgrade;
-    saveReceipt(receipt);
+    for (const suffix of ['-wal', '-shm']) fs.rmSync(`${database}${suffix}`, { force: true });
+    fs.renameSync(copy, database);
+    if (!fs.existsSync(ownerCopy)) fs.rmSync(owner, { force: true });
   }
-  // The backup is in place again, or was never finished.
-  fs.rmSync(path.join(backups, receipt.tag), { recursive: true, force: true });
+  if (fs.existsSync(ownerCopy)) fs.renameSync(ownerCopy, owner);
+}
+
+const switched = ({ mode, upgrade: { target } }) => linkTarget(selectedLink(mode)) === target;
+
+// Puts back the build, database and service an upgrade replaced. The database
+// goes first: while the new build is selected, the restore is not finished.
+async function rollBack(receipt, gateway, recovering = false) {
+  const directory = path.join(backups, receipt.tag);
+  const undo = switched(receipt);
+  // A killed upgrade can leave a stop still under way.
+  if (undo || recovering) gateway.stop();
+  if (undo) {
+    restoreDatabase(directory, recovering);
+    selectBuild(receipt.mode, receipt.upgrade.previous);
+  }
   if (!gateway.process().pid) gateway.launch();
+  // Nothing below may keep the old build from running.
+  delete receipt.upgrade;
+  try {
+    saveReceipt(receipt);
+    removeBackup(directory);
+  } catch (error) {
+    console.error(`Could not clean up after the upgrade: ${errorReason(error)}`);
+  }
   await gatewayAnswers(gateway, receipt, receipt.version);
+}
+
+// Finishes or undoes an upgrade that was killed. Its new build may have been
+// used since, so that is started again before its database is given up.
+async function recover(receipt, gateway) {
+  if (switched(receipt) && (gateway.process().pid || fs.existsSync(path.join(backups, receipt.tag, 'state.db')))) {
+    let works = true;
+    try {
+      if (!gateway.process().pid) gateway.launch();
+      await gatewayAnswers(gateway, receipt, receipt.upgrade.version);
+    } catch {
+      works = false;
+    }
+    if (works) {
+      finishUpgrade(receipt);
+      return;
+    }
+  }
+  await rollBack(receipt, gateway, true);
 }
 
 // Records the upgrade as done, and keeps this build and the one before it.
@@ -1351,26 +1436,29 @@ function finishUpgrade(receipt) {
   const real = (file) => { try { return fs.realpathSync(file); } catch { return undefined; } };
   const inUse = [payload, quickCurrent, previous].map(real);
   const list = (directory) => { try { return fs.readdirSync(directory); } catch { return []; } };
-  const remove = (directory) => {
+  const remove = (directory, action) => {
     try {
-      fs.rmSync(directory, { recursive: true, force: true });
+      action();
     } catch (error) {
       console.error(`Could not remove ${directory}: ${errorReason(error)}`);
     }
   };
   for (const [directory, name] of [
     [path.join(home, '.local/share/tightbeam-install'), /^[0-9a-f]{64}$/],
-    [path.join(quickRoot, 'builds'), /^[0-9a-f]{40}$/],
+    ...(receipt.mode === 'quick' ? [[path.join(quickRoot, 'builds'), /^[0-9a-f]{40}$/]] : []),
   ]) {
     for (const entry of list(directory).filter((item) => name.test(item))) {
       const build = path.join(directory, entry);
       let made;
-      try { made = jsonFile(path.join(build, 'setup-build.json'))?.tag; } catch { /* unreadable, so not one to keep */ }
-      if (!inUse.includes(real(build)) && ![tag, before].includes(made) && !newer(made, tag)) remove(build);
+      try { made = jsonFile(path.join(build, 'setup-build.json'))?.tag; } catch { /* not a build setup made */ }
+      if (newer(tag, made) && made !== before && !inUse.includes(real(build))) {
+        remove(build, () => fs.rmSync(build, { recursive: true, force: true }));
+      }
     }
   }
   for (const entry of list(backups)) {
-    if (/^v\d+\.\d+\.\d+\+\d+$/.test(entry) && entry !== before) remove(path.join(backups, entry));
+    const directory = path.join(backups, entry);
+    if (/^v\d+\.\d+\.\d+\+\d+$/.test(entry) && entry !== before) remove(directory, () => removeBackup(directory));
   }
 }
 
@@ -1401,7 +1489,7 @@ async function updateChat(receipt, scratch) {
     if (chatManaged()) {
       const contents = fs.readFileSync(chatServerEnv, 'utf8');
       if (stable(contents) !== contents) {
-        fs.writeFileSync(chatServerEnv, stable(contents), { mode: 0o600 });
+        replaceFile(chatServerEnv, stable(contents));
         restart = true;
       }
       if (restart) run('systemctl', ['--user', 'restart', 'tightbeam-chat']);
@@ -1476,16 +1564,7 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
   try {
     const receipt = jsonFile(receiptPath);
     const gateway = service('gateway', receipt.mode);
-    // An earlier run was killed partway. Keep its build if it runs, or undo it.
-    if (receipt.upgrade && !dryRun) {
-      try {
-        if (linkTarget(selectedLink(receipt.mode)) !== receipt.upgrade.target) throw new Error('The new build was not selected.');
-        await gatewayAnswers(gateway, receipt, receipt.upgrade.version);
-        finishUpgrade(receipt);
-      } catch {
-        await rollBack(receipt, gateway);
-      }
-    }
+    if (receipt.upgrade && !dryRun) await recover(receipt, gateway);
     if (!newer(release?.tag, receipt.tag)) return receipt;
     // The watcher can fire again without a new release, and a failed attempt
     // restarts Tightbeam, so only a person tries the same release again.
@@ -1517,6 +1596,13 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
     try {
       const target = receipt.mode === 'full' ? `builds/${stageGateway(scratch, release)}` : copyQuick(payload, release);
 
+      // The running gateway has read its service file, so a repair waits for the restart.
+      const contents = fs.readFileSync(gateway.file, 'utf8');
+      if (stable(contents) !== contents) gateway.replace(stable(contents), scratch);
+      // On record before the stop, so the next run finishes or undoes it if this one is killed.
+      receipt.upgrade = { version, tag: release.tag, target, previous };
+      saveReceipt(receipt);
+
       // From here until the new build answers, an interruption or a closed
       // terminal puts the old build back rather than leaving nothing running.
       let interrupted = false;
@@ -1531,11 +1617,7 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
         check();
         await backUp(receipt.tag);
         check();
-        receipt.upgrade = { version, tag: release.tag, target, previous };
-        saveReceipt(receipt);
         selectBuild(receipt.mode, target);
-        const contents = fs.readFileSync(gateway.file, 'utf8');
-        if (stable(contents) !== contents) gateway.replace(stable(contents), scratch);
         console.log('Starting the new version.');
         gateway.launch();
         await gatewayAnswers(gateway, receipt, version, () => interrupted);
@@ -1547,11 +1629,6 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
           await rollBack(receipt, gateway);
         } catch (failure) {
           throw new Error(`Tightbeam ${named(receipt.tag)} could not be started again: ${failure.message} Its log: ${gateway.log}. Run tightbeam upgrade to try again.`);
-        }
-        try {
-          saveReceipt(receipt);
-        } catch (failure) {
-          console.error(`Could not record the failed upgrade: ${errorReason(failure)}`);
         }
         throw new Error(`Tightbeam ${named(receipt.tag)} is running again with its data. The service log: ${gateway.log}`);
       } finally {
