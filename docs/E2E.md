@@ -172,7 +172,13 @@ the map.
   automatic switching is off, the hold must stay while usage is out, lift by
   itself when usage returns, and let the queued messages run. A message refused
   on both accounts, once or repeatedly, must then have its answer in the chat
-  exactly once. An agent moved between accounts while a background task it
+  exactly once. With the `docs/saved-rules` capacity and recovery rails
+  installed, remaining usage dropping through 20% and 5% must prompt the
+  session each rail names once, readings further down nothing more, and a
+  rise back through 50% once. While the harness is held on a usage limit no
+  recovery prompt is sent; once the hold lifts the owner's Main gets one for
+  the episode, still one after it resolves. Without the rails, none of these
+  prompts anyone. An agent moved between accounts while a background task it
   started is still running must keep its conversation, leave one copy running,
   and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account
   and conversation through a gateway restart, and answer the messages it
