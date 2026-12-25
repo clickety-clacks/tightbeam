@@ -254,6 +254,15 @@ The compatibility cells never run these.
   the same machine with a throwaway key) starts it again with the service, and another answer again wakes
   the session exactly once, with no answer delivered twice. The scenario installs a user unit, restarts the
   user manager and briefly adds its throwaway key to the user's authorized keys.
+  On macOS the same scenario uses launchd. Run it over SSH as a disposable user who is logged in at the
+  Mac's desktop. Setup is given no input and must install the Agent's LaunchAgent plist in that user's
+  `~/Library/LaunchAgents` and load it into the desktop session. The reply service must run under launchd
+  rather than any shell. A person's answer must wake the sending session exactly once. Then the scenario
+  logs the desktop session out (`launchctl bootout gui/<uid>`) and waits up to thirty minutes for a person
+  to log the user in at the desktop again. launchd starts the service from the plist as part of that
+  login, and another answer again wakes the session exactly once, with no answer delivered twice. The
+  Server package has no macOS build, so `--server-tarball` takes the same Server tag built on the Mac and
+  laid out as its package.
 
 
 ### Mementos released-package qualification
