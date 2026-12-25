@@ -2022,6 +2022,10 @@ DISCOVERY: explicit TIGHTBEAM_URL + TIGHTBEAM_TOKEN wins, then the CLI walks
   up from cwd for .tightbeam-session, then uses
   <TIGHTBEAM_BASE_DIR|TIGHTBEAM_HOME|~/.tightbeam>/gateway.json.
   TIGHTBEAM_SESSION_DISCOVERY_ROOT bounds the session walk to that directory.
+  harklight-capture, wake --as-process and gateway-version skip the session
+  walk when TIGHTBEAM_BASE_DIR is set and use $TIGHTBEAM_BASE_DIR/gateway.json:
+  a delivering program names its gateway, and a .tightbeam-session in its
+  directory is someone else's.
 
 DURATIONS (for --after and --fallback-after): <n>ms | <n>s | <n>m | <n>h
   (e.g. 30s, 5m, 2h).

@@ -2787,6 +2787,48 @@ where
     endpoint_from_gateway_file(&path)
 }
 
+/// Discovery for the calls a delivering program makes on its own behalf:
+/// `harklight-capture`, `wake --as-process`, and `gateway-version`.
+///
+/// Such a program names its gateway with `TIGHTBEAM_BASE_DIR`; it is not a session, and
+/// a `.tightbeam-session` file that happens to sit in its working directory or above it
+/// belongs to someone else. So a set `TIGHTBEAM_BASE_DIR` wins over a discovered session
+/// file here. `TIGHTBEAM_URL` and `TIGHTBEAM_TOKEN` still win first, and without
+/// `TIGHTBEAM_BASE_DIR` discovery is unchanged.
+fn discover_for_process() -> Result<Endpoint, String> {
+    #[allow(deprecated)]
+    let home = std::env::home_dir().unwrap_or_default();
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    discover_for_process_with(env_setting, &cwd, &home)
+}
+
+fn discover_for_process_with<F>(get_env: F, cwd: &Path, home_dir: &Path) -> Result<Endpoint, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(endpoint) = explicit_endpoint_with(&get_env)? {
+        return Ok(endpoint);
+    }
+    if let Some(base_dir) = crate::base_dir::named_with(&get_env) {
+        return discover_from(&base_dir);
+    }
+    discover_with(get_env, cwd, home_dir)
+}
+
+// The calls a delivering program makes: capture, its own keyed wake, and the
+// version probe it uses to choose between them, which must agree on one gateway.
+fn process_attributed(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::HarklightCapture { .. }
+            | Command::GatewayVersion
+            | Command::Wake {
+                identity: Identity::Process(_),
+                ..
+            }
+    )
+}
+
 fn explicit_endpoint_with<F>(get_env: F) -> Result<Option<Endpoint>, String>
 where
     F: Fn(&str) -> Option<String>,
@@ -4624,6 +4666,7 @@ pub fn run(command: Command) -> Result<(), String> {
     // Keep the current target's local first-user bootstrap exception and its
     // session-only ToolCallObserved behavior when entering the shared dispatcher.
     let session_identity = requires_session_discovery(&command);
+    let process_delivery = process_attributed(&command);
     let command_started = Instant::now();
     // A ceremony has its own lease. The resumable identity sweep bounds each
     // step so a large fleet can finish the sweep across multiple requests.
@@ -4646,6 +4689,8 @@ pub fn run(command: Command) -> Result<(), String> {
                 } else {
                     discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))
                 }
+            } else if process_delivery {
+                discover_for_process()
             } else {
                 discover()
             }

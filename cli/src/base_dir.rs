@@ -77,6 +77,18 @@ where
         .unwrap_or_else(|| default_in(home_dir))
 }
 
+/// The base dir a program named outright with a non-empty `TIGHTBEAM_BASE_DIR`, if
+/// any. Delivering programs name their gateway this way, and for their calls it
+/// outranks a discovered session file (`dispatch::discover_for_process`).
+pub fn named_with<F>(get_env: &F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    get_env("TIGHTBEAM_BASE_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// The default when neither variable is set.
 pub fn default_in(home_dir: &Path) -> PathBuf {
     home_dir.join(".tightbeam")
