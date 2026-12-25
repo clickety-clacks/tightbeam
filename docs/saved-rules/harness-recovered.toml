@@ -1,0 +1,48 @@
+# Example rails: a harness or an account recovers from an outage or a lifted
+# hold. Nothing ships on. Copy this file into your identity repository's rules/
+# directory (or a kungfu bundle's rules/ directory), change the recipients,
+# and publish it.
+#
+# harness_recovered fires once per outage episode on a harness and host: a
+# usage limit's hold lifted at its reset, a recovery check passing, a turn
+# succeeding, an unclassified outage's recovery condition met, restored
+# credentials, or an operator's repair. account_recovered fires once per
+# episode on one account: its usage limit cleared, or its rejected sign-in
+# working again. account_recovered needs provider accounts enabled.
+
+[[reaction]]
+name = "harness-recovered-owner-main"
+family = "harness-recovered-owner-main"
+policy_context = "organization"
+events = ["harness_recovered"]
+when = { op = "not", args = [{ op = "is_null", args = [{ ref = "event.ownerUserId" }] }] }
+english = """
+Trigger: a harness on a host recovers from an outage or has its hold lifted.
+Conditions: the harness has an owner.
+Effect / recipient: one prompt to the owner's Main, once per episode.
+"""
+
+[[reaction.effects]]
+slot = "notice"
+kind = "notice"
+when = true
+value = { wake_id = { op = "concat", args = ["w_harness_recovered_", { op = "sha256", args = [{ ref = "event.id" }] }] }, session_key = { ref = "event.ownerMainSessionKey" }, owner_user_id = { ref = "event.ownerUserId" }, origin = "process:tightbeam", prompt = { op = "concat", args = [{ ref = "event.summary" }, " Agents moved off this harness can move back."] }, due_at = { ref = "event.at" }, on_unavailable = "schedule" }
+
+[[reaction]]
+name = "account-recovered-named-session"
+family = "account-recovered-named-session"
+policy_context = "organization"
+events = ["account_recovered"]
+when = true
+english = """
+Trigger: one provider account's usage limit clears, or its rejected sign-in works again.
+Conditions: none.
+Effect / recipient: one prompt to the named session below, once per episode.
+"""
+
+[[reaction.effects]]
+slot = "notice"
+kind = "notice"
+when = true
+# Replace the session key and its owner with the session that should hear.
+value = { wake_id = { op = "concat", args = ["w_account_recovered_", { op = "sha256", args = [{ ref = "event.id" }] }] }, session_key = "agent:main:clawline:<user>:main s_<suffix>", owner_user_id = "<user>", origin = "process:tightbeam", prompt = { ref = "event.summary" }, due_at = { ref = "event.at" }, on_unavailable = "schedule" }

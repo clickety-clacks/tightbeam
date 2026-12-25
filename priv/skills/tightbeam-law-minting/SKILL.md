@@ -86,3 +86,25 @@ out; the provider recorded at opening still counts.
 `cross-vendor-review-on-assign.toml` in the Tightbeam repository are examples to copy.
 A rule that compares `assignment.cross_provider_review_verdict_kinds` with `not_in` must
 set `external_producer = true` or carry a remedy, as for any verdict fact.
+
+## Rail events for capacity and recovery
+
+A row reaction (`[[reaction]]`) can list these events. Tightbeam ships no rail on them;
+an organization writes its own.
+
+- `capacity_remaining_changed`: a usage reading changed an account window's remaining
+  percent from its last known value. The rail states its threshold by comparing
+  `event.before.remainingPercent` with `event.after.remainingPercent` ("was above 20,
+  now at or below 20"), which fires once per crossing. Needs provider accounts enabled.
+- `harness_recovered`: once per outage episode on a harness and host, at the first of a
+  usage limit's hold lifted at its reset, a recovery check passing, a turn succeeding, a
+  recovery condition met, restored credentials or an operator's repair.
+- `account_recovered`: once per episode on one account, when its usage limit clears or a
+  rejected sign-in works again. Needs provider accounts enabled.
+
+Each carries provider, harness, host, account, owner, the owner's Main session key, a
+reason where it applies, and a plain `event.summary` sentence for a notice prompt.
+`docs/capacity-recovery-rails.md` lists every field, and
+`docs/saved-rules/capacity-low.toml`, `capacity-replenished.toml` and
+`harness-recovered.toml` in the Tightbeam repository are examples to copy into an
+identity repository's or kungfu bundle's `rules/` directory.

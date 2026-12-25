@@ -1,0 +1,29 @@
+# Example rail: an account's remaining capacity on a usage window rises back,
+# for example when the window resets. Nothing ships on. Copy it into your
+# identity repository's rules/ directory (or a kungfu bundle's rules/
+# directory), change the threshold and recipient, and publish it. The event
+# needs provider accounts enabled.
+#
+# "Was below, now at or above" fires once per crossing.
+
+[[reaction]]
+name = "capacity-replenished-50"
+family = "capacity-replenished-50"
+policy_context = "organization"
+events = ["capacity_remaining_changed"]
+when = { op = "and", args = [
+  { op = "not", args = [{ op = "is_null", args = [{ ref = "event.ownerUserId" }] }] },
+  { op = "lt", args = [{ ref = "event.before.remainingPercent" }, 50] },
+  { op = "gte", args = [{ ref = "event.after.remainingPercent" }, 50] }
+] }
+english = """
+Trigger: a usage reading changes an account's remaining percent on a window.
+Conditions: the account has an owner, and its remaining percent was below 50% and is now at or above 50%.
+Effect / recipient: one prompt to the account owner's Main.
+"""
+
+[[reaction.effects]]
+slot = "notice"
+kind = "notice"
+when = true
+value = { wake_id = { op = "concat", args = ["w_capacity_replenished_50_", { op = "sha256", args = [{ ref = "event.id" }] }] }, session_key = { ref = "event.ownerMainSessionKey" }, owner_user_id = { ref = "event.ownerUserId" }, origin = "process:tightbeam", prompt = { op = "concat", args = ["Capacity is back. ", { ref = "event.summary" }, " Agents moved off this harness can move back."] }, due_at = { ref = "event.at" }, on_unavailable = "schedule" }
