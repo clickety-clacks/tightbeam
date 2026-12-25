@@ -377,7 +377,12 @@ the map.
   session, the earlier holder's vendor still counts and the new holder's
   earlier turns do not. Turns outside the time the
   assignment was open do not count, and a verdict with no recorded vendor is
-  not refused. It runs on the Codex leg only and uses both harnesses.
+  not refused. A rail in the organization's identity must refuse a Codex and a
+  Claude agent's shell call before it runs and give the agent the rail's own
+  text, while the same command on another file runs. With `subtree_rules` on, a
+  rule saved with `tightbeam rule set` must apply at once, its edit must
+  replace it and `rule withdraw` must end it, with no gateway restart.
+  It runs on the Codex leg only and uses both harnesses.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
