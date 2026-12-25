@@ -211,7 +211,7 @@ pub(crate) fn run() -> Result<(), String> {
     }
     println!("Open Tightbeam Chat (Tour Guide): {tour_link}");
 
-    let prompt = welcome_prompt(&chat, &gateway, &fact_kind);
+    let prompt = welcome_prompt(&chat, &fact_kind);
     let wake = dispatch::build_request(&CliCommand::Wake {
         identity,
         target: Target::Session(session.into()),
@@ -294,14 +294,10 @@ fn onboarding_diagnostic(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "first-run onboarding: {message}");
 }
 
-fn welcome_prompt(chat: &Url, gateway: &Url, fact_kind: &str) -> String {
+fn welcome_prompt(chat: &Url, fact_kind: &str) -> String {
     PROMPT
         .trim_end()
         .replace("{{chat_root}}", chat.as_str())
-        .replace(
-            "{{gateway_origin}}",
-            &gateway.origin().ascii_serialization(),
-        )
         .replace("{{project_ready_kind}}", fact_kind)
 }
 
@@ -526,12 +522,10 @@ mod tests {
     #[test]
     fn welcome_renders_every_placeholder_and_allows_fact_correction() {
         let chat = origin("https://chat.example").unwrap();
-        let gateway = origin("http://127.0.0.1:4321").unwrap();
         let kind = "installer.first-run-project-ready.example";
-        let prompt = welcome_prompt(&chat, &gateway, kind);
+        let prompt = welcome_prompt(&chat, kind);
         assert!(!prompt.contains("{{"));
         assert!(prompt.contains(chat.as_str()));
-        assert!(prompt.contains(&gateway.origin().ascii_serialization()));
         assert!(prompt.contains(&format!("tightbeam condition --kind {kind} --scope")));
         assert!(!prompt.contains("--key"));
     }
