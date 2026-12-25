@@ -104,7 +104,20 @@ Do not build a release candidate until all three gates hold.
    sign-in as a terminal does, and checks that setup skips that provider,
    keeps the terminal and carries on to its end: the first setup already
    sent the Tour Guide's welcome, so it prints its closing line and returns. It removes
-   the install before the next. Publication accepts
+   the install before the next.
+
+   The same jobs then install the published release from npm and from the
+   Homebrew tap, talk to Main in Chat, and upgrade to the staged candidate
+   with the one command a user runs, with nobody to answer a question. After
+   each upgrade the new build must run with the same messages and sign-in, and
+   Main must answer in Chat. Two packages made from the candidate, with later
+   build numbers, follow it. The first does not start and overwrites the
+   database, and the candidate must come back with its data. The second must
+   install, and older releases must be gone. The npx journey runs in quick mode,
+   where Main starts the last upgrade itself, and in full mode, where the last
+   upgrade is killed partway and the same command finishes it. In the Homebrew
+   journey, `brew upgrade` alone must install both later packages, and no
+   service or link may name a versioned Homebrew directory. Publication accepts
    only a successful candidate run, so both platforms' setup results are known
    before a release is published.
    Once both platforms pass, the unsuffixed `release-candidate-proof-<sha>`

@@ -885,6 +885,13 @@ jobs:
           source packaging/smoke/verify-setup-entrypoints.sh
           verify_staged_setup_entrypoints "$PWD/candidate-stage" "$SETUP_PLATFORM"
 
+      - name: Upgrade a real installation of the published release through npm and Homebrew
+        if: ${{ hashFiles('packaging/smoke/verify-setup-upgrades.sh') != '' }}
+        shell: bash
+        run: |
+          source packaging/smoke/verify-setup-upgrades.sh
+          verify_staged_setup_upgrades "$PWD/candidate-stage" "$SETUP_PLATFORM"
+
   # The macOS leg of installer setup. A failure fails the candidate run, and publication accepts only a successful run.
   installer-setup-darwin:
     needs: [metadata, proof-darwin]
