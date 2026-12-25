@@ -246,6 +246,17 @@ defmodule Tightbeam.ClientE2E.Journeys do
     },
     %{
       journey: "J7",
+      step: "14a",
+      label: "connection drop",
+      action:
+        "post a slow prompt; once its turn has started, lose the change stream's connection (a TCP reset, no WebSocket close) while the gateway keeps running; let the reply be produced while the client is away; reconnect the same client with the same device identity and token, without pairing again; then post again",
+      client:
+        "the client reconnects onto a healed connection (auth_result for the same user, subscription_ready, GET /api/streams carrying Main); GET history returns every message from before the drop and the reply produced while disconnected exactly once; the next post is answered and its reply arrives live on the new change stream",
+      substrate:
+        "the SAME gateway process (same pid, still serving); the same number of devices rows; no message rows lost; the turn running at the drop reaches `delivered` with one stored reply stamped after the drop"
+    },
+    %{
+      journey: "J7",
       step: "14",
       label: "restart resilience",
       action:
@@ -376,6 +387,11 @@ defmodule Tightbeam.ClientE2E.Journeys do
       }
     ],
     "J7" => [
+      %{
+        "id" => "J7 away",
+        "when" => %{"text" => "while I am away"},
+        "reply" => %{"text" => Enum.map_join(1..10, "\n", &to_string/1), "slow" => 8}
+      },
       %{
         "id" => "J7 slow count",
         "when" => %{"text" => "slowly, one line per number"},
@@ -1360,19 +1376,21 @@ defmodule Tightbeam.ClientE2E.Journeys do
     {ctx, [new_row, compact_row, model_row, change_row, footer_row | switch_rows]}
   end
 
-  # --- J7: restart resilience (SMOKE 14, 15) -----------------------------------
+  # --- J7: connection drop and restart resilience (SMOKE 14a, 14, 15) ---------
 
   defp walk(ctx, "J7") do
     if is_nil(ctx[:gateway]) do
       {ctx,
        [
+         Scorecard.incomplete("14a", "connection drop", @no_gateway, journey: "J7"),
          Scorecard.incomplete("14", "restart resilience", @no_gateway, journey: "J7"),
          Scorecard.incomplete("15", "restart queue survival", @no_gateway, journey: "J7")
        ]}
     else
+      {ctx, drop_row} = j7_connection_drop(ctx)
       {ctx, drain_row} = j7_drain(ctx)
       {ctx, queue_row} = j7_queue_survival(ctx)
-      {ctx, [drain_row, queue_row]}
+      {ctx, [drop_row, drain_row, queue_row]}
     end
   end
 
@@ -2128,6 +2146,246 @@ defmodule Tightbeam.ClientE2E.Journeys do
   defp tune_effort(_model), do: nil
 
   # --- J7 helpers -------------------------------------------------------------
+
+  @away_prompt "Count to 10 slowly while I am away."
+
+  # Step 14a: the client's connection is lost while the gateway keeps running.
+  # A turn is in flight when it drops, so its reply is produced while nobody is
+  # connected; the same client then reconnects with the token it already has.
+  defp j7_connection_drop(ctx) do
+    gateway = ctx.gateway
+    before_ids = ctx.base_dir |> Substrate.messages(ctx.main_key) |> MapSet.new(& &1["id"])
+    devices_before = length(Substrate.devices(ctx.base_dir))
+    user_id = ctx.client.user_id
+    watermark = SimClient.mark(ctx.client)
+    {:ok, client, cmid} = SimClient.post(ctx.client, ctx.main_key, @away_prompt)
+
+    case await_post_turn_started(client, watermark, ctx.main_key, cmid, ctx.turn_wait_ms) do
+      {:error, reason, client} ->
+        {%{ctx | client: client},
+         Scorecard.fail(
+           "14a",
+           "connection drop",
+           "no turn started for the post before the drop: #{inspect(reason)}",
+           journey: "J7"
+         )}
+
+      {:ok, _started, client} ->
+        replied_before_drop? = SimClient.find(client, watermark, &reply_to?(&1, cmid)) != nil
+        dropped_at = System.system_time(:millisecond)
+        ctx = %{ctx | client: SimClient.drop(client)}
+
+        turn =
+          case Substrate.await_turn_terminal(ctx.base_dir, cmid, ctx.turn_wait_ms) do
+            {:ok, row} -> row
+            {:error, :timeout, row} -> row
+          end
+
+        still_up? = LegGateway.ours?(gateway) and LegGateway.ready?(gateway)
+
+        case reconnect(ctx) do
+          {:error, reason} ->
+            {ctx,
+             Scorecard.fail(
+               "14a",
+               "connection drop",
+               "client could not reconnect after its connection dropped: #{inspect(reason)}",
+               journey: "J7"
+             )}
+
+          {:ok, ctx} ->
+            observed = %{
+              cmid: cmid,
+              turn: turn,
+              dropped_at: dropped_at,
+              replied_before_drop?: replied_before_drop?,
+              still_up?: still_up?,
+              before_ids: before_ids,
+              devices_before: devices_before,
+              user_id: user_id
+            }
+
+            j7_connection_drop_verdict(ctx, observed)
+        end
+    end
+  end
+
+  # The model's answer to the post made before the drop; a stored hook-trust
+  # warning (see J5) also replies to it and is not the answer.
+  defp away_reply?(row, cmid) do
+    row["role"] == "assistant" and row["replyToClientMessageId"] == cmid and
+      not (row["sender"] == "tightbeam" and
+             String.trim_trailing(row["content"] || "") == @hook_trust_warning)
+  end
+
+  defp j7_connection_drop_verdict(ctx, observed) do
+    gateway = ctx.gateway
+    main = Enum.find(ctx.client.streams || [], &(&1["sessionKey"] == ctx.main_key))
+    sync = connected?(ctx.client)
+
+    history =
+      case SimClient.history(ctx.client, ctx.main_key) do
+        {:ok, rows} -> rows
+        {:error, _reason} -> []
+      end
+
+    replayed_ids = MapSet.new(history, & &1["id"])
+    unreplayed = MapSet.difference(observed.before_ids, replayed_ids)
+
+    replayed_replies =
+      Enum.filter(
+        history,
+        &away_reply?(&1, observed.cmid)
+      )
+
+    stored = Substrate.messages(ctx.base_dir, ctx.main_key)
+    lost = MapSet.difference(observed.before_ids, MapSet.new(stored, & &1["id"]))
+
+    stored_replies =
+      Enum.filter(
+        stored,
+        &away_reply?(&1, observed.cmid)
+      )
+
+    # The next message goes over the new connection; its reply must arrive on
+    # that change stream as it is stored, not only be readable afterwards.
+    {ctx, next} = observe_turn(ctx, ctx.main_key, "say exactly: BACK ONLINE")
+    next_frame = Enum.find(next.frames, &reply_to?(&1, next.client_message_id))
+
+    next_stored =
+      next.reply &&
+        Enum.find(
+          Substrate.messages(ctx.base_dir, ctx.main_key),
+          &(&1["id"] == next.reply["id"])
+        )
+
+    lag =
+      next_frame && next_stored && is_integer(next_stored["timestamp"]) &&
+        next_frame["receivedAt"] - next_stored["timestamp"]
+
+    devices_after = length(Substrate.devices(ctx.base_dir))
+    same_process? = observed.still_up? and LegGateway.ours?(gateway)
+    turn = observed.turn
+
+    row =
+      cond do
+        observed.replied_before_drop? ->
+          Scorecard.incomplete(
+            "14a",
+            "connection drop",
+            "the reply arrived before the connection dropped, so nothing was produced " <>
+              "while the client was away",
+            journey: "J7"
+          )
+
+        not same_process? ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "the gateway (pid #{gateway.os_pid}) was not the same running process after the " <>
+              "client's connection dropped",
+            journey: "J7"
+          )
+
+        is_nil(turn) or turn["status"] != "delivered" ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "the turn running when the connection dropped ended " <>
+              "#{inspect(turn && turn["status"])}#{turn_error(turn || %{})}, not delivered",
+            journey: "J7"
+          )
+
+        length(stored_replies) != 1 ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "expected one stored reply to the post, found #{length(stored_replies)}",
+            journey: "J7"
+          )
+
+        not is_integer(hd(stored_replies)["timestamp"]) or
+            hd(stored_replies)["timestamp"] < observed.dropped_at ->
+          Scorecard.incomplete(
+            "14a",
+            "connection drop",
+            "the reply was stored before the connection dropped, so nothing was produced " <>
+              "while the client was away",
+            journey: "J7"
+          )
+
+        is_nil(main) or not sync ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "reconnect did not heal: no auth_result/subscription_ready on the change " <>
+              "stream, or GET /api/streams without Main",
+            journey: "J7"
+          )
+
+        ctx.client.user_id != observed.user_id or devices_after != observed.devices_before ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "the reconnect was not the same device: user #{inspect(observed.user_id)} → " <>
+              "#{inspect(ctx.client.user_id)}, devices #{observed.devices_before} → " <>
+              "#{devices_after}",
+            journey: "J7"
+          )
+
+        MapSet.size(lost) > 0 ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "message rows present before the drop are GONE after it: " <>
+              "#{inspect(Enum.take(lost, 5))}",
+            journey: "J7"
+          )
+
+        MapSet.size(unreplayed) > 0 ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "history after reconnect did not carry every earlier message — missing " <>
+              "#{inspect(Enum.take(unreplayed, 5))}",
+            journey: "J7"
+          )
+
+        length(replayed_replies) != 1 or hd(replayed_replies)["id"] != hd(stored_replies)["id"] ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "history after reconnect carried the reply produced while disconnected " <>
+              "#{length(replayed_replies)} times, expected exactly once",
+            journey: "J7"
+          )
+
+        next.error != nil ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "the next post over the new connection was not answered: #{next.error}",
+            journey: "J7"
+          )
+
+        not is_integer(lag) or lag > @delivery_budget_ms ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "the next reply did not arrive live on the new change stream (lag " <>
+              "#{inspect(lag)}ms, budget #{@delivery_budget_ms}ms)",
+            journey: "J7"
+          )
+
+        true ->
+          Scorecard.pass("14a", "connection drop",
+            journey: "J7",
+            note: "same gateway pid #{gateway.os_pid}; next reply #{lag}ms after it was stored"
+          )
+      end
+
+    {ctx, row}
+  end
 
   # Step 14: a turn in flight when the gateway is SIGTERMed either drains or is
   # published as failed — never a silent stuck indicator — and the client

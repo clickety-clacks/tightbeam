@@ -306,6 +306,18 @@ defmodule Tightbeam.ClientE2E.SimClient do
   end
 
   @doc """
+  Loses the change stream without closing it (see `WS.drop/1`): the app's
+  network going away. Safe to call on an already-closed client.
+  """
+  @spec drop(t()) :: t()
+  def drop(%__MODULE__{ws: nil} = client), do: client
+
+  def drop(%__MODULE__{ws: ws} = client) do
+    WS.drop(ws)
+    %{client | ws: nil, closed: true}
+  end
+
+  @doc """
   Sends a message over REST and returns the generated clientMessageId.
 
   The id shape is the wire contract (`c_` prefix or `invalid_message`), and it

@@ -87,7 +87,7 @@ end
 defmodule Tightbeam.E2E.RestartRecoveryTest do
   use Tightbeam.E2E.Case, area: "restart-recovery"
 
-  test "J7 restart drains and keeps the queue", context do
+  test "J7 reconnect after a dropped connection; restart drains and keeps the queue", context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0", "J7"])
     assert_rows(ctx, rows)

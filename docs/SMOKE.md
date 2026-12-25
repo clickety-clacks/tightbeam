@@ -384,6 +384,13 @@ once: a `/new` that died pre-model with `Session not found`).
 
 ## 7. Restart resilience (deploy semantics)
 
+14a. [auto: J7] Post a slow prompt; while the indicator is live, cut the
+    client's network (the connection is lost, not closed) and leave the gateway
+    running. Reconnect the same client with the token it already has.
+    PASS: the same gateway process is still serving; the client reconnects
+    without pairing again, as the same user; its history read shows every
+    earlier message and the reply produced while it was away exactly once;
+    the next post is answered and its reply arrives live.
 14. [auto: J7] Post a slow prompt; while the indicator is live, SIGTERM the gateway
     (plain `kill <pid>`), wait for exit, restart it.
     PASS: the gateway drains — either the turn completes before exit
@@ -428,7 +435,8 @@ Section 11 (steps 34–40) is driven by a separate hermetic driver,
 outside the sim-client journey registry; step 41 is the section's one manual,
 credentialed row.
 
-Steps 14-16 are driven: J7 restarts the gateway for real (SIGTERM the captured
+Steps 14a-16 are driven: J7 drops the client's connection with a TCP reset
+and no WebSocket close while the gateway keeps running, restarts the gateway for real (SIGTERM the captured
 pid, await exit AND the port going unreachable, restart on the same port and
 base_dir, confirm a NEW pid) and J8 drives wakes through `/agent/dispatch`,
 the same facade `tb wake` posts. Step 16b is J8's scheduled variant.
