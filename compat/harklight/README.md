@@ -141,18 +141,23 @@ The compatibility cells never run these.
   and a gateway start) make a send's Chat and answer wake the sender once again.
 - `decision-relay` (about eight minutes, needs Agent 0.2.30 or newer and the released Server's
   `--stack-fixture`): the decision requests Tightbeam files while every coordinator is held go to the owner's
-  Harklight through the bundled relay. Two admin users each get a session of a `deliverator` archetype on pi,
-  and the fake model answers both with a used-up plan, so Tightbeam holds the pi route and files a request per
-  admin, five minutes apart. With no Harklight connection the relay says it is off and sends nothing. After
+  Harklight through the bundled relay. Two admin users each get a session of a `deliverator` archetype on
+  Codex, whose model requests go to the e2e scripted model server (`e2e/fake_model/fake_model.py`, so this
+  scenario needs the whole checkout) with a placeholder API key. The server answers them with a used-up plan,
+  so Tightbeam holds the Codex route and files a request per admin, five minutes apart, each offering "retry
+  now". Tightbeam's recovery check runs Codex with `--ignore-user-config`; `CODEX_PATH` pins the gateway's own
+  Codex with that one option removed, as `e2e/codex_recovery_engine_test.exs` does, so the check also reaches
+  the scripted server. With no Harklight connection the relay says it is off and sends nothing. After
   `tightbeam harklight-agent setup --server` and a gateway restart, the open request reaches the owner's inbox,
   still exactly once after another restart. The owner's tap is recorded once as the ruling (one
   `escalation-ruled` fact, by the relay program, Harklight result `applied`); the raiser of these requests is
   Tightbeam itself, so no session is woken. The next request still goes out after gateway and Server restarts.
   Moved with `TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT` to a named account set up the same way, the relay
   sends that request from the named connection, takes the default connection's message down, and records the
-  tap there once (Harklight result `applied` again). **Not covered yet:** that tapping "retry now" starts the
-  retry. Tightbeam offers that choice only for Claude and Codex routes, which this harness does not run yet;
-  a follow-up adds it.
+  tap there once (Harklight result `applied` again). That tap is "retry now", made once the plan has usage
+  again and while Tightbeam's own next check of the route is at least a minute away: the request records the
+  hold's recovery cycle, that cycle's check starts after the tap and before its scheduled time and succeeds,
+  the hold is resolved, and each held coordinator's turn then runs once and is answered once.
 - `agent-upgrade` (a few minutes, needs `--baseline-agent-binary`): the in-place upgrade from the
   baseline Agent to `--agent-binary` and back, the same checks the compatibility set adds when given a
   baseline.

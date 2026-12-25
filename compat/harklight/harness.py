@@ -140,10 +140,6 @@ def listening(port):
         s.close()
 
 
-# While "body" is set, the fake model answers every turn with HTTP 429 and that body (a provider's used-up plan).
-MODEL_REFUSAL = {}
-
-
 def start_fake_model(port, logpath):
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -165,14 +161,6 @@ def start_fake_model(port, logpath):
             with open(logpath, "a") as f:
                 f.write(json.dumps({"at": time.time(), "last": req.get("messages", [])[-1:]}) + "\n")
             base = {"id": "x", "created": int(time.time()), "model": "echo"}
-            refusal = MODEL_REFUSAL.get("body")
-            if refusal:
-                b = json.dumps(refusal).encode()
-                self.send_response(429)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(b)))
-                self.end_headers()
-                return self.wfile.write(b)
             if not req.get("stream"):
                 return self.j(dict(base, object="chat.completion", choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}], usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}))
             self.send_response(200)
@@ -2720,12 +2708,70 @@ def scenario_accounts(w):
 
 # ---------------------------------------------------------------- the decision-request relay
 RELAY_REQUIRED = ["relay.off_without_harklight", "relay.on_after_setup", "relay.one_request", "relay.ruling_once",
-                  "relay.restarts", "relay.moved", "relay.named_account"]
+                  "relay.restarts", "relay.moved", "relay.named_account", "relay.retry_started", "relay.retry_resumed"]
 RELAY_SENDER = "app:tightbeam/decision-request-relay"
 RELAY_TITLE = "Tightbeam is waiting for your decision"
 HOLD_RAISER = "process:tightbeam/coordinator-hold"
-# What OpenCode Go answers on a used-up plan; pi reports it and Tightbeam holds the pi route until the stated reset.
-USED_UP = {"type": "error", "error": {"type": "GoUsageLimitError", "message": "Weekly usage limit reached. Resets in 3 days."}}
+# Tightbeam offers "retry now" only on Codex and Claude routes, so the coordinators run on Codex against the e2e
+# scripted model server, which answers a used-up plan the way OpenAI does. The model is one Codex knows built in.
+RELAY_CODEX_MODEL = "gpt-5.6-luna"
+RETRY_LABEL = "Capacity is restored, retry now"
+FAKE_MODEL_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "e2e", "fake_model", "fake_model.py")
+
+
+def relay_codex_home(base, port):
+    """A placeholder API-key Codex account for host compat, its model traffic pointed at the scripted model server, as
+    the e2e scripted sandbox writes it (e2e/sandbox/template-base.sh). No real credential is involved."""
+    home = f"{base}/homes/compat/codex"
+    os.makedirs(f"{home}/.tightbeam", exist_ok=True)
+    files = {
+        "auth.json": '{"auth_mode":"apikey","OPENAI_API_KEY":"sk-compat-placeholder"}\n',
+        ".tightbeam/credential.json": '{"provider":"openai","kind":"api_key","onboarded":true,"terminal":false,'
+                                      '"last_health":"onboarded"}\n',
+        "config.toml": f"""model = "{RELAY_CODEX_MODEL}"
+model_provider = "compat-fake"
+check_for_update_on_startup = false
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[features]
+plugins = false
+apps = false
+
+[model_providers.compat-fake]
+name = "compat-fake"
+base_url = "http://127.0.0.1:{port}/v1"
+env_key = "FAKE_MODEL_API_KEY"
+wire_api = "responses"
+"""}
+    for name, text in files.items():
+        with open(os.open(f"{home}/{name}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text)
+
+
+def relay_codex_engine(g):
+    """Tightbeam's recovery check runs Codex with --ignore-user-config, which would also drop the scripted model server
+    from config.toml. This engine is the gateway's own installed Codex with that one option removed, pinned with
+    CODEX_PATH the way e2e/codex_recovery_engine_test.exs does it."""
+    real = f"{g.base}/adapters/node_modules/@openai/codex/bin/codex.js"
+    assert g.wait(lambda: os.path.exists(real), 600, 5), "the gateway did not install its Codex adapter"
+    engine = f"{g.d}/codex-engine/codex.mjs"
+    os.makedirs(os.path.dirname(engine), exist_ok=True)
+    open(engine, "w").write(f"""#!/usr/bin/env node
+import {{appendFileSync}} from "node:fs";
+if (process.argv.includes("--ignore-user-config")) {{
+  appendFileSync({json.dumps(engine + ".checks")}, "check\\n");
+  process.argv = process.argv.filter(arg => arg !== "--ignore-user-config");
+  process.env.FAKE_MODEL_API_KEY = "placeholder";
+}}
+await import({json.dumps(real)});
+""")
+    os.chmod(engine, 0o755)
+    return engine
 
 
 def relay_choice_id(rid, index):
@@ -2741,8 +2787,10 @@ def scenario_decision_relay(w):
     """The decision requests Tightbeam files while every coordinator is held reach the owner's Harklight through the
     bundled relay. With no Harklight connection nothing is sent. After the documented setup and a gateway restart the
     relay is on by itself, sends one Harklight request per decision, and records the owner's tapped choice once as the
-    ruling. Moved to a named account, it sends from there and takes the earlier connection's message down."""
+    ruling. Moved to a named account, it sends from there and takes the earlier connection's message down. The owner's
+    "retry now" there starts the recovery check at once, and the held coordinators' turns then run once."""
     assert w.fixture, "decision-relay needs --stack-fixture from the Server release"
+    assert os.path.exists(FAKE_MODEL_PY), "decision-relay needs this checkout's e2e/fake_model/fake_model.py"
     R = w.R
     browser = OwnerBrowser(w)
     # The gateway starts with no Harklight connection of its own: its default connection is Tightbeam's own
@@ -2750,6 +2798,25 @@ def scenario_decision_relay(w):
     g = Gateway(w, "relay", identity="(set up later)")
     g.hlenv = w.base_env()
     g.identity, g.state = f"{g.base}/harklight/identity", f"{g.base}/harklight/state"
+    # The scripted model server. Its script is read on every request: while the plan is used up every request is
+    # refused, and afterwards the held prompt gets an answer the coordinators' transcripts show.
+    mport, script = free_port(), f"{g.d}/model-script.json"
+
+    def model(used_up):
+        rules = [] if used_up else [{"id": "resumed", "when": {"text": "RELAY-HOLD"}, "reply": {"text": "RELAY-RESUMED"}}]
+        tmp = script + ".new"
+        json.dump({"models": {"openai": [RELAY_CODEX_MODEL, "gpt-5.6-terra"]}, "rules": rules,
+                   "default": {"usage_limit": True} if used_up else {"text": "OK"}}, open(tmp, "w"))
+        os.replace(tmp, script)
+
+    model(False)
+    model_out = open(f"{w.logs}/relay-model.out", "w")
+    fake = subprocess.Popen([sys.executable, "-I", FAKE_MODEL_PY, "--port", str(mport), "--script", script,
+                             "--log", f"{w.logs}/relay-model.jsonl"], stdout=model_out, stderr=model_out,
+                            stdin=subprocess.DEVNULL, start_new_session=True)
+    relay_codex_home(g.base, mport)
+    # Tightbeam's own OpenAI calls (model list, key check) go to the scripted server too, never to OpenAI.
+    g.flags += [f"TIGHTBEAM_TEST_PROVIDER_BASE_URLS=openai=http://127.0.0.1:{mport}", "FAKE_MODEL_API_KEY=placeholder"]
 
     def requests():
         return g.db("SELECT id,ownerUserId,status,decision,ruledBy,ruledViaPrincipal,rulingFactId FROM decision_requests "
@@ -2776,9 +2843,12 @@ def scenario_decision_relay(w):
     g.start()
     try:
         g.setup_org()
+        engine = relay_codex_engine(g)
+        rc, out, err = g.admin("host-env-set", "--host", "compat", "--harness", "codex", f"CODEX_PATH={engine}")
+        assert rc == 0, f"host-env-set CODEX_PATH: {err[-300:]}"
         # Coordinators: a session of the deliverator archetype for each of two admin users, each admin's held
-        # coordinators getting their own decision request. Both run on pi; when both of their turns meet a used-up
-        # plan, Tightbeam holds the pi route.
+        # coordinators getting their own decision request. Both run on Codex; when their turns meet a used-up plan,
+        # Tightbeam holds the Codex route.
         rc, out, err = g.admin("add-user", "boss", "--admin")
         assert rc == 0, f"add-user boss: {err[-300:]}"
         manifest = f"{g.d}/deliverator.toml"
@@ -2789,11 +2859,11 @@ def scenario_decision_relay(w):
         coordinators = []
         for user in ("compat", "boss"):
             rc, out, err = as_user(user, "spawn", "--display", f"{user} coordinator", "--name", f"{user}-coordinator",
-                                   "--harness", "pi", "--model", "fake/echo", "--archetype", "deliverator")
+                                   "--harness", "codex", "--model", RELAY_CODEX_MODEL, "--archetype", "deliverator")
             assert rc == 0, f"spawn a coordinator for {user}: {err[-300:]}"
             coordinators.append((parse(out)["sessionKey"], user))
         time.sleep(10)
-        MODEL_REFUSAL["body"] = USED_UP
+        model(True)
         for key, user in coordinators:
             as_user(user, "wake", "--session", key, "--prompt", "Say RELAY-HOLD")
         first = g.wait(lambda: [r for r in requests() if r[1] == "compat"], 240)
@@ -2809,6 +2879,7 @@ def scenario_decision_relay(w):
                 R.skip(op, "not attempted: no decision request was filed")
             return
         rid = first[0][0]
+        w.log("first request options", g.db("SELECT options FROM decision_requests WHERE id=?", (rid,)))
 
         # The documented setup, then the restart that connecting Harklight ends with.
         setup("Compat relay default")
@@ -2861,6 +2932,36 @@ def scenario_decision_relay(w):
                     f"via={row and row[5]}; ruling facts={facts}; session wakes naming it={woken}; Harklight result={result}"
                     + ("" if rc == 0 else " " + raw))
 
+        def retry_started(r, hold, schedule, tapped):
+            """The tapped "retry now" starts the hold's recovery cycle now: the request names that cycle, and its check
+            starts after the tap, ahead of the time the schedule had set, and succeeds."""
+            retries = g.db("SELECT holdId,cycleId FROM coordinator_outage_retries WHERE requestId=?", (r,))
+            hid = hold[0][0] if hold else None
+            resolved = g.wait(lambda: g.db("SELECT state FROM harness_health_incidents WHERE id=?", (hid,))[0][0] == "resolved", 300, 5) if hid else False
+            checks = g.db("SELECT cycleId,startedAt,outcome FROM harness_health_recovery_checks WHERE holdId=? ORDER BY startedAt", (hid,))
+            after = [c for c in checks if c[1] >= tapped]
+            cycle, due = (schedule[0][0], schedule[0][2]) if schedule else (None, None)
+            R.check("relay.retry_started", len(retries) == 1 and retries[0] == (hid, cycle) and bool(after)
+                    and after[0][0] == cycle and after[0][2] == "succeeded" and due is not None and after[0][1] < due
+                    and bool(resolved),
+                    f"hold {hid}: retries recorded for {r}={retries}; cycle={cycle}; due before the tap in "
+                    f"{None if due is None else round((due - tapped) / 1000)} s; checks after the tap={after}; "
+                    f"hold resolved={bool(resolved)}")
+
+        def resumed(key, since):
+            """(turns started for the session since the tap and their status, its answers to the held prompt)."""
+            turns = [r[0] for r in g.db("SELECT status FROM turns WHERE sessionKey=? AND createdAt>=? ORDER BY seq", (key, since))]
+            answers = g.db("SELECT COUNT(*) FROM messages WHERE sessionKey=? AND role='assistant' AND content='RELAY-RESUMED'", (key,))[0][0]
+            return turns, answers
+
+        def retry_resumed(tapped):
+            """Each held coordinator's turn runs once when the hold ends."""
+            g.wait(lambda: all(resumed(k, tapped)[1] for k, u in coordinators), 240, 5)
+            time.sleep(30)
+            seen = {u: resumed(k, tapped) for k, u in coordinators}
+            R.check("relay.retry_resumed", all(t == ["delivered"] and n == 1 for t, n in seen.values()),
+                    "since the tap, per coordinator: (turns and their status, answers to the held prompt)=" + str(seen))
+
         step(R, "relay.ruling_once", lambda: ruling_check("relay.ruling_once", rid, items[0]["item_id"]))
 
         # A Server restart, with no other action. The second admin's request comes once the filing interval has passed,
@@ -2869,7 +2970,7 @@ def scenario_decision_relay(w):
         w.server_start(w.srv_dir)
         second = g.wait(lambda: [r for r in requests() if r[1] == "boss"], 420, 10)
         if not second:
-            for op in ("relay.restarts", "relay.named_account", "relay.moved"):
+            for op in RELAY_REQUIRED[4:]:
                 R.skip(op, "not attempted: the second admin's decision request was not filed")
             return
         rid2 = second[0][0]
@@ -2896,12 +2997,26 @@ def scenario_decision_relay(w):
             # A relay on a connection other than the default keeps its state under connections/<key>.
             named_sends = [a for a in relay_sends() if "/connections/" in a]
             R.check("relay.named_account", len(named_sends) == 1, f"send operations by the named connection's relay={len(named_sends)}")
-            step(R, "relay.named_account", lambda: ruling_check("relay.named_account", rid2, new))
+            # The owner chooses "retry now" there, once the plan has usage again. Tightbeam checks a held route every
+            # two minutes by itself, so the tap comes when its next check is still at least a minute away.
+            hold = g.db("SELECT id FROM harness_health_incidents WHERE failureClass='rate-limit-dead' AND state='open'")
+            if hold:
+                g.wait(lambda: g.db("SELECT 1 FROM harness_health_recovery_schedules WHERE holdId=? AND status='pending' "
+                                    "AND dueAt>=?", (hold[0][0], int(time.time() * 1000) + 60000)), 180, 2)
+            schedule = g.db("SELECT cycleId,status,dueAt FROM harness_health_recovery_schedules WHERE holdId=?",
+                            (hold[0][0],)) if hold else []
+            w.log("hold before retry now", hold, schedule)
+            model(False)
+            tapped = int(time.time() * 1000)
+            step(R, "relay.named_account", lambda: ruling_check("relay.named_account", rid2, new, label=RETRY_LABEL))
+            step(R, "relay.retry_started", lambda: retry_started(rid2, hold, schedule, tapped))
+            step(R, "relay.retry_resumed", lambda: retry_resumed(tapped))
         else:
-            R.skip("relay.named_account", "not attempted: nothing was sent on the named account")
+            for op in RELAY_REQUIRED[6:]:
+                R.skip(op, "not attempted: nothing was sent on the named account")
     finally:
-        MODEL_REFUSAL.clear()
         g.stop()
+        fake.terminate()
 
 
 # A thread value no part of the route may trim, parse as a flag or change.
