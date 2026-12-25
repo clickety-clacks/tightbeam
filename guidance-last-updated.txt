@@ -2,7 +2,8 @@
 # kungfu guidance) was last updated for a change in agent-facing behavior.
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
-2026-12-24
+2026-12-25
+# 2026-12-25: Rewrote the Tour Guide's welcome and the Tour Guide, Main and onboarding skill guidance for the general welcome, the software offer of Uncle Enzo, the kungfu explanation and Tuner links.
 # 2026-12-24: Checked onboarding guidance for never echoing a refused API key; no shipped skill quotes provider refusal bodies (docs/ONBOARDING.md describes the errors).
 # 2026-12-24: Checked Tour Guide guidance: it already names the available kungfu bundles section, which its served guidance now carries.
 # 2026-12-24: Checked guidance for setup skipping a provider whose sign-in is backed out of; no shipped guidance describes setup's sign-in steps.

@@ -6,9 +6,9 @@ Starting with 0.1.17, switching harnesses keeps the session, conversation histor
 
 ## Archetypes and kungfu
 
-An archetype supplies guidance and skills for an agent's job. A kungfu bundle can supply archetypes, guidance, skills, and rails for a domain. Rails enforce a condition, such as requiring a review before an assignment can be completed.
+An archetype supplies guidance and skills for an agent's job. A kungfu bundle can supply archetypes, guidance, skills, rails, rules and sentinels for a domain. Rails and rules enforce a condition, such as requiring a review before an assignment can be completed. Sentinels watch something outside Tightbeam, such as a pull request's checks, and tell agents when it changes.
 
-Main starts with a neutral identity. We recommend Uncle Enzo, the primary shipped kungfu. Ask Main to learn Uncle Enzo after setup. It uses a mostly flat delivery structure. An executive holds your intent and talks to you, deliverators each own delivery of a feature or concern, and generic agents do the work with briefs tailored to their assignments. An `e2e-modifier` agent updates the end-to-end tests for a feature another agent built. Use `tightbeam kungfu list` to see the bundles available in your version. Learning or unlearning a bundle does not transfer responsibility for existing assignments or change provider credentials.
+Main starts with a neutral identity. Ask Main to learn a kungfu when you want one. For software projects that is Uncle Enzo, which Main and the Tour Guide offer when you ask for software development. Uncle Enzo uses a mostly flat delivery structure. An executive holds your intent and talks to you, deliverators each own delivery of a feature or concern, and generic agents do the work with briefs tailored to their assignments. An `e2e-modifier` agent updates the end-to-end tests for a feature another agent built. Use `tightbeam kungfu list` to see the bundles available in your version. Learning or unlearning a bundle does not transfer responsibility for existing assignments or change provider credentials.
 
 An archetype can also run its agents in an operating system sandbox that reaches only the files, network domains and credentials its manifest grants. See [archetype sandboxes](SANDBOX.md).
 
