@@ -3,6 +3,7 @@
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-24
+# 2026-12-24: Checked Tour Guide guidance: it already names the available kungfu bundles section, which its served guidance now carries.
 # 2026-12-24: Checked guidance for setup skipping a provider whose sign-in is backed out of; no shipped guidance describes setup's sign-in steps.
 # 2026-12-23: Described archetype sandboxes in the harnesses and archetype-cultivation skills.
 # 2026-12-23: Checked guidance for archetype sandboxes on macOS. Shipped guidance does not describe the sandbox while its flag is off by default (docs/SANDBOX.md does).
