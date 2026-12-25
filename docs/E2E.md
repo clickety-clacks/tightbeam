@@ -110,17 +110,35 @@ the map.
 - **converse, streams, cancel, queueing, concurrency, slash-commands,
   restart-recovery, wakes**: the client journeys J1–J8 of
   [SMOKE.md](SMOKE.md).
+  J1 also sends an image and a text file in one message: the agent must read the
+  file, the model must be given the image, and both must download unchanged.
+  J2 also approves a second person's device and has both people post in one chat:
+  each must see both posts, with the right sender, and both replies, live and in
+  history. J6 also moves a session that has a conversation and an open assignment
+  to the other harness with `tightbeam tune`, and back with the request Chat
+  sends: history and the assignment must survive, and the scripted model server
+  must see each next turn come from the new harness's CLI.
   J5 matches observed assistant messages to stored rows by stream and server
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses
   the ordinary answers for Main's order and the live-delivery checks.
+  On the Claude leg only, wakes also has agents wait for a fact, for the end of
+  their own turn and for another assignment to close. Each wait must stay
+  pending until that happens, then wake its agent in a turn that names the
+  event, not the fallback. Completing an assignment must wake its opener.
   On the Claude leg only, converse also signs a fresh install in through
   `tightbeam onboard anthropic` (a Claude subscription) and requires its first
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
-  when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
+  when it leaves none (as a macOS Keychain sign-in can). That session must then
+  answer on the token the sign-in left: from the file, and on macOS from a
+  Keychain. Claude Code on Linux keeps a login only in its file, so there the
+  no-file case ends at placement. claude.ai's browser
   sign-in is stood in for by a wrapper around the real `claude` CLI. Signing in
   again on a rejected shared login, with an API key and with a subscription,
   must mark its account signed in and run the messages held meanwhile.
+  A first Antigravity sign-in through `tightbeam onboard antigravity` must run a
+  session that answers from the login home the sign-in made; only `agy --login`
+  is stood in for, and the model takes a placeholder key, not the sign-in's token.
   It also holds Antigravity on a usage limit, once with provider accounts
   turned on after the hold (the upgrade order) and once with them on from the
   first start, restarts the gateway during the hold, and requires the held
@@ -172,7 +190,17 @@ the map.
   automatic switching is off, the hold must stay while usage is out, lift by
   itself when usage returns, and let the queued messages run. A message refused
   on both accounts, once or repeatedly, must then have its answer in the chat
-  exactly once. An agent moved between accounts while a background task it
+  exactly once. With the `docs/saved-rules` capacity and recovery rails
+  installed, remaining usage dropping through 20% and 5% must prompt the
+  session each rail names once, readings further down nothing more, and a
+  rise back through 50% once. While the harness is held on a usage limit no
+  recovery prompt is sent; once the hold lifts the owner's Main gets one for
+  the episode, still one after it resolves. While another hold (an
+  unclassified outage) also stands on the harness, that rail stays quiet, and
+  it prompts once when the last hold lifts. On Claude, a usage limit hit again
+  after its reset is a new episode, with its own prompt. Without the rails,
+  none of these prompts anyone. With every account out, each account limit
+  that clears prompts the session the example account rail names once. An agent moved between accounts while a background task it
   started is still running must keep its conversation, leave one copy running,
   and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account
   and conversation through a gateway restart, and answer the messages it
@@ -183,9 +211,8 @@ the map.
   Pi has no scripted leg; the **pi-launch** area covers its turn, usage hold,
   account move and restart with provider accounts on. Antigravity is covered
   for a turn, a usage hold and a restart on the host's own login, and for a
-  move to an added account: the added account's Google sign-in is stood in for
-  by writing agy's placeholder token into the login home the gateway's
-  onboarding begins. `agy` keeps the turn that starts a command open until the
+  move to an added account, signed in with `tightbeam onboard antigravity` and
+  the same stand-in. `agy` keeps the turn that starts a command open until the
   command ends, so no background command outlives a turn to wake an old copy. None of these is
   covered for Cursor, which has no CLI or stand-in here.
 - **harklight**: the Harklight compatibility harness in
@@ -193,8 +220,11 @@ the map.
   the package under test, the published Harklight Server release marked
   latest (tarball checked against its `SHA256SUMS`) and the `harklight-agent`
   bundled in the package as the Agent under test. It runs the compatibility
-  set and the scenarios `quiet-conversations`, `shared-feed` and
-  `agent-stderr` at the same time, and records one result row per operation, named
+  set and the long scenarios listed in `e2e/harklight_test.exs` (among them
+  `setup-naming`, which connects Tightbeam to the self-hosted Server through
+  browser setup, `accounts`, another person's account and reset recovery, and
+  `decision-relay`, the decision-request relay round trip) one after another,
+  and records one result row per operation, named
   `<run>: <operation>`. Its session's model is a local fake on Tightbeam's
   local-model provider, so it needs no harness leg or credential and runs
   even when no leg can. The run's `harklight` block records the Server tag
@@ -209,6 +239,9 @@ the map.
   - `shared-feed` tests an Agent feature that needs a bundled Agent 0.2.22
     or newer. For a package that bundles an older Agent, its run is recorded
     as `not_applicable` with that reason; from 0.2.22 on it runs and counts.
+  - `setup-naming` needs a bundled Agent 0.2.28 or newer, and `accounts` and
+    `decision-relay` 0.2.30 or newer; for an older one each is recorded as
+    `not_applicable`. All three need the stack fixture from the Server release.
   - The Harklight releases are Linux x86_64. On another platform each
     harklight run is recorded as `not_applicable`, which never affects the
     status.
@@ -348,6 +381,11 @@ the map.
   Run from that copy, `assimilate` ships the CLI to a satellite with its
   marker, and `update-clients` replaces a satellite CLI on an older build of
   the same version, then reports it already current.
+  A satellite left on old ACP adapters is brought to this gateway's pins by
+  `update-clients`, on its disk and in the command's report. An ordinary Claude
+  agent placed there then answers a turn through the updated adapter, without
+  the gateway installing one of its own. The real Claude CLI and adapter run on
+  the machine's own network; the model and the API-key check are scripted.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json
@@ -371,7 +409,12 @@ the map.
   session, the earlier holder's vendor still counts and the new holder's
   earlier turns do not. Turns outside the time the
   assignment was open do not count, and a verdict with no recorded vendor is
-  not refused. It runs on the Codex leg only and uses both harnesses.
+  not refused. A rail in the organization's identity must refuse a Codex and a
+  Claude agent's shell call before it runs and give the agent the rail's own
+  text, while the same command on another file runs. With `subtree_rules` on, a
+  rule saved with `tightbeam rule set` must apply at once, its edit must
+  replace it and `rule withdraw` must end it, with no gateway restart.
+  It runs on the Codex leg only and uses both harnesses.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to

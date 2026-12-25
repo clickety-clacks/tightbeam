@@ -1,5 +1,8 @@
 defmodule Tightbeam.E2E.Antigravity do
-  @moduledoc "The real Antigravity CLI for a test, signed in with a placeholder."
+  @moduledoc """
+  The real Antigravity CLI for a test, signed in with a placeholder, and a
+  stand-in for Google's sign-in in front of it.
+  """
 
   import ExUnit.Assertions
 
@@ -11,17 +14,7 @@ defmodule Tightbeam.E2E.Antigravity do
   priv/antigravity/releases.json, as the gateway's own provisioning does.
   """
   def install! do
-    repo = Path.expand("../..", __DIR__)
-
-    releases =
-      repo |> Path.join("priv/antigravity/releases.json") |> File.read!() |> JSON.decode!()
-
-    platform = platform()
-
-    release =
-      Enum.find(releases, &(&1["platform"] == platform and Map.has_key?(&1, "url"))) ||
-        flunk("no pinned agy release with a download for #{platform}")
-
+    release = release!()
     dir = Path.join([E2E.config().run_root, "antigravity-cli", release["version"]])
     agy = Path.join(dir, "agy")
 
@@ -57,6 +50,84 @@ defmodule Tightbeam.E2E.Antigravity do
     end)
 
     agy
+  end
+
+  @doc """
+  Writes an `agy` to `path` whose `--login` has Google's part stood in for, and
+  returns the gateway environment that lets Tightbeam run it. Every other command
+  is the real pinned agy.
+
+  As agy 1.5.22 does, `--login` prints a link, reads the authorization code the
+  person pastes, and exits 1 when there is none. Google cannot be reached, so any
+  code gets the placeholder `token`, saved where agy saves its own.
+
+  Tightbeam runs only an `agy` whose checksum it has pinned, and gives a sign-in
+  an environment of its own, so the stand-in has to be the pinned file: the
+  returned `ERL_FLAGS` pins it, under the real release's version, through the
+  setting the gateway has for that.
+
+  Each start of agy as a session engine is recorded in `path <> ".launches"`
+  as its process id and home (`launch_home/2`).
+  """
+  def stand_in_sign_in!(path, token) do
+    release = release!()
+    File.mkdir_p!(Path.dirname(path))
+
+    File.write!(path, """
+    #!/bin/sh
+    case " $* " in
+      *" --login "*)
+        echo "Open this link in a browser to log in with Google:"
+        echo "  https://accounts.google.invalid/o/oauth2/auth"
+        echo "Then paste the authorization code, and press Enter:"
+        read -r code
+        if [ -z "$code" ]; then
+          echo "login cancelled: no authorization code was entered" >&2
+          exit 1
+        fi
+        umask 077
+        printf '%s' '#{token}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+        exit 0
+        ;;
+      " acp "*) echo "$$ $HOME" >> '#{path}.launches' ;;
+    esac
+    exec '#{install!()}' "$@"
+    """)
+
+    File.chmod!(path, 0o700)
+    pin = Map.take(release, ~w(platform version args))
+    # Written without quotes or spaces, which ERL_FLAGS would split on.
+    pins =
+      "~w"
+      |> :io_lib.format([%{digest(path, :sha256) => pin}])
+      |> to_string()
+      |> String.replace(~r/\s/, "")
+
+    [{"ERL_FLAGS", "-tightbeam antigravity_cli_pins #{pins}"}]
+  end
+
+  @doc "The home the stand-in's agy process `pid` was started in, or nil."
+  def launch_home(path, pid) do
+    with {:ok, launches} <- File.read(path <> ".launches") do
+      launches
+      |> String.split("\n", trim: true)
+      |> Enum.map(&String.split(&1, " ", parts: 2))
+      |> Enum.find_value(fn [started, home] -> if started == to_string(pid), do: home end)
+    else
+      {:error, :enoent} -> nil
+    end
+  end
+
+  defp release! do
+    releases =
+      Path.expand("../../priv/antigravity/releases.json", __DIR__)
+      |> File.read!()
+      |> JSON.decode!()
+
+    platform = platform()
+
+    Enum.find(releases, &(&1["platform"] == platform and Map.has_key?(&1, "url"))) ||
+      flunk("no pinned agy release with a download for #{platform}")
   end
 
   defp platform do

@@ -34,6 +34,8 @@ SENDER = "compat"
 LEGACY_SENDER = "app:compat"
 CHOICES = '["Proceed","Defer"]'
 BIG = "x " * 20000
+# Scenarios whose Server allows browser sign-in, for setup and harklight-connect approved in the browser.
+BROWSER_SCENARIOS = ("setup-naming", "mementos", "mementos-progress", "accounts", "decision-relay")
 
 # The operations every run must prove. Names are stable: CI reports them.
 REQUIRED = [
@@ -138,6 +140,10 @@ def listening(port):
         s.close()
 
 
+# While "body" is set, the fake model answers every turn with HTTP 429 and that body (a provider's used-up plan).
+MODEL_REFUSAL = {}
+
+
 def start_fake_model(port, logpath):
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -159,6 +165,14 @@ def start_fake_model(port, logpath):
             with open(logpath, "a") as f:
                 f.write(json.dumps({"at": time.time(), "last": req.get("messages", [])[-1:]}) + "\n")
             base = {"id": "x", "created": int(time.time()), "model": "echo"}
+            refusal = MODEL_REFUSAL.get("body")
+            if refusal:
+                b = json.dumps(refusal).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                return self.wfile.write(b)
             if not req.get("stream"):
                 return self.j(dict(base, object="chat.completion", choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}], usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}))
             self.send_response(200)
@@ -388,7 +402,7 @@ exit 127
 
     def stack_up(self, package):
         window = [] if self.chat_window_s == CHAT_WINDOW_S else ["--chat-window-ms", str(self.chat_window_s * 1000)]
-        sign_in = ["--env", "ATTENTION_SERVER_SIGN_IN_S1=1"] if self.a.scenario in ("setup-naming", "mementos", "mementos-progress") else []
+        sign_in = ["--env", "ATTENTION_SERVER_SIGN_IN_S1=1"] if self.a.scenario in BROWSER_SCENARIOS else []
         self.stack("up", "--server-package", package, *window, *sign_in)
         srv = self.stack_server()
         if window and not srv.get("settings_read", {}).get("ATTENTION_SERVER_CHAT_WINDOW_MS"):
@@ -398,10 +412,11 @@ exit 127
             self.ports[key] = srv["ports"][key]
         self.ca, self.state = srv["ca_file"], srv["state_dir"]
 
-    def stack_enroll(self, directory, label, senders=None, agent=None, *, private=False):
+    def stack_enroll(self, directory, label, senders=None, agent=None, *, private=False, person=None):
         """Enrolls through the fixture and links `directory` to the identity it made."""
         name = re.sub(r"[^a-z0-9]+", "-", os.path.relpath(directory, self.work).lower()).strip("-")
         args = ["agent", name, "--sender-grant", senders] if senders else ["device", name]
+        args += ["--person", person] if person else []
         self.stack("enroll", *args, "--agent", agent or self.agent, "--label", label, private=private)
         made = self.stack_server()["people"]
         ident = next(p["identities"][name] for p in made.values() if name in p["identities"])
@@ -2219,7 +2234,7 @@ def direct_cases(g, direct):
 class OwnerBrowser:
     """Use the fixture's verified HTTPS origin and an in-memory owner cookie."""
 
-    def __init__(self, w):
+    def __init__(self, w, person=None):
         import ssl
         srv = w.stack_server()
         self.host, self.port = srv["name"], srv["ports"]["dashboard"]
@@ -2230,7 +2245,7 @@ class OwnerBrowser:
         # without Python 3.13+'s additional strict-profile requirement.
         self.context.verify_flags &= ~ssl.VERIFY_X509_STRICT
         self.cookie = None
-        owner = next(iter(srv["people"].values()))
+        owner = srv["people"][person] if person else next(iter(srv["people"].values()))
         # Invoke the released owner CLI privately. The generic stack
         # wrapper logs stdout, including its one-time code, to fixture.log.
         rc, out, _ = w.run([
@@ -2422,22 +2437,506 @@ def scenario_setup_naming(w):
     R.check("naming.routing", all(devices) and len(set(devices)) == 2, "two distinct approved connection keys")
 
 
+# ---------------------------------------------------------------- browser-approved connections
+class Approval:
+    """A command that waits for a person to approve a Harklight connection in the browser (`tightbeam harklight-agent
+    setup --browser link` or `tightbeam harklight-connect`), run in the background with its output in a private file."""
+
+    def __init__(self, w, argv, env, cwd):
+        self.w = w
+        w.n += 1
+        self.out = f"{w.work}/approval-{w.n}-output"
+        w.log("$ (waits for browser approval)", " ".join(argv)[:700])
+        with os.fdopen(os.open(self.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as log:
+            self.proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                         start_new_session=True)
+
+    def text(self):
+        return open(self.out).read()
+
+    def url(self, seconds=120):
+        """The approval link: the Agent's approval_required event, or the link harklight-connect prints."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            text = self.text()
+            for event in json_lines(text):
+                if event.get("event") == "approval_required":
+                    return event.get("url")
+            m = re.search(r"Open this link to approve your Harklight connection:\s*(\S+)", text)
+            if m:
+                return m.group(1)
+            assert self.proc.poll() is None, f"ended before showing an approval link: {text[-400:]}"
+            time.sleep(0.5)
+        raise AssertionError("no approval link was shown")
+
+    def approve(self, browser, person_env, expected=None, seconds=150):
+        """The person opens the link, checks the connection name, and chooses Connect. A test question the Agent sends
+        after Connect is answered in that person's inbox. Returns (exit status, the output's JSON lines)."""
+        url = self.url()
+        match = re.fullmatch(re.escape(browser.origin) + r"(/account/agents/connect/[A-Za-z0-9_-]+)", url or "")
+        assert match, "approval link is outside the fixture consent endpoint"
+        status, body = browser.exchange(match.group(1), html=True)
+        page = body.decode()
+        assert status == 200 and 'name="decision" value="approve"' in page, f"consent page HTTP {status} has no Connect action"
+        assert expected is None or expected in page, f"consent page does not show the connection name {expected!r}"
+        status, body = browser.exchange(match.group(1), "decision=approve", html=True)
+        assert status == 200 and b"Agent connected" in body, "browser Connect was not confirmed"
+        end = time.monotonic() + seconds
+        while self.proc.poll() is None and time.monotonic() < end:
+            answer_setup_question(self.w, person_env)
+            time.sleep(1)
+        if self.proc.poll() is None:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+            self.proc.wait(15)
+            raise AssertionError(f"did not finish after Connect: {self.text()[-400:]}")
+        text = self.text()
+        self.w.log("approval command exit", self.proc.returncode, "\n out", text[-3000:])
+        os.unlink(self.out)
+        return self.proc.returncode, json_lines(text)
+
+
+def answer_setup_question(w, person_env):
+    """Answers the Agent's optional 'Harklight is connected' test question, if it sent one."""
+    rc, out, err = w.run([w.person_bin, "inbox", "--limit", "50"], env=person_env, private=True)
+    for i in (parse(out) or {}).get("items", []) if rc == 0 else []:
+        if i.get("terminal") is None and (i.get("message") or {}).get("title") == "Harklight is connected":
+            w.run([w.person_bin, "answer", "--item-id", i["item_id"], "--request-revision", str(i["request_revision"]),
+                   "--comment", "Ready"], env=person_env, private=True)
+
+
+def documented_setup(w, g, browser, identity=None, state=None, label=None):
+    """`tightbeam harklight-agent setup --server` for a self-hosted Server, approved by the gateway owner in the browser:
+    for Tightbeam's own directories, or for the identity and state directories given."""
+    where = ["--identity-dir", identity, "--state-dir", state] if identity else []
+    argv = [w.TB, "harklight-agent", *where, "setup", "--server", browser.origin, "--ca-file", w.ca, "--browser", "link",
+            "--json"] + (["--label", label] if label else []) + ([] if identity else ["--account", "default"])
+    env = w.base_env(TIGHTBEAM_BASE_DIR=g.base, PATH=f"{g.d}/shim:/usr/bin:/bin")
+    rc, lines = Approval(w, argv, env, g.d).approve(browser, w.penv, label)
+    return rc, any(j.get("event") == "enrollment" and j.get("state") == "approved" for j in lines)
+
+
+def device_id(w, identity, port=None):
+    """The connection's device id, read back from the Server's /v2/me with that connection's own certificate."""
+    rc, out, err = w.run(["curl", "--silent", "--show-error", "--fail", "--noproxy", "*", "--cacert", w.ca,
+                          "--cert", f"{identity}/identity.pem", "--key", f"{identity}/identity.key",
+                          f"https://localhost:{port or w.ports['device']}/v2/me"], env=w.base_env(), private=True)
+    return ((parse(out) or {}).get("principal") or {}).get("device_id") if rc == 0 else None
+
+
+def wakes_once(g, h, item, person, key, label):
+    """The person Chats and then answers; each must reach the session `key` exactly once, as a turn the model saw.
+    Returns (passed, detail)."""
+    text = f"{label}-{uuid.uuid4().hex[:8]}"
+    rc1, _, raw1 = person("person-reply", "--item-id", item, "--text", text)
+    chat = g.wait_event(h, is_chat(text), 90, key=key)
+    rc2, _, raw2 = person("answer", "--item-id", item, "--request-revision", "1", "--choice", "choice-1")
+    answer = g.wait_event(h, is_terminal(item), 90, key=key)
+    time.sleep(5)
+    chat, answer = g.wait_event(h, is_chat(text), 5, key=key), g.wait_event(h, is_terminal(item), 5, key=key)
+    seen = all(g.model_saw(e["event_id"]) for e in chat + answer)
+    ok = rc1 == 0 and rc2 == 0 and len(chat) == 1 and len(answer) == 1 and seen
+    return ok, (f"Chat rc={rc1} turns carrying it={len(chat)}; answer rc={rc2} turns carrying it={len(answer)}; "
+                f"model saw each={seen}" + ("" if rc1 == rc2 == 0 else f" {raw1} {raw2}"))
+
+
+# ---------------------------------------------------------------- accounts: another person's account, and resets
+ACCOUNTS_REQUIRED = ["accounts.user_connect", "accounts.other_person", "accounts.other_person_wakes", "accounts.user_default",
+                     "restart.gateway", "restart.server", "reset.base", "reset.identity"]
+
+
+def scenario_accounts(w):
+    """A second Harklight person connects their own account to a second Tightbeam user with harklight-connect and chooses
+    it with harklight-default. A session of that user finds the account in `tightbeam user-accounts` and sends to it; the
+    person's answer and Chat wake that session once each, and the installation default is untouched, with no gateway
+    restart. Then the Tightbeam base is wiped with the Agent identity kept, and the Agent identity and state are wiped
+    and the Server connection revoked: re-running the documented setup alone makes sends round-trip again."""
+    assert w.fixture, "accounts needs --stack-fixture from the Server release"
+    R = w.R
+    R.scope = "accounts"
+    # The second person: the fixture stops and starts the Server around this, before anything is connected.
+    w.stack("enroll", "person", "other")
+    other = w.stack_enroll(f"{w.work}/other/phone", "compat other person", agent=w.person_bin, person="other")
+    other_env = w.base_env(**other["env"])
+    owner_browser, other_browser = OwnerBrowser(w), OwnerBrowser(w, "other")
+
+    def as_person(env):
+        def run(*args):
+            rc, out, err = w.run([w.person_bin, *args], env=env)
+            return rc, parse(out) or {}, " ".join((out + err).split())[:300]
+        return run
+
+    other_person = as_person(other_env)
+
+    def reads(env, item, title):
+        """Whether that person's feed has the message. Item ids count per person, so the title must match too."""
+        rc, out, err = w.run([w.person_bin, "item-get", "--item-id", item], env=env)
+        return rc == 0 and (((parse(out) or {}).get("item") or {}).get("message") or {}).get("title") == title
+
+    # The gateway's own connection is made by the documented browser setup, in directories outside the Tightbeam base
+    # named by the gateway's environment, with no trust or port overrides: the Agent keeps the trust setup saved.
+    g = Gateway(w, "accounts", identity="(set up below)")
+    g.identity, g.state = f"{g.d}/identity", f"{g.d}/state"
+    g.hlenv = w.base_env(HARKLIGHT_IDENTITY_DIR=g.identity, HARKLIGHT_AGENT_STATE_DIR=g.state)
+    rc, approved = documented_setup(w, g, owner_browser, g.identity, g.state)
+    assert rc == 0 and approved, f"documented setup of the gateway's connection did not approve: rc={rc}"
+    g.start()
+    try:
+        g.setup_org()
+        gateway_pid = g.proc.pid
+        cli_env = w.base_env(TIGHTBEAM_BASE_DIR=g.base)
+        as_b = lambda *args: w.run([w.TB, *args, "--as-user", "other"], env=cli_env)
+
+        def user_connect():
+            rc, out, err = g.admin("add-user", "other")
+            assert rc == 0, f"add-user other: {err[-300:]}"
+            connect = Approval(w, [w.TB, "harklight-connect", "personal", "--server", other_browser.origin, "--ca-file", w.ca,
+                                   "--as-user", "other"], cli_env, g.d)
+            rc, lines = connect.approve(other_browser, other_env)
+            state = next((j.get("state") for j in lines if "state" in j), None)
+            rc_d, out_d, err_d = as_b("harklight-default", "personal")
+            chosen = (parse(out_d) or {}).get("account")
+            rc_a, out_a, err_a = as_b("user-account-add", "harklight", "personal", "--default")
+            R.check("accounts.user_connect", rc == 0 and state == "connected" and rc_d == 0 and chosen == "personal" and rc_a == 0,
+                    f"harklight-connect rc={rc} state={state}; harklight-default rc={rc_d} account={chosen}; "
+                    f"user-account-add rc={rc_a}" + ("" if rc_d == rc_a == 0 else f" {err_d[-200:]} {err_a[-200:]}"))
+        step(R, "accounts.user_connect", user_connect)
+
+        b = {}
+
+        def spawn_b():
+            before = g.workdirs()
+            for _ in range(24):
+                rc, out, err = as_b("spawn", "--display", "other person's sender", "--name", "other-sender", "--harness", "pi",
+                                    "--model", "fake/echo")
+                if rc == 0:
+                    break
+                time.sleep(5)
+            assert rc == 0, f"could not create a session for the second user: {err[-400:]}"
+            b["key"] = parse(out)["sessionKey"]
+            as_b("wake", "--session", b["key"], "--prompt", "start")
+            new = g.wait(lambda: g.workdirs() - before, 180)
+            assert new, "the second user's session workdir did not appear"
+            time.sleep(3)
+            b["dir"] = new.pop()
+
+        def other_person_send():
+            spawn_b()
+            # The session reads its own user's accounts, without naming the user, and sends to the Harklight one.
+            rc, d, raw = g.tb("user-accounts", session_dir=b["dir"])
+            account = next((a.get("account") for a in d.get("accounts", []) if a.get("service") == "harklight"), None)
+            ok, sent, raw2 = g.send("--type", "request", "--title", "to the other person", "--body", "pick", "--choices-json", CHOICES,
+                                    "--reply", "--account", account, session_dir=b["dir"])
+            b["handle"], b["item"] = sent.get("handle"), sent.get("messageId")
+            theirs, ours = ok and reads(other_env, b["item"], "to the other person"), ok and reads(w.penv, b["item"], "to the other person")
+            R.check("accounts.other_person", ok and account == "personal" and theirs and not ours,
+                    f"user-accounts rc={rc} harklight account={account}; send outcome={sent.get('outcome')}; "
+                    f"in the other person's feed={theirs}, in the gateway owner's feed={ours}" + ("" if ok else " " + raw2))
+        step(R, "accounts.other_person", other_person_send)
+
+        def other_person_wakes():
+            if not needs(R, ["accounts.other_person_wakes"], "the message to the other person", b.get("handle"), b.get("item")):
+                return
+            ok, detail = wakes_once(g, b["handle"], b["item"], other_person, b["key"], "other-person")
+            stray = g.events(b["handle"], g.key)
+            R.check("accounts.other_person_wakes", ok and not stray,
+                    f"{detail}; events in the gateway owner's session for that conversation={len(stray)}")
+        step(R, "accounts.other_person_wakes", other_person_wakes)
+
+        def user_default():
+            if not needs(R, ["accounts.user_default"], "the second user's session", b.get("dir")):
+                return
+            ok_b, sent_b, raw_b = g.send("--type", "fyi", "--title", "second user, no account named", session_dir=b["dir"])
+            ok_a, sent_a, raw_a = g.send("--type", "fyi", "--title", "gateway owner, no account named")
+            item_b, item_a = sent_b.get("messageId"), sent_a.get("messageId")
+            tb, ta = "second user, no account named", "gateway owner, no account named"
+            b_where = (ok_b and reads(other_env, item_b, tb), ok_b and reads(w.penv, item_b, tb))
+            a_where = (ok_a and reads(w.penv, item_a, ta), ok_a and reads(other_env, item_a, ta))
+            same = g.proc.pid == gateway_pid and g.proc.poll() is None
+            R.check("accounts.user_default", ok_b and ok_a and b_where == (True, False) and a_where == (True, False) and same,
+                    f"second user's send: in their feed, in the owner's feed={b_where}; owner's session send: in the owner's feed, "
+                    f"in the other person's feed={a_where}; same gateway process throughout={same}"
+                    + ("" if ok_a and ok_b else f" {raw_b} {raw_a}"))
+        step(R, "accounts.user_default", user_default)
+
+        def after_restart(op, restart):
+            """After a restart and no other action: Chat on the conversation to the other person, opened before it, still
+            reaches its session once; and new sends on the user's own connection and on the default connection round-trip."""
+            if not needs(R, [op], "the second user's conversation", b.get("handle"), b.get("item")):
+                return
+            restart()
+            text = f"{op}-{uuid.uuid4().hex[:8]}"
+            rc, _, raw = other_person("person-reply", "--item-id", b["item"], "--text", text)
+            old = g.wait_event(b["handle"], is_chat(text), 120, key=b["key"])
+            R.check(op, rc == 0 and len(old) == 1, f"Chat on the earlier conversation: rc={rc} turns carrying it={len(old)}")
+            ok, sent, raw = g.send("--type", "request", "--title", f"{op} user", "--body", "pick", "--choices-json", CHOICES,
+                                   "--reply", session_dir=b["dir"])
+            good, detail = wakes_once(g, sent.get("handle"), sent.get("messageId"), other_person, b["key"], f"{op}-user") if ok else (False, raw)
+            R.check(op, ok and good, f"second user's own connection: {detail}")
+            round_trip(op, f"{op}-default", "default connection: ")
+
+        def restart_server():
+            w.server_stop()
+            w.server_start(w.srv_dir)
+
+        def round_trip(op, label, extra=""):
+            ok, sent, raw = g.send("--type", "request", "--title", label, "--body", "pick", "--choices-json", CHOICES, "--reply")
+            if not ok:
+                return R.check(op, False, f"{extra}send outcome={sent.get('outcome')} {raw}")
+            good, detail = wakes_once(g, sent["handle"], sent["messageId"], g.person, g.key, label)
+            R.check(op, good, extra + detail)
+
+        step(R, "restart.gateway", lambda: after_restart("restart.gateway", lambda: (g.stop(), g.start())))
+        step(R, "restart.server", lambda: after_restart("restart.server", restart_server))
+
+        def reset_base():
+            # Reset A: the Tightbeam base goes and the Agent identity stays; then the documented install steps only.
+            g.stop()
+            shutil.rmtree(g.base)
+            g.start()
+            g.setup_org()
+            round_trip("reset.base", "after-base-reset",
+                       f"base wiped, Agent identity kept={os.path.isfile(f'{g.identity}/identity.pem')}: ")
+        step(R, "reset.base", reset_base)
+
+        def reset_identity():
+            # Reset B: Tightbeam's Agent identity and state go, and the Server owner revokes that connection.
+            old = device_id(w, g.identity)
+            g.stop()
+            shutil.rmtree(g.identity)
+            shutil.rmtree(g.state)
+            w.stack("owner", "revoke-device", "--device", old)
+            # The same documented setup as at the start, then a gateway start.
+            rc, approved = documented_setup(w, g, owner_browser, g.identity, g.state)
+            new = device_id(w, g.identity)
+            g.start()
+            round_trip("reset.identity", "after-identity-reset",
+                       f"setup rc={rc} approved={approved}; new connection differs from the revoked one={bool(new) and new != old}: ")
+            R.check("reset.identity", rc == 0 and approved and bool(new) and new != old and old is not None,
+                    f"revoked connection={old is not None}, setup rc={rc}, approved={approved}, new connection={bool(new)}")
+        step(R, "reset.identity", reset_identity)
+    finally:
+        g.stop()
+
+
+# ---------------------------------------------------------------- the decision-request relay
+RELAY_REQUIRED = ["relay.off_without_harklight", "relay.on_after_setup", "relay.one_request", "relay.ruling_once",
+                  "relay.restarts", "relay.moved", "relay.named_account"]
+RELAY_SENDER = "app:tightbeam/decision-request-relay"
+RELAY_TITLE = "Tightbeam is waiting for your decision"
+HOLD_RAISER = "process:tightbeam/coordinator-hold"
+# What OpenCode Go answers on a used-up plan; pi reports it and Tightbeam holds the pi route until the stated reset.
+USED_UP = {"type": "error", "error": {"type": "GoUsageLimitError", "message": "Weekly usage limit reached. Resets in 3 days."}}
+
+
+def relay_choice_id(rid, index):
+    """The value the relay gives a request's choice (cli/src/decision_relay.rs stable_id with purpose choice/<index>)."""
+    import hashlib
+    b = bytearray(hashlib.sha256(f"organization-decision-relay/v1/choice/{index}/{rid}".encode()).digest()[:16])
+    b[6], b[8] = (b[6] & 0x0F) | 0x40, (b[8] & 0x3F) | 0x80
+    h = b.hex()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+def scenario_decision_relay(w):
+    """The decision requests Tightbeam files while every coordinator is held reach the owner's Harklight through the
+    bundled relay. With no Harklight connection nothing is sent. After the documented setup and a gateway restart the
+    relay is on by itself, sends one Harklight request per decision, and records the owner's tapped choice once as the
+    ruling. Moved to a named account, it sends from there and takes the earlier connection's message down."""
+    assert w.fixture, "decision-relay needs --stack-fixture from the Server release"
+    R = w.R
+    browser = OwnerBrowser(w)
+    # The gateway starts with no Harklight connection of its own: its default connection is Tightbeam's own
+    # <base>/harklight directory, which only `tightbeam harklight-agent setup` fills.
+    g = Gateway(w, "relay", identity="(set up later)")
+    g.hlenv = w.base_env()
+    g.identity, g.state = f"{g.base}/harklight/identity", f"{g.base}/harklight/state"
+
+    def requests():
+        return g.db("SELECT id,ownerUserId,status,decision,ruledBy,ruledViaPrincipal,rulingFactId FROM decision_requests "
+                    "WHERE raiserId=? ORDER BY raisedAt,id", (HOLD_RAISER,))
+
+    def relayed(rid=None):
+        """Items in the owner's inbox the relay sent, for one request when `rid` is given (its choices carry the relay's
+        values for that request)."""
+        rc, out, err = w.run([w.person_bin, "inbox", "--limit", "100"], env=w.penv)
+        items = [i for i in (parse(out) or {}).get("items", []) if (i.get("message") or {}).get("title") == RELAY_TITLE
+                 and g.item(i["item_id"])[0].get("sender") == RELAY_SENDER]
+        if rid:
+            items = [i for i in items if relay_choice_id(rid, 0) in json.dumps(i)]
+        return items
+
+    # The relay runs the Agent with its own state directory under <base>/decision-relay/.
+    relay_sends = lambda: [a for rc, a in g.calls(r"/decision-relay/\S+ send --prepare ")]
+
+    def setup(label, *dirs):
+        # The default connection is Tightbeam's own directories; a named one gets its own, as the setup docs show.
+        rc, approved = documented_setup(w, g, browser, *dirs, label=label)
+        assert rc == 0 and approved, f"documented setup did not approve: rc={rc}"
+
+    g.start()
+    try:
+        g.setup_org()
+        # Coordinators: a session of the deliverator archetype for each of two admin users, each admin's held
+        # coordinators getting their own decision request. Both run on pi; when both of their turns meet a used-up
+        # plan, Tightbeam holds the pi route.
+        rc, out, err = g.admin("add-user", "boss", "--admin")
+        assert rc == 0, f"add-user boss: {err[-300:]}"
+        manifest = f"{g.d}/deliverator.toml"
+        open(manifest, "w").write('name = "deliverator"\n\n[guidance]\ntext = """\nCoordinate the work.\n"""\n')
+        rc, out, err = g.admin("identity", "edit", "deliverator", "--manifest", "--file", manifest)
+        assert rc == 0, f"identity edit deliverator: {err[-300:]}"
+        as_user = lambda user, *args: w.run([w.TB, *args, "--as-user", user], env=w.base_env(TIGHTBEAM_BASE_DIR=g.base))
+        coordinators = []
+        for user in ("compat", "boss"):
+            rc, out, err = as_user(user, "spawn", "--display", f"{user} coordinator", "--name", f"{user}-coordinator",
+                                   "--harness", "pi", "--model", "fake/echo", "--archetype", "deliverator")
+            assert rc == 0, f"spawn a coordinator for {user}: {err[-300:]}"
+            coordinators.append((parse(out)["sessionKey"], user))
+        time.sleep(10)
+        MODEL_REFUSAL["body"] = USED_UP
+        for key, user in coordinators:
+            as_user(user, "wake", "--session", key, "--prompt", "Say RELAY-HOLD")
+        first = g.wait(lambda: [r for r in requests() if r[1] == "compat"], 240)
+        w.log("coordinator-hold requests", requests())
+        time.sleep(30)
+        log = open(f"{w.logs}/relay-gateway.log").read()
+        R.check("relay.off_without_harklight", bool(first) and not relay_sends() and not relayed()
+                and "Decision-request relay is off" in log,
+                f"decision request filed={bool(first)}; relay sends={len(relay_sends())}; relay messages in the owner's inbox="
+                f"{len(relayed())}; gateway says the relay is off={'Decision-request relay is off' in log}")
+        if not first:
+            for op in RELAY_REQUIRED[1:]:
+                R.skip(op, "not attempted: no decision request was filed")
+            return
+        rid = first[0][0]
+
+        # The documented setup, then the restart that connecting Harklight ends with.
+        setup("Compat relay default")
+        g.stop()
+        g.start()
+        items = g.wait(lambda: relayed(rid), 120)
+        R.check("relay.on_after_setup", bool(items), f"the open request {rid} reached the owner's inbox after setup and a restart: "
+                f"{len(items or [])} message(s)")
+        g.stop()
+        g.start()
+        time.sleep(30)
+        items = relayed(rid)
+        R.check("relay.one_request", len(items) == 1 and len(relay_sends()) == 1,
+                f"after another restart: messages for {rid} in the owner's inbox={len(items)}; relay send operations={len(relay_sends())}")
+        if not items:
+            for op in RELAY_REQUIRED[3:]:
+                R.skip(op, "not attempted: the request was not relayed")
+            return
+
+        def tap(item, label):
+            """Taps the choice with that label, by the action id the person's client sees."""
+            actions = ((g.item(item)[0].get("message") or {}).get("answer_ui") or {}).get("actions", [])
+            w.log("relay message actions", actions)
+            action = next((a for a in actions if a.get("label") == label), None)
+            if action is None:
+                return 1, {}, f"no choice labelled {label!r} among {[a.get('label') for a in actions]}"
+            return g.person("answer", "--item-id", item, "--request-revision", "1", "--choice", action.get("id"))
+
+        def ruled(r):
+            row = next((x for x in requests() if x[0] == r), None)
+            return row if row and row[2] != "open" else None
+
+        def ruling_check(op, r, item, extra="", label="Wait"):
+            rc, d, raw = tap(item, label)
+            row = g.wait(lambda: ruled(r), 120)
+            time.sleep(10)
+            # The ruling is one escalation-ruled fact. A coordinator-hold request's raiser is a Tightbeam process, not a
+            # session, so no session is woken for it.
+            facts = g.db("SELECT COUNT(*) FROM condition_facts WHERE kind='escalation-ruled' AND scope=?", (r,))[0][0]
+            woken = g.db("SELECT COUNT(*) FROM wakes WHERE prompt LIKE ?", (f"%{r}%",))[0][0]
+            # The relay reports the ruling back to Harklight as the answer's result.
+            applied = lambda: (g.item(item)[0].get("result") or {}).get("status") == "applied"
+            g.wait(applied, 120)
+            result = (g.item(item)[0].get("result") or {}).get("status")
+            row = ruled(r)
+            R.check(op, rc == 0 and row is not None and row[2] == "ruled" and row[3] == label
+                    and "decision-request-relay" in f"{row[4]} {row[5]}" and facts == 1 and woken == 0
+                    and result == "applied",
+                    f"{extra}tap rc={rc}; request status={row and row[2]} decision={row and row[3]} ruled by={row and row[4]} "
+                    f"via={row and row[5]}; ruling facts={facts}; session wakes naming it={woken}; Harklight result={result}"
+                    + ("" if rc == 0 else " " + raw))
+
+        step(R, "relay.ruling_once", lambda: ruling_check("relay.ruling_once", rid, items[0]["item_id"]))
+
+        # A Server restart, with no other action. The second admin's request comes once the filing interval has passed,
+        # after the gateway and Server restarts above, and must still go out on the default connection.
+        w.server_stop()
+        w.server_start(w.srv_dir)
+        second = g.wait(lambda: [r for r in requests() if r[1] == "boss"], 420, 10)
+        if not second:
+            for op in ("relay.restarts", "relay.named_account", "relay.moved"):
+                R.skip(op, "not attempted: the second admin's decision request was not filed")
+            return
+        rid2 = second[0][0]
+        before = g.wait(lambda: relayed(rid2), 180)
+        R.check("relay.restarts", bool(before) and len(before) == 1,
+                f"after gateway restarts and a Server restart, the next request {rid2} reached the owner's inbox: "
+                f"{len(before or [])} message(s)")
+        named = (f"{g.base}/harklight/named/identity", f"{g.base}/harklight/named/state")
+        setup("Compat relay named", *named)
+        account = {"named": {"HARKLIGHT_IDENTITY_DIR": named[0], "HARKLIGHT_AGENT_STATE_DIR": named[1],
+                             "HARKLIGHT_CA_FILE": None, "HARKLIGHT_DEVICE_PORT": None}}
+        g.flags += ["TIGHTBEAM_HARKLIGHT_ACCOUNTS=" + json.dumps(account, separators=(",", ":")),
+                    "TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT=named"]
+        g.stop()
+        g.start()
+        old = before[0]["item_id"] if before else None
+        after = g.wait(lambda: [i for i in relayed(rid2) if i["item_id"] != old], 120)
+        taken_down = g.wait(lambda: (g.item(old)[0].get("terminal") or {}).get("state") == "retracted", 120) if old else False
+        new = after[0]["item_id"] if after else None
+        R.check("relay.moved", bool(before) and bool(after) and bool(taken_down),
+                f"request {rid2}: sent on the default connection={bool(before)}; after the move, sent again={bool(after)}; "
+                f"the default connection's message taken down={bool(taken_down)}")
+        if new:
+            # A relay on a connection other than the default keeps its state under connections/<key>.
+            named_sends = [a for a in relay_sends() if "/connections/" in a]
+            R.check("relay.named_account", len(named_sends) == 1, f"send operations by the named connection's relay={len(named_sends)}")
+            step(R, "relay.named_account", lambda: ruling_check("relay.named_account", rid2, new))
+        else:
+            R.skip("relay.named_account", "not attempted: nothing was sent on the named account")
+    finally:
+        MODEL_REFUSAL.clear()
+        g.stop()
+
+
 # A thread value no part of the route may trim, parse as a flag or change.
 THREAD = "--Thread  a=b ☃\nline two "
 THREADS_REQUIRED = ["send.thread", "revise.thread", "progress.thread", "answer.thread", "settle.thread"]
 
 
 def threads(g):
-    """--thread reaches the Server as given, and no revise, Progress update or answer drops it."""
+    """--thread reaches the Server as given, and no revise, Progress update or answer drops it. A send
+    without --thread reports the thread the Server assigned, and the Agent's reminder to pass it on, at
+    the top level of its result; a send with --thread reports neither."""
     R = g.R
 
     def kept(op, item, changed, what):
         got = (g.item(item)[0].get("message") or {}).get("thread")
         R.check(op, changed and got == THREAD, f"{what}: changed={changed} server thread={got!r}")
 
+    def assigned(op, d, changed, what):
+        # Tightbeam copies the Agent's thread and thread_reminder unchanged. A Server that assigns no
+        # thread (before 0.2.95) stores none, and then the result carries neither; an Agent before 0.2.52
+        # does not report the assigned thread, so the result misses the one the Server stored.
+        # The person's read hides a thread while its message is alone in it, so read it as the sender.
+        got = ((parse(g.cli("message-get", "--item-id", d.get("messageId"))[1]) or {}).get("message") or {}).get("thread") if changed else None
+        out, reminder = d.get("thread"), d.get("thread_reminder")
+        ok = changed and out == got and (reminder is None if got is None else isinstance(reminder, str) and got in reminder)
+        R.check(op, ok, f"{what}: changed={changed} server thread={got!r} result thread={out!r} thread_reminder={reminder!r}"
+                        f" (Server {R.versions.get('server')}, Agent {R.versions.get('agent')})")
+
     ok, d, raw = g.send("--type", "request", "--title", "threaded", "--choices-json", CHOICES, "--thread", THREAD)
     item = d.get("messageId")
     kept("send.thread", item, ok, "request" + ("" if ok else " " + raw))
+    R.check("send.thread", ok and "thread" not in d and "thread_reminder" not in d,
+            f"request with --thread: result keys thread={'thread' in d} thread_reminder={'thread_reminder' in d}")
+    ok, d, raw = g.send("--type", "fyi", "--title", "unthreaded")
+    assigned("send.thread", d, ok, "fyi without --thread" + ("" if ok else " " + raw))
     if needs(R, ["revise.thread"], "the request with a thread", item):
         rc, d, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "threaded, revised")
         title = (g.item(item)[0].get("message") or {}).get("title")
@@ -2460,6 +2959,13 @@ def threads(g):
         rc, d, raw = g.tb("harklight-settle", "--op-id", op)
         kept("settle.thread", d.get("messageId"), first == "outcome_unknown" and rc == 0 and d.get("outcome") == "committed",
              f"send with lost response: first={first}, settle rc={rc} outcome={d.get('outcome')}" + ("" if rc == 0 else " " + raw))
+    with g.w.proxy:
+        ok, d, raw = g.send("--type", "fyi", "--title", "lost unthreaded send", "--body", BIG)
+    first, op = d.get("outcome"), d.get("opId")
+    if needs(R, ["settle.thread"], "the send without --thread with a lost response", op):
+        rc, d, raw = g.tb("harklight-settle", "--op-id", op)
+        assigned("settle.thread", d, first == "outcome_unknown" and rc == 0 and d.get("outcome") == "committed",
+                 f"send without --thread with lost response: first={first}, settle rc={rc} outcome={d.get('outcome')}" + ("" if rc == 0 else " " + raw))
 
 
 def scenario_threads(w):
@@ -2746,6 +3252,8 @@ LONG["refused-receipt"] = (REFUSED_RECEIPT_REQUIRED, scenario_refused_receipt)
 LONG["threads"] = (THREADS_REQUIRED, scenario_threads)
 LONG["asks"] = (ASK_REQUIRED, scenario_asks)
 LONG["display-names"] = (DISPLAY_NAMES_REQUIRED, scenario_display_names)
+LONG["accounts"] = (ACCOUNTS_REQUIRED, scenario_accounts)
+LONG["decision-relay"] = (RELAY_REQUIRED, scenario_decision_relay)
 LONG["mementos"] = (MEMENTOS_REQUIRED, scenario_mementos)
 LONG["mementos-progress"] = (
     [op for op in MEMENTOS_REQUIRED if not op.startswith("mementos.revise.")
@@ -2953,7 +3461,7 @@ def main():
     ap.add_argument("--stack-fixture", help="Harklight's e2e stack fixture (fixtures/e2e-stack/stack from a Server release) to bring the Server up with, instead of this harness's own bring-up")
     ap.add_argument("--mismatch-agent-binary", help="an old Agent (0.1.x) whose listen command refuses the flags this Tightbeam passes; the incompatibility scenario runs listen with it")
     ap.add_argument("--only", help="comma-separated scenarios (debugging; the run then cannot pass)")
-    ap.add_argument("--scenario", choices=sorted(LONG), help="run only this opt-in scenario (setup-naming and mementos scenarios require --stack-fixture)")
+    ap.add_argument("--scenario", choices=sorted(LONG), help="run only this opt-in scenario (setup-naming, mementos, accounts and decision-relay require --stack-fixture)")
     a = ap.parse_args()
     if a.sender_prefix:
         global SENDER, LEGACY_SENDER

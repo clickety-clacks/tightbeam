@@ -50,6 +50,9 @@ paths = [
   "lib/tightbeam/harness_health/**",
   "lib/tightbeam/rate_limit_reset.ex",
   "lib/tightbeam/capacity/**",
+  "lib/tightbeam/row_reactions/capacity_events.ex",
+  "docs/saved-rules/capacity-*.toml",
+  "docs/saved-rules/harness-recovered.toml",
 ]
 
 [area.streams]
@@ -154,6 +157,13 @@ paths = [
   "compat/harklight/**",
   "e2e/harklight_test.exs",
   "e2e/support/harklight.ex",
+  "lib/tightbeam/decision_relay*.ex",
+  "cli/src/decision_relay.rs",
+  "lib/tightbeam/people_*.ex",
+  "packaging/relay-source/**",
+  "packaging/relay-runtime/**",
+  "packaging/relay-payload.py",
+  "packaging/stage-optional-relay.sh",
 ]
 
 [area.workspace-cleanup]
@@ -254,9 +264,14 @@ paths = [
 [area.satellite-cli]
 # The CLI copy the gateway installs in <base>/bin knows its release build, so
 # update-clients run from it replaces a satellite CLI on an older build of the
-# same version (e2e/satellite_cli_build_test.exs). No harness leg is needed.
+# same version (e2e/satellite_cli_build_test.exs). It also brings a satellite's
+# old adapters to the pins, and a Claude agent answers there. No harness leg is
+# needed.
 paths = [
   "cli/src/ceremonies.rs",
+  "lib/tightbeam/spinup.ex",
+  "lib/tightbeam/harness/claude.ex",
+  "lib/tightbeam/harness/codex.ex",
   "e2e/satellite_cli_build_test.exs",
   "e2e/support/satellite.ex",
 ]
@@ -288,10 +303,13 @@ paths = [
 ]
 
 [area.rules]
-# Facts that organization-written rules read, on real sessions through the
-# packaged CLI (e2e/vendor_rules_test.exs).
+# Facts that organization-written rules read, rails that refuse a tool call and
+# rules saved while the gateway runs, on real sessions through the packaged CLI
+# (e2e/vendor_rules_test.exs).
 paths = [
   "lib/tightbeam/rules.ex",
+  "lib/tightbeam/rails.ex",
+  "lib/tightbeam/saved_rules.ex",
   "lib/tightbeam/rule_fact_catalog.ex",
   "priv/rule_facts.json",
   "docs/saved-rules/cross-vendor-review-*.toml",

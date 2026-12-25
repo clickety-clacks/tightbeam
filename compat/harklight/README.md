@@ -99,7 +99,11 @@ The compatibility cells never run these.
   its key and journal and completes when the Server is back.
 - `threads` (about two minutes): `harklight-send --thread` stores the value on the message exactly as given,
   and the message keeps it when it is revised, when its Progress is updated, when the person answers it, and
-  when its send lost the response and was settled.
+  when its send lost the response and was settled. A send without `--thread`, and the settlement of one
+  that lost its response, report the thread the Server assigned as a top-level `thread` with the Agent's
+  `thread_reminder` naming it; a send with `--thread` reports neither. Against a Server older than 0.2.95,
+  which assigns no thread, the result carries neither; an Agent older than 0.2.52 does not report the
+  assigned thread, so its `send.thread` and `settle.thread` rows fail and name both versions.
 - `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
   `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
@@ -124,6 +128,35 @@ The compatibility cells never run these.
   question, the scenario verifies it in the person inbox and answers it.
   This scenario uses the actual bundled Agent, which must match `--agent-binary`; it does not
   replace it with the compatibility recording shim.
+- `accounts` (about five minutes, needs Agent 0.2.30 or newer and the released Server's
+  `--stack-fixture`): the gateway's own connection is made with `tightbeam harklight-agent setup --server`,
+  approved in the browser, in identity and state directories its environment names outside the Tightbeam base,
+  with no CA or port override. A second Server person and a second Tightbeam user follow. That user runs `tightbeam
+  harklight-connect` against the self-hosted Server, the person approves it in the browser, and the user
+  chooses it with `harklight-default` and records it with `user-account-add harklight`. A session of that user
+  finds the account in `tightbeam user-accounts` and sends to it: the message is in that person's feed and not
+  the gateway owner's, and the person's Chat and answer each wake that session exactly once. The user's send
+  without `--account` reaches that person, the gateway owner's send without `--account` still reaches the owner,
+  and the gateway process is the same throughout. After a gateway restart, and then after a Server restart,
+  with no other action, Chat on the conversation opened before reaches its session once and new sends on both
+  connections round-trip. Reset A wipes the Tightbeam base and keeps the Agent identity, Reset B deletes
+  Tightbeam's Agent identity and state and the Server owner revokes that connection; after each, the documented
+  steps alone (`add-user`, `onboard`, `spawn`; for Reset B the same `tightbeam harklight-agent setup --server`
+  and a gateway start) make a send's Chat and answer wake the sender once again.
+- `decision-relay` (about eight minutes, needs Agent 0.2.30 or newer and the released Server's
+  `--stack-fixture`): the decision requests Tightbeam files while every coordinator is held go to the owner's
+  Harklight through the bundled relay. Two admin users each get a session of a `deliverator` archetype on pi,
+  and the fake model answers both with a used-up plan, so Tightbeam holds the pi route and files a request per
+  admin, five minutes apart. With no Harklight connection the relay says it is off and sends nothing. After
+  `tightbeam harklight-agent setup --server` and a gateway restart, the open request reaches the owner's inbox,
+  still exactly once after another restart. The owner's tap is recorded once as the ruling (one
+  `escalation-ruled` fact, by the relay program, Harklight result `applied`); the raiser of these requests is
+  Tightbeam itself, so no session is woken. The next request still goes out after gateway and Server restarts.
+  Moved with `TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT` to a named account set up the same way, the relay
+  sends that request from the named connection, takes the default connection's message down, and records the
+  tap there once (Harklight result `applied` again). **Not covered yet:** that tapping "retry now" starts the
+  retry. Tightbeam offers that choice only for Claude and Codex routes, which this harness does not run yet;
+  a follow-up adds it.
 - `agent-upgrade` (a few minutes, needs `--baseline-agent-binary`): the in-place upgrade from the
   baseline Agent to `--agent-binary` and back, the same checks the compatibility set adds when given a
   baseline.

@@ -6,6 +6,7 @@ defmodule Tightbeam.Capacity.Collector do
   alias Tightbeam.{AccountServing, DB, ErrorDiagnostic, Harness, ProviderAccounts}
   alias Tightbeam.Capacity.{Selection, Store}
   alias Tightbeam.Firehose.Publisher
+  alias Tightbeam.RowReactions.CapacityEvents
   alias Tightbeam.HarnessHealth.AccountLogin
 
   @login_generation ~w(id host provider harness kind slot identityKey signedInAt)
@@ -30,6 +31,7 @@ defmodule Tightbeam.Capacity.Collector do
                {:ok, previous, next} ->
                  :ok = Selection.put_in_txn(txn, account_id, next)
                  :ok = recognize_shared_login(txn, current, outcome, opts)
+                 :ok = CapacityEvents.quota_in_txn(txn, current, previous, next)
                  publish_change(txn, opts[:hub], account_id, previous, next)
                  {:ok, previous, next}
 

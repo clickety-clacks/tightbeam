@@ -213,6 +213,76 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert_rows(ctx, rows)
   end
 
+  # A person's first Antigravity sign-in on a machine that has none, through to
+  # an answer. The packaged command signs in to a login home of its own, and the
+  # first session must run there. The native home beside it, which Tightbeam also
+  # makes, is not signed in, and a turn would be answered there too (here the
+  # model takes a placeholder key), so the test asks which home the session's
+  # engine runs in. agy is already where Tightbeam would download it to, because
+  # the sandbox cannot reach Google.
+  @tag stands_in:
+         "Google's sign-in, by an agy whose --login saves a placeholder token; " <>
+           "Gemini's API, by the scripted model server"
+  test "a first sign-in with onboard antigravity runs a session that answers", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    machine = E2E.machine()
+    agy = Path.join([ctx.base_dir, "antigravity", "agy"])
+    pinned = Antigravity.stand_in_sign_in!(agy, @placeholder)
+
+    {:ok, sandbox} =
+      Sandbox.restart(
+        ctx.sandbox,
+        fn -> :ok end,
+        [{"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"}] ++ pinned
+      )
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    assert account(ctx, machine) == nil, "Antigravity was signed in before the sign-in"
+
+    onboard!(ctx)
+    assert account(ctx, machine) == ["signed_in", "ok"]
+
+    assert [%{"path" => home}] =
+             Substrate.query(
+               ctx.base_dir,
+               "SELECT path FROM account_home_epochs WHERE accountId='#{account_id!(ctx, "shared")}'"
+             )
+
+    assert File.read!(Path.join([home, ".gemini", "antigravity-cli", "antigravity-oauth-token"])) ==
+             @placeholder
+
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "rules" => [
+        %{
+          "id" => "first",
+          "when" => %{"text" => "ASK-FIRST"},
+          "reply" => %{"text" => "DONE-FIRST"}
+        }
+      ],
+      "default" => %{"text" => "OK"}
+    })
+
+    spawn = ["spawn", "--display", "Antigravity first", "--name", "e2e:antigravity-first"]
+    model = Antigravity.model(&cli!(ctx, &1))
+    agy_args = ["--harness", "antigravity", "--model", model, "--key", "agy-first"]
+    spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
+    session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer ASK-FIRST"])
+
+    assert await(fn -> answered(ctx, session, "DONE-FIRST") != [] end),
+           "the first session did not answer: #{inspect(turns(ctx, session))}\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    assert [{_adapter, pid}] = running(ctx)
+
+    assert Antigravity.launch_home(agy, pid) == home,
+           "the session's engine does not run on the sign-in: #{inspect(launches(ctx))}\n" <>
+             File.read!(agy <> ".launches")
+
+    assert_rows(ctx, rows)
+  end
+
   # A login Tightbeam finds on the host is an unverified account until a usage
   # read answers, and here none can. It must still serve turns. With provider
   # accounts off at first, the order is the one an upgrade meets: the usage limit
@@ -429,20 +499,20 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   # left fails. The engine it left serves the host's login, so it stays up. A
   # close that succeeds leaves no record here; that the conversation is closed
   # on the account it leaves is asserted on the wire in
-  # test/session_account_pin_e2e_test.exs. The added account's Google sign-in
-  # is stood in for: the sandbox writes agy's placeholder token into the login
-  # home the gateway's onboarding begins, then finishes the onboarding as the
-  # CLI would. The pinned agy runs every turn. No background command is left
+  # test/session_account_pin_e2e_test.exs. The added account is signed in with
+  # the packaged `tightbeam onboard antigravity`; only Google's part of it is
+  # stood in for. The pinned agy runs every turn. No background command is left
   # running across the move: agy keeps the turn that starts a command open until
   # the command ends.
   @tag stands_in:
-         "Google's sign-in, by a placeholder token in the onboarding's login home; " <>
+         "Google's sign-in, by an agy whose --login saves a placeholder token; " <>
            "Gemini's API, by the scripted model server"
   test "with provider accounts on, an Antigravity agent moved between accounts keeps its conversation",
        context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
-    agy = Antigravity.install!()
+    agy = Path.join(ctx.sandbox.dir, "agy")
+    pinned = Antigravity.stand_in_sign_in!(agy, @placeholder)
     native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
     profile = Path.join([native, ".gemini", "antigravity-cli"])
 
@@ -468,12 +538,16 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     })
 
     {:ok, sandbox} =
-      Sandbox.restart(ctx.sandbox, fn -> :ok end, [
-        {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
-        {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
-        {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
-        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
-      ])
+      Sandbox.restart(
+        ctx.sandbox,
+        fn -> :ok end,
+        [
+          {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
+          {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
+          {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
+          {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+        ] ++ pinned
+      )
 
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
     spawn = ["spawn", "--display", "Antigravity move", "--name", "e2e:antigravity-move"]
@@ -540,64 +614,36 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert_rows(ctx, rows)
   end
 
-  # Signs in an added Antigravity account through the gateway's own onboarding:
-  # begin gives the login home, the placeholder token stands in for agy's Google
-  # sign-in there, and finish commits it. Returns the account's ID.
+  # Signs in an added Antigravity account with the packaged command. Returns the
+  # account's ID.
   defp onboard_added!(ctx) do
-    begun =
-      dispatch!(ctx, "onboard", %{
-        provider: "antigravity",
-        phase: "begin",
-        kind: "subscription",
-        account: "new",
-        label: "Second"
-      })
+    onboard!(ctx, ["--account", "new", "--label", "Second"])
 
-    home = begun["stagingPath"] || begun["staging_path"]
-    lease = begun["leaseId"] || begun["lease_id"]
-    id = begun["accountId"] || begun["account_id"]
-    assert is_binary(home) and is_binary(lease) and is_binary(id), "begin: #{inspect(begun)}"
-    token = Path.join([home, ".gemini", "antigravity-cli", "antigravity-oauth-token"])
-    File.mkdir_p!(Path.dirname(token))
-    File.write!(token, @placeholder)
-    File.chmod!(token, 0o600)
+    [%{"id" => id}] =
+      Substrate.query(
+        ctx.base_dir,
+        "SELECT id FROM provider_accounts WHERE harness='antigravity' AND label='Second'"
+      )
 
-    finished =
-      dispatch!(ctx, "onboard", %{
-        provider: "antigravity",
-        phase: "finish",
-        kind: "subscription",
-        account: id,
-        leaseId: lease
-      })
-
-    assert finished["status"] == "onboarded", "finish: #{inspect(finished)}"
     id
   end
 
-  defp dispatch!(ctx, verb, params) do
-    {:ok, _} = Application.ensure_all_started(:inets)
-    {:ok, token} = Substrate.cli_token(ctx.base_dir)
-    body = %{verb: verb, params: params, asUser: ctx.client.user_id}
+  # The person pastes the code Google's page gave them into the command.
+  defp onboard!(ctx, args \\ []) do
+    argv =
+      [Path.join(ctx.base_dir, "bin/tightbeam"), "onboard", "antigravity"] ++
+        args ++ ["--as-user", ctx.client.user_id]
 
-    {:ok, {{_, status, _}, _headers, response}} =
-      :httpc.request(
-        :post,
-        {~c"http://127.0.0.1:#{ctx.sandbox.port}/agent/dispatch",
-         [
-           {~c"authorization", ~c"Bearer #{token}"},
-           {~c"x-tightbeam-cli-version",
-            String.to_charlist(Tightbeam.CliCompatibility.required_version())}
-         ], ~c"application/json", JSON.encode!(body)},
-        [timeout: 120_000],
-        body_format: :binary
+    {out, code} =
+      System.cmd("/bin/sh", ["-c", ~S(echo e2e-code | "$@"), "sh" | argv],
+        cd: ctx.sandbox.dir,
+        stderr_to_stdout: true,
+        env: cli_env(ctx)
       )
 
-    assert status == 200, "#{verb} answered #{status}: #{response}"
-    decoded = JSON.decode!(response)
-    result = decoded["result"] || decoded
-    refute result["code"], "#{verb} refused: #{response}"
-    result
+    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out, [:append])
+    assert code == 0, "onboard antigravity exited #{code}: #{out}"
+    assert out =~ ~s("status": "onboarded"), "onboard antigravity: #{out}"
   end
 
   defp account_id!(ctx, slot) do
@@ -669,15 +715,19 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
         Path.join(ctx.base_dir, "bin/tightbeam"),
         args ++ ["--as-user", ctx.client.user_id],
         cd: ctx.sandbox.dir,
-        env: [
-          {"HOME", ctx.sandbox.home},
-          {"TMPDIR", ctx.sandbox.tmp},
-          {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
-        ]
+        env: cli_env(ctx)
       )
 
     assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
     out
+  end
+
+  defp cli_env(ctx) do
+    [
+      {"HOME", ctx.sandbox.home},
+      {"TMPDIR", ctx.sandbox.tmp},
+      {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
+    ]
   end
 
   defp account(ctx, machine) do
