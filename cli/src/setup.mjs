@@ -1618,6 +1618,10 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
   try {
     const receipt = jsonFile(receiptPath);
     const gateway = service('gateway', receipt.mode);
+    if (receipt.upgrade && !dryRun && insideGateway(gateway)) {
+      continueOutside();
+      return { ...receipt, upgraded: true };
+    }
     const recovered = Boolean(receipt.upgrade) && !dryRun && await recover(receipt, gateway);
     if (!newer(release?.tag, receipt.tag)) {
       if (recovered) await afterUpgrade(receipt);

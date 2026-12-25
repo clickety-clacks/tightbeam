@@ -437,8 +437,9 @@ if (process.env.UPGRADE_CASE) {
   }
 
   // An agent inside Tightbeam hands the upgrade to a process that outlives the gateway.
-  {
-    const seen = run('inside', ['upgrade']);
+  // So does one that first has to finish an upgrade that was killed.
+  for (const prepare of [undefined, killed(false), killed(true, 'DELETE FROM work;')]) {
+    const seen = run('inside', ['upgrade'], prepare);
     assert.equal(seen.status, 0, seen.stderr);
     assert.equal(seen.commands.length, 1);
     assert.match(seen.commands[0], /^systemd-run --user .*--setenv=TIGHTBEAM_UPGRADE_OUTSIDE=1 .*\/bin\/tightbeam upgrade$/);
