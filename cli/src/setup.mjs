@@ -280,10 +280,15 @@ function service(kind, mode) {
         try {
           execute('systemctl', [...systemctl, 'stop', linuxName]);
         } catch (error) {
-          // Ctrl-C ends systemctl, not the stop it asked for. Wait for that.
-          while (/^ActiveState=deactivating$|^Job=[1-9]/m.test(command('systemctl',
-            [...systemctl, 'show', linuxName, '--property=ActiveState,Job']).stdout ?? '')) sleepSync(250);
-          if (this.process().pid) throw error;
+          // Ctrl-C ends systemctl, not the stop it asked for. Wait for that, and
+          // go on only when systemd says that the service has stopped.
+          let state;
+          do {
+            if (state) sleepSync(250);
+            const result = command('systemctl', [...systemctl, 'show', linuxName, '--property=ActiveState,Job']);
+            state = result.status === 0 ? result.stdout : '';
+          } while (/^ActiveState=deactivating$|^Job=[1-9]/m.test(state));
+          if (!/^ActiveState=(?:inactive|failed)$/m.test(state)) throw error;
           return error.signal;
         }
         return undefined;
@@ -1336,13 +1341,16 @@ async function gatewayAnswers(gateway, receipt, version, interrupted = () => fal
 
 // Removes a backup an upgrade made, and nothing else that is in its directory.
 function removeBackup(directory) {
+  const entry = fs.lstatSync(directory, { throwIfNoEntry: false });
+  if (!entry) return;
+  if (!entry.isDirectory()) throw new Error(`${directory} is not a backup directory.`);
   for (const name of ['state.db', 'state.db-journal', 'state.db-wal', 'state.db-shm', 'build-owner.json']) {
     fs.rmSync(path.join(directory, name), { force: true });
   }
   try {
     fs.rmdirSync(directory);
   } catch (error) {
-    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+    if (!['ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
   }
 }
 
@@ -1396,7 +1404,10 @@ async function rollBack(receipt, gateway, recovering = false) {
     restoreDatabase(directory, recovering);
     selectBuild(receipt.mode, receipt.upgrade.previous);
   }
-  if (!gateway.process().pid) gateway.launch();
+  if (!gateway.process().pid) {
+    // Whether it runs is settled below; without a stop it may never have ended.
+    try { gateway.launch(); } catch (error) { console.error(error.message); }
+  }
   // Nothing below may keep the old build from running.
   delete receipt.upgrade;
   try {
@@ -1409,7 +1420,8 @@ async function rollBack(receipt, gateway, recovering = false) {
 }
 
 // Finishes or undoes an upgrade that was killed. Its new build may have been
-// used since, so that is started again before its database is given up.
+// used since, so that is started again before its database is given up. Returns
+// whether the upgrade is now done.
 async function recover(receipt, gateway) {
   if (switched(receipt) && (gateway.process().pid || fs.existsSync(path.join(backups, receipt.tag, 'state.db')))) {
     let works = true;
@@ -1421,10 +1433,33 @@ async function recover(receipt, gateway) {
     }
     if (works) {
       finishUpgrade(receipt);
-      return;
+      return true;
     }
   }
   await rollBack(receipt, gateway, true);
+  return false;
+}
+
+// What follows once the new build runs. None of it can fail the upgrade.
+async function afterUpgrade(receipt) {
+  console.log(`Tightbeam ${named(receipt.tag)} is running.`);
+  try {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tightbeam-upgrade-'));
+    try {
+      await updateChat(receipt, scratch);
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  } catch (error) {
+    console.error(`Tightbeam Chat was not updated: ${error.message}`);
+  }
+  const brew = brewPrefix(payload);
+  if (brew && receipt.mode === 'quick') registerWatcher(brew);
+  try {
+    await reportSatellites(receipt);
+  } catch (error) {
+    console.error(`Could not check for other machines: ${errorReason(error)}`);
+  }
 }
 
 // Records the upgrade as done, and keeps this build and the one before it.
@@ -1438,7 +1473,13 @@ function finishUpgrade(receipt) {
 
   const real = (file) => { try { return fs.realpathSync(file); } catch { return undefined; } };
   const inUse = [payload, quickCurrent, previous].map(real);
-  const list = (directory) => { try { return fs.readdirSync(directory); } catch { return []; } };
+  const list = (directory) => {
+    try {
+      return fs.readdirSync(directory, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map(({ name }) => name);
+    } catch {
+      return [];
+    }
+  };
   const remove = (directory, action) => {
     try {
       action();
@@ -1577,8 +1618,11 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
   try {
     const receipt = jsonFile(receiptPath);
     const gateway = service('gateway', receipt.mode);
-    if (receipt.upgrade && !dryRun) await recover(receipt, gateway);
-    if (!newer(release?.tag, receipt.tag)) return receipt;
+    const recovered = Boolean(receipt.upgrade) && !dryRun && await recover(receipt, gateway);
+    if (!newer(release?.tag, receipt.tag)) {
+      if (recovered) await afterUpgrade(receipt);
+      return { ...receipt, upgraded: recovered };
+    }
     // The watcher can fire again without a new release, and a failed attempt
     // restarts Tightbeam, so only a person tries the same release again.
     if (ifInstalled && receipt.failed === release.tag) return receipt;
@@ -1649,18 +1693,7 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
       }
 
       finishUpgrade(receipt);
-      console.log(`Tightbeam ${named(release.tag)} is running.`);
-      try {
-        await updateChat(receipt, scratch);
-      } catch (error) {
-        console.error(`Tightbeam Chat was not updated: ${error.message}`);
-      }
-      if (brew && receipt.mode === 'quick') registerWatcher(brew);
-      try {
-        await reportSatellites(receipt);
-      } catch (error) {
-        console.error(`Could not check for other machines: ${errorReason(error)}`);
-      }
+      await afterUpgrade(receipt);
     } finally {
       fs.rmSync(scratch, { recursive: true, force: true });
     }

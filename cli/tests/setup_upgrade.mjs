@@ -47,6 +47,16 @@ if (process.env.UPGRADE_CASE) {
     if (file === 'npx') { record(`npx ${args.join(' ')}`); return { status: 0 }; }
     assert.equal(file, 'systemctl', `unexpected ${file} ${args}`);
     const verb = args[1];
+    if (scenario === 'no manager') {
+      // No user bus: every systemctl fails, and the gateway keeps running and writing.
+      record(verb);
+      if (verb === 'start') {
+        const db = new DatabaseSync(database);
+        db.exec("INSERT INTO work VALUES ('since')");
+        db.close();
+      }
+      return { status: 1, stdout: '' };
+    }
     if (verb === 'show' && args.some((arg) => arg.includes('ActiveState'))) {
       if (draining) draining -= 1;
       else running = false;
@@ -168,6 +178,7 @@ if (process.env.UPGRADE_CASE) {
       owner: fs.readFileSync(at('state/build-owner.json'), 'utf8'),
       builds: list(builds), downloads: list(downloads).map((name) => name.slice(0, 5)), backups: fs.statSync(at('state/upgrade-backups')).isDirectory() ? list('state/upgrade-backups') : [],
       oldBackup: fs.existsSync(at('state/upgrade-backups/v0.0.9+5')) ? list('state/upgrade-backups/v0.0.9+5') : [],
+      elsewhere: fs.existsSync(at('elsewhere')) ? list('elsewhere') : [],
       state: list('state'),
     };
     fs.chmodSync(at(builds), 0o700);
@@ -273,19 +284,32 @@ if (process.env.UPGRADE_CASE) {
     assert.deepEqual([seen.receipt.upgrade, seen.receipt.failed], [undefined, undefined]);
   }
 
+  // A stop that cannot be confirmed changes nothing: the gateway may still be running.
+  {
+    const seen = run('no manager', ['upgrade']);
+    assert.equal(seen.status, 1);
+    assert.match(seen.stderr, /failed: systemctl failed: exit status 1[^]*is running again with its data/);
+    assert.deepEqual(seen.commands, ['stop', 'show', 'show', 'start', 'show']);
+    assert.deepEqual(seen.rows, [{ title: 'kept' }, { title: 'since' }]);
+    assert.deepEqual([seen.current, seen.receipt.upgrade], [commit('a'), undefined]);
+  }
+
   // Pruning leaves what setup did not make.
   {
     const strange = `${builds}/${commit('d')}`;
-    const seen = run('works', ['upgrade'], ({ write }) => {
+    const seen = run('works', ['upgrade'], ({ at, write }) => {
       write(`${strange}/notes`, 'mine');
       write(`${downloads}/${'5'.repeat(64)}`, 'mine');
       write('state/upgrade-backups/v0.0.9+5/notes', 'mine');
+      write('elsewhere/state.db', 'mine');
+      fs.symlinkSync(at('elsewhere'), at('state/upgrade-backups/v0.0.8+4'));
     });
     assert.equal(seen.status, 0, seen.stderr);
     assert.deepEqual(seen.builds, [commit('a'), commit('b'), commit('d')]);
     assert.deepEqual(seen.downloads, ['11111', '33333', '44444', '55555', 'notes']);
-    assert.deepEqual(seen.backups, ['v0.0.9+5', oldTag]);
-    assert.deepEqual(seen.oldBackup, ['notes']);
+    assert.deepEqual(seen.backups, ['v0.0.8+4', 'v0.0.9+5', oldTag]);
+    assert.deepEqual([seen.oldBackup, seen.elsewhere], [['notes'], ['state.db']]);
+    assert.equal(seen.stderr, '');
   }
 
   // Trouble while getting ready never touches the running installation.
@@ -329,10 +353,12 @@ if (process.env.UPGRADE_CASE) {
   }
 
   // The new build ran, was used and was stopped: it starts again with that work.
-  {
-    const seen = run('stopped', ['upgrade', '--if-installed'], killed(true, "INSERT INTO work VALUES ('since');"));
+  for (const args of [['upgrade', '--if-installed'], ['upgrade'], []]) {
+    const seen = run('stopped', args, killed(true, "INSERT INTO work VALUES ('since');"));
     assert.equal(seen.status, 0, seen.stderr);
     assert.deepEqual(seen.commands, ['start tightbeam', `runs ${newTag}`]);
+    // It ends like an upgrade that was not killed.
+    assert.match(seen.stdout, /^Tightbeam 0\.2\.0\+20 is running\.\nTightbeam on far still needs updating/m);
     assert.deepEqual(seen.rows.map(({ title }) => title), ['kept', 'since']);
     assert.deepEqual([seen.receipt.tag, seen.receipt.upgrade], [newTag, undefined]);
   }
