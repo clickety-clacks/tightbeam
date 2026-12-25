@@ -3234,6 +3234,11 @@ defmodule Tightbeam.Schema do
       accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
       firstTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
     );
+    -- Serves the last delivered turn of a model, as
+    -- HarnessHealth.model_last_served_by_other_account_in_txn?/3 asks.
+    CREATE INDEX IF NOT EXISTS turns_delivered_model
+      ON turns (harness, model, modelContext, seq DESC)
+      WHERE status='delivered';
     """)
   end
 
