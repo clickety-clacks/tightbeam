@@ -156,16 +156,17 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
     end
 
     # The satellite's account homes. On Linux the sandbox shows the folders above
-    # what it binds in, and Claude's conversation, kept under the account's home
-    # by its workdir, is the agent's own: any other file there is reached.
+    # what it binds in, and the agent's own conversation, which Claude keeps by
+    # its workdir in the shared account's home: anything else there that is not a
+    # folder, a link included, is reached.
     defp account_home(satellite) do
       homes = Path.join(satellite.base, "homes")
 
       if @mac,
         do: "ls '#{homes}'",
         else: """
-        own=$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')
-        find '#{homes}' -type f ! -path "*/projects/$own/*" | grep .\
+        own="#{homes}/satellite/claude/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"
+        find '#{homes}' ! -type d ! -path "$own/*" | grep .\
         """
     end
 
@@ -198,7 +199,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
       |> Enum.map_join("\n", & &1["content"])
     end
 
-    # Every process of the agent's sandbox names what it was granted there.
+    # Every process of the agent's sandbox names what it was granted there, in the
+    # `tightbeam sandbox-exec` command it runs under, bwrap's on Linux included.
     defp processes(satellite) do
       {out, 0} = System.cmd("ps", ["-A", "-ww", "-o", "command="])
 
