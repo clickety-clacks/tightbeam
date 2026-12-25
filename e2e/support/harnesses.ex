@@ -40,7 +40,7 @@ defmodule Tightbeam.E2E.Harnesses do
   @defaults %{
     "claude" => {"claude-haiku-5-5", "medium"},
     "codex" => {"gpt-5.6-luna", "medium"},
-    "antigravity" => {"auto", "medium"}
+    "antigravity" => {"gemini-helium", "medium"}
   }
 
   @credential_file %{
