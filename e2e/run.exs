@@ -263,12 +263,12 @@ defmodule Tightbeam.E2E.Runner do
     end
   end
 
-  # The release a user upgrades from, for core's upgrade test: fetched,
-  # verified and given its own scripted template once per run. `{:ok, %{package,
-  # scripted}}`, or `{:error, reason}`, which fails that test; nil when the run
-  # has no scripted core test.
+  # The release a user upgrades from, for the core and identity upgrade tests:
+  # fetched, verified and given its own scripted template once per run.
+  # `{:ok, %{package, scripted}}`, or `{:error, reason}`, which fails those
+  # tests; nil when the run has neither area's scripted tests.
   defp previous_release(package, selection, {:ok, _}, harnesses, run_root, out_dir, repo_root) do
-    if "core" in selection.areas do
+    if Enum.any?(~w(core identity), &(&1 in selection.areas)) do
       root = Path.join(run_root, "previous")
 
       try do

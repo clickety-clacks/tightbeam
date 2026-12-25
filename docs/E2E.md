@@ -110,6 +110,11 @@ the map.
   and on the Claude leg one real turn on each of Claude Opus 5.6 and Claude Sonnet 5.6, spawned with an effort, which the
   live catalog must list with all five efforts and a 1M-token context.
   Part of `major` and `full`.
+- **identity** (upgrade): the same previous release, driven through its own
+  CLI, learns a kungfu bundle; the package under test is started on its base
+  as core's upgrade does, then `identity relearn` and `identity apply --all`
+  run. Every archetype must be served the package's own Harklight sections of
+  the operating manual, with no earlier text of a section the release changed.
 - **converse, streams, cancel, queueing, concurrency, slash-commands,
   restart-recovery, wakes**: the client journeys J1–J8 of
   [SMOKE.md](SMOKE.md).
