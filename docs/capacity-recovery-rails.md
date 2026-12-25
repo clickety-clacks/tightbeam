@@ -49,15 +49,19 @@ only when a rail selects it, so ordinary readings store nothing.
 
 A usage-limit episode can lift its hold at the reset and resolve later, after a
 recovery check or a turn succeeds. `harness_recovered` fires at the first and
-not again. The existing `harness_health_hold` event and the
+not again. If a turn hits the limit again after the reset (one window
+reset while another is still used up), the hold is armed again with a new
+reset; that is a new episode, and its own lift or resolution fires again. The existing `harness_health_hold` event and the
 `harness-recovery-main-wake` rail are unchanged.
 
-`harness_recovered` reports one hold ending, not that the harness can run
-work again. Another hold can still stand on the same harness and host: its
-park fence, another open outage, or an open credential problem.
-`event.stillHeld` says which: it is `true` while something else still holds
-the harness there, and `false` when this was the last hold. Read it after
-the lift, so the episode that lifts the last hold reports `false`. A rail
+`harness_recovered` reports one outage ending, not that the harness can run
+work again. Another outage can still stand on the same harness and host:
+another open harness-health outage or an open credential problem.
+`event.stillHeld` says which: it is `true` while another outage still holds
+the harness there, and `false` when this was the last one. It is read after
+the lift, so the last outage to end reports `false`. A park fence on its own,
+such as a process closing or a launch settling, is not an outage and does not
+count; it clears by itself and queued turns wait for it. A rail
 that moves agents back should require `event.stillHeld` to be `false`; the
 event still fires for every episode either way. A credential problem and an
 outage recorded for the same failure are two holds, reported as two episodes.
@@ -107,7 +111,7 @@ Every event carries:
 |---|---|
 | `event.outage` | What was wrong: a harness-health class (`rate-limit-dead`, `auth-dead`, `adapter_unavailable`, `model_unavailable`, `task_crash`, `interrupted-outcome-unknown`, `other`) or `credential`. |
 | `event.reason` | Why it is over: `reset_passed`, `recovery_check_passed`, `turn_succeeded`, `recovery_condition_met`, `hold_expired`, `credential_restored` or `operator_repair`. |
-| `event.stillHeld` | `true` while another hold still blocks the harness on that host (its park fence, another open outage, or an open credential problem), read after this lift; `false` when nothing else holds it. A usage-limit outage whose hold was already lifted at its reset does not count. The summary says so when `true`. |
+| `event.stillHeld` | `true` while another outage still holds the harness on that host (another open harness-health outage or an open credential problem), read after this lift; `false` when this was the last one. A usage-limit outage whose hold was already lifted at its reset does not count, and neither does a park fence on its own. The summary says so when `true`. |
 | `event.openedAt` | When the outage began. |
 | `event.episodeId` | The outage episode. |
 

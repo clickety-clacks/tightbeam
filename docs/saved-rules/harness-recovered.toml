@@ -7,8 +7,8 @@
 # usage limit's hold lifted at its reset, a recovery check passing, a turn
 # succeeding, an unclassified outage's recovery condition met or its hold
 # expiring, restored credentials, or an operator's repair. event.stillHeld is
-# true while another hold still blocks the harness on that host, so the first
-# rail below tells the owner only when the harness is free again. account_recovered fires once per
+# true while another outage still holds the harness on that host, so the
+# first rail below tells the owner only when the last outage has ended. account_recovered fires once per
 # episode on one account: its usage limit cleared, or its rejected sign-in
 # working again. account_recovered needs provider accounts enabled.
 
@@ -23,7 +23,7 @@ when = { op = "and", args = [
 ] }
 english = """
 Trigger: a harness on a host recovers from an outage or has its hold lifted.
-Conditions: the harness has an owner, and no other hold still blocks it on that host.
+Conditions: the harness has an owner, and no other outage still holds it on that host.
 Effect / recipient: one prompt to the owner's Main, once per episode.
 """
 
