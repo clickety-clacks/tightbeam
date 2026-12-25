@@ -35,6 +35,10 @@ ${resource('linux', 'linux-x64')}
 
   def install
     libexec.install Dir["*"]
+    # Homebrew changes some packaged scripts, and an upgraded gateway
+    # takes over a database only from files that match their release. Setup
+    # unpacks this copy.
+    cp cached_download, libexec/"release.tgz"
     bin.install_symlink libexec/"bin/tightbeam"
   end
 

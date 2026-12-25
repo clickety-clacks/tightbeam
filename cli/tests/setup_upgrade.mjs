@@ -27,12 +27,19 @@ if (process.env.UPGRADE_CASE) {
   let pid = 100;
   Object.defineProperty(process, 'platform', { value: 'linux' });
   os.userInfo = () => ({ uid: 1001, gid: 1001, username: 'fixture' });
-  timers.setTimeout = async () => {
+  // Waiting takes no time here, but the clock moves as if it did.
+  let waited = 0;
+  const now = Date.now;
+  Date.now = () => now() + waited;
+  timers.setTimeout = async (milliseconds) => {
+    waited += milliseconds;
     // The manager starts a build that exits again.
     if (running && !answers()) starts += 1;
   };
   const answers = () => build().tag === oldTag || !['broken', 'killed'].includes(scenario);
+  const { spawnSync } = childProcess;
   childProcess.spawnSync = (file, args) => {
+    if (file === 'tar') return spawnSync('tar', args, { env: { PATH: '/usr/bin:/bin' } });
     if (args[0] === '--version') return { status: 0, stdout: '0.2.0\n' };
     if (file === 'systemd-run') { record(`systemd-run ${args.join(' ')}`); return { status: 0 }; }
     if (file === 'npm') return { status: 0, stdout: `${process.env.UPGRADE_NPM}\n` };
@@ -73,6 +80,9 @@ if (process.env.UPGRADE_CASE) {
   const { DatabaseSync } = await import('node:sqlite');
   const source = fs.readFileSync(new URL('../src/setup.mjs', import.meta.url), 'utf8');
 
+  const builds = '.local/share/tightbeam/builds';
+  const downloads = '.local/share/tightbeam-install';
+
   function run(scenario, args, prepare = () => {}, packageTag = newTag, variables = {}) {
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'setup-upgrade-')));
     const at = (...parts) => path.join(home, ...parts);
@@ -84,8 +94,6 @@ if (process.env.UPGRADE_CASE) {
       write(`${directory}/setup-build.json`, JSON.stringify({ tag, commit: commit(letter) }));
       write(`${directory}/bin/tightbeam`, '', 0o755);
     };
-    const builds = '.local/share/tightbeam/builds';
-    const downloads = '.local/share/tightbeam-install';
     makeBuild(`${builds}/${commit('a')}`, oldTag, 'a');
     makeBuild(`${builds}/${commit('0')}`, 'v0.0.9+5', '0');
     makeBuild(`${downloads}/${'1'.repeat(64)}`, oldTag, 'a');
@@ -134,6 +142,7 @@ if (process.env.UPGRADE_CASE) {
       commands: fs.readFileSync(log, 'utf8').split('\n').filter(Boolean),
       receipt: JSON.parse(fs.readFileSync(at('state/setup.json'), 'utf8')),
       receiptText: fs.readFileSync(at('state/setup.json'), 'utf8'),
+      program: fs.readFileSync(at('.local/share/tightbeam/current/bin/tightbeam'), 'utf8'),
       current: path.basename(fs.readlinkSync(at('.local/share/tightbeam/current'))),
       unit: fs.readFileSync(at(unit), 'utf8'),
       owner: fs.readFileSync(at('state/build-owner.json'), 'utf8'),
@@ -276,6 +285,21 @@ if (process.env.UPGRADE_CASE) {
     assert.match(seen.commands[0], /^systemd-run --user .*--setenv=TIGHTBEAM_UPGRADE_OUTSIDE=1 .*\/bin\/tightbeam upgrade$/);
     assert.match(seen.stdout, /continues in the background/);
     assert.equal(seen.receiptText, seen.before);
+  }
+
+  // Homebrew changes some scripts in its package; the release archive in it is what gets installed.
+  {
+    const seen = run('works', [], ({ at, write, makeBuild }) => {
+      makeBuild('release/tightbeam', newTag, 'b');
+      write('release/tightbeam/bin/tightbeam', 'as released', 0o755);
+      const packaged = at(downloads, '4'.repeat(64));
+      const made = childProcess.spawnSync('tar', ['-czf', path.join(packaged, 'release.tgz'), '-C', at('release'), 'tightbeam']);
+      assert.equal(made.status, 0);
+      fs.writeFileSync(path.join(packaged, 'bin/tightbeam'), 'changed by Homebrew');
+    });
+    assert.equal(seen.status, 0, seen.stderr);
+    assert.equal(seen.current, commit('b'));
+    assert.equal(seen.program, 'as released');
   }
 
   // A versioned Homebrew Node path in the service file becomes Homebrew's stable one.

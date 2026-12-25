@@ -525,8 +525,16 @@ function copyQuick(payload, release) {
   if (!fs.existsSync(target)) {
     const staging = fs.mkdtempSync(path.join(builds, '.stage-'));
     try {
-      fs.cpSync(payload, staging, { recursive: true, verbatimSymlinks: true });
-      fs.renameSync(staging, target);
+      // Homebrew changes some scripts in its own copy, so its package also
+      // carries the release archive.
+      const archive = path.join(payload, 'release.tgz');
+      if (fs.existsSync(archive)) {
+        run('tar', ['-xzf', archive, '-C', staging]);
+        fs.renameSync(path.join(staging, 'tightbeam'), target);
+      } else {
+        fs.cpSync(payload, staging, { recursive: true, verbatimSymlinks: true });
+        fs.renameSync(staging, target);
+      }
     } finally {
       fs.rmSync(staging, { recursive: true, force: true });
     }
@@ -1231,7 +1239,7 @@ async function sqlite() {
 
 // One upgrade at a time. SQLite's file lock ends with the process that holds
 // it, so an upgrade that was killed leaves nothing to clean up.
-async function upgradeLock() {
+async function upgradeLock(quiet) {
   const { DatabaseSync } = await sqlite();
   const lock = new DatabaseSync(path.join(base, 'upgrade.lock'));
   for (let waiting = false; ; waiting = true) {
@@ -1240,7 +1248,7 @@ async function upgradeLock() {
       return () => lock.close();
     } catch (error) {
       if (error.errcode !== 5) throw error;
-      if (!waiting) console.log('Another Tightbeam upgrade is running. Waiting for it to finish.');
+      if (!waiting && !quiet) console.log('Another Tightbeam upgrade is running. Waiting for it to finish.');
       await delay(1000);
     }
   }
@@ -1462,7 +1470,7 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
   if (account.uid === 0) throw new Error('Run this from your ordinary user account. An upgrade requests sudo when needed.');
   if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('Install Node.js 24 or later and run this again.');
   const release = ownRelease();
-  const unlock = dryRun ? () => {} : await upgradeLock();
+  const unlock = dryRun ? () => {} : await upgradeLock(ifInstalled);
   try {
     const receipt = jsonFile(receiptPath);
     const gateway = service('gateway', receipt.mode);
