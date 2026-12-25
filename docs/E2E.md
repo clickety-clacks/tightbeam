@@ -177,7 +177,9 @@ the map.
   session each rail names once, readings further down nothing more, and a
   rise back through 50% once. While the harness is held on a usage limit no
   recovery prompt is sent; once the hold lifts the owner's Main gets one for
-  the episode, still one after it resolves. Without the rails, none of these
+  the episode, still one after it resolves. While another hold (an
+  unclassified outage) also stands on the harness, that rail stays quiet, and
+  it prompts once when the last hold lifts. Without the rails, none of these
   prompts anyone. An agent moved between accounts while a background task it
   started is still running must keep its conversation, leave one copy running,
   and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account

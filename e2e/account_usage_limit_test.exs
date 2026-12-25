@@ -8,6 +8,7 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   import Tightbeam.E2E.Accounts
 
   alias Tightbeam.ClientE2E.Substrate
+  alias Tightbeam.E2E
   alias Tightbeam.E2E.Sandbox
 
   @moduletag timeout: 30 * 60_000
@@ -157,10 +158,12 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     since = System.system_time(:millisecond)
 
     ctx =
-      hold!(ctx, other, "B", "D", fn ->
-        assert prompts(ctx, main, @harness_back) == 0, failure(ctx, "told while held")
-        refresh!(ctx)
-      end)
+      hold!(ctx, other, "B", "D",
+        while_held: fn ->
+          assert prompts(ctx, main, @harness_back) == 0, failure(ctx, "told while held")
+          refresh!(ctx)
+        end
+      )
 
     told!(ctx, other, @low_20, 2)
     told!(ctx, main, @low_5, 2)
@@ -185,6 +188,22 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     assert prompts(ctx, other, @account_back) == length(cleared_limits(ctx, since)),
            failure(ctx, "account recoveries: #{inspect(told(ctx, other, @account_back))}")
 
+    # The account runs out again, and while it is held another hold stands on
+    # the harness. The rail says nothing while either remains, even once
+    # usage is back and the usage-limit hold's reset has passed, and tells
+    # the owner's Main once when the last one lifts.
+    ctx =
+      hold!(ctx, other, "E", "F",
+        while_held: fn -> Process.put(:other_hold, other_hold!(ctx)) end,
+        usage_back: fn ->
+          Process.sleep(30_000)
+          assert prompts(ctx, main, @harness_back) == 1, failure(ctx, "told while still held")
+          resolve_other!(ctx, Process.get(:other_hold))
+        end
+      )
+
+    told!(ctx, main, @harness_back, 2)
+    settled!(ctx, [{main, @harness_back, 2}])
     assert_rows(ctx, rows)
   end
 
@@ -207,15 +226,16 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   # is held. Claude's refusal names a reset 90 seconds on, and usage returns just
   # before it, so the hold is lifted at the reset and then resolved by the
   # turns that run. Both messages are answered.
-  defp hold!(ctx, other, letter, other_letter, while_held \\ fn -> :ok end) do
+  defp hold!(ctx, other, letter, other_letter, opts \\ []) do
     held = Enum.count(holds(ctx), &(&1 == "resolved"))
     out_at = out!(ctx)
     wake(ctx, other, other_letter)
     ctx = post(ctx, letter)
     assert await(fn -> "open" in holds(ctx) end), failure(ctx, "no hold")
-    while_held.()
+    Keyword.get(opts, :while_held, fn -> :ok end).()
     Process.sleep(max(0, out_at + 80_000 - System.system_time(:millisecond)))
     script!(ctx, [])
+    Keyword.get(opts, :usage_back, fn -> :ok end).()
 
     assert await(fn -> Enum.count(holds(ctx), &(&1 == "resolved")) == held + 1 end),
            failure(ctx, "still on hold")
@@ -236,6 +256,73 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     script!(ctx, [shared()], [], %{"claude_account_reset_after_seconds" => %{shared() => 90}})
     at
   end
+
+  @other_condition "the e2e probe answers"
+
+  # Another hold on the harness: an outage no known class names, as an agent
+  # reports one. Returns its incident.
+  defp other_hold!(ctx) do
+    out =
+      cli!(ctx, [
+        "harness-health-observe-other",
+        "--harness",
+        ctx.leg.harness,
+        "--host",
+        E2E.machine(),
+        "--source-session",
+        ctx.main_key,
+        "--description",
+        "The e2e probe fails",
+        "--evidence-mode",
+        "probe_digest",
+        "--output-digest",
+        sha256("failed"),
+        "--observed-state",
+        "failing",
+        "--exact-probe",
+        "e2e probe",
+        "--recovery-condition",
+        @other_condition,
+        "--not-known-class",
+        "an e2e stand-in",
+        "--valid-until",
+        to_string(System.system_time(:millisecond) + :timer.hours(1)),
+        "--world-status",
+        "PROVEN",
+        "--redaction-confirmed",
+        "--key",
+        "e2e-other-hold"
+      ])
+
+    assert %{"incident" => %{"id" => id}} = JSON.decode!(out), out
+    id
+  end
+
+  defp resolve_other!(ctx, incident) do
+    cli!(ctx, [
+      "harness-health-resolve-other",
+      "--harness",
+      ctx.leg.harness,
+      "--host",
+      E2E.machine(),
+      "--incident",
+      incident,
+      "--observed-state",
+      "answering",
+      "--exact-probe",
+      "e2e probe",
+      "--output-digest",
+      sha256("answered"),
+      "--recovery-condition-digest",
+      sha256(@other_condition),
+      "--cause",
+      "the e2e probe answers again",
+      "--key",
+      "e2e-other-hold-resolved"
+    ])
+  end
+
+  defp sha256(text), do: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower)
 
   # The shared account's limits cleared since `since`.
   defp cleared_limits(ctx, since) do
