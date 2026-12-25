@@ -56,6 +56,8 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
 
   test "with no other account to go to, the hold lifts by itself when usage returns", context do
     {ctx, rows, other} = start(context, switching: "on")
+    # The organization's account rail names the other agent.
+    ctx = restart_with_rails!(ctx, other, ["harness-recovered"])
 
     # Tightbeam has read that the other account is out, so it is never tried.
     script!(ctx, [shared(), second()])
@@ -65,6 +67,25 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     hold_lifts!(ctx)
     refused_ran!(ctx, shared())
     queued_ran!(ctx, other, shared())
+
+    # The other account's usage returns too. Each account limit that cleared is
+    # told to the agent the rail names once, and once only after usage is read
+    # again.
+    script!(ctx, [])
+    refresh!(ctx)
+
+    assert await(fn ->
+             cleared = cleared_limits(ctx, 0)
+             cleared != [] and prompts(ctx, other, @account_back) == length(cleared)
+           end),
+           failure(
+             ctx,
+             "account recoveries #{inspect(told(ctx, other, @account_back))} for cleared " <>
+               "limits #{inspect(cleared_limits(ctx, 0))}"
+           )
+
+    refresh!(ctx)
+    settled!(ctx, [{other, @account_back, length(cleared_limits(ctx, 0))}])
     assert_rows(ctx, rows)
   end
 
@@ -131,7 +152,12 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
         text <- [@low_20, @low_5, @back, @harness_back, @account_back],
         do: assert(prompts(ctx, session, text) == 0, "#{session} was told #{text} with no rail")
 
-    ctx = restart_with_rails!(ctx, other)
+    ctx =
+      restart_with_rails!(ctx, other, [
+        "capacity-low",
+        "capacity-replenished",
+        "harness-recovered"
+      ])
 
     # Remaining drops to 15%: the named session is told once, and readings
     # further down tell it nothing more. At 3%, the owner's Main is told.
@@ -183,27 +209,33 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     if ctx.leg.harness == "claude",
       do: assert(lifted_at_reset(ctx, since) != [], failure(ctx, "not lifted at the reset"))
 
-    # Each of the account's limits that cleared is told to the named session
-    # once.
-    assert prompts(ctx, other, @account_back) == length(cleared_limits(ctx, since)),
-           failure(ctx, "account recoveries: #{inspect(told(ctx, other, @account_back))}")
-
-    # The account runs out again, and while it is held another hold stands on
-    # the harness. The rail says nothing while either remains, even once
-    # usage is back and the usage-limit hold's reset has passed, and tells
-    # the owner's Main once when the last one lifts.
+    # The account runs out again, and while it is held another outage stands on
+    # the harness. The rail says nothing while either remains, nor when the
+    # usage-limit hold ends with the other still open, and tells the owner's
+    # Main once when the last one ends.
     ctx =
       hold!(ctx, other, "E", "F",
         while_held: fn -> Process.put(:other_hold, other_hold!(ctx)) end,
-        usage_back: fn ->
-          Process.sleep(30_000)
-          assert prompts(ctx, main, @harness_back) == 1, failure(ctx, "told while still held")
+        usage_back: fn ended? ->
+          assert await(ended?), failure(ctx, "the usage-limit hold did not end")
+          settled!(ctx, [{main, @harness_back, 1}])
           resolve_other!(ctx, Process.get(:other_hold))
         end
       )
 
     told!(ctx, main, @harness_back, 2)
     settled!(ctx, [{main, @harness_back, 2}])
+
+    # On Claude, whose refusal names its reset: usage is still out when the
+    # first reset passes, a turn hits the limit again and the hold is armed
+    # again; usage returns before the next reset. Each armed hold that ends is
+    # its own episode, so the owner's Main is told twice.
+    if ctx.leg.harness == "claude" do
+      hold!(ctx, other, "G", "H", rearm: true)
+      told!(ctx, main, @harness_back, 4)
+      settled!(ctx, [{main, @harness_back, 4}])
+    end
+
     assert_rows(ctx, rows)
   end
 
@@ -223,9 +255,12 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   end
 
   # The shared login runs out with two agents' messages waiting, so the harness
-  # is held. Claude's refusal names a reset 90 seconds on, and usage returns just
-  # before it, so the hold is lifted at the reset and then resolved by the
-  # turns that run. Both messages are answered.
+  # is held. Usage returns once the hold opens. Claude's refusal names a reset
+  # well after that, so its hold is lifted at the reset and then resolved by
+  # the turns that run. With `rearm: true` usage stays out past the first
+  # reset, so a turn hits the limit again and the hold is armed again, and
+  # returns before the next. `usage_back` runs once usage is back, and gets
+  # whether the usage-limit hold has ended. Both messages are answered.
   defp hold!(ctx, other, letter, other_letter, opts \\ []) do
     held = Enum.count(holds(ctx), &(&1 == "resolved"))
     out_at = out!(ctx)
@@ -233,9 +268,19 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     ctx = post(ctx, letter)
     assert await(fn -> "open" in holds(ctx) end), failure(ctx, "no hold")
     Keyword.get(opts, :while_held, fn -> :ok end).()
-    Process.sleep(max(0, out_at + 80_000 - System.system_time(:millisecond)))
+
+    if opts[:rearm] do
+      assert await(fn -> rearmed?(ctx, out_at) end), failure(ctx, "the hold was not armed again")
+    end
+
     script!(ctx, [])
-    Keyword.get(opts, :usage_back, fn -> :ok end).()
+
+    ended? = fn ->
+      lifted_at_reset(ctx, out_at) != [] or
+        Enum.count(holds(ctx), &(&1 == "resolved")) > held
+    end
+
+    Keyword.get(opts, :usage_back, fn _ -> :ok end).(ended?)
 
     assert await(fn -> Enum.count(holds(ctx), &(&1 == "resolved")) == held + 1 end),
            failure(ctx, "still on hold")
@@ -247,6 +292,16 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     end
 
     ctx
+  end
+
+  # A turn hit the limit after the hold was first lifted at its reset.
+  defp rearmed?(ctx, since) do
+    Substrate.query(ctx.base_dir, """
+    SELECT 1 FROM harness_health_observations
+    WHERE failureClass='rate-limit-dead' AND evidenceKind='terminal-failure'
+      AND observedAt > (SELECT MIN(ts) FROM lifecycle_events
+                        WHERE kind='rate_limit_hold_released' AND ts >= #{since})
+    """) != []
   end
 
   # The shared login is out of usage until 90 seconds from now (on Claude, which
@@ -324,12 +379,12 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
 
   defp sha256(text), do: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower)
 
-  # The shared account's limits cleared since `since`.
+  # The account limits cleared, of those recorded since `since`.
   defp cleared_limits(ctx, since) do
     Substrate.query(
       ctx.base_dir,
-      "SELECT id, clearCause FROM account_limits WHERE accountId='#{ctx.accounts[shared()]}' " <>
-        "AND clearedAt IS NOT NULL AND observedAt >= #{since}"
+      "SELECT id, accountId, clearCause FROM account_limits " <>
+        "WHERE clearedAt IS NOT NULL AND observedAt >= #{since}"
     )
   end
 
@@ -350,13 +405,13 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
 
   # The organization commits the docs/saved-rules examples to its own
   # identity, with the named recipient filled in.
-  defp restart_with_rails!(ctx, named) do
+  defp restart_with_rails!(ctx, named, rails) do
     {:ok, sandbox} =
       Sandbox.restart(ctx.sandbox, fn ->
         identity = Path.join(ctx.base_dir, "identity")
         File.mkdir_p!(Path.join(identity, "rules"))
 
-        for rail <- ["capacity-low", "capacity-replenished", "harness-recovered"] do
+        for rail <- rails do
           relative = "rules/#{rail}.toml"
 
           text =
@@ -370,7 +425,7 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
           git!(identity, ["add", relative])
         end
 
-        git!(identity, ["commit", "-q", "-m", "Add capacity and recovery rails"])
+        git!(identity, ["commit", "-q", "-m", "Add the organization's rails"])
         :ok
       end)
 

@@ -179,8 +179,10 @@ the map.
   recovery prompt is sent; once the hold lifts the owner's Main gets one for
   the episode, still one after it resolves. While another hold (an
   unclassified outage) also stands on the harness, that rail stays quiet, and
-  it prompts once when the last hold lifts. Without the rails, none of these
-  prompts anyone. An agent moved between accounts while a background task it
+  it prompts once when the last hold lifts. On Claude, a usage limit hit again
+  after its reset is a new episode, with its own prompt. Without the rails,
+  none of these prompts anyone. With every account out, each account limit
+  that clears prompts the session the example account rail names once. An agent moved between accounts while a background task it
   started is still running must keep its conversation, leave one copy running,
   and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account
   and conversation through a gateway restart, and answer the messages it
