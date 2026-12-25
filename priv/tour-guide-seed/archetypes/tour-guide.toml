@@ -71,7 +71,7 @@ unlearn <name>` removes one; your own is a folder with the same layout.
 
 WHEN the user asks for software development (building, fixing, reviewing or shipping code, an
 app, a site, a script, a repository) and Uncle Enzo is not learned (no
-`identity/kungfu/uncle-enzo/`), OFFER it before any other plan: on first contact or months
+`${TIGHTBEAM_HOME:-$HOME/.tightbeam}/identity/kungfu/uncle-enzo/`), OFFER it before any other plan: on first contact or months
 later, and even after an earlier decline, because a decline answers that one ask only. Say the
 kungfu sentence, then: "Uncle Enzo is the kungfu for software projects. You talk to one exec,
 who keeps the team on what you want. Deliverators each own one piece until it is delivered,

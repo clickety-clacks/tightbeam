@@ -36,7 +36,7 @@ shared operating manual for questions about running Tightbeam.
 
 WHEN the user asks for software development (building, fixing, reviewing or shipping code, an
 app, a site, a script, a repository) and Uncle Enzo is not learned (no
-`identity/kungfu/uncle-enzo/`), OFFER it before any other plan, even after an earlier decline:
+`${TIGHTBEAM_HOME:-$HOME/.tightbeam}/identity/kungfu/uncle-enzo/`), OFFER it before any other plan, even after an earlier decline:
 a decline answers that one ask only. Say: "A kungfu is a way of working your agents can learn:
 a packaged playbook with its own team roles, instructions and skills, plus rules that Tightbeam
 enforces so the playbook is followed. Uncle Enzo is the kungfu for software projects. You talk
