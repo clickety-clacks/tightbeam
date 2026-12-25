@@ -205,8 +205,11 @@ the map.
   the package under test, the published Harklight Server release marked
   latest (tarball checked against its `SHA256SUMS`) and the `harklight-agent`
   bundled in the package as the Agent under test. It runs the compatibility
-  set and the scenarios `quiet-conversations`, `shared-feed` and
-  `agent-stderr` at the same time, and records one result row per operation, named
+  set and the long scenarios listed in `e2e/harklight_test.exs` (among them
+  `setup-naming`, which connects Tightbeam to the self-hosted Server through
+  browser setup, `accounts`, another person's account and reset recovery, and
+  `decision-relay`, the decision-request relay round trip) one after another,
+  and records one result row per operation, named
   `<run>: <operation>`. Its session's model is a local fake on Tightbeam's
   local-model provider, so it needs no harness leg or credential and runs
   even when no leg can. The run's `harklight` block records the Server tag
@@ -221,6 +224,9 @@ the map.
   - `shared-feed` tests an Agent feature that needs a bundled Agent 0.2.22
     or newer. For a package that bundles an older Agent, its run is recorded
     as `not_applicable` with that reason; from 0.2.22 on it runs and counts.
+  - `setup-naming` needs a bundled Agent 0.2.28 or newer, and `accounts` and
+    `decision-relay` 0.2.30 or newer; for an older one each is recorded as
+    `not_applicable`. All three need the stack fixture from the Server release.
   - The Harklight releases are Linux x86_64. On another platform each
     harklight run is recorded as `not_applicable`, which never affects the
     status.

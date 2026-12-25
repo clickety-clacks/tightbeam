@@ -154,6 +154,13 @@ paths = [
   "compat/harklight/**",
   "e2e/harklight_test.exs",
   "e2e/support/harklight.ex",
+  "lib/tightbeam/decision_relay*.ex",
+  "cli/src/decision_relay.rs",
+  "lib/tightbeam/people_*.ex",
+  "packaging/relay-source/**",
+  "packaging/relay-runtime/**",
+  "packaging/relay-payload.py",
+  "packaging/stage-optional-relay.sh",
 ]
 
 [area.workspace-cleanup]
