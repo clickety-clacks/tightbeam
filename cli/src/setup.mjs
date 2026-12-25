@@ -675,7 +675,8 @@ async function setup() {
   const flags = options();
   let { mode } = flags;
   const installed = jsonFile(receiptPath);
-  if (installed?.main && newer(ownRelease()?.tag, installed.tag) && [undefined, installed.mode].includes(mode) &&
+  if (installed?.main) mode ??= installed.mode;
+  if (installed?.main && newer(ownRelease()?.tag, installed.tag) && mode === installed.mode &&
     ['quick', 'full'].includes(installed.mode) && fs.existsSync(service('gateway', installed.mode).file)) {
     await upgrade({ dryRun: flags.dryRun });
     return;
@@ -1344,6 +1345,7 @@ function finishUpgrade(receipt) {
   const before = receipt.tag;
   Object.assign(receipt, { version, tag });
   delete receipt.upgrade;
+  delete receipt.failed;
   saveReceipt(receipt);
 
   const real = (file) => { try { return fs.realpathSync(file); } catch { return undefined; } };
@@ -1485,6 +1487,9 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
       }
     }
     if (!newer(release?.tag, receipt.tag)) return receipt;
+    // The watcher can fire again without a new release, and a failed attempt
+    // restarts Tightbeam, so only a person tries the same release again.
+    if (ifInstalled && receipt.failed === release.tag) return receipt;
 
     const brew = brewPrefix(payload);
     if (dryRun) {
@@ -1537,10 +1542,16 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
       } catch (error) {
         console.error(`The upgrade to ${named(release.tag)} failed: ${error.message}`);
         console.log(`Putting Tightbeam ${named(receipt.tag)} back.`);
+        if (!interrupted) receipt.failed = release.tag;
         try {
           await rollBack(receipt, gateway);
         } catch (failure) {
           throw new Error(`Tightbeam ${named(receipt.tag)} could not be started again: ${failure.message} Its log: ${gateway.log}. Run tightbeam upgrade to try again.`);
+        }
+        try {
+          saveReceipt(receipt);
+        } catch (failure) {
+          console.error(`Could not record the failed upgrade: ${errorReason(failure)}`);
         }
         throw new Error(`Tightbeam ${named(receipt.tag)} is running again with its data. The service log: ${gateway.log}`);
       } finally {

@@ -36,7 +36,7 @@ if (process.env.UPGRADE_CASE) {
     // The manager starts a build that exits again.
     if (running && !answers()) starts += 1;
   };
-  const answers = () => build().tag === oldTag || !['broken', 'killed'].includes(scenario);
+  const answers = () => build().tag === oldTag || !['broken', 'killed', 'interrupted'].includes(scenario);
   const { spawnSync } = childProcess;
   childProcess.spawnSync = (file, args) => {
     if (file === 'tar') return spawnSync('tar', args, { env: { PATH: '/usr/bin:/bin' } });
@@ -61,6 +61,7 @@ if (process.env.UPGRADE_CASE) {
         db.close();
         fs.writeFileSync(`${database}-shm`, 'stale');
         fs.writeFileSync(path.join(base, 'build-owner.json'), 'new');
+        if (scenario === 'interrupted') process.emit('SIGTERM');
       }
     }
     return { status: 0 };
@@ -189,7 +190,34 @@ if (process.env.UPGRADE_CASE) {
   }
 
   // A build that keeps stopping: the old one comes back with its data, rows in the write-ahead log included.
-  restored(run('broken', []), 'broken');
+  {
+    const seen = run('broken', ['upgrade', '--if-installed']);
+    restored(seen, 'broken');
+    assert.equal(seen.receipt.failed, newTag);
+  }
+
+  // An interrupted upgrade is undone too, but says nothing about the release.
+  {
+    const seen = run('interrupted', ['upgrade', '--if-installed']);
+    restored(seen, 'interrupted');
+    assert.equal(seen.receipt.failed, undefined);
+  }
+
+  // The watcher does not try a release again after it failed. A person does, and the watcher tries a newer one.
+  {
+    const failed = (tag) => ({ at, write }) => write('state/setup.json',
+      JSON.stringify({ ...JSON.parse(fs.readFileSync(at('state/setup.json'), 'utf8')), failed: tag }));
+    const skipped = run('works', ['upgrade', '--if-installed'], failed(newTag));
+    assert.deepEqual([skipped.status, skipped.stdout, skipped.stderr, skipped.commands], [0, '', '', []]);
+    assert.equal(skipped.receiptText, skipped.before);
+    for (const [args, tag] of [[['upgrade'], newTag], [[], newTag], [['upgrade', '--if-installed'], 'v0.1.5+15']]) {
+      const seen = run('works', args, failed(tag));
+      const label = `${args.join(' ')} after ${tag}`;
+      assert.equal(seen.status, 0, `${label}: ${seen.stderr}`);
+      assert.deepEqual(seen.commands, upgradeCommands, label);
+      assert.deepEqual([seen.receipt.tag, seen.receipt.failed], [newTag, undefined], label);
+    }
+  }
 
   // A failed backup starts the old build again and goes no further.
   {
@@ -200,7 +228,7 @@ if (process.env.UPGRADE_CASE) {
     assert.match(seen.stderr, /failed: The database is missing\./);
     assert.deepEqual(seen.commands, ['stop tightbeam', 'start tightbeam', `runs ${oldTag}`]);
     assert.equal(seen.current, commit('a'));
-    assert.equal(seen.receiptText, seen.before);
+    assert.deepEqual(seen.receipt, { ...JSON.parse(seen.before), failed: newTag });
   }
 
   // Trouble while getting ready never touches the running installation.

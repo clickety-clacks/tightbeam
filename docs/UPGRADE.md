@@ -42,7 +42,9 @@ A quick installation upgrades itself in the background after `brew upgrade`:
 setup registers a small watcher with your service manager
 (`com.tightbeam.upgrade` on macOS, `tightbeam-upgrade.path` on Linux). Its
 output goes to `<base_dir>/upgrade.log`. To upgrade at once and see the
-result, run `tightbeam upgrade`.
+result, run `tightbeam upgrade`. If a release fails to start, the watcher does
+not try that release again. It tries the next one, and you can retry the failed
+one with `tightbeam upgrade`.
 
 Two cases need the command after each `brew upgrade`:
 

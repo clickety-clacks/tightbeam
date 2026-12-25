@@ -190,6 +190,35 @@ fn setup_declines_and_dry_run_leave_the_plan_unapplied() {
         assert!(!mutation.exists());
     }
 
+    // A finished installation keeps its mode without a question.
+    fs::create_dir(&base).unwrap();
+    fs::write(
+        base.join("setup.json"),
+        r#"{"mode":"quick","host":"fixture","port":11373,"main":"fixture","ready":true}"#,
+    )
+    .unwrap();
+    let plans = [vec![], vec!["--mode", "quick"]].map(|mode| {
+        let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+            .args(["setup", "--dry-run"])
+            .args(mode)
+            .env("HOME", &temporary)
+            .env("PATH", &path)
+            .env("SETUP_TEST_MUTATION", &mutation)
+            .env("TIGHTBEAM_BASE_DIR", &base)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    });
+    assert!(plans[0].starts_with("- "), "{}", plans[0]);
+    assert_eq!(plans[0], plans[1]);
+    assert!(!mutation.exists());
+
     fs::remove_dir_all(temporary).unwrap();
 }
 
