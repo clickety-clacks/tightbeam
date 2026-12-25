@@ -2932,20 +2932,26 @@ def scenario_decision_relay(w):
                     f"via={row and row[5]}; ruling facts={facts}; session wakes naming it={woken}; Harklight result={result}"
                     + ("" if rc == 0 else " " + raw))
 
-        def retry_started(r, hold, schedule, tapped):
-            """The tapped "retry now" starts the hold's recovery cycle now: the request names that cycle, and its check
-            starts after the tap, ahead of the time the schedule had set, and succeeds."""
+        def engine_checks():
+            """How many times Tightbeam has run the Codex recovery check through the pinned engine."""
+            return open(engine + ".checks").read().count("check\n") if os.path.exists(engine + ".checks") else 0
+
+        def retry_started(r, hold, schedule, tapped, ran_before):
+            """The tapped "retry now" starts the hold's recovery cycle now, once: the request names that cycle, and its
+            one check starts after the tap, ahead of the time the schedule had set, runs Codex once and succeeds."""
             retries = g.db("SELECT holdId,cycleId FROM coordinator_outage_retries WHERE requestId=?", (r,))
             hid = hold[0][0] if hold else None
             resolved = g.wait(lambda: g.db("SELECT state FROM harness_health_incidents WHERE id=?", (hid,))[0][0] == "resolved", 300, 5) if hid else False
             checks = g.db("SELECT cycleId,startedAt,outcome FROM harness_health_recovery_checks WHERE holdId=? ORDER BY startedAt", (hid,))
             after = [c for c in checks if c[1] >= tapped]
             cycle, due = (schedule[0][0], schedule[0][2]) if schedule else (None, None)
-            R.check("relay.retry_started", len(retries) == 1 and retries[0] == (hid, cycle) and bool(after)
+            ran = engine_checks() - ran_before
+            R.check("relay.retry_started", len(retries) == 1 and retries[0] == (hid, cycle) and len(after) == 1
                     and after[0][0] == cycle and after[0][2] == "succeeded" and due is not None and after[0][1] < due
-                    and bool(resolved),
+                    and ran == 1 and bool(resolved),
                     f"hold {hid}: retries recorded for {r}={retries}; cycle={cycle}; due before the tap in "
-                    f"{None if due is None else round((due - tapped) / 1000)} s; checks after the tap={after}; "
+                    f"{None if due is None else round((due - tapped) / 1000)} s; checks after the tap={after}; Codex check runs "
+                    f"since the tap={ran}; "
                     f"hold resolved={bool(resolved)}")
 
         def resumed(key, since):
@@ -2954,13 +2960,15 @@ def scenario_decision_relay(w):
             answers = g.db("SELECT COUNT(*) FROM messages WHERE sessionKey=? AND role='assistant' AND content='RELAY-RESUMED'", (key,))[0][0]
             return turns, answers
 
-        def retry_resumed(tapped):
-            """Each held coordinator's turn runs once when the hold ends."""
+        def retry_resumed(tapped, ran_before):
+            """Each held coordinator's turn runs once when the hold ends, and the hold was checked only the once."""
             g.wait(lambda: all(resumed(k, tapped)[1] for k, u in coordinators), 240, 5)
             time.sleep(30)
             seen = {u: resumed(k, tapped) for k, u in coordinators}
-            R.check("relay.retry_resumed", all(t == ["delivered"] and n == 1 for t, n in seen.values()),
-                    "since the tap, per coordinator: (turns and their status, answers to the held prompt)=" + str(seen))
+            ran = engine_checks() - ran_before
+            R.check("relay.retry_resumed", all(t == ["delivered"] and n == 1 for t, n in seen.values()) and ran == 1,
+                    "since the tap, per coordinator: (turns and their status, answers to the held prompt)=" + str(seen)
+                    + f"; Codex check runs since the tap={ran}")
 
         step(R, "relay.ruling_once", lambda: ruling_check("relay.ruling_once", rid, items[0]["item_id"]))
 
@@ -3007,10 +3015,11 @@ def scenario_decision_relay(w):
                             (hold[0][0],)) if hold else []
             w.log("hold before retry now", hold, schedule)
             model(False)
+            ran_before = engine_checks()
             tapped = int(time.time() * 1000)
             step(R, "relay.named_account", lambda: ruling_check("relay.named_account", rid2, new, label=RETRY_LABEL))
-            step(R, "relay.retry_started", lambda: retry_started(rid2, hold, schedule, tapped))
-            step(R, "relay.retry_resumed", lambda: retry_resumed(tapped))
+            step(R, "relay.retry_started", lambda: retry_started(rid2, hold, schedule, tapped, ran_before))
+            step(R, "relay.retry_resumed", lambda: retry_resumed(tapped, ran_before))
         else:
             for op in RELAY_REQUIRED[6:]:
                 R.skip(op, "not attempted: nothing was sent on the named account")

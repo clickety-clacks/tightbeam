@@ -156,8 +156,9 @@ The compatibility cells never run these.
   sends that request from the named connection, takes the default connection's message down, and records the
   tap there once (Harklight result `applied` again). That tap is "retry now", made once the plan has usage
   again and while Tightbeam's own next check of the route is at least a minute away: the request records the
-  hold's recovery cycle, that cycle's check starts after the tap and before its scheduled time and succeeds,
-  the hold is resolved, and each held coordinator's turn then runs once and is answered once.
+  hold's recovery cycle, that cycle's one check starts after the tap and before its scheduled time and succeeds,
+  Codex runs for the check exactly once (counted by the pinned engine), the hold is resolved, and each held
+  coordinator's turn then runs once and is answered once.
 - `agent-upgrade` (a few minutes, needs `--baseline-agent-binary`): the in-place upgrade from the
   baseline Agent to `--agent-binary` and back, the same checks the compatibility set adds when given a
   baseline.
