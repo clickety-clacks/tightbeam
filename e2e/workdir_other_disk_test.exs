@@ -1,6 +1,6 @@
 # The workdir-other-disk area: an agent works in a workdir that is on another
 # disk than the gateway's base directory, where a rename from one to the other
-# fails.
+# fails; and an agent's recorded artifact is kept on a small disk.
 #
 # The packaged gateway, the harness and its adapter are real; the language model
 # is the scripted server, which has the agent run the probe with its shell tool.
@@ -74,6 +74,60 @@ defmodule Tightbeam.E2E.WorkdirOtherDiskTest do
       assert_rows(ctx, rows)
     end
 
+    # A laptop or small server whose disk never has 100 GiB free still keeps
+    # what its agents record. The store's disk is a 1 GiB one of its own, so
+    # how much the test host has free does not matter: 10% of it stays free by
+    # default, and a floor set higher than the disk refuses every recording.
+    test "an agent's recorded artifact is kept on a small disk", context do
+      {ctx, rows} =
+        context
+        |> journey_ctx(fn ctx ->
+          disk = Path.join(ctx.sandbox.dir, "small-disk")
+          File.mkdir_p!(disk)
+          [{"LOOPBACK_NS_SMALL_DISK", "1g:#{disk}"}, {"TIGHTBEAM_ARTIFACT_BLOB_ROOT", disk}]
+        end)
+        |> walk(["J0"])
+
+      agent = spawn!(ctx, "recorder")
+      work = decode(cli!(ctx, ["work-item-create", "--title", "Small disk reports"]))["id"]
+
+      # With the default, the report is stored and reads back. Before 10 GiB
+      # or 10% of the disk, 100 GiB had to stay free and this was refused.
+      results = records!(ctx, agent, work, "default")
+      assert {true, _, capacity} = results["capacity"], inspect(results, pretty: true)
+
+      assert field(capacity, "freeBytes") <= 1024 * 1024 * 1024,
+             "the store is not on the 1 GiB disk: #{inspect(capacity)}"
+
+      # 10% of the disk, not 10 GiB and not 100 GiB.
+      assert field(capacity, "freeFloorBytes") in 1..div(1024 * 1024 * 1024, 10),
+             inspect(capacity)
+
+      assert {true, _, recorded} = results["record"], inspect(results, pretty: true)
+      assert recorded["custody"] == "pinned", inspect(recorded)
+      assert {true, _, fetched} = results["read_back"], inspect(results, pretty: true)
+      assert Base.decode64!(fetched["contentBase64"]) == "report default\n", inspect(fetched)
+
+      # A floor set higher than the whole disk is still honored.
+      floor = 2 * 1024 * 1024 * 1024
+
+      {:ok, sandbox} =
+        Sandbox.restart(ctx.sandbox, fn -> :ok end, [
+          {"TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES", Integer.to_string(floor)}
+        ])
+
+      ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
+      results = records!(ctx, agent, work, "floor")
+      assert {true, _, capacity} = results["capacity"], inspect(results, pretty: true)
+      assert field(capacity, "freeFloorBytes") == floor, inspect(capacity)
+      assert {false, output, refused} = results["record"], inspect(results, pretty: true)
+      assert (refused && refused["code"]) == "artifact_store_full" or
+               output =~ "artifact_store_full",
+             output
+
+      assert_rows(ctx, rows)
+    end
+
     # As a user would who keeps an agent's work on a larger disk.
     defp move_workdir!(ctx, agent) do
       disk = &File.stat!(&1).major_device
@@ -98,6 +152,20 @@ defmodule Tightbeam.E2E.WorkdirOtherDiskTest do
       ]
 
       workdir = workdir(ctx, agent)
+      results = probe!(ctx, agent, name, checks)
+
+      assert ArchetypeSandbox.passed(results) == ~w(file gateway own_work),
+             inspect(results, pretty: true)
+
+      # Nothing is left of how the files got there.
+      for left <- [".*.new", "/.tightbeam-*.new", "/.tightbeam/attachments/*/.*.new"],
+          do: assert(Path.wildcard(workdir <> left, match_dot: true) == [])
+    end
+
+    # The agent runs `checks` with its shell tool, in a turn carrying a file
+    # sent to it; returns each check's result.
+    defp probe!(ctx, agent, name, checks) do
+      workdir = workdir(ctx, agent)
       command = ArchetypeSandbox.write_probe!(workdir, name, checks)
 
       script!(ctx, [], [
@@ -116,14 +184,53 @@ defmodule Tightbeam.E2E.WorkdirOtherDiskTest do
       assert await(fn -> ArchetypeSandbox.results(workdir, name) != nil end),
              failure(ctx, "#{name} did not run its probe")
 
-      results = ArchetypeSandbox.results(workdir, name)
+      ArchetypeSandbox.results(workdir, name)
+    end
 
-      assert ArchetypeSandbox.passed(results) == ~w(file gateway own_work),
-             inspect(results, pretty: true)
+    # The agent records a file of its own as an artifact and reads its stored
+    # contents back, with its shell tool; returns each step's result.
+    defp records!(ctx, agent, work, name) do
+      record =
+        "tightbeam artifact-record --kind report --title 'Report #{name}' --work-item #{work} " <>
+          "--path \"$PWD/#{name}-report.txt\""
 
-      # Nothing is left of how the files got there.
-      for left <- [".*.new", "/.tightbeam-*.new", "/.tightbeam/attachments/*/.*.new"],
-          do: assert(Path.wildcard(workdir <> left, match_dot: true) == [])
+      id = "s = sys.stdin.read(); print(json.loads(s[s.index('{'):])['artifactId'])"
+
+      read_back =
+        "tightbeam artifact-content-fetch \"$(python3 -c \"import json, sys; #{id}\" < #{name}.record)\""
+
+      File.mkdir_p!(workdir(ctx, agent))
+      File.write!(Path.join(workdir(ctx, agent), "#{name}-report.txt"), "report #{name}\n")
+
+      checks = [
+        capacity: "tightbeam artifact-content-capacity",
+        record: record,
+        read_back: read_back
+      ]
+
+      for {check, {passed?, output}} <- probe!(ctx, agent, name, checks),
+          into: %{},
+          do: {check, {passed?, output, decode(output)}}
+    end
+
+    # A field of the wire's JSON, whose keys are camelCase.
+    defp field(map, key) do
+      snake = key |> String.replace(~r/[A-Z]/, "_\\0") |> String.downcase()
+      Map.get(map, key, Map.get(map, snake))
+    end
+
+    # The JSON a command printed, or nil.
+    defp decode(output) do
+      case :binary.match(output, "{") do
+        {start, _} ->
+          case JSON.decode(binary_part(output, start, byte_size(output) - start)) do
+            {:ok, map} when is_map(map) -> map
+            _ -> nil
+          end
+
+        :nomatch ->
+          nil
+      end
     end
 
     defp workdir(ctx, agent),

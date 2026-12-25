@@ -198,6 +198,28 @@ guidance = [
   "priv/kungfu/**",
 ]
 
+[area.first-run]
+# The first-run journey (e2e/first_run_test.exs): a fresh installation signs in
+# through the packaged CLI, Main gets its Tour Guide, `onboard --first-run`
+# starts the welcome, the Tour Guide offers and learns Uncle Enzo only once the
+# person agrees, creates the project's exec, and its Chat link opens that exec.
+paths = [
+  "lib/tightbeam/first_run_tour.ex",
+  "lib/tightbeam/main_session.ex",
+  "lib/tightbeam/identity.ex",
+  "cli/src/first_run.rs",
+  "cli/src/first_run_prompt.md",
+  "cli/src/setup.mjs",
+  "cli/src/ceremonies.rs",
+  "cli/src/onboard_emit.rs",
+  "priv/tour-guide-seed/**",
+  "priv/kungfu/uncle-enzo/**",
+  "priv/skills/tightbeam-onboarding/**",
+  "e2e/first_run_test.exs",
+  "e2e/support/first_run.ex",
+  "e2e/support/chat.ex",
+]
+
 [area.archetype-sandbox]
 # An archetype's [sandbox] is enforced, and a host that cannot enforce it refuses
 # (e2e/archetype_sandbox_test.exs, docs/SANDBOX.md). Linux hosts need bubblewrap
@@ -277,10 +299,12 @@ paths = [
 ]
 
 [area.workdir-other-disk]
-# An agent whose workdir is on another disk (e2e/workdir_other_disk_test.exs).
+# An agent whose workdir is on another disk, and an agent's recorded artifact
+# kept on a small disk (e2e/workdir_other_disk_test.exs).
 paths = [
   "lib/tightbeam/placement.ex",
   "lib/tightbeam/harness/support.ex",
+  "lib/tightbeam/artifact_blob_store.ex",
   "e2e/workdir_other_disk_test.exs",
 ]
 

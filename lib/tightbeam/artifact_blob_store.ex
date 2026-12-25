@@ -7,8 +7,8 @@ defmodule Tightbeam.ArtifactBlobStore do
 
   @gib 1024 * 1024 * 1024
   @default_budget 64 * @gib
-  @default_floor_bytes 100 * @gib
-  @default_floor_percent 5
+  @default_floor_bytes 10 * @gib
+  @default_floor_percent 10
   @full_notice_interval_ms 24 * 60 * 60 * 1000
 
   def options(base_dir, overrides \\ []) do
@@ -23,8 +23,8 @@ defmodule Tightbeam.ArtifactBlobStore do
           root: match.(:artifact_blob_root, Path.join(Path.dirname(archive), "artifact-blobs")),
           secondary_roots: secondary_roots(),
           budget_bytes: match.(:artifact_blob_budget_bytes, @default_budget),
-          floor_bytes: match.(:artifact_blob_free_floor_bytes, @default_floor_bytes),
-          floor_percent: match.(:artifact_blob_free_floor_percent, @default_floor_percent)
+          floor_bytes: match.(:artifact_blob_free_floor_bytes, nil),
+          floor_percent: match.(:artifact_blob_free_floor_percent, nil)
         ],
         overrides
       )
@@ -103,8 +103,8 @@ defmodule Tightbeam.ArtifactBlobStore do
         used: used,
         staged: 0,
         budget: Keyword.get(opts, :budget_bytes, @default_budget),
-        floor_bytes: Keyword.get(opts, :floor_bytes, @default_floor_bytes),
-        floor_percent: Keyword.get(opts, :floor_percent, @default_floor_percent),
+        floor_bytes: opts[:floor_bytes],
+        floor_percent: opts[:floor_percent],
         disk_space: Keyword.get(opts, :disk_space, &disk_space/1),
         uploads: %{},
         db: Keyword.get(opts, :db),
@@ -591,7 +591,7 @@ defmodule Tightbeam.ArtifactBlobStore do
 
   defp measure_capacity(state) do
     with {:ok, total, free} <- state.disk_space.(existing_directory(state.root)) do
-      floor = max(state.floor_bytes, div(total * state.floor_percent, 100))
+      floor = free_floor(state, total)
       effective = min(state.budget, state.used + state.staged + max(free - floor, 0))
 
       {:ok,
@@ -604,6 +604,15 @@ defmodule Tightbeam.ArtifactBlobStore do
        }}
     end
   end
+
+  # By default a small disk keeps a share of itself free rather than a fixed
+  # amount it may never have. Configured values replace the default; with both
+  # set, the larger applies.
+  defp free_floor(%{floor_bytes: nil, floor_percent: nil}, total),
+    do: min(@default_floor_bytes, div(total * @default_floor_percent, 100))
+
+  defp free_floor(state, total),
+    do: max(state.floor_bytes || 0, div(total * (state.floor_percent || 0), 100))
 
   defp existing_directory(path) do
     case File.stat(path) do
