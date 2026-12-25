@@ -299,10 +299,12 @@ paths = [
 ]
 
 [area.workdir-other-disk]
-# An agent whose workdir is on another disk (e2e/workdir_other_disk_test.exs).
+# An agent whose workdir is on another disk, and an agent's recorded artifact
+# kept on a small disk (e2e/workdir_other_disk_test.exs).
 paths = [
   "lib/tightbeam/placement.ex",
   "lib/tightbeam/harness/support.ex",
+  "lib/tightbeam/artifact_blob_store.ex",
   "e2e/workdir_other_disk_test.exs",
 ]
 
