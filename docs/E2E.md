@@ -93,7 +93,17 @@ Each test belongs to an area. `e2e/areas.toml` maps repository paths to areas;
 a change selects the areas its paths match, using the base commit's copy of
 the map.
 
-- **core**: boot and pair, one turn, a packaged stop and start, one wake; in `full`, also one real signed-in turn per harness,
+- **core**: boot and pair, one turn, an upgrade, one wake. The upgrade starts
+  the previous release's package (the newest published stable release older
+  than the package under test, skipping prereleases and do-not-install
+  releases; fetched with `gh` and verified once per run), gives it chat
+  history, a paired device, the harness sign-in and open work, stops it, and
+  starts the package under test on the same base and port. History, sign-ins
+  and open work must survive and Main must answer again; if the previous
+  release cannot be fetched, the test fails. A `candidate:` or `tag:` package
+  must take over the base by itself, through its release provenance. Other
+  packages carry no such authority, so the test authorizes the exact build
+  transition with `TIGHTBEAM_LIVE_BASE_TRANSITION`, as an operator would. In `full`, also one real signed-in turn per harness,
   and on the Claude leg one real turn on each of Claude Opus 5.6 and Claude Sonnet 5.6, spawned with an effort, which the
   live catalog must list with all five efforts and a 1M-token context.
   Part of `major` and `full`.
@@ -208,6 +218,40 @@ the map.
   - The Harklight releases are Linux x86_64. On another platform each
     harklight run is recorded as `not_applicable`, which never affects the
     status.
+- **first-run**: the first-run journey, on the Claude leg
+  (`e2e/first_run_test.exs`, steps in `e2e/support/first_run.ex`). It does not
+  run `tightbeam setup`, which would install user services on the test machine;
+  it makes the calls setup makes, in setup's order. A fresh installation (its
+  database born with no identity tree, so the Tour Guide first run is pending;
+  no users, sessions or credential) enrolls the local device and signs in with
+  the packaged `tightbeam onboard anthropic`. Seeding Main
+  (`POST /api/setup/main-session`) must create the Tour Guide as Main's child,
+  with the `tour-guide` archetype and role. With the gateway ready for turns,
+  the packaged `tightbeam onboard --first-run` must print and open a Tour Guide
+  link into Chat and start the welcome. The person reads the conversation over
+  the gateway's REST wire and writes through Chat. The welcome must name the
+  Tour Guide, Main, kungfu and Uncle Enzo and ask something, with Uncle Enzo not
+  yet learned. Told the person wants to do software development, the Tour Guide
+  must offer Uncle Enzo, and it must be learned only after they agree. Once the
+  person names a project, a session with the `uncle-enzo.exec` archetype must
+  exist, and the project-ready fact, filed by the Tour Guide, must name it. The
+  Tour Guide's Markdown link must open exactly that session on this gateway.
+  The waiting `onboard --first-run` must finish and print and open the exec's
+  chat. Then the link must work: Chat serves its page and opens the exec's
+  conversation, and a message sent through Chat gets the exec's reply. Links
+  are followed in the real Tightbeam Chat server, from the Chat release marked
+  latest (checked against its `SHA256SUMS`, as setup checks it), run on a free
+  port with the variables setup gives it. claude.ai's browser sign-in and the
+  person's web browser are stood in for. On the scripted model, the Tour
+  Guide's work is its own shell tool calls to the packaged CLI (`learn`,
+  `spawn`, `condition`), and the model request for the welcome must carry the
+  installer's welcome (with the Chat root, the gateway and the project-ready
+  fact's kind), the Tour Guide's guidance and the Uncle Enzo bundle
+  description (the scripted server's `probes`). Like setup, the test takes
+  whichever Chat release is marked latest, so a new Chat release can change
+  its result. In `full`, a real Tour Guide
+  holds the conversation: the person answers what it asked, and outcomes are
+  judged rather than wording.
 - **workspace-cleanup**: retired-session storage through the packaged CLI.
   A retired workspace holding unpushed work, a linked worktree made before the
   workspace moved and one whose repository is gone moves whole into its
@@ -250,7 +294,11 @@ the map.
   it. This holds with archetype sandboxes off, and with them on for an agent of an
   ordinary archetype and one of a sandboxed archetype. A link planted at the
   sandboxed agent's session file must be replaced, not followed, and that agent
-  must keep its conversation when the gateway restarts.
+  must keep its conversation when the gateway restarts. With the artifact store
+  on a 1 GiB disk of its own, an agent's recorded file must be stored and read
+  back with the default free-space floor (10% of that disk), and must be
+  refused once `TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES` asks for more than the
+  disk holds.
 - **archetype-sandbox-macos**: an archetype's `[sandbox]` on macOS
   ([SANDBOX.md](SANDBOX.md)), on both legs. An agent of an ordinary archetype
   and one of a sandboxed archetype run the same script of checks on one gateway.

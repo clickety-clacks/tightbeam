@@ -39,6 +39,34 @@ in this directory checks this as the `scratch_only` operation: it runs the harne
 `.tightbeam-session` and fails the cell if the decoy's listener is contacted.
 Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
 
+## Cells: the action and the reusable workflow
+
+`action.yml` (and `.github/workflows/harklight-compat.yml`, which calls it) runs one cell: one Tightbeam,
+one Agent and one Server. Its `scenarios` input (`scenarios` in the workflow) is a comma-separated list,
+`compat` by default; each scenario is a separate harness run in the same cell:
+
+- `compat`: the compatibility set above, with `--legacy-dir`.
+- `agent-upgrade`: the in-place upgrade (`--baseline-agent-binary`) from this cell's Agent to the
+  current Agent release and back. It needs `agent-release` to be an older Agent release tag; otherwise
+  its row is `not_run`.
+- `incompatibility`: the reports described under Opt-in scenarios, with the Agent 0.1 release that
+  `fetch.sh --legacy` downloads as `--mismatch-agent-binary`.
+- any other name: that opt-in scenario (`--scenario NAME`), for example `direct-sends` or `shared-feed`.
+
+`cell.json` keeps one entry per scenario in `scenarios` (`name`, `passed`, the number of operations and
+those not passing) and every operation in `operations`, each with its `scenario`. The compatibility set
+keeps its operation names; another scenario's operations are named `<scenario>/<operation>`. The decoy
+check (`scratch_only`) covers the whole cell. A cell passes only when every scenario passed, and
+`supportEvidence` is true only when the cell ran `compat`. `declare.mjs` lists a version as supported
+from cells whose `compat` scenario and `scratch_only` check passed; the other scenarios are report rows
+and never remove a version (Harklight Release's ruling; a change to this rule goes back to the release
+owners). A cell that runs only `incompatibility` never counts.
+
+Tightbeam's release candidate runs Agent {previous, current} × Server {previous, current}, and the
+Agent it ships against both Servers, each with `compat,direct-sends,shared-feed`; the previous-Agent
+cells add `agent-upgrade`. One more cell runs `incompatibility`; its label does not start with
+`candidate-`, so publishing does not read it. Every cell is report only.
+
 ## Opt-in scenarios
 
 `--scenario NAME` runs one long scenario instead of the compatibility set, with its own operations.
@@ -125,6 +153,23 @@ The compatibility cells never run these.
   tap there once (Harklight result `applied` again). **Not covered yet:** that tapping "retry now" starts the
   retry. Tightbeam offers that choice only for Claude and Codex routes, which this harness does not run yet;
   a follow-up adds it.
+- `agent-upgrade` (a few minutes, needs `--baseline-agent-binary`): the in-place upgrade from the
+  baseline Agent to `--agent-binary` and back, the same checks the compatibility set adds when given a
+  baseline.
+- `incompatibility` (about twenty minutes): three gateways, each with a Main session seeded the way
+  `tightbeam setup` seeds it. In the first two, the Agent under test answers `--version` with 9.9.9, a
+  version outside any compatibility statement, and does everything else itself: Main gets exactly one
+  "untested Agent" FYI, across a gateway restart that asks the Agent its version again, no incompatibility report, and Chat and an answer
+  still reach the session. One runs with the listener's defaults (`incompat.untested_notice_default`),
+  the other with `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true` (`incompat.untested_notice`). The default row,
+  and `incompat.mismatch_report`'s check that the report names the Agent's version, are red for a
+  Tightbeam package without work item wi_121753a8 (PR #1655, on main, not yet in a release): before it,
+  the default listener does not ask the Agent its version. In the third, a conversation is opened with the Agent under test, then the
+  installed Agent is replaced by one that runs `listen` with `--mismatch-agent-binary` (the real Agent
+  0.1.16, which refuses the listener's flags) and everything else with the Agent under test. After a
+  gateway restart Main gets exactly one incompatibility report (a blocker) naming the refused flag, and
+  ten minutes later the conversation's receiver gets its stopped-listening notice carrying the Agent's
+  own refusal text, which shows in that session's transcript.
 - `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:

@@ -3237,6 +3237,192 @@ LONG["mementos-progress"] = (
     lambda w: scenario_mementos(w, ("progress",)))
 
 
+# ---------------------------------------------------------------- Agent upgrade as its own scenario
+def scenario_agent_upgrade(w):
+    """The in-place upgrade from --baseline-agent-binary to --agent-binary and back, run on its own so a
+    cell testing the previous Agent can run it with the current Agent as the upgrade target."""
+    if not w.baseline:
+        for op in UPGRADE_REQUIRED:
+            w.R.skip(op, "not attempted: no --baseline-agent-binary to upgrade from")
+        return
+    scenario_upgrade(w)
+
+
+LONG["agent-upgrade"] = (UPGRADE_REQUIRED, scenario_agent_upgrade)
+
+
+# ---------------------------------------------------------------- incompatibility reporting
+# A version no Tightbeam release names in its compatibility statement. It is above 0.2.4, the oldest
+# Agent the listener passes --on-expired to, so the gateway listens exactly as it does for the real one.
+UNTESTED_AGENT_VERSION = "9.9.9"
+UNTESTED_NOTICE = "Harklight Agent compatibility heads-up"
+INCOMPATIBILITY_REPORT = "Harklight incompatibility report"
+# A stopped listener is reported to the conversation's receiver this long after it stopped.
+OUTAGE_NOTICE_S = 10 * 60
+# Shown if the default listener's untested-Agent notice is missing again.
+DEFAULT_LISTENER_GAP = ("the default per-conversation listener did not ask the Agent its version, so it could not tell Main "
+                        "the Agent is untested; the fix (PR #1655, work item wi_121753a8) is on main, so a Tightbeam "
+                        "release without it fails here until a release contains it")
+REFUSAL = re.compile(r"unexpected argument '--[\w-]+' found")
+INCOMPATIBILITY_REQUIRED = ["incompat.untested_notice", "incompat.untested_notice_default", "incompat.untested_unblocked",
+                            "incompat.mismatch_report", "incompat.mismatch_refusal"]
+
+
+def seed_main(g):
+    """Both reports go to the organization's Main, which a scratch org has only once a device seeds it, as
+    `tightbeam setup` does. Pairs a device as the user "compat" before any user exists, so that user is
+    the first, admin user; call it after start() and before setup_org(). Returns a function that seeds
+    Main once the org has a model to give it, and returns Main's session key."""
+    import urllib.error
+    import urllib.request
+    base = f"http://127.0.0.1:{g.w.ports['gateway']}"
+
+    def post(path, token=None, **body):
+        headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+        request = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST", headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status, json.loads(response.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, parse(e.read().decode()) or {}
+
+    status, paired = post("/api/setup/device", deviceId=f"compat-{g.name}", claimedName="compat")
+    if status != 200 or paired.get("userId") != "compat":
+        raise RuntimeError(f"pairing the Main device returned HTTP {status} {(paired.get('error') or {}).get('code')} user={paired.get('userId')}")
+
+    def main_session():
+        status, seeded = post("/api/setup/main-session", paired["token"])
+        if status != 200 or not seeded.get("sessionKey"):
+            raise RuntimeError(f"seeding Main returned HTTP {status} {(seeded.get('error') or {}).get('code')}")
+        return seeded["sessionKey"]
+    return main_session
+
+
+def report_wakes(g, prefix):
+    """(sessionKey, class, prompt) of every wake whose id starts with prefix."""
+    return g.db("SELECT sessionKey, class, prompt FROM wakes WHERE wakeId LIKE ?1 ORDER BY createdAt", (prefix + "%",))
+
+
+def transcript_text(g, key):
+    env = g.w.base_env(TIGHTBEAM_BASE_DIR=g.base)
+    rc, out, err = g.w.run([g.w.TB, "transcript", "--session", key, "--limit", "200", "--format", "text", "--as-user", "compat"], env=env)
+    return out
+
+
+def incompatibility_gateway(w, name, wrapper, flags=()):
+    """A gateway whose installed Agent is the wrapper, with a pi Main on the fake model to receive reports."""
+    g = Gateway(w, name, flags=["TIGHTBEAM_DEFAULT_HARNESS=pi", "TIGHTBEAM_DEFAULT_MODEL=fake/echo", *flags])
+    path = f"{g.d}/{name}-harklight-agent"
+    with open(path, "w") as f:
+        f.write(wrapper)
+    os.chmod(path, 0o755)
+    return g, path
+
+
+def untested_agent(w, name, notice_op, flags=()):
+    """The installed Agent reports a version outside the compatibility statement. The real Agent under test
+    does all the work; only its answer to --version differs. Main hears of it once, as an FYI, and the
+    conversation works throughout, across a gateway restart that asks the Agent its version again.
+    Run once with the listener's defaults and once with the shared feed, each with its own notice row."""
+    g, untested = incompatibility_gateway(w, name, f"""#!/bin/bash
+if [[ "$*" == --version ]]; then echo 'harklight-agent {UNTESTED_AGENT_VERSION}'; exit 0; fi
+exec '{w.agent}' "$@"
+""", flags)
+    R = g.R
+    g.use(untested)
+    g.start()
+    try:
+        main_session = seed_main(g)
+        g.setup_org()
+        main = main_session()
+        ok, d, raw = g.send("--type", "request", "--title", "untested agent", "--body", "pick", "--choices-json", CHOICES, "--reply")
+        h, item = d.get("handle"), d.get("messageId")
+        R.check("incompat.untested_unblocked", ok, f"request sent through the untested Agent: outcome={d.get('outcome')}" + ("" if ok else " " + raw))
+        g.wait(lambda: report_wakes(g, "w_harklight_agent_untested_"), 120)
+        chat_roundtrip(g, h, item, "incompat.untested_unblocked")
+        g.stop()
+        g.start()
+        chat_roundtrip(g, h, item, "incompat.untested_unblocked")
+        terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-1"], "incompat.untested_unblocked")
+        time.sleep(10)
+        probes = len(g.calls(r"^--version$"))
+        notices = report_wakes(g, "w_harklight_agent_untested_")
+        # The restart asks the Agent its version again, so one notice means one per Agent, not one per probe.
+        R.check(notice_op, probes >= 2 and len(notices) == 1 and notices[0][0] == main and notices[0][1] == "fyi"
+                and f"harklight-agent {UNTESTED_AGENT_VERSION}" in (notices[0][2] or "") and "nothing was stopped" in (notices[0][2] or ""),
+                f"untested Agent notices={len(notices)}, to Main={[n[0] == main for n in notices]}, classes={[n[1] for n in notices]}, "
+                f"version probes={probes}, first={(notices[0][2] or '')[:300] if notices else None}"
+                + (f"; {DEFAULT_LISTENER_GAP}" if notice_op == "incompat.untested_notice_default" and not notices else ""))
+        reports = report_wakes(g, "w_harklight_incompatible_")
+        R.check(notice_op, not reports, f"no incompatibility report for an Agent that works: reports={len(reports)}")
+    finally:
+        g.stop()
+
+
+def listener_mismatch(w):
+    """The installed Agent is replaced by one whose listen command does not speak the protocol this
+    Tightbeam uses: listen runs the real Agent 0.1.16 (--mismatch-agent-binary), which refuses the
+    listener's flags, while every other command and --version still run the Agent under test. A
+    conversation opened before the swap stops listening when the gateway restarts. Main gets one
+    incompatibility report naming the refusal, and the conversation's receiver gets the Agent's own
+    refusal text in its stopped-listening notice."""
+    R = w.R
+    old = w.a.mismatch_agent_binary and os.path.abspath(w.a.mismatch_agent_binary)
+    if not old:
+        for op in ("incompat.mismatch_report", "incompat.mismatch_refusal"):
+            R.skip(op, "not attempted: no --mismatch-agent-binary")
+        return
+    g, mismatched = incompatibility_gateway(w, "incompat-mismatch", f"""#!/bin/bash
+if [[ "$1" == listen ]]; then exec '{old}' "$@"; fi
+exec '{w.agent}' "$@"
+""")
+    g.start()
+    try:
+        main_session = seed_main(g)
+        g.setup_org()
+        main = main_session()
+        ok, d, raw = g.send("--type", "request", "--title", "mismatched listener", "--body", "pick", "--reply")
+        h, item = d.get("handle"), d.get("messageId")
+        if not needs(R, ["incompat.mismatch_report", "incompat.mismatch_refusal"], "the request to listen on", h, item):
+            return
+        R.check("incompat.mismatch_report", ok and bool(g.wait(lambda: g.listeners(), 60)), f"listening before the swap: outcome={d.get('outcome')}")
+        g.stop()
+        g.use(mismatched)
+        started = time.time()
+        g.start()
+        reports = g.wait(lambda: report_wakes(g, "w_harklight_incompatible_"), 240, 5)
+        time.sleep(60)  # the listener keeps retrying; each attempt is the same outage
+        reports = report_wakes(g, "w_harklight_incompatible_")
+        prompt = (reports[0][2] or "") if reports else ""
+        agent_line = f"Agent: harklight-agent {R.versions['agent']} at "  # the version, not "version unknown"
+        R.check("incompat.mismatch_report",
+                len(reports) == 1 and reports[0][0] == main and reports[0][1] == "blocker" and prompt.startswith(INCOMPATIBILITY_REPORT)
+                and "the Agent did not recognize a command or flag" in prompt and bool(REFUSAL.search(prompt)) and h in prompt
+                and agent_line in prompt,
+                f"incompatibility reports={len(reports)}, to Main={[r[0] == main for r in reports]}, classes={[r[1] for r in reports]}, "
+                f"names Agent {R.versions['agent']}={agent_line in prompt}, first={prompt[:400]}")
+        notice = f"w_harklight_notice_recovery_{h}"
+        wait_s = max(0, started + OUTAGE_NOTICE_S - time.time()) + 180
+        notices = g.wait(lambda: report_wakes(g, notice), wait_s, 15)
+        text = (notices[0][2] or "") if notices else ""
+        R.check("incompat.mismatch_refusal", len(notices) == 1 and notices[0][0] == g.key and bool(REFUSAL.search(text)),
+                f"stopped-listening notices to the receiver={len(notices)}, to the receiver={[n[0] == g.key for n in notices]}, text={text[:400]}")
+        seen = g.wait(lambda: REFUSAL.search(transcript_text(g, g.key)), 120, 10)
+        R.check("incompat.mismatch_refusal", bool(seen), f"the Agent's refusal reached the receiving session's transcript: {seen.group(0) if seen else None}")
+    finally:
+        g.stop()
+
+
+def scenario_incompatibility(w):
+    step(w.R, "incompat.untested_notice_default", lambda: untested_agent(w, "incompat-untested", "incompat.untested_notice_default"))
+    step(w.R, "incompat.untested_notice", lambda: untested_agent(w, "incompat-untested-shared", "incompat.untested_notice",
+                                                                 ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"]))
+    step(w.R, "incompat.mismatch_report", lambda: listener_mismatch(w))
+
+
+LONG["incompatibility"] = (INCOMPATIBILITY_REQUIRED, scenario_incompatibility)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tightbeam-package", required=True, help="tightbeam-*-linux-x86_64-*.tgz")
@@ -3249,6 +3435,7 @@ def main():
     ap.add_argument("--pi-prefix", help="existing npm prefix that already has the pi CLI")
     ap.add_argument("--sender-prefix", default="", help="prefix for the sender ids the run uses, e.g. app:tightbeam-e2e/<run-id>/ (senders become <prefix>compat and <prefix>legacy)")
     ap.add_argument("--stack-fixture", help="Harklight's e2e stack fixture (fixtures/e2e-stack/stack from a Server release) to bring the Server up with, instead of this harness's own bring-up")
+    ap.add_argument("--mismatch-agent-binary", help="an old Agent (0.1.x) whose listen command refuses the flags this Tightbeam passes; the incompatibility scenario runs listen with it")
     ap.add_argument("--only", help="comma-separated scenarios (debugging; the run then cannot pass)")
     ap.add_argument("--scenario", choices=sorted(LONG), help="run only this opt-in scenario (setup-naming, mementos, accounts and decision-relay require --stack-fixture)")
     a = ap.parse_args()
