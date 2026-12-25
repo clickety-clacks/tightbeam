@@ -182,7 +182,7 @@ if (process.env.SETUP_FAILURE_CASE) {
       for (const privateValue of [secret, credential, argv, home]) {
         assert.ok(!result.stderr.includes(privateValue), `${scenario}: private input in diagnostic`);
       }
-      if (scenario.startsWith('welcome')) assert.match(result.stdout, /Open Main in Chat/);
+      if (scenario.startsWith('welcome')) assert.match(result.stdout, /^Open Tightbeam to get started: http:\/\/127\.0\.0\.1:4178\/tuner\?session=fixture$/m);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
