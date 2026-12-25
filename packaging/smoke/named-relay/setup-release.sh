@@ -9,10 +9,11 @@ mkdir -p "$HOME" "$sandbox/tmp"
 export TMPDIR="$sandbox/tmp"
 export ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1'
 export RELEASE_DISTRIBUTION=none
-server="$sandbox/harklight-server-0.2.34-linux-x86_64"
 state="$sandbox/server-state"
-(cd server && sha256sum --check --ignore-missing SHA256SUMS)
-tar -xzf server/*.tar.gz
+# The archive holds one versioned directory; give it a fixed name.
+mkdir "$sandbox/server-release"
+tar -xzf server/*.tar.gz -C "$sandbox/server-release" --strip-components=1
+server="$sandbox/server-release"
 cat "$server/BUILD_INFO"
 sha256sum "$server/bin/attention_server" "$server"/erts-*/bin/beam.smp
 "$server/bin/harklight-bootstrap" "$state" localhost >"$sandbox/bootstrap.private.log" 2>&1

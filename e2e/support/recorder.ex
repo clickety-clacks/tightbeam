@@ -3,7 +3,8 @@ defmodule Tightbeam.E2E.Recorder do
   ExUnit formatter that records every finished test for `e2e-result.json`.
 
   On a failed test it keeps the evidence (the gateway log, other logs under
-  the base, a copy of `state.db`, the journey rows and the teardown note) in
+  the base, a copy of `state.db`, the journey rows, the teardown note and any
+  file the test wrote under the sandbox's `evidence/` directory) in
   `OUT/evidence/<test>/`. Credential homes and adapters are never copied. The
   sandbox directory is then removed, pass or fail.
   """
@@ -138,6 +139,11 @@ defmodule Tightbeam.E2E.Recorder do
     for name <- ~w(rows.txt teardown.txt) do
       src = Path.join(sandbox.dir, name)
       if File.regular?(src), do: File.cp!(src, Path.join(dest, name))
+    end
+
+    # Files the test itself wrote for evidence, under `<sandbox>/evidence/`.
+    for path <- Path.wildcard(Path.join([sandbox.dir, "evidence", "*"])), File.regular?(path) do
+      File.cp!(path, Path.join(dest, Path.basename(path)))
     end
 
     base = sandbox.base
