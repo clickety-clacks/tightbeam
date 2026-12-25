@@ -51,6 +51,8 @@ function childEnv(home) {
     OPENCODE_TEST_HOME: home,
     OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
     OPENCODE_DISABLE_AUTOUPDATE: '1',
+    // zsh keeps here-documents in /tmp unless told otherwise, and a sandbox has its own.
+    TMPPREFIX: process.env.TMPPREFIX ?? path.join(os.tmpdir(), 'zsh'),
   });
 }
 
