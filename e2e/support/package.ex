@@ -304,6 +304,55 @@ defmodule Tightbeam.E2E.Package do
     end
   end
 
+  @doc """
+  The tag of the newest published stable release older than `package`: the
+  release a user upgrades from. A package that is itself a published tag gets
+  its predecessor. Drafts, prereleases and releases whose notes open with a
+  quoted do-not-install warning (docs/RELEASE_TRAIN.md) are skipped. Releases
+  are ordered by their `vX.Y.Z+N` tags; `package.tag` places the package among
+  them. Raises when there is no such release or the list cannot be read.
+  """
+  def previous_release!(package) do
+    own =
+      order(package.tag) ||
+        raise "the package under test names no vX.Y.Z+N tag (#{inspect(package.tag)}), " <>
+                "so no previous release can be chosen"
+
+    gh!([
+      "api",
+      "--paginate",
+      "repos/#{repository()}/releases",
+      "--jq",
+      ".[] | [.tag_name, .draft, .prerelease, (.body // \"\")] | @json"
+    ])
+    |> String.split("\n", trim: true)
+    |> Enum.map(&JSON.decode!/1)
+    |> Enum.flat_map(fn [tag, draft, prerelease, body] ->
+      key = order(tag)
+
+      if key && key < own && not draft && not prerelease && not do_not_install?(body),
+        do: [{key, tag}],
+        else: []
+    end)
+    |> Enum.max(fn -> raise "no published stable release older than #{package.tag}" end)
+    |> elem(1)
+  end
+
+  defp order(tag) when is_binary(tag) do
+    case Regex.run(~r/^v(\d+)\.(\d+)\.(\d+)\+(\d+)$/, tag, capture: :all_but_first) do
+      nil -> nil
+      parts -> parts |> Enum.map(&String.to_integer/1) |> List.to_tuple()
+    end
+  end
+
+  defp order(_tag), do: nil
+
+  # The warning sits at the top of the notes as a quoted callout.
+  defp do_not_install?(body) do
+    first = body |> String.trim_leading() |> String.split(~r/\r?\n\s*\r?\n/, parts: 2) |> hd()
+    String.starts_with?(first, ">") and first =~ ~r/do not install/i
+  end
+
   @doc "Lowercase hex sha256 of a file."
   def sha256_file(path) do
     path

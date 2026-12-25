@@ -912,29 +912,37 @@ fn validate_local_openai_endpoint_with_timeout(
     let url = format!("{endpoint}/models");
     let mut request = agent.get(&url);
     if let Some(key) = api_key {
-        request = request.set("authorization", &format!("Bearer {key}"));
+        let value = format!("Bearer {key}");
+        if !header_value_sendable(&value) {
+            return Err(invalid_api_key_format("local-openai", host));
+        }
+        request = request.set("authorization", &value);
     }
     match request.call() {
         Ok(response) => match response.into_string() {
             Ok(body) => parse_local_openai_models_body(&body),
             Err(error) => Err(format!(
                 "the local-openai endpoint on {host} answered /models but its body could not be \
-                 read: {error}. Nothing was banked -- the local-openai credential on {host} is \
-                 unchanged."
+                 read: {}. Nothing was banked -- the local-openai credential on {host} is \
+                 unchanged.",
+                io_diagnostic(&error)
             )),
         },
+        // With a key, the body is not shown: see `api_key_status_error`.
         Err(ureq::Error::Status(status, response)) => {
-            let body = rejected_body_text(response.into_string(), api_key.unwrap_or(""));
+            let reason = match api_key {
+                Some(_) => format!(". {}", rejection_reason(status)),
+                None => match response.into_string() {
+                    Ok(body) => format!(" {}.", body.trim()),
+                    Err(error) => format!(" <unreadable response body: {error}>."),
+                },
+            };
             Err(format!(
-                "the local-openai endpoint was rejected on {host}: HTTP {status} {body}. Nothing \
-                 was banked -- the local-openai credential on {host} is unchanged."
+                "the local-openai endpoint was rejected on {host}: HTTP {status}{reason} \
+                 Nothing was banked -- the local-openai credential on {host} is unchanged."
             ))
         }
-        Err(ureq::Error::Transport(error)) => Err(unvalidated_api_key(
-            "local-openai",
-            &error.to_string(),
-            host,
-        )),
+        Err(ureq::Error::Transport(error)) => Err(transport_error(error, "local-openai", host)),
     }
 }
 
@@ -1277,11 +1285,13 @@ fn run_api_key_step(
                 .ok_or("the gateway returned an API-key program without a command")?;
             let program = sign_in_program(argv[0], &search_path())?;
             let mut command = ProcessCommand::new(program);
+            // The program reads the key, so its output is not shown: a vendor
+            // program may print what it was given when it fails.
             command
                 .args(&argv[1..])
                 .stdin(Stdio::piped())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             if let Some(env) = step["env"].as_object() {
                 for (name, value) in env {
                     let value = value
@@ -1298,7 +1308,10 @@ fn run_api_key_step(
             let what = SignInDrive::from_step(step).label;
             let status = run_bounded(command, &what, ceremony.deadline, Some(key.as_bytes()))?;
             if !status.success() {
-                return Err(format!("{what} failed: {status}"));
+                return Err(format!(
+                    "{what} failed: {status}. Its output is not shown because it may contain \
+                     the key."
+                ));
             }
             for path in step["expect"]
                 .as_array()
@@ -1498,10 +1511,11 @@ fn validate_api_key_with_timeout(
         let value = value
             .as_str()
             .ok_or("the gateway returned a non-text API-key check header")?;
-        request = request.set(
-            header,
-            &validation_text(value, key, &request_id, model.as_deref()),
-        );
+        let value = validation_text(value, key, &request_id, model.as_deref());
+        if !header_value_sendable(&value) {
+            return Err(invalid_api_key_format(name, host));
+        }
+        request = request.set(header, &value);
     }
     let response = if check["body"].is_null() {
         request.call()
@@ -1512,34 +1526,24 @@ fn validate_api_key_with_timeout(
 
     match response {
         Ok(_response) => Ok(()),
-        Err(ureq::Error::Status(status, response)) => {
-            let body = match response.into_string() {
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                    return Err(unvalidated_api_key(name, &error.to_string(), host));
-                }
-                read => rejected_body_text(read, key),
-            };
-            Err(api_key_status_error(
-                check,
-                configured_model,
-                status,
-                body.trim(),
-                host,
-            ))
+        Err(ureq::Error::Status(status, _response)) => {
+            Err(api_key_status_error(check, configured_model, status, host))
         }
-        Err(ureq::Error::Transport(error)) => {
-            Err(unvalidated_api_key(name, &error.to_string(), host))
-        }
+        Err(ureq::Error::Transport(error)) => Err(transport_error(error, name, host)),
     }
 }
 
 /// Only the statuses the adapter names as a bad key blame the key; any other
 /// refusal may be about the model or access.
+///
+/// The provider's response body is never shown. It answers a request that
+/// carried the piped key, and providers echo the key, a prefix, a suffix or an
+/// escaped copy of it in their own words; no masking can catch every form. The
+/// status and our own reading of it say why instead.
 fn api_key_status_error(
     check: &serde_json::Value,
     configured_model: Option<&str>,
     status: u16,
-    body: &str,
     host: &str,
 ) -> String {
     let name = validation_name(check);
@@ -1553,16 +1557,76 @@ fn api_key_status_error(
         let selection = configured_model.unwrap_or("<missing>");
         return format!(
             "{name} validation did not establish that the API key is invalid on {host}: \
-             configured selection {selection:?} returned HTTP {status} {body}. This may be a \
+             configured selection {selection:?} returned HTTP {status}. {} This may be a \
              model or access rejection. Nothing was banked and the {name} credential on \
-             {host} is unchanged."
+             {host} is unchanged.",
+            rejection_reason(status)
         );
     }
 
     format!(
-        "the {name} API key was rejected on {host}: HTTP {status} {body}. Nothing was \
-         banked -- the {name} credential on {host} is unchanged."
+        "the {name} API key was rejected on {host}: HTTP {status}. {} Nothing was \
+         banked -- the {name} credential on {host} is unchanged.",
+        rejection_reason(status)
     )
+}
+
+/// Our own words for a refusal status, standing in for the provider's body.
+fn rejection_reason(status: u16) -> &'static str {
+    match status {
+        400 => "The provider refused the request as malformed.",
+        401 => "The provider did not accept the piped input as a valid API key.",
+        403 => "The provider refused access for this key.",
+        404 => "The provider did not find what the request named.",
+        429 => {
+            "The provider refused the request for rate or quota limits; this can be a \
+             temporary rate limit or an exhausted quota."
+        }
+        500..=599 => "The provider reported a server error; retry later.",
+        _ => "The provider refused the request.",
+    }
+}
+
+/// A header value the HTTP client can send: the same bytes its own check
+/// allows (visible ASCII, space and tab). Checked before the request so input
+/// no header can carry, such as a line break or non-ASCII text, is refused by
+/// format; the client's own refusal would quote the whole header, key included.
+fn header_value_sendable(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | 0x21..=0x7E))
+}
+
+fn invalid_api_key_format(provider: &str, host: &str) -> String {
+    format!(
+        "invalid API key format: the piped input contains characters an API key cannot hold, \
+         such as a line break or non-ASCII text, so it was not sent to {provider}. Pipe only \
+         the key itself. Nothing was banked -- the {provider} credential on {host} is unchanged."
+    )
+}
+
+/// A transport failure is reported by its kind and, for a network error, the
+/// operating system's own reason. The client's message text is never shown:
+/// it can quote the request's headers (key included) or bytes the server sent
+/// back, such as a redirect location.
+fn transport_error(error: ureq::Transport, provider: &str, host: &str) -> String {
+    let mut reason = error.kind().to_string();
+    if let Some(io_error) = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<io::Error>())
+    {
+        reason = format!("{reason}, {}", io_diagnostic(io_error));
+    }
+    // Only these kinds fail before the provider is reached; any other kind may
+    // come after the request (and the key) was sent.
+    match error.kind() {
+        ureq::ErrorKind::Dns
+        | ureq::ErrorKind::ConnectionFailed
+        | ureq::ErrorKind::ProxyConnect => unvalidated_api_key(provider, &reason, host),
+        _ => format!(
+            "API-key validation with {provider} could not be completed from {host}: {reason}. \
+             Nothing was banked -- the {provider} credential on {host} is unchanged."
+        ),
+    }
 }
 
 /// The search path is passed in rather than read here, so the check is exercisable
@@ -1984,53 +2048,6 @@ fn unvalidated_api_key(provider: &str, error: &str, host: &str) -> String {
         "could not reach {provider} from {host} to validate the API key: {error}. Nothing \
          was banked -- the {provider} credential on {host} is unchanged."
     )
-}
-
-/// A rejected response body is the provider's own account of the refusal, so the
-/// operator sees it. It answers a request that carried a secret, though, and some
-/// providers echo the presented key or a prefix of it; those runs are masked. A
-/// body that could not be read says why instead of standing in a placeholder.
-fn rejected_body_text(read: io::Result<String>, secret: &str) -> String {
-    match read {
-        Ok(body) => presented_secret_redacted(body.trim(), secret),
-        Err(error) => format!("<unreadable response body: {error}>"),
-    }
-}
-
-/// Masks every run of at least eight characters (or the whole secret, when it is
-/// shorter) that matches the start of `secret`.
-fn presented_secret_redacted(text: &str, secret: &str) -> String {
-    const MIN_ECHO: usize = 8;
-    let secret = secret.trim();
-    if secret.is_empty() {
-        return text.to_owned();
-    }
-    let threshold = MIN_ECHO.min(secret.len());
-    let (bytes, key) = (text.as_bytes(), secret.as_bytes());
-    let mut redacted = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        let mut matched = bytes[cursor..]
-            .iter()
-            .zip(key)
-            .take_while(|(a, b)| a == b)
-            .count();
-        while !text.is_char_boundary(cursor + matched) {
-            matched -= 1;
-        }
-        if matched >= threshold {
-            redacted.push_str("[REDACTED:presented_secret]");
-            cursor += matched;
-        } else {
-            let ch = text[cursor..]
-                .chars()
-                .next()
-                .expect("cursor is inside text");
-            redacted.push(ch);
-            cursor += ch.len_utf8();
-        }
-    }
-    redacted
 }
 
 fn validate_harnesses(harnesses: &[String], catalog: &HarnessCatalog) -> Result<(), String> {
@@ -4179,10 +4196,14 @@ mod tests {
     }
 
     #[test]
-    fn local_openai_rejection_keeps_the_body_and_masks_an_echoed_key() {
+    fn a_rejected_key_is_never_echoed_from_the_provider_body_or_the_request() {
+        // Providers echo a prefix, a suffix or an escaped copy; none may reach
+        // the operator.
         let echoed = format!(
-            r#"{{"error":{{"message":"Incorrect API key provided: {}****. See docs.","code":"invalid_api_key"}}}}"#,
-            &SENTINEL_KEY[..14]
+            r#"{{"error":{{"message":"Incorrect API key provided: {}****{}. Key {:?}.","code":"invalid_api_key"}}}}"#,
+            &SENTINEL_KEY[..4],
+            &SENTINEL_KEY[SENTINEL_KEY.len() - 4..],
+            SENTINEL_KEY
         );
         let endpoint = serve_once("401 Unauthorized", echoed);
         let error = validate_local_openai_endpoint_with_timeout(
@@ -4193,30 +4214,42 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("HTTP 401"), "{error}");
-        assert!(error.contains("\"code\":\"invalid_api_key\""), "{error}");
+        assert!(error.contains("not accept the piped input"), "{error}");
+        assert!(!error.contains("Incorrect API key"), "{error}");
         assert!(
-            error.contains("Incorrect API key provided: [REDACTED:presented_secret]****"),
+            !error.contains(&SENTINEL_KEY[SENTINEL_KEY.len() - 4..]),
             "{error}"
         );
-        assert!(!error.contains(&SENTINEL_KEY[..8]), "{error}");
         assert!(error.contains("Nothing was banked"), "{error}");
-    }
 
-    #[test]
-    fn presented_secret_redaction_masks_whole_and_prefix_echoes_only() {
-        let text = format!(
-            "full {SENTINEL_KEY} prefix {} short sk-fix end",
-            &SENTINEL_KEY[..10]
+        // Input no HTTP header can carry is refused by format, not quoted.
+        let multiline = "{\n  \"OPENAI_API_KEY\": \"SENTINEL-multiline-0123\"\n}";
+        let error = validate_local_openai_endpoint_with_timeout(
+            "http://127.0.0.1:9",
+            Some(multiline),
+            "fixture-host",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("invalid API key format"), "{error}");
+        assert!(!error.contains("SENTINEL"), "{error}");
+        assert!(!error.contains("OPENAI_API_KEY"), "{error}");
+
+        // Transport errors never carry the client's text, which can quote what
+        // the server sent back (here a redirect location).
+        let endpoint = serve_once(
+            "302 Found\r\nlocation: http://[SENTINEL-redirect",
+            String::new(),
         );
-        assert_eq!(
-            presented_secret_redacted(&text, SENTINEL_KEY),
-            "full [REDACTED:presented_secret] prefix [REDACTED:presented_secret] short sk-fix end"
-        );
-        assert_eq!(
-            presented_secret_redacted("naïve body", "abcdefghij"),
-            "naïve body"
-        );
-        assert_eq!(presented_secret_redacted("no secret", ""), "no secret");
+        let error = validate_local_openai_endpoint_with_timeout(
+            &endpoint,
+            Some(SENTINEL_KEY),
+            "fixture-host",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(error.contains("could not be completed"), "{error}");
+        assert!(!error.contains("SENTINEL"), "{error}");
     }
 
     #[test]
@@ -4471,24 +4504,18 @@ mod tests {
     fn only_the_statuses_the_adapter_names_blame_the_key() {
         let check = model_check();
         for status in [400, 403, 404, 422] {
-            let error = api_key_status_error(
-                &check,
-                Some("fixture/a"),
-                status,
-                "no model",
-                "fixture-host",
-            );
+            let error = api_key_status_error(&check, Some("fixture/a"), status, "fixture-host");
             assert!(
                 error.contains("may be a model or access rejection"),
                 "{error}"
             );
             assert!(!error.contains("API key was rejected"), "{error}");
         }
-        let invalid = api_key_status_error(&check, Some("fixture/a"), 401, "bad", "fixture-host");
+        let invalid = api_key_status_error(&check, Some("fixture/a"), 401, "fixture-host");
         assert!(invalid.contains("API key was rejected"), "{invalid}");
 
         // Without a list, any refusal is the key's.
-        let any = api_key_status_error(&serde_json::json!({"name": "v"}), None, 403, "", "h");
+        let any = api_key_status_error(&serde_json::json!({"name": "v"}), None, 403, "h");
         assert!(any.contains("API key was rejected"), "{any}");
     }
 

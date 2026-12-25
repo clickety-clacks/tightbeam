@@ -93,17 +93,39 @@ Each test belongs to an area. `e2e/areas.toml` maps repository paths to areas;
 a change selects the areas its paths match, using the base commit's copy of
 the map.
 
-- **core**: boot and pair, one turn, a packaged stop and start, one wake; in `full`, also one real signed-in turn per harness,
+- **core**: boot and pair, one turn, an upgrade, one wake. The upgrade starts
+  the previous release's package (the newest published stable release older
+  than the package under test, skipping prereleases and do-not-install
+  releases; fetched with `gh` and verified once per run), gives it chat
+  history, a paired device, the harness sign-in and open work, stops it, and
+  starts the package under test on the same base and port. History, sign-ins
+  and open work must survive and Main must answer again; if the previous
+  release cannot be fetched, the test fails. A `candidate:` or `tag:` package
+  must take over the base by itself, through its release provenance. Other
+  packages carry no such authority, so the test authorizes the exact build
+  transition with `TIGHTBEAM_LIVE_BASE_TRANSITION`, as an operator would. In `full`, also one real signed-in turn per harness,
   and on the Claude leg one real turn on each of Claude Opus 5.6 and Claude Sonnet 5.6, spawned with an effort, which the
   live catalog must list with all five efforts and a 1M-token context.
   Part of `major` and `full`.
 - **converse, streams, cancel, queueing, concurrency, slash-commands,
   restart-recovery, wakes**: the client journeys J1–J8 of
   [SMOKE.md](SMOKE.md).
+  J1 also sends an image and a text file in one message: the agent must read the
+  file, the model must be given the image, and both must download unchanged.
+  J2 also approves a second person's device and has both people post in one chat:
+  each must see both posts, with the right sender, and both replies, live and in
+  history. J6 also moves a session that has a conversation and an open assignment
+  to the other harness with `tightbeam tune`, and back with the request Chat
+  sends: history and the assignment must survive, and the scripted model server
+  must see each next turn come from the new harness's CLI.
   J5 matches observed assistant messages to stored rows by stream and server
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses
   the ordinary answers for Main's order and the live-delivery checks.
+  On the Claude leg only, wakes also has agents wait for a fact, for the end of
+  their own turn and for another assignment to close. Each wait must stay
+  pending until that happens, then wake its agent in a turn that names the
+  event, not the fallback. Completing an assignment must wake its opener.
   On the Claude leg only, converse also signs a fresh install in through
   `tightbeam onboard anthropic` (a Claude subscription) and requires its first
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
@@ -162,7 +184,17 @@ the map.
   automatic switching is off, the hold must stay while usage is out, lift by
   itself when usage returns, and let the queued messages run. A message refused
   on both accounts, once or repeatedly, must then have its answer in the chat
-  exactly once. An agent moved between accounts while a background task it
+  exactly once. With the `docs/saved-rules` capacity and recovery rails
+  installed, remaining usage dropping through 20% and 5% must prompt the
+  session each rail names once, readings further down nothing more, and a
+  rise back through 50% once. While the harness is held on a usage limit no
+  recovery prompt is sent; once the hold lifts the owner's Main gets one for
+  the episode, still one after it resolves. While another hold (an
+  unclassified outage) also stands on the harness, that rail stays quiet, and
+  it prompts once when the last hold lifts. On Claude, a usage limit hit again
+  after its reset is a new episode, with its own prompt. Without the rails,
+  none of these prompts anyone. With every account out, each account limit
+  that clears prompts the session the example account rail names once. An agent moved between accounts while a background task it
   started is still running must keep its conversation, leave one copy running,
   and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account
   and conversation through a gateway restart, and answer the messages it
@@ -183,8 +215,11 @@ the map.
   the package under test, the published Harklight Server release marked
   latest (tarball checked against its `SHA256SUMS`) and the `harklight-agent`
   bundled in the package as the Agent under test. It runs the compatibility
-  set and the scenarios `quiet-conversations`, `shared-feed` and
-  `agent-stderr` at the same time, and records one result row per operation, named
+  set and the long scenarios listed in `e2e/harklight_test.exs` (among them
+  `setup-naming`, which connects Tightbeam to the self-hosted Server through
+  browser setup, `accounts`, another person's account and reset recovery, and
+  `decision-relay`, the decision-request relay round trip) one after another,
+  and records one result row per operation, named
   `<run>: <operation>`. Its session's model is a local fake on Tightbeam's
   local-model provider, so it needs no harness leg or credential and runs
   even when no leg can. The run's `harklight` block records the Server tag
@@ -199,9 +234,46 @@ the map.
   - `shared-feed` tests an Agent feature that needs a bundled Agent 0.2.22
     or newer. For a package that bundles an older Agent, its run is recorded
     as `not_applicable` with that reason; from 0.2.22 on it runs and counts.
+  - `setup-naming` needs a bundled Agent 0.2.28 or newer, and `accounts` and
+    `decision-relay` 0.2.30 or newer; for an older one each is recorded as
+    `not_applicable`. All three need the stack fixture from the Server release.
   - The Harklight releases are Linux x86_64. On another platform each
     harklight run is recorded as `not_applicable`, which never affects the
     status.
+- **first-run**: the first-run journey, on the Claude leg
+  (`e2e/first_run_test.exs`, steps in `e2e/support/first_run.ex`). It does not
+  run `tightbeam setup`, which would install user services on the test machine;
+  it makes the calls setup makes, in setup's order. A fresh installation (its
+  database born with no identity tree, so the Tour Guide first run is pending;
+  no users, sessions or credential) enrolls the local device and signs in with
+  the packaged `tightbeam onboard anthropic`. Seeding Main
+  (`POST /api/setup/main-session`) must create the Tour Guide as Main's child,
+  with the `tour-guide` archetype and role. With the gateway ready for turns,
+  the packaged `tightbeam onboard --first-run` must print and open a Tour Guide
+  link into Chat and start the welcome. The person reads the conversation over
+  the gateway's REST wire and writes through Chat. The welcome must name the
+  Tour Guide, Main, kungfu and Uncle Enzo and ask something, with Uncle Enzo not
+  yet learned. Told the person wants to do software development, the Tour Guide
+  must offer Uncle Enzo, and it must be learned only after they agree. Once the
+  person names a project, a session with the `uncle-enzo.exec` archetype must
+  exist, and the project-ready fact, filed by the Tour Guide, must name it. The
+  Tour Guide's Markdown link must open exactly that session on this gateway.
+  The waiting `onboard --first-run` must finish and print and open the exec's
+  chat. Then the link must work: Chat serves its page and opens the exec's
+  conversation, and a message sent through Chat gets the exec's reply. Links
+  are followed in the real Tightbeam Chat server, from the Chat release marked
+  latest (checked against its `SHA256SUMS`, as setup checks it), run on a free
+  port with the variables setup gives it. claude.ai's browser sign-in and the
+  person's web browser are stood in for. On the scripted model, the Tour
+  Guide's work is its own shell tool calls to the packaged CLI (`learn`,
+  `spawn`, `condition`), and the model request for the welcome must carry the
+  installer's welcome (with the Chat root, the gateway and the project-ready
+  fact's kind), the Tour Guide's guidance and the Uncle Enzo bundle
+  description (the scripted server's `probes`). Like setup, the test takes
+  whichever Chat release is marked latest, so a new Chat release can change
+  its result. In `full`, a real Tour Guide
+  holds the conversation: the person answers what it asked, and outcomes are
+  judged rather than wording.
 - **workspace-cleanup**: retired-session storage through the packaged CLI.
   A retired workspace holding unpushed work, a linked worktree made before the
   workspace moved and one whose repository is gone moves whole into its
@@ -244,7 +316,11 @@ the map.
   it. This holds with archetype sandboxes off, and with them on for an agent of an
   ordinary archetype and one of a sandboxed archetype. A link planted at the
   sandboxed agent's session file must be replaced, not followed, and that agent
-  must keep its conversation when the gateway restarts.
+  must keep its conversation when the gateway restarts. With the artifact store
+  on a 1 GiB disk of its own, an agent's recorded file must be stored and read
+  back with the default free-space floor (10% of that disk), and must be
+  refused once `TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES` asks for more than the
+  disk holds.
 - **archetype-sandbox-macos**: an archetype's `[sandbox]` on macOS
   ([SANDBOX.md](SANDBOX.md)), on both legs. An agent of an ordinary archetype
   and one of a sandboxed archetype run the same script of checks on one gateway.
@@ -294,6 +370,11 @@ the map.
   Run from that copy, `assimilate` ships the CLI to a satellite with its
   marker, and `update-clients` replaces a satellite CLI on an older build of
   the same version, then reports it already current.
+  A satellite left on old ACP adapters is brought to this gateway's pins by
+  `update-clients`, on its disk and in the command's report. An ordinary Claude
+  agent placed there then answers a turn through the updated adapter, without
+  the gateway installing one of its own. The real Claude CLI and adapter run on
+  the machine's own network; the model and the API-key check are scripted.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json
@@ -317,7 +398,12 @@ the map.
   session, the earlier holder's vendor still counts and the new holder's
   earlier turns do not. Turns outside the time the
   assignment was open do not count, and a verdict with no recorded vendor is
-  not refused. It runs on the Codex leg only and uses both harnesses.
+  not refused. A rail in the organization's identity must refuse a Codex and a
+  Claude agent's shell call before it runs and give the agent the rail's own
+  text, while the same command on another file runs. With `subtree_rules` on, a
+  rule saved with `tightbeam rule set` must apply at once, its edit must
+  replace it and `rule withdraw` must end it, with no gateway restart.
+  It runs on the Codex leg only and uses both harnesses.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to

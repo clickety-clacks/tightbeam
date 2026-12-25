@@ -2,7 +2,7 @@ name: Harklight compatibility
 
 # One cell of the Tightbeam × Harklight Agent × Harklight Server compatibility matrix.
 # Release workflows call this once per cell (Tightbeam's release candidate, the Agent's release) and
-# compute their compatibility line from the cells that passed (compat/harklight/declare.mjs). A job
+# compute their compatibility line from the cells whose compatibility set passed (compat/harklight/declare.mjs). A job
 # that cannot call a workflow (the Server's single publish job) uses the action in compat/harklight
 # directly. Each input comes either from a workflow artifact in the calling run or from a public
 # release, and is checked against its SHA256SUMS. The harness in compat/harklight runs a real Server
@@ -50,6 +50,13 @@ on:
         required: false
         type: string
         default: ""
+      scenarios:
+        description: >-
+          Comma-separated scenarios the cell runs, one harness run each (see the scenarios input of
+          compat/harklight/action.yml). "compat" is the compatibility set.
+        required: false
+        type: string
+        default: compat
       report_only:
         description: Let a failing cell show red without failing the calling run.
         required: false
@@ -69,6 +76,10 @@ on:
         description: Harklight Server release tag, or "latest"
         required: true
         default: latest
+      scenarios:
+        description: Comma-separated scenarios, e.g. compat,direct-sends,shared-feed (agent-upgrade needs an older agent_release)
+        required: true
+        default: compat
   pull_request:
     paths:
       - compat/harklight/**
@@ -81,7 +92,8 @@ jobs:
   cell:
     name: Tightbeam × Harklight Agent × Harklight Server
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The compatibility set takes about twenty minutes; each further scenario adds its own time.
+    timeout-minutes: ${{ (inputs.scenarios || 'compat') == 'compat' && 45 || 90 }}
     continue-on-error: ${{ inputs.report_only == true }}
     concurrency:
       # A called cell (it always has a label) is unique per calling run; a newer dispatch or pull request
@@ -130,6 +142,7 @@ jobs:
           agent-dir: ${{ inputs.agent_artifact != '' && format('{0}/inputs/harklight-agent', github.workspace) || '' }}
           server-release: ${{ inputs.server_release || 'latest' }}
           server-dir: ${{ inputs.server_artifact != '' && format('{0}/inputs/harklight-server', github.workspace) || '' }}
+          scenarios: ${{ inputs.scenarios || 'compat' }}
 
       - name: Fail when any operation failed
         if: steps.cell.outputs.passed != 'true'

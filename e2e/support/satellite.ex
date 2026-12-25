@@ -99,12 +99,13 @@ defmodule Tightbeam.E2E.Satellite do
     %{dir: dir, base: Path.join(dir, "base"), bin: Path.join(dir, "bin")}
   end
 
-  @doc "Runs the satellite's own `tightbeam` over ssh, as `user`."
-  def cli!(satellite, user, args, stdin \\ "") do
+  @doc "Runs the satellite's own `tightbeam` over ssh, as `user`, with `env` added."
+  def cli!(satellite, user, args, stdin \\ "", env \\ []) do
     command =
       Enum.map_join(
-        ["env", "TIGHTBEAM_BASE_DIR=#{satellite.base}", "#{satellite.base}/bin/tightbeam"] ++
-          args ++ ["--as-user", user],
+        ["env", "TIGHTBEAM_BASE_DIR=#{satellite.base}"] ++
+          Enum.map(env, fn {name, value} -> "#{name}=#{value}" end) ++
+          ["#{satellite.base}/bin/tightbeam"] ++ args ++ ["--as-user", user],
         " ",
         &"'#{&1}'"
       )

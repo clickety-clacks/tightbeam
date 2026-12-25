@@ -15,19 +15,12 @@ unit=harklight-people-relay-watch.service
 unit_file="$HOME/.config/systemd/user/$unit"
 
 export TIGHTBEAM_BASE_DIR="$root/tightbeam-base"
-export TIGHTBEAM_LOCAL_OPENAI_ENDPOINT=http://127.0.0.1:25502/v1
-export TIGHTBEAM_DEFAULT_HARNESS=pi
-export TIGHTBEAM_DEFAULT_MODEL=local/compat-fixture
-export TIGHTBEAM_DEFAULT_EFFORT=off
 export TIGHTBEAM_SETUP_RELEASE_DIR="$root/verified"
-npm install --prefix "$root/harness" @earendil-works/pi-coding-agent
-export PATH="$root/harness/node_modules/.bin:$PATH"
-
-node "$(dirname "$0")/relay-setup-model.mjs" &
-model=$!
+source "$(dirname "$0")/verify-setup-entrypoints.sh"
+prepare_setup_smoke "$root"
 relay_pid=
 cleanup() {
-  kill "$model" 2>/dev/null || true
+  kill "$setup_model" 2>/dev/null || true
   if [ -n "$relay_pid" ]; then kill "$relay_pid" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
@@ -35,15 +28,7 @@ trap cleanup EXIT
 mkdir "$TIGHTBEAM_SETUP_RELEASE_DIR"
 version=$("$payload/bin/tightbeam" --version)
 tag=$(jq -er .tag "$payload/setup-build.json")
-if [ "$platform" = linux ]; then
-  arch=x86_64
-  sudo loginctl enable-linger "$(id -un)"
-  sudo systemctl start "user@$(id -u).service"
-  export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-else
-  arch=aarch64
-fi
+if [ "$platform" = linux ]; then arch=x86_64; else arch=aarch64; fi
 name="tightbeam-$version-$platform-$arch-${source_sha:0:7}.tgz"
 cp "$archive" "$TIGHTBEAM_SETUP_RELEASE_DIR/$name"
 (

@@ -619,7 +619,10 @@ defmodule Tightbeam.Identity do
     }
   end
 
-  defp available_bundle_context("default") do
+  # Main's default archetype and the Tour Guide both offer a matching bundle
+  # from this section; their guidance names it.
+  defp available_bundle_context(archetype_name)
+       when archetype_name in ["default", "tour-guide"] do
     bundles =
       available_bundles()
       |> Enum.map_join("\n\n", fn bundle ->

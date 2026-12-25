@@ -138,6 +138,14 @@ address is treated as a tombstone. If a write response is lost, the CLI reports
 an uncertain mutation and advises against retrying automatically: a capture may
 have restored content since the first call.
 
+## Free space kept for the disk
+
+Tightbeam stops storing artifact contents when the disk holding them runs low.
+By default it keeps 10 GiB or 10% of the disk free, whichever is smaller. To keep
+a different amount free, set `TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES`,
+`TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_PERCENT` or both when starting the gateway.
+Setting either one replaces the default; with both set, the larger applies.
+
 ## Blobs on a secondary drive
 
 `TIGHTBEAM_ARTIFACT_BLOB_SECONDARY_ROOTS` is a colon-separated list of secondary

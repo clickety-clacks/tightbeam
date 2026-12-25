@@ -186,6 +186,23 @@ defmodule Tightbeam.RowReactions do
 
     admit(txn, event)
     RecoverySchedule.reconcile_hold_in_txn(txn, after_snapshot, event["id"], at)
+
+    if transition == "resolved" do
+      reason =
+        cond do
+          event["cycleRelease"] -> "recovery_check_passed"
+          after_snapshot["failureClass"] == "other" -> "recovery_condition_met"
+          true -> "turn_succeeded"
+        end
+
+      Tightbeam.RowReactions.CapacityEvents.harness_incident_recovered_in_txn(
+        txn,
+        incident_id,
+        reason,
+        at
+      )
+    end
+
     :ok
   end
 

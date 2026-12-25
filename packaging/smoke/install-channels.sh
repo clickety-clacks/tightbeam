@@ -7,7 +7,7 @@ repo=clickety-clacks/tightbeam
 target=${TARGET_TAG:-$(gh api "repos/$repo/releases/latest" --jq .tag_name)}
 previous=${PREVIOUS_TAG:?Set PREVIOUS_TAG to a published predecessor}
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+trap 'end_setup_smoke; rm -rf "$scratch"' EXIT
 
 for tag in "$previous" "$target"; do
   gh release download "$tag" --repo "$repo" --dir "$scratch/$tag" --pattern SHA256SUMS
@@ -28,6 +28,8 @@ cat "$scratch/npx.log"
 if [ -f "$payload/setup-build.json" ]; then
   test "$npx_status" -eq 0
   assert_setup_plan "$scratch/npx.log" "$TIGHTBEAM_BASE_DIR"
+  verify_real_setup "$scratch" npx npx --yes --package "$scratch/$tarball" tightbeam
+  remove_real_setup
 else
   test "$npx_status" -ne 0
   grep -F 'unknown command: setup' "$scratch/npx.log"
