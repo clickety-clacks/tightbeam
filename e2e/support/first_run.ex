@@ -580,9 +580,36 @@ defmodule Tightbeam.E2E.FirstRun do
       if terminal do
         on_terminal = Path.join(dir, "on-terminal.py")
 
+        # Copies the terminal's output until the command has exited and its
+        # output is read. It does not wait for every process that still holds
+        # the terminal, such as a browser the installer started.
         File.write!(on_terminal, """
-        import os, pty, sys
-        sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))
+        import os, pty, select, sys
+
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvp(sys.argv[1], sys.argv[1:])
+        status = None
+        while True:
+            if status is None:
+                done, waited = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    status = waited
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if ready:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    os.write(1, chunk)
+                    continue
+                break
+            if status is not None:
+                break
+        if status is None:
+            status = os.waitpid(pid, 0)[1]
+        sys.exit(os.waitstatus_to_exitcode(status))
         """)
 
         # A shell leads the terminal's session, as the person's shell does, and
