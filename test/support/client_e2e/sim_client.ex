@@ -57,6 +57,7 @@ defmodule Tightbeam.ClientE2E.SimClient do
           streams: [map()] | nil,
           frames: [map()],
           closed: boolean(),
+          submitter: map() | nil,
           counter: non_neg_integer()
         }
 
@@ -69,6 +70,7 @@ defmodule Tightbeam.ClientE2E.SimClient do
     :user_id,
     :device_id,
     :streams,
+    :submitter,
     is_admin: false,
     frames: [],
     closed: false,
@@ -326,12 +328,16 @@ defmodule Tightbeam.ClientE2E.SimClient do
       "verb" => "post",
       "sessionKey" => session_key,
       "asUser" => client.user_id,
-      "params" => %{
-        "clientMessageId" => id,
-        "deviceId" => client.device_id,
-        "content" => content,
-        "attachments" => attachments
-      }
+      "params" =>
+        Map.merge(
+          %{
+            "clientMessageId" => id,
+            "deviceId" => client.device_id,
+            "content" => content,
+            "attachments" => attachments
+          },
+          if(client.submitter, do: %{"submitter" => client.submitter}, else: %{})
+        )
     }
 
     case post_json_as(client, client.cli_token, "/agent/dispatch", body) do
@@ -339,6 +345,16 @@ defmodule Tightbeam.ClientE2E.SimClient do
       other -> {:error, other}
     end
   end
+
+  @doc """
+  Sets the display name Chat keeps on this device and sends with each post as
+  `submitter`; nil sends none.
+  """
+  @spec named(t(), String.t() | nil) :: t()
+  def named(client, nil), do: %{client | submitter: nil}
+
+  def named(client, name),
+    do: %{client | submitter: %{"identity" => client.user_id, "displayName" => name}}
 
   @doc "Uploads a file with the device bearer; returns the attachment `post/4` takes."
   @spec upload(t(), String.t(), String.t(), binary()) :: {:ok, map()} | {:error, term()}

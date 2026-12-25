@@ -125,9 +125,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
       action:
         "a second person's device asks to pair and the admin approves it; that person creates a chat; the admin and then the second person each post in it",
       client:
-        "the device is refused with pair_pending until it is approved, then enrolls as a different user who is not an admin; both people receive both posts and both replies live, and both read the same four messages in history; each post names the person who sent it",
+        "the device is refused with pair_pending until it is approved, then enrolls as a different user who is not an admin; both people receive both posts and both replies live, and both read the same four messages in history, with the same text and ids; each post carries the name its sender's Chat sent, which Chat shows once two people have posted; the two replies differ",
       substrate:
-        "the second device row is `allowlisted` for its own user; both message rows carry the poster in `sender`, and the post by someone other than the chat's owner also names them in `submitter`; both turn rows `delivered`"
+        "the second device row is `allowlisted` for its own user; both message rows carry the poster in `sender`, their display name in `submitter`, and the text posted; the reply rows hold the text both people received; both turn rows `delivered`"
     },
     %{
       journey: "J2",
@@ -314,6 +314,19 @@ defmodule Tightbeam.ClientE2E.Journeys do
         "when" => %{"text" => "Read the attached file e2e-note.txt"},
         "reply" => %{"shell" => "cat .tightbeam/attachments/*/*e2e-note.txt"},
         "then" => %{"text" => "", "echo" => true}
+      }
+    ],
+    # Each rule needs the poster's name, as the agent's prompt carries it.
+    "J2" => [
+      %{
+        "id" => "J2 Alex",
+        "when" => %{"text" => "[from Alex]\n\nReply with exactly: HELLO ALEX"},
+        "reply" => %{"text" => "HELLO ALEX"}
+      },
+      %{
+        "id" => "J2 Robin",
+        "when" => %{"text" => "[from Robin]\n\nReply with exactly: HELLO ROBIN"},
+        "reply" => %{"text" => "HELLO ROBIN"}
       }
     ],
     "J3" => [
@@ -2922,13 +2935,21 @@ defmodule Tightbeam.ClientE2E.Journeys do
     case get_in(created, ["stream", "sessionKey"]) do
       key when is_binary(key) ->
         marks = {SimClient.mark(ctx.client), SimClient.mark(second)}
-        {ctx, first_post} = observe_turn(ctx, key, "Hello from the first person.")
 
-        {%{client: second}, second_post} =
-          observe_turn(%{ctx | client: second}, key, "Hello from the second person.")
+        # Chat sends the name each person set on their own device.
+        first = SimClient.named(ctx.client, "Alex")
+        second = SimClient.named(second, "Robin")
+        texts = ["Reply with exactly: HELLO ALEX", "Reply with exactly: HELLO ROBIN"]
+        [first_text, second_text] = texts
+        {%{client: first}, first_post} = observe_turn(%{ctx | client: first}, key, first_text)
+        {%{client: second}, second_post} = observe_turn(%{ctx | client: second}, key, second_text)
 
-        ctx = %{ctx | client: SimClient.settle(ctx.client, ctx.settle_ms)}
-        error = j2_people_error(ctx, second, key, marks, first_post, second_post)
+        first = SimClient.settle(first, ctx.settle_ms)
+        ctx = %{ctx | client: SimClient.named(first, nil)}
+
+        error =
+          first_post.error || second_post.error ||
+            j2_people_error(ctx, second, key, marks, Enum.zip([first_post, second_post], texts))
 
         if error,
           do: {ctx, j2_people_fail(error)},
@@ -2939,20 +2960,26 @@ defmodule Tightbeam.ClientE2E.Journeys do
     end
   end
 
-  defp j2_people_error(ctx, second, key, {first_mark, second_mark}, first_post, second_post) do
+  defp j2_people_error(ctx, second, key, {first_mark, second_mark}, posts) do
     first = ctx.client
-    cmids = [first_post.client_message_id, second_post.client_message_id]
     {:ok, first_history} = SimClient.history(first, key)
     {:ok, second_history} = SimClient.history(second, key)
+    people = [{"user:" <> first.user_id, "Alex"}, {"user:" <> second.user_id, "Robin"}]
 
-    # Chat names a post's sender from `submitter`, and its owner's own posts,
-    # which have none, from `sender`.
-    expected = [
-      {:post, hd(cmids), "user:" <> first.user_id, first.user_id},
-      {:reply, hd(cmids)},
-      {:post, List.last(cmids), "user:" <> second.user_id, nil},
-      {:reply, List.last(cmids)}
-    ]
+    # Each post with its sender, the name Chat shows and its text, then the
+    # reply its own sender received.
+    expected =
+      for {{post, text}, {sender, name}} <- Enum.zip(posts, people),
+          cmid = post.client_message_id,
+          echo = post.frames |> Enum.find(&echo?(&1, cmid)) |> SimClient.message(),
+          part <- [
+            {:post, cmid, echo["id"], sender, name, text},
+            {:reply, cmid, post.reply["id"], post.reply["content"]}
+          ],
+          do: part
+
+    cmids = Enum.map(posts, fn {post, _text} -> post.client_message_id end)
+    replies = Enum.map(posts, fn {post, _text} -> post.reply["content"] end)
 
     live = fn client, mark ->
       client |> SimClient.frames_since(mark) |> Enum.map(&SimClient.message/1)
@@ -2966,22 +2993,30 @@ defmodule Tightbeam.ClientE2E.Journeys do
       {"the message rows", Substrate.messages(ctx.base_dir, key)}
     ]
 
-    first_post.error || second_post.error ||
+    if "" in replies or Enum.uniq(replies) != replies do
+      "the two replies cannot be told apart: #{inspect(replies)}"
+    else
       Enum.find_value(views, fn {name, messages} ->
         seen = messages |> Enum.flat_map(&conversation_part(&1, cmids)) |> Enum.uniq()
         if seen != expected, do: "#{name} are #{inspect(seen)}, expected #{inspect(expected)}"
       end)
+    end
   end
 
-  # A post as {who sent it, the name it is shown under}, or a reply to one.
+  # A post or reply of these posts' conversation, as `expected` above lists it.
   defp conversation_part(%{"role" => "user", "clientMessageId" => cmid} = message, cmids) do
+    name = message["submitter"]["displayName"]
+
     if cmid in cmids,
-      do: [{:post, cmid, message["sender"], message["submitter"]["displayName"]}],
+      do: [{:post, cmid, message["id"], message["sender"], name, message["content"]}],
       else: []
   end
 
-  defp conversation_part(%{"role" => "assistant", "replyToClientMessageId" => cmid}, cmids),
-    do: if(cmid in cmids, do: [{:reply, cmid}], else: [])
+  defp conversation_part(
+         %{"role" => "assistant", "replyToClientMessageId" => cmid} = message,
+         cmids
+       ),
+       do: if(cmid in cmids, do: [{:reply, cmid, message["id"], message["content"]}], else: [])
 
   defp conversation_part(_message, _cmids), do: []
 

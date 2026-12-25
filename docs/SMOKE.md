@@ -275,14 +275,15 @@ on 2026-07-25:
    WITHOUT reconnecting. Post in it; assistant replies. DB: sessions row,
    `origin` = the creator.
 5b. [auto: J2] Pair a second person's device under another name, and approve it as
-   the admin (⌥ `tb approve-device <deviceId> --as-user <admin>`). That person
-   creates a session. The admin posts in it, then the second person does.
+   the admin (⌥ `tb approve-device <deviceId> --as-user <admin>`). Each person
+   sets their display name in Chat. The second person creates a session; the
+   admin posts in it, then the second person does, asking for different replies.
    PASS: the device is refused with `pair_pending` until it is approved, then
    enrolls as a different, non-admin user. Both people see both posts and both
-   replies live, and the same four messages in history. Each post names the
-   person who sent it. DB: the second device is `allowlisted` for its own user;
-   each message row's `sender` is its poster, and the admin's post, made in
-   someone else's session, also names them in `submitter`.
+   replies live, and the same four messages, with the same text, in history. Each
+   post shows its own sender's display name. DB: the second device is
+   `allowlisted` for its own user; each message row's `sender` is its poster and
+   its `submitter` holds their display name.
 6. [auto: J2] Rename it (client stream UI; ⌥ `tb`/PATCH via session sheet).
    PASS: `session.updated` — name changes in the catalog live.
 7. [auto: J2] Delete it (client stream UI; ⌥ `tb retire <key> --as-user <admin>`).
