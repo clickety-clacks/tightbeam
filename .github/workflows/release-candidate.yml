@@ -849,9 +849,11 @@ jobs:
     if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' && (needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true') }}
     runs-on: ubuntu-24.04
     env:
+      SETUP_PLATFORM: linux-x86_64
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_ANALYTICS: "1"
-    steps:
+    # Real setup changes the runner account's home and services, so these jobs stay on disposable hosted runners.
+    steps: &installer-setup-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
@@ -864,23 +866,37 @@ jobs:
       - uses: actions/download-artifact@v4
         if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
         with:
-          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}-${{ env.SETUP_PLATFORM }}
           path: candidate-stage
+
+      # Homebrew prepends its bin directory to PATH. Select Node 24 afterward.
+      - uses: Homebrew/actions/setup-homebrew@main
+        if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
 
       - uses: actions/setup-node@v4
         if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
         with:
           node-version: "24"
 
-      - uses: Homebrew/actions/setup-homebrew@main
-        if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
-
-      - name: Verify setup through the staged npm and Homebrew commands
+      - name: Run real quick setup through the staged npm and Homebrew commands
         if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
         shell: bash
         run: |
           source packaging/smoke/verify-setup-entrypoints.sh
-          verify_staged_setup_entrypoints "$PWD/candidate-stage" linux-x86_64
+          verify_staged_setup_entrypoints "$PWD/candidate-stage" "$SETUP_PLATFORM"
+
+  # The macOS leg of installer setup. A failure fails the candidate run, and publication accepts only a successful run.
+  installer-setup-darwin:
+    needs: [metadata, proof-darwin]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-darwin.result == 'success' && (needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true') }}
+    runs-on: macos-15
+    # A normal run takes about five minutes; stop a hung run instead of holding the candidate.
+    timeout-minutes: 30
+    env:
+      SETUP_PLATFORM: darwin-aarch64
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps: *installer-setup-steps
 
   # Harklight compatibility: the candidate's own Linux package against Harklight Agent
   # {previous, current} × Harklight Server {previous, current}, plus the Agent the candidate ships, each

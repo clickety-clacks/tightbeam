@@ -1,23 +1,126 @@
 #!/usr/bin/env bash
 # Shared by the hosted candidate, installer smoke and public readback.
+smoke_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# The fake model, started once prepare_setup_smoke has passed its hosted-runner check.
+setup_model=
+# Set just before the first real setup; only then may exit remove an install.
+setup_armed=
+
+# Setup installs Pi as Main's harness against the local fake model. Real setup
+# changes this account's home and user service manager, so it runs only on a
+# disposable hosted runner.
 prepare_setup_smoke() {
   local scratch=$1
-  mkdir -p "$scratch/harness-bin"
-  # Setup checks for a harness on PATH even when it only prints the plan.
-  printf '#!/bin/sh\nexit 0\n' > "$scratch/harness-bin/claude"
-  chmod +x "$scratch/harness-bin/claude"
-  export PATH="$scratch/harness-bin:$PATH"
+  if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+    echo 'Setup smoke runs real setup and needs a disposable GitHub-hosted runner.' >&2
+    return 1
+  fi
+  export TIGHTBEAM_LOCAL_OPENAI_ENDPOINT=http://127.0.0.1:25502/v1
+  export TIGHTBEAM_DEFAULT_HARNESS=pi
+  export TIGHTBEAM_DEFAULT_MODEL=local/compat-fixture
+  export TIGHTBEAM_DEFAULT_EFFORT=off
+  npm install --silent --prefix "$scratch/harness" @earendil-works/pi-coding-agent
+  export PATH="$scratch/harness/node_modules/.bin:$PATH"
+  node "$smoke_dir/relay-setup-model.mjs" &
+  setup_model=$!
 
-  if [ "$(uname -s)" = Linux ] && ! systemctl --user show-environment >/dev/null 2>&1; then
-    if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
-      echo 'Installer smoke needs an active systemd user manager.' >&2
-      return 1
-    fi
+  if [ "$(uname -s)" = Linux ]; then
+    sudo loginctl enable-linger "$(id -un)"
     sudo systemctl start "user@$(id -u).service"
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
     systemctl --user show-environment >/dev/null
   fi
+}
+
+# Runs real quick setup through the given command, then checks what a new user
+# gets: the user services run, Main exists, the Chat link setup prints opens,
+# and Main answers a first message sent the way Chat sends it.
+verify_real_setup() {
+  local scratch=$1 name=$2
+  shift 2
+  local base=${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam} log="$scratch/$name-quick.log"
+  local gateway=http://127.0.0.1:11373 chat=http://127.0.0.1:4178 main token link config body id
+  test -n "$setup_model"
+  setup_armed=1
+  "$@" --mode quick --yes | tee "$log"
+  grep -q '^READY:' "$log"
+  test -x "$HOME/.local/bin/tightbeam"
+  if [ "$(uname -s)" = Linux ]; then
+    systemctl --user is-active tightbeam.service tightbeam-chat.service
+  else
+    launchctl print "gui/$(id -u)/com.tightbeam.gateway" >/dev/null
+    launchctl print "gui/$(id -u)/com.tightbeam.chat" >/dev/null
+  fi
+
+  main=$(jq -er .main "$base/setup.json")
+  token=$(cat "$base/setup-device-token")
+  curl -fsS -H "Authorization: Bearer $token" "$gateway/api/streams" |
+    jq -e --arg main "$main" 'any(.streams[]; .kind == "main" and .sessionKey == $main)' >/dev/null
+
+  link=$(grep '^Open Main in Chat' "$log" | grep -o 'http://[^ ]*$')
+  node -e 'const url = new URL(process.argv[1]);
+    process.exit(url.searchParams.get("session") === process.argv[2] ? 0 : 1)' "$link" "$main"
+  curl -fsS "$link" >"$scratch/$name-chat.html"
+  grep -qi '<!doctype html' "$scratch/$name-chat.html"
+  config=$(curl -fsS "$chat/chat-config.json")
+  jq -e --arg main "$main" '.sessionKey == $main' <<<"$config" >/dev/null
+
+  # Chat's browser client posts through its server, which adds the signed-in person.
+  id="c_$(node -p 'crypto.randomUUID()')"
+  body=$(jq -cn --arg main "$main" --arg id "$id" --arg device "$(jq -er .deviceId <<<"$config")" \
+    '{verb: "post", sessionKey: $main,
+      params: {clientMessageId: $id, deviceId: $device, content: "Hello from setup smoke", attachments: []}}')
+  curl -fsS -H "origin: $chat" -H 'content-type: application/json' --data "$body" "$chat/__chat/agent/dispatch" >/dev/null
+  local messages="$gateway/api/sessions/$(jq -rn --arg main "$main" '$main | @uri')/messages"
+  for _ in $(seq 180); do
+    if curl -fsS -H "Authorization: Bearer $token" "$messages" | jq -e --arg id "$id" \
+        'any(.items[]; .replyToClientMessageId == $id and (.content | tostring | contains("setup fixture reply")))' >/dev/null; then
+      echo "Real $name quick setup: services running, Main created, Chat link opens, first message answered."
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Main did not answer the first Chat message after $name setup." >&2
+  curl -sS -H "Authorization: Bearer $token" "$messages" >&2 || true
+  return 1
+}
+
+# Removes a quick install as docs/OPERATING.md describes, so the next entry
+# point starts fresh.
+remove_real_setup() {
+  local unit
+  if [ "$(uname -s)" = Linux ]; then
+    for unit in tightbeam-chat-release-watch.timer tightbeam-chat.service tightbeam.service; do
+      systemctl --user disable --now "$unit" 2>/dev/null || true
+    done
+    rm -f "$HOME"/.config/systemd/user/{tightbeam.service,tightbeam-chat.service,tightbeam-chat-release-watch.service,tightbeam-chat-release-watch.timer}
+    # Setup links the Node that runs Chat here when the link is absent.
+    rm -f "$HOME/.local/bin/node"
+    systemctl --user daemon-reload
+  else
+    for unit in gateway chat; do
+      launchctl bootout "gui/$(id -u)/com.tightbeam.$unit" 2>/dev/null || true
+      rm -f "$HOME/Library/LaunchAgents/com.tightbeam.$unit.plist"
+    done
+  fi
+  rm -rf "${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam}" "$HOME/.local/share/tightbeam" "$HOME/.local/share/tightbeam-chat" \
+    "$HOME/.config/tightbeam-chat" "$HOME/.local/share/tightbeam-install" "$HOME/.local/bin/tightbeam"
+  for _ in $(seq 60); do
+    if ! curl -s -o /dev/null http://127.0.0.1:11373/version && ! curl -s -o /dev/null http://127.0.0.1:4178/; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo 'A removed Tightbeam or Chat service is still listening.' >&2
+  return 1
+}
+
+# Stops the fake model when a smoke exits, and removes the install only if
+# this smoke ran real setup.
+end_setup_smoke() {
+  if [ -n "$setup_armed" ]; then remove_real_setup || true; fi
+  if [ -n "$setup_model" ]; then kill "$setup_model" 2>/dev/null || true; fi
 }
 
 assert_setup_plan() {
@@ -39,6 +142,8 @@ verify_brew_setup() {
   HOME="$scratch/brew-home" TIGHTBEAM_BASE_DIR="$scratch/brew-state" PATH="$node_bin:$PATH" \
     "$prefix/bin/tightbeam" setup --mode quick --dry-run >"$scratch/brew-setup.log"
   assert_setup_plan "$scratch/brew-setup.log" "$scratch/brew-state"
+  PATH="$node_bin:$PATH" verify_real_setup "$scratch" Homebrew "$prefix/bin/tightbeam" setup
+  remove_real_setup
 }
 
 verify_setup_stamp() {
@@ -55,13 +160,15 @@ verify_npx_setup() {
   assert_setup_plan "$scratch/npm-setup.log" "$scratch/npm-state"
   binary=$(find "$scratch/npm-home/.local/share/tightbeam-install" -path '*/bin/tightbeam' -type f)
   verify_setup_stamp "$(dirname "$(dirname "$binary")")" "$tag" "$commit"
+  verify_real_setup "$scratch" npx npx --yes --package "$package" tightbeam
+  remove_real_setup
 }
 
 verify_public_setup_entrypoints() (
   set -euo pipefail
   local manifest=$1 commit=$2 scratch version tag formula=clickety-clacks/tap/tightbeam prefix
   scratch=$(mktemp -d)
-  trap 'rm -rf "$scratch"' EXIT
+  trap 'end_setup_smoke; rm -rf "$scratch"' EXIT
   jq -e '.engines.node == ">=24"' "$manifest" >/dev/null
   version=$(jq -er .version "$manifest")
   tag=$(jq -er .tightbeamRelease "$manifest")
@@ -77,7 +184,7 @@ verify_staged_setup_entrypoints() (
   set -euo pipefail
   local stage=$1 platform=${2:-all} scratch tag commit tarball prefix tap=local/setup-candidate
   scratch=$(mktemp -d)
-  trap 'rm -rf "$scratch"' EXIT
+  trap 'end_setup_smoke; rm -rf "$scratch"' EXIT
   tag=$(jq -er .tag "$stage/release-provenance.json")
   commit=$(jq -er .commit "$stage/release-provenance.json")
   prepare_setup_smoke "$scratch"
