@@ -1388,9 +1388,23 @@ defmodule Tightbeam.ClientE2E.Journeys do
        ]}
     else
       {ctx, drop_row} = j7_connection_drop(ctx)
-      {ctx, drain_row} = j7_drain(ctx)
-      {ctx, queue_row} = j7_queue_survival(ctx)
-      {ctx, [drop_row, drain_row, queue_row]}
+
+      # A gateway that did not survive the dropped connection has nothing to
+      # restart; 14a has already failed and says why.
+      if LegGateway.ours?(ctx.gateway) do
+        {ctx, drain_row} = j7_drain(ctx)
+        {ctx, queue_row} = j7_queue_survival(ctx)
+        {ctx, [drop_row, drain_row, queue_row]}
+      else
+        gone = "the gateway was no longer running after step 14a"
+
+        {ctx,
+         [
+           drop_row,
+           Scorecard.incomplete("14", "restart resilience", gone, journey: "J7"),
+           Scorecard.incomplete("15", "restart queue survival", gone, journey: "J7")
+         ]}
+      end
     end
   end
 
