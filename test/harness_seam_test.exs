@@ -9,16 +9,41 @@ defmodule Tightbeam.HarnessSeamTest do
     end
 
     previous = System.get_env("TIGHTBEAM_DEFAULT_HARNESS")
-    System.put_env("TIGHTBEAM_DEFAULT_HARNESS", "fixture")
+    previous_default = Application.fetch_env(:tightbeam, :default_harness)
 
     on_exit(fn ->
       if previous,
         do: System.put_env("TIGHTBEAM_DEFAULT_HARNESS", previous),
         else: System.delete_env("TIGHTBEAM_DEFAULT_HARNESS")
+
+      case previous_default do
+        {:ok, value} -> Application.put_env(:tightbeam, :default_harness, value)
+        :error -> Application.delete_env(:tightbeam, :default_harness)
+      end
     end)
 
-    config = Config.Reader.read!("config/runtime.exs", env: :prod)
-    assert get_in(config, [:tightbeam, :default_harness]) == :fixture
+    # runtime.exs keeps the name; Harness.default/0 resolves it once the
+    # configuration is applied, as at gateway start.
+    apply_runtime_default = fn name ->
+      System.put_env("TIGHTBEAM_DEFAULT_HARNESS", name)
+      config = Config.Reader.read!("config/runtime.exs", env: :prod)
+      assert get_in(config, [:tightbeam, :default_harness]) == name
+
+      Application.put_env(
+        :tightbeam,
+        :default_harness,
+        get_in(config, [:tightbeam, :default_harness])
+      )
+    end
+
+    apply_runtime_default.("fixture")
+    assert Harness.default() == Harness.Fixture
+
+    apply_runtime_default.("nonesuch")
+
+    assert_raise ArgumentError, ~r/unknown harness "nonesuch"/, fn ->
+      Harness.default()
+    end
   end
 
   test "the shipped offline registry is the production registry projection" do

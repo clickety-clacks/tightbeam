@@ -52,7 +52,7 @@ defmodule Tightbeam.RuntimeConfigTest do
         ],
         port: 4321,
         cwd: "/tmp/tightbeam-runtime-cwd",
-        default_harness: :claude,
+        default_harness: "claude",
         default_model: %Tightbeam.Model{
           family: "claude-sonnet-5",
           effort: "high",
