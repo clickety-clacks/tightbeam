@@ -525,7 +525,7 @@ function copyQuick(payload, release) {
   if (!fs.existsSync(target)) {
     const staging = fs.mkdtempSync(path.join(builds, '.stage-'));
     try {
-      // Homebrew changes some scripts in its own copy, so its package also
+      // Homebrew changes some files in its own copy, so its package also
       // carries the release archive.
       const archive = path.join(payload, 'release.tgz');
       if (fs.existsSync(archive)) {

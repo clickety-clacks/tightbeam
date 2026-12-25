@@ -287,7 +287,7 @@ if (process.env.UPGRADE_CASE) {
     assert.equal(seen.receiptText, seen.before);
   }
 
-  // Homebrew changes some scripts in its package; the release archive in it is what gets installed.
+  // Homebrew changes some files in its package; the release archive in it is what gets installed.
   {
     const seen = run('works', [], ({ at, write, makeBuild }) => {
       makeBuild('release/tightbeam', newTag, 'b');
