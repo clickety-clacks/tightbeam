@@ -6,8 +6,9 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
     window's remaining percent from the last value known for that window.
   * `harness_recovered`: one outage episode on a harness and host ended or had
     its admission fence lifted (a usage-limit reset, a recovery check, a
-    successful turn, a met recovery condition, restored credentials or an
-    operator repair). Once per episode.
+    successful turn, a met recovery condition, an expired hold, restored
+    credentials or an operator repair). Once per episode. `stillHeld` says
+    whether another hold still blocks that harness and host.
   * `account_recovered`: one account's usage limit cleared, or its rejected
     sign-in works again. Once per episode.
 
@@ -20,12 +21,16 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
   alias Tightbeam.{ErrorDiagnostic, Org, Rules}
   alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions
-  alias Tightbeam.RowReactions.{Cutover, Plan, Store}
+  alias Tightbeam.RowReactions.{Cutover, Plan}
   require Logger
 
   @quota "capacity_remaining_changed"
   @harness "harness_recovered"
   @account "account_recovered"
+
+  # Outage classes whose hold is the shared route's park fence. When one of
+  # these is the episode being reported, the fence is that episode's own.
+  @fence_classes ["rate-limit-dead", "auth-dead"]
 
   def kinds, do: [@quota, @harness, @account]
 
@@ -144,7 +149,9 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
             at: at,
             owner: hold_owner && hold_owner["ownerUserId"],
             provider: nil,
-            source: %{"kind" => "harness_health_incident", "id" => incident_id}
+            source: %{"kind" => "harness_health_incident", "id" => incident_id},
+            own_incident: incident_id,
+            owns_fence: failure_class in @fence_classes
           })
 
         [] ->
@@ -191,7 +198,8 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
         at: at,
         owner: nil,
         provider: incident[:provider],
-        source: %{"kind" => "terminal_credential_incident", "id" => incident.id}
+        source: %{"kind" => "terminal_credential_incident", "id" => incident.id},
+        own_credential: incident.id
       })
     end
 
@@ -223,6 +231,8 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
     context =
       if episode.provider, do: Map.put(context, "provider", episode.provider), else: context
 
+    still_held = still_held?(txn, episode)
+
     event =
       context
       |> base_event(@harness, episode.at)
@@ -233,14 +243,62 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
         "outage" => episode.outage,
         "reason" => episode.reason,
         "openedAt" => episode.opened_at,
+        "stillHeld" => still_held,
         "summary" =>
           "The #{episode.harness} harness on #{episode.host} recovered " <>
             "(outage: #{episode.outage}; reason: #{episode.reason})" <>
-            serving_phrase(context) <> "."
+            serving_phrase(context) <>
+            if(still_held,
+              do: ", but another hold still blocks it on that host.",
+              else: "."
+            )
       })
 
     admit_once(txn, event)
   end
+
+  # Whether the harness on that host is still held by something other than
+  # the episode being reported, read after the change that lifted it: its
+  # park fence, another open harness-health incident, or an open credential
+  # incident. A rate-limit incident whose fence was already lifted at its
+  # reset no longer holds anything.
+  defp still_held?(txn, episode) do
+    fence =
+      not Map.get(episode, :owns_fence, false) and
+        Txn.q(txn, "SELECT 1 FROM harness_park_fences WHERE adapterKey=?1", [
+          "#{episode.harness}:shared@#{episode.host}"
+        ]) != []
+
+    fence or
+      Txn.q(
+        txn,
+        """
+        SELECT 1 FROM harness_health_incidents i
+        WHERE i.harness=?1 AND i.host=?2 AND i.state='open' AND i.id IS NOT ?3
+          AND (i.failureClass<>'rate-limit-dead' OR EXISTS (
+            SELECT 1 FROM harness_park_fences f WHERE f.adapterKey=i.harness || ':shared@' || i.host))
+        LIMIT 1
+        """,
+        [episode.harness, episode.host, Map.get(episode, :own_incident)]
+      ) != [] or
+      (credential_table?(txn) and
+         Txn.q(
+           txn,
+           """
+           SELECT 1 FROM terminal_credential_incidents
+           WHERE harness=?1 AND host=?2 AND state='open' AND id IS NOT ?3 LIMIT 1
+           """,
+           [episode.harness, episode.host, Map.get(episode, :own_credential)]
+         ) != [])
+  end
+
+  defp credential_table?(txn),
+    do:
+      Txn.q(
+        txn,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='terminal_credential_incidents'"
+      ) ==
+        [[1]]
 
   @doc "An account usage limit was cleared."
   def account_limit_cleared_in_txn(txn, limit_id) do
@@ -494,9 +552,11 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
     RowReactions.admit(txn, event |> JSON.encode!() |> JSON.decode!())
   end
 
-  # One event per episode: a later path through the same episode finds it.
+  # One event per episode: a later path through the same episode finds it,
+  # whichever owner the earlier event was admitted under.
   defp admit_once(txn, event) do
-    if Store.event(txn, event["org"], event["id"]) do
+    if Txn.q(txn, "SELECT 1 FROM row_reaction_events WHERE eventId=?1 LIMIT 1", [event["id"]]) !=
+         [] do
       :ok
     else
       guarded(txn, event["kind"], fn ->

@@ -98,7 +98,10 @@ an organization writes its own.
   now at or below 20"), which fires once per crossing. Needs provider accounts enabled.
 - `harness_recovered`: once per outage episode on a harness and host, at the first of a
   usage limit's hold lifted at its reset, a recovery check passing, a turn succeeding, a
-  recovery condition met, restored credentials or an operator's repair.
+  recovery condition met, an unclassified hold expiring, restored credentials or an
+  operator's repair. It reports one hold ending; `event.stillHeld` is `true` while
+  another hold still blocks that harness and host, so a rail that moves agents back
+  requires it to be `false`.
 - `account_recovered`: once per episode on one account, when its usage limit clears or a
   rejected sign-in works again. Needs provider accounts enabled.
 

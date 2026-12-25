@@ -4142,6 +4142,14 @@ defmodule Tightbeam.HarnessHealth do
 
       :ok = Wakes.clear_harness_health_review_notice_in_txn(txn, incident.id)
 
+      :ok =
+        Tightbeam.RowReactions.CapacityEvents.harness_incident_recovered_in_txn(
+          txn,
+          incident.id,
+          "hold_expired",
+          now
+        )
+
       EventLog.lifecycle_in_txn(
         txn,
         "harness_health_incident_expired",

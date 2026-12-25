@@ -5,8 +5,10 @@
 #
 # harness_recovered fires once per outage episode on a harness and host: a
 # usage limit's hold lifted at its reset, a recovery check passing, a turn
-# succeeding, an unclassified outage's recovery condition met, restored
-# credentials, or an operator's repair. account_recovered fires once per
+# succeeding, an unclassified outage's recovery condition met or its hold
+# expiring, restored credentials, or an operator's repair. event.stillHeld is
+# true while another hold still blocks the harness on that host, so the first
+# rail below tells the owner only when the harness is free again. account_recovered fires once per
 # episode on one account: its usage limit cleared, or its rejected sign-in
 # working again. account_recovered needs provider accounts enabled.
 
@@ -15,10 +17,13 @@ name = "harness-recovered-owner-main"
 family = "harness-recovered-owner-main"
 policy_context = "organization"
 events = ["harness_recovered"]
-when = { op = "not", args = [{ op = "is_null", args = [{ ref = "event.ownerUserId" }] }] }
+when = { op = "and", args = [
+  { op = "not", args = [{ op = "is_null", args = [{ ref = "event.ownerUserId" }] }] },
+  { op = "eq", args = [{ ref = "event.stillHeld" }, false] }
+] }
 english = """
 Trigger: a harness on a host recovers from an outage or has its hold lifted.
-Conditions: the harness has an owner.
+Conditions: the harness has an owner, and no other hold still blocks it on that host.
 Effect / recipient: one prompt to the owner's Main, once per episode.
 """
 

@@ -17,7 +17,8 @@ publish it:
 - `capacity-replenished.toml`: tells the account owner's Main when remaining
   capacity rises back to 50% or above, for example when the window resets.
 - `harness-recovered.toml`: tells the owner's Main when a harness on a host
-  recovers, and a named session when an account recovers.
+  recovers and nothing else still holds it, and a named session when an
+  account recovers.
 
 Any number of rails can listen to the same event. Give each its own `family`;
 each then fires independently, with its own threshold and recipient.
@@ -32,14 +33,16 @@ works without them.
 | Event | Fires |
 |---|---|
 | `capacity_remaining_changed` | A successful usage reading changed a window's remaining percent from the last value known for that window. |
-| `harness_recovered` | Once per outage episode on a harness and host, at the first of: a usage limit's hold lifted at its reset, the hourly recovery check passing, a turn succeeding, an unclassified outage's recovery condition met, restored credentials, or an operator's repair lifting the hold. |
+| `harness_recovered` | Once per outage episode on a harness and host, at the first of: a usage limit's hold lifted at its reset, the hourly recovery check passing, a turn succeeding, an unclassified outage's recovery condition met, an unclassified outage's hold expiring, restored credentials, or an operator's repair lifting the hold. |
 | `account_recovered` | Once per episode on one account: its usage limit cleared, or a sign-in the provider had rejected working again (renewed, or signed in again). |
 
 `capacity_remaining_changed` compares against the last value known for the
 window, from the last successful reading that had it. A failed reading, a
 stale one or a reading without that window in between neither fires nor hides a
-crossing. An account's first reading of a window is its baseline and does not
-fire. A rail makes itself fire once per crossing by comparing the before and
+crossing, as long as the window's last value is still in the account's
+retained reading history (7 days). A window absent for longer starts a new
+baseline when it returns, so a crossing during that absence is not reported.
+An account's first reading of a window is its baseline and does not fire. A rail makes itself fire once per crossing by comparing the before and
 after values with its own threshold: "was above 20, now at or below 20" for a
 drop, "was below 50, now at or above 50" for a rise. Tightbeam stores the event
 only when a rail selects it, so ordinary readings store nothing.
@@ -49,11 +52,20 @@ recovery check or a turn succeeds. `harness_recovered` fires at the first and
 not again. The existing `harness_health_hold` event and the
 `harness-recovery-main-wake` rail are unchanged.
 
+`harness_recovered` reports one hold ending, not that the harness can run
+work again. Another hold can still stand on the same harness and host: its
+park fence, another open outage, or an open credential problem.
+`event.stillHeld` says which: it is `true` while something else still holds
+the harness there, and `false` when this was the last hold. Read it after
+the lift, so the episode that lifts the last hold reports `false`. A rail
+that moves agents back should require `event.stillHeld` to be `false`; the
+event still fires for every episode either way. A credential problem and an
+outage recorded for the same failure are two holds, reported as two episodes.
+
 `harness_recovered` and `account_recovered` are separate events. When every
 account on a harness was out, the harness recovering and its account's limit
-clearing are both reported, one as each. Listen to `harness_recovered` to
-learn that a harness can run work again, and to `account_recovered` for one
-account.
+clearing are both reported, one as each. Listen to `harness_recovered` for a
+harness and host, and to `account_recovered` for one account.
 
 Each event is admitted in the transaction that records its cause, and only
 while a loaded rail lists it. A rail that fails to evaluate is logged and does
@@ -94,7 +106,8 @@ Every event carries:
 | Field | Value |
 |---|---|
 | `event.outage` | What was wrong: a harness-health class (`rate-limit-dead`, `auth-dead`, `adapter_unavailable`, `model_unavailable`, `task_crash`, `interrupted-outcome-unknown`, `other`) or `credential`. |
-| `event.reason` | Why it is over: `reset_passed`, `recovery_check_passed`, `turn_succeeded`, `recovery_condition_met`, `credential_restored` or `operator_repair`. |
+| `event.reason` | Why it is over: `reset_passed`, `recovery_check_passed`, `turn_succeeded`, `recovery_condition_met`, `hold_expired`, `credential_restored` or `operator_repair`. |
+| `event.stillHeld` | `true` while another hold still blocks the harness on that host (its park fence, another open outage, or an open credential problem), read after this lift; `false` when nothing else holds it. A usage-limit outage whose hold was already lifted at its reset does not count. The summary says so when `true`. |
 | `event.openedAt` | When the outage began. |
 | `event.episodeId` | The outage episode. |
 
