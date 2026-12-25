@@ -1904,7 +1904,14 @@ defmodule Tightbeam.ClientE2E.Journeys do
         }
 
         {ctx, out_row} =
-          j6_switch(ctx, "13d", others, assignment, &tune_by_cli/3, "say exactly: SWITCHED BY TUNE")
+          j6_switch(
+            ctx,
+            "13d",
+            others,
+            assignment,
+            &tune_by_cli/3,
+            "say exactly: SWITCHED BY TUNE"
+          )
 
         {ctx, back_row} =
           if out_row.status == :pass do
@@ -2810,7 +2817,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
         else: {ctx, Scorecard.pass("4b", "image and file", journey: "J1")}
     else
       {ctx,
-       Scorecard.fail("4b", "image and file", "upload refused: #{inspect(uploads)}", journey: "J1")}
+       Scorecard.fail("4b", "image and file", "upload refused: #{inspect(uploads)}",
+         journey: "J1"
+       )}
     end
   end
 
@@ -2894,7 +2903,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
         {:ok, second}
       else
         SimClient.disconnect(second)
-        {:error, "the second device enrolled as #{inspect({second.user_id, second.is_admin, row})}"}
+
+        {:error,
+         "the second device enrolled as #{inspect({second.user_id, second.is_admin, row})}"}
       end
     else
       {step, other} -> {:error, "the second person's #{step} answered #{inspect(other)}"}
