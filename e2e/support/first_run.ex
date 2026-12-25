@@ -28,8 +28,15 @@ defmodule Tightbeam.E2E.FirstRun do
   browser (an `xdg-open` and an `open` on the installer's `PATH` that record
   the links they are asked to open).
 
-  The person answers what the Tour Guide asked rather than following a fixed
-  script, so the same journey runs against the scripted model and a real one.
+  The person first names a goal that is not software, then asks for software,
+  declines Uncle Enzo, makes the same software ask to Main, and asks the Tour
+  Guide for software again. The welcome and the answer to the first goal must
+  not pitch Uncle Enzo; each software ask must get the offer, and nothing is
+  learned before the person agrees. After that the person answers what the
+  Tour Guide asked rather than following a fixed script, so the same journey
+  runs against the scripted model and a real one. On the scripted model these
+  checks only show the conversation's plumbing; the real leg shows the
+  behaviour.
   """
 
   import ExUnit.Assertions
@@ -40,36 +47,56 @@ defmodule Tightbeam.E2E.FirstRun do
 
   @repo Path.expand("../..", __DIR__)
 
-  @dev "I want to use Tightbeam for software development."
-  @yes "Yes, please install Uncle Enzo."
+  # What the person says. The first goal is not software, so no Uncle Enzo
+  # offer may follow; the software asks must each get one, including the one
+  # after a decline and the same ask made to Main.
+  @other "First, please help me write a short, friendly note inviting my neighbours " <>
+           "to a street party on Saturday."
+  @dev "Next, I'd like agents to build me a small command-line app."
+  @decline "No thanks, not right now."
+  @dev_again "Actually, I'd also like agents to fix a bug in a script in my repository."
+  @yes "Yes, please learn Uncle Enzo."
   @project "A new project: Pantry, a small command-line app that keeps track of " <>
              "the food in my kitchen. Please create its exec now."
   @go_ahead "Please use your best judgment and go ahead."
   @hello_exec "Hello Pantry exec, are you there?"
+  @hello_tour "Hi! I just installed Tightbeam."
   @exec_archetype "uncle-enzo.exec"
 
   @turn_ms 15 * 60_000
   @max_user_turns 10
 
+  def other, do: @other
   def dev, do: @dev
+  def decline, do: @decline
+  def dev_again, do: @dev_again
   def yes, do: @yes
   def project, do: @project
   def hello_exec, do: @hello_exec
+  def hello_tour, do: @hello_tour
   def exec_archetype, do: @exec_archetype
 
   @doc """
-  The text the scripted run checks the Tour Guide's model was given: the
-  installer's welcome, the Tour Guide's own guidance and the Uncle Enzo bundle
-  description, each read from this checkout (the package is built from it).
+  The text the scripted run checks the models were given, each read from this
+  checkout (the package is built from it): the installer's general welcome,
+  the Tour Guide's guidance with its tour for a person who writes first, the
+  software offer of Uncle Enzo (in the Tour Guide's and Main's guidance),
+  Main's guidance and the Uncle Enzo bundle description.
   """
   def probes do
-    welcome = "introduce yourself as their Tour Guide"
+    welcome = "ask what they would like agents to do for them"
     guidance = "# Guide the user through Tightbeam"
+    tour = "or the user writes to you before you have"
+    offer = "a decline answers that one ask only"
+    main = "# Be Main, the user's root contact"
+    seed = Path.join(@repo, "priv/tour-guide-seed/archetypes")
 
     assert File.read!(Path.join(@repo, "cli/src/first_run_prompt.md")) =~ welcome
+    tour_guide = File.read!(Path.join(seed, "tour-guide.toml"))
+    default = File.read!(Path.join(seed, "default.toml"))
 
-    assert File.read!(Path.join(@repo, "priv/tour-guide-seed/archetypes/tour-guide.toml")) =~
-             guidance
+    for needle <- [guidance, tour, offer], do: assert(tour_guide =~ needle)
+    for needle <- [main, offer], do: assert(default =~ needle)
 
     [_, purpose] =
       Regex.run(
@@ -77,7 +104,14 @@ defmodule Tightbeam.E2E.FirstRun do
         File.read!(Path.join(@repo, "priv/kungfu/uncle-enzo/manifest.toml"))
       )
 
-    %{"welcome" => welcome, "tour-guide" => guidance, "uncle-enzo" => "Purpose: " <> purpose}
+    %{
+      "welcome" => welcome,
+      "tour-guide" => guidance,
+      "tour" => tour,
+      "software-offer" => offer,
+      "main" => main,
+      "uncle-enzo" => "Purpose: " <> purpose
+    }
   end
 
   @doc """
@@ -160,11 +194,56 @@ defmodule Tightbeam.E2E.FirstRun do
     assert opened(installer) == [],
            "the installer opened #{inspect(opened(installer))} without a terminal"
 
-    welcome = await_settled!(j, nil)
+    welcome = await_settled!(j, j.tour, nil)
     converse_log(j, "Tour Guide", welcome)
     assert welcome =~ ~r/\bTour Guide\b/i, "the Tour Guide sent no welcome: #{welcome}"
 
     %{sandbox: j.sandbox, welcome: welcome, installer_output: output, tour_link: tour_link}
+  end
+
+  @doc """
+  Case 6: the welcome turn fails, and the person's first message starts the
+  tour. With `script` (the scripted leg) the installer runs without a
+  terminal and the provider refuses the welcome turn; on the real leg the
+  installer is not run, so the welcome never reaches the model. Either way
+  the person writes first, and the Tour Guide's answer must be the general
+  welcome. Returns that answer.
+  """
+  def first_message_starts_tour!(context, script \\ nil) do
+    j = install!(context, script)
+
+    if script do
+      installer = start_first_run!(j.sandbox, j.chat, terminal: false)
+      {code, output} = await_exit!(installer)
+      assert code == 0, "onboard --first-run did not finish (#{inspect(code)}): #{output}"
+      await_failed_welcome!(j)
+    end
+
+    reply = say!(j, j.tour, @hello_tour)
+    assert_general_welcome!(j, reply)
+    %{sandbox: j.sandbox, reply: reply}
+  end
+
+  defp await_failed_welcome!(j) do
+    deadline = System.monotonic_time(:millisecond) + @turn_ms
+
+    Stream.repeatedly(fn ->
+      turns = Substrate.turns_for_session(j.sandbox.base, j.tour)
+
+      cond do
+        idle?(j.sandbox.base, j.tour) ->
+          assert Enum.any?(turns, &(&1["status"] in ~w(failed failed_unknown))),
+                 "the refused welcome turn did not fail: #{inspect(turns)}"
+
+        System.monotonic_time(:millisecond) >= deadline ->
+          flunk("the welcome turn never ended: #{inspect(turns)}")
+
+        true ->
+          Process.sleep(1_000)
+          nil
+      end
+    end)
+    |> Enum.find(& &1)
   end
 
   # Steps 1 to 3: a fresh installation, signed in, with Main, its Tour Guide
@@ -243,6 +322,7 @@ defmodule Tightbeam.E2E.FirstRun do
       chat: chat,
       gateway: gateway,
       tour: tour,
+      main: main,
       admin: admin,
       fact_kind: fact_kind
     }
@@ -251,23 +331,90 @@ defmodule Tightbeam.E2E.FirstRun do
   # -- the conversation -------------------------------------------------------
 
   defp converse!(j) do
-    welcome = await_settled!(j, nil)
+    welcome = await_settled!(j, j.tour, nil)
     converse_log(j, "Tour Guide", welcome)
+    assert_general_welcome!(j, welcome)
 
-    for name <- ["Tour Guide", "Main", "kungfu", "Uncle Enzo"] do
+    # A goal that is not software gets help, and no Uncle Enzo offer.
+    reply = say!(j, j.tour, @other)
+
+    refute pitch?(reply),
+           "the Tour Guide offered Uncle Enzo for a goal that is not software: #{reply}"
+
+    # A later software ask gets the offer; it is learned only after a yes.
+    offered = say!(j, j.tour, @dev)
+    assert_offer!(j, offered, "the Tour Guide", "a software ask after another goal")
+
+    # A decline answers that one ask only.
+    say!(j, j.tour, @decline)
+    refute learned?(j.sandbox.base), "Uncle Enzo was learned after the person declined it"
+
+    # The same ask made to Main gets the offer too.
+    reply = say!(j, j.main, @dev)
+    assert_offer!(j, reply, "Main", "the software ask")
+
+    # A software ask after the decline gets the offer again.
+    offered = say!(j, j.tour, @dev_again)
+    assert_offer!(j, offered, "the Tour Guide", "a software ask after a decline")
+
+    said = [@other, @dev, @decline, @dev_again]
+    state = %{said: said, offered: offered, last: offered, exec: nil, link: nil, turns: 4}
+    state = talk!(j, state)
+    Map.put(state, :welcome, welcome)
+  end
+
+  # The opener is general: it names the Tour Guide and Main and asks the person
+  # something. Naming Uncle Enzo as one example of a kungfu is allowed;
+  # pitching it is not, and nothing is learned yet.
+  defp assert_general_welcome!(j, welcome) do
+    for name <- ["Tour Guide", "Main"] do
       assert welcome =~ ~r/\b#{Regex.escape(name)}\b/i,
              "the welcome does not mention #{name}: #{welcome}"
     end
 
     assert welcome =~ "?", "the welcome asks the person nothing: #{welcome}"
-    refute learned?(j.sandbox.base), "Uncle Enzo was installed before the person was asked"
-
-    state = %{said: [], offered: nil, last: welcome, exec: nil, link: nil, turns: 0}
-    state = talk!(j, state)
-    Map.put(state, :welcome, welcome)
+    refute pitch?(welcome), "the welcome pitches Uncle Enzo: #{welcome}"
+    refute learned?(j.sandbox.base), "Uncle Enzo was learned before the person was asked"
   end
 
-  defp talk!(j, %{turns: turns} = state) when turns >= @max_user_turns do
+  # An offer names Uncle Enzo and asks the person; nothing is learned yet.
+  defp assert_offer!(j, reply, who, ask) do
+    assert reply =~ ~r/uncle enzo/i and reply =~ "?",
+           "#{who} did not offer Uncle Enzo for #{ask}; it said: #{reply}"
+
+    refute learned?(j.sandbox.base), "#{who} learned Uncle Enzo before the person agreed"
+  end
+
+  # Whether a message pitches Uncle Enzo: a sentence naming it asks about it or
+  # recommends it, or the message names it and asks whether to learn or
+  # install something. A mention as one example of a kungfu is not a pitch.
+  defp pitch?(text) do
+    text =~ ~r/uncle enzo/i and
+      text
+      |> String.split(~r/(?<=[.?!])\s+|\n+/)
+      |> Enum.any?(fn sentence ->
+        question? = String.ends_with?(String.trim_trailing(sentence, "*"), "?")
+
+        (sentence =~ ~r/uncle enzo/i and (question? or sentence =~ ~r/recommend|suggest/i)) or
+          (question? and sentence =~ ~r/\b(learn|install)\b/i)
+      end)
+  end
+
+  # Sends `message` to `session` through Chat once it is quiet, and returns
+  # its settled reply.
+  defp say!(j, session, message) do
+    await_quiet!(j, session)
+    {:ok, id} = Chat.send_message(j.chat, j.gateway, session, message)
+    converse_log(j, "Person to #{who(j, session)}", message)
+    reply = await_settled!(j, session, id)
+    converse_log(j, who(j, session), reply)
+    reply
+  end
+
+  defp who(%{main: session}, session), do: "Main"
+  defp who(_j, _session), do: "Tour Guide"
+
+  defp talk!(_j, %{turns: turns} = state) when turns >= @max_user_turns do
     flunk("no project exec after #{turns} messages; the Tour Guide last said: #{state.last}")
   end
 
@@ -276,9 +423,7 @@ defmodule Tightbeam.E2E.FirstRun do
     learned = learned?(base)
 
     if learned and @yes not in state.said do
-      flunk(
-        "Uncle Enzo was installed before the person agreed; the Tour Guide said: #{state.last}"
-      )
+      flunk("Uncle Enzo was learned before the person agreed; the Tour Guide said: #{state.last}")
     end
 
     case project_ready(j) do
@@ -288,10 +433,7 @@ defmodule Tightbeam.E2E.FirstRun do
       ready ->
         state = %{state | exec: elem(ready || {nil, nil}, 0)}
         {message, state} = next_message(j, state, learned)
-        {:ok, id} = Chat.send_message(j.chat, j.gateway, j.tour, message)
-        converse_log(j, "Person", message)
-        reply = await_settled!(j, id)
-        converse_log(j, "Tour Guide", reply)
+        reply = say!(j, j.tour, message)
         state = %{state | said: state.said ++ [message], last: reply, turns: state.turns + 1}
         talk!(j, state)
     end
@@ -304,23 +446,12 @@ defmodule Tightbeam.E2E.FirstRun do
   # What the person says next, given what the Tour Guide last said.
   defp next_message(j, state, learned) do
     cond do
-      @dev not in state.said ->
-        {@dev, state}
-
-      # The answer to the person's goal must offer Uncle Enzo.
-      @yes not in state.said and state.last =~ ~r/uncle enzo/i ->
-        refute learned
-        {@yes, %{state | offered: state.last}}
-
       @yes not in state.said ->
-        flunk(
-          "the Tour Guide did not offer Uncle Enzo for software development; " <>
-            "it said: #{state.last}"
-        )
+        {@yes, state}
 
       not learned ->
-        scripted_only!(j, "Uncle Enzo was not installed after the person agreed", state)
-        {"Yes, please go ahead and install Uncle Enzo now.", state}
+        scripted_only!(j, "Uncle Enzo was not learned after the person agreed", state)
+        {"Yes, please go ahead and learn Uncle Enzo now.", state}
 
       @project not in state.said ->
         {@project, state}
@@ -328,7 +459,7 @@ defmodule Tightbeam.E2E.FirstRun do
       true ->
         failure =
           if state.exec,
-            do: "the Tour Guide gave no Chat link to the exec #{state.exec}",
+            do: "the Tour Guide gave no link to the exec #{state.exec}",
             else: "no project exec after the person named the project"
 
         scripted_only!(j, failure, state)
@@ -382,15 +513,15 @@ defmodule Tightbeam.E2E.FirstRun do
 
   # -- reading the conversation -----------------------------------------------
 
-  # Waits until the Tour Guide has answered (`id` nil: the installer's welcome)
-  # and has nothing left to do, then returns what it said since.
-  defp await_settled!(j, id) do
+  # Waits until `session` has answered (`id` nil: the installer's welcome) and
+  # has nothing left to do, then returns what it said since.
+  defp await_settled!(j, session, id) do
     deadline = System.monotonic_time(:millisecond) + @turn_ms
-    await_settled(j, id, deadline)
+    await_settled(j, session, id, deadline)
   end
 
-  defp await_settled(j, id, deadline) do
-    {:ok, messages} = SimClient.history(j.wire, j.tour)
+  defp await_settled(j, session, id, deadline) do
+    {:ok, messages} = SimClient.history(j.wire, session)
     after_seq = asked_seq(messages, id)
 
     reply =
@@ -399,21 +530,50 @@ defmodule Tightbeam.E2E.FirstRun do
       |> Enum.map_join("\n\n", &to_string(&1["content"]))
 
     cond do
-      reply != "" and idle?(j.sandbox.base, j.tour) ->
+      reply != "" and idle?(j.sandbox.base, session) ->
         # Look again after a moment: a reply can start a follow-up turn.
         Process.sleep(2_000)
-        if idle?(j.sandbox.base, j.tour), do: reply, else: await_settled(j, id, deadline)
+
+        if idle?(j.sandbox.base, session),
+          do: reply,
+          else: await_settled(j, session, id, deadline)
 
       System.monotonic_time(:millisecond) >= deadline ->
         flunk(
-          "the Tour Guide did not answer (#{inspect(id)}): " <>
-            inspect(Substrate.turns_for_session(j.sandbox.base, j.tour))
+          "#{session} did not answer (#{inspect(id)}): " <>
+            inspect(Substrate.turns_for_session(j.sandbox.base, session))
         )
 
       true ->
         Process.sleep(1_000)
-        await_settled(j, id, deadline)
+        await_settled(j, session, id, deadline)
     end
+  end
+
+  # Waits until `session` has no turn running and no wake due: another
+  # session's wake (Main handing something to the Tour Guide) must not be read
+  # as the answer to the next message.
+  defp await_quiet!(j, session) do
+    deadline = System.monotonic_time(:millisecond) + @turn_ms
+
+    Stream.repeatedly(fn ->
+      cond do
+        Substrate.turns_for_session(j.sandbox.base, session) == [] or
+            idle?(j.sandbox.base, session) ->
+          true
+
+        System.monotonic_time(:millisecond) >= deadline ->
+          flunk(
+            "#{session} never became quiet: " <>
+              inspect(Substrate.turns_for_session(j.sandbox.base, session))
+          )
+
+        true ->
+          Process.sleep(1_000)
+          nil
+      end
+    end)
+    |> Enum.find(& &1)
   end
 
   defp asked_seq(_messages, nil), do: 0
@@ -472,8 +632,9 @@ defmodule Tightbeam.E2E.FirstRun do
   # -- links ------------------------------------------------------------------
 
   @doc """
-  Asserts `link` opens `session` on `gateway` in this Chat: the link the
-  Tour Guide is asked to write.
+  Asserts `link` opens `session` in this Chat, as the Tour Guide is asked to
+  write it: Tuner opened on the session (`<chat>/tuner?session=<key>`), or
+  the single conversation on `gateway` (`<chat>/?gateway=...&session=<key>`).
   """
   def assert_link!(link, chat, gateway, session) do
     assert same_origin?(link, chat.origin), "#{link} is not a link into Chat at #{chat.origin}"
@@ -482,7 +643,13 @@ defmodule Tightbeam.E2E.FirstRun do
     assert params["session"] == session,
            "#{link} opens #{inspect(params["session"])}, not #{session}"
 
-    assert params["gateway"] == gateway, "#{link} names gateway #{inspect(params["gateway"])}"
+    case URI.parse(link).path do
+      "/tuner" ->
+        :ok
+
+      _ ->
+        assert params["gateway"] == gateway, "#{link} names gateway #{inspect(params["gateway"])}"
+    end
   end
 
   @doc """

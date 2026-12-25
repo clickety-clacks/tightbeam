@@ -84,8 +84,8 @@ the request. The first matching rule wins; otherwise "default" applies.
                with true, refuse a Messages or Responses request as an account
                that has used up its Claude or Codex plan is refused (429).
   reply.refuse
-               {"status", "body"}: refuse a Responses or Chat Completions request
-               with that status and JSON body.
+               {"status", "body"}: refuse a Messages, Responses or Chat
+               Completions request with that status and JSON body.
   reply.fail   {"code", "message"}: start a Responses stream, send reply.text
                if given, then end it as failed with that error.
   reply.shell  answer with one shell tool call running that command, in the
@@ -547,6 +547,9 @@ class Handler(BaseHTTPRequestHandler):
         rule, reply = choose(self.script, req)
         if "shell" in reply and "Bash" not in req.tool_names:
             rule, reply = "default", self.script["default"]
+        if reply.get("refuse"):
+            self._record("anthropic", req, rule, "refuse")
+            return self._json(reply["refuse"]["status"], reply["refuse"]["body"])
         if reply.get("usage_limit") or self._used_up():
             self._record("anthropic", req, rule, "usage_limit")
             reset_after = self.script.get("claude_account_reset_after_seconds", {}).get(
