@@ -54,6 +54,7 @@ if (process.env.UPGRADE_CASE) {
     }
     if (verb === 'show') return { status: 0, stdout: `MainPID=${running ? pid : 0}\nNRestarts=${starts}\n` };
     record(`${verb} ${args.slice(2).join(' ')}`.trim());
+    if (verb === 'enable' && scenario === 'no watcher') return { status: 1 };
     if (verb === 'stop' && scenario === 'stopping') {
       // Ctrl-C ends systemctl while the gateway is still finishing its turns.
       process.emit('SIGINT');
@@ -159,7 +160,8 @@ if (process.env.UPGRADE_CASE) {
       receiptText: fs.readFileSync(at('state/setup.json'), 'utf8'),
       program: fs.readFileSync(at('.local/share/tightbeam/current/bin/tightbeam'), 'utf8'),
       current: path.basename(fs.readlinkSync(at('.local/share/tightbeam/current'))),
-      unit: fs.readFileSync(at(unit), 'utf8'),
+      unit: fs.existsSync(at(unit)) ? fs.readFileSync(at(unit), 'utf8') : undefined,
+      units: list('.config/systemd/user'),
       owner: fs.readFileSync(at('state/build-owner.json'), 'utf8'),
       builds: list(builds), downloads: list(downloads).map((name) => name.slice(0, 5)), backups: fs.statSync(at('state/upgrade-backups')).isDirectory() ? list('state/upgrade-backups') : [],
       oldBackup: fs.existsSync(at('state/upgrade-backups/v0.0.9+5')) ? list('state/upgrade-backups/v0.0.9+5') : [],
@@ -360,6 +362,29 @@ if (process.env.UPGRADE_CASE) {
     assert.equal(latest.stdout, 'Tightbeam 0.1.0+10 is running. It is the latest version.\n');
     const npx = run('works', ['upgrade'], undefined, oldTag, { UPGRADE_NPM: '0.2.0-build.20' });
     assert.deepEqual([npx.status, npx.commands], [0, ['npx --yes tightbeam@latest']]);
+    // npx would download the release, so a dry run does not start it.
+    const plan = run('works', ['upgrade', '--dry-run'], undefined, oldTag, { UPGRADE_NPM: '0.2.0-build.20' });
+    assert.deepEqual([plan.status, plan.commands], [0, []]);
+    assert.match(plan.stdout, /^- Upgrade Tightbeam 0\.1\.0\+10 to 0\.2\.0\+20 in quick mode/);
+  }
+
+  // A watcher that could not be registered leaves no files, so the next run tries again.
+  for (const [scenario, watched] of [['works', true], ['no watcher', false]]) {
+    const seen = run(scenario, ['upgrade'], ({ write, makeBuild }) => {
+      makeBuild('opt/tightbeam/libexec', oldTag, 'a');
+      write('bin/brew', '', 0o755);
+    }, oldTag);
+    assert.equal(seen.status, 0, seen.stderr);
+    assert.deepEqual(seen.units, watched
+      ? ['tightbeam-upgrade.path', 'tightbeam-upgrade.service', 'tightbeam.service'] : ['tightbeam.service']);
+    assert.match(watched ? seen.stdout : seen.stderr, watched ? /From now on/ : /Could not set up background upgrades/);
+  }
+
+  // Without its service file, an installation is not set up again from the newer package.
+  for (const args of [[], ['upgrade'], ['--dry-run']]) {
+    const seen = run('works', args, ({ at }) => fs.rmSync(at('.config/systemd/user/tightbeam.service')));
+    assert.deepEqual([seen.status, seen.commands, seen.receiptText], [1, [], seen.before]);
+    assert.match(seen.stderr, /service file is missing\. To put it back, run: .*\/\.local\/bin\/tightbeam setup --mode quick/);
   }
 
   // No installation, or one that setup did not make.

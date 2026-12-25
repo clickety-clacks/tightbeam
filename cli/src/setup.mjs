@@ -706,7 +706,7 @@ async function setup() {
   const installed = jsonFile(receiptPath);
   if (installed?.main) mode ??= installed.mode;
   if (installed?.main && newer(ownRelease()?.tag, installed.tag) && mode === installed.mode &&
-    ['quick', 'full'].includes(installed.mode) && fs.existsSync(service('gateway', installed.mode).file)) {
+    ['quick', 'full'].includes(installed.mode)) {
     await upgrade({ dryRun: flags.dryRun });
     return;
   }
@@ -1554,6 +1554,16 @@ function continueOutside() {
   console.log(`The upgrade stops this session along with Tightbeam, so it continues in the background. Its result is in ${upgradeLog}.`);
 }
 
+function printPlan(receipt, tag, brew) {
+  for (const line of [
+    `Upgrade Tightbeam ${named(receipt.tag)} to ${named(tag)} in ${receipt.mode} mode, keeping all data in ${base}.`,
+    'Restart the service with a backup of the database. If the new version does not start, the old one comes back with its data.',
+    'Remove releases older than the one before it, and update Tightbeam Chat if a newer one is published.',
+    ...(brew && receipt.mode === 'quick' && !watcherInstalled(brew)
+      ? ['Upgrade Tightbeam in the background whenever Homebrew upgrades its package.'] : []),
+  ]) console.log(`- ${line}`);
+}
+
 // Upgrades the installation when this package is newer than it. Returns what
 // is installed, for the command to decide what else to try.
 async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
@@ -1570,19 +1580,15 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
     // restarts Tightbeam, so only a person tries the same release again.
     if (ifInstalled && receipt.failed === release.tag) return receipt;
 
+    if (!fs.existsSync(gateway.file)) {
+      throw new Error(`The Tightbeam service file is missing. To put it back, run: ${path.join(home, '.local/bin/tightbeam')} setup --mode ${receipt.mode}`);
+    }
     const brew = brewPrefix(payload);
     if (dryRun) {
-      for (const line of [
-        `Upgrade Tightbeam ${named(receipt.tag)} to ${named(release.tag)} in ${receipt.mode} mode, keeping all data in ${base}.`,
-        'Restart the service with a backup of the database. If the new version does not start, the old one comes back with its data.',
-        'Remove releases older than the one before it, and update Tightbeam Chat if a newer one is published.',
-        ...(brew && receipt.mode === 'quick' && !watcherInstalled(brew)
-          ? ['Upgrade Tightbeam in the background whenever Homebrew upgrades its package.'] : []),
-      ]) console.log(`- ${line}`);
+      printPlan(receipt, release.tag, brew);
       return { ...receipt, tag: release.tag, upgraded: true };
     }
     if (!/^[0-9a-f]{40}$/.test(release.commit ?? '')) throw new Error('An upgrade needs the complete, verified Tightbeam release package.');
-    if (!fs.existsSync(gateway.file)) throw new Error(`The Tightbeam service file is missing. Run tightbeam setup --mode ${receipt.mode} to put it back.`);
     const previous = linkTarget(selectedLink(receipt.mode));
     if (!previous) throw new Error(`No Tightbeam build is selected at ${selectedLink(receipt.mode)}.`);
     if (insideGateway(gateway)) {
@@ -1698,8 +1704,12 @@ async function upgradeCommand(flags) {
   }
   // npm versions are X.Y.Z-build.BUILD.
   const latest = run('npm', ['view', 'tightbeam@latest', 'version'], { cwd: home, stdio: ['ignore', 'pipe', 'inherit'] }).trim();
-  if (newer(`v${latest.replace('-build.', '+')}`, installed.tag)) handOver('npx', ['--yes', 'tightbeam@latest']);
-  else console.log(`Tightbeam ${named(installed.tag)} is running. It is the latest version.`);
+  const tag = `v${latest.replace('-build.', '+')}`;
+  if (newer(tag, installed.tag)) {
+    // npx would download and keep the release before it could show a plan.
+    if (dryRun) printPlan(installed, tag);
+    else handOver('npx', ['--yes', 'tightbeam@latest']);
+  } else console.log(`Tightbeam ${named(installed.tag)} is running. It is the latest version.`);
 }
 
 // ---- Upgrading after `brew upgrade` ----
@@ -1805,7 +1815,13 @@ function installWatcher(prefix) {
 function registerWatcher(prefix) {
   try {
     if (!watcherInstalled(prefix)) {
-      installWatcher(prefix);
+      try {
+        installWatcher(prefix);
+      } catch (error) {
+        // Its files say that background upgrades work, so a later run tries again.
+        removeWatcher();
+        throw error;
+      }
       console.log('From now on, Tightbeam upgrades itself in the background after each brew upgrade.');
     }
   } catch (error) {
