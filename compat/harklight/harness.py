@@ -260,6 +260,8 @@ class World:
         self.agent = os.path.abspath(a.agent_binary)
         self.person_bin = os.path.abspath(a.person_binary or a.agent_binary)
         self.baseline = a.baseline_agent_binary and os.path.abspath(a.baseline_agent_binary)
+        # The person's own harklight-agent beside Tightbeam (the accounts scenario).
+        self.standalone = os.path.abspath(a.standalone_agent_binary or a.agent_binary)
         self.server_proc = None
         self.legacy = None
         # Harklight's shared e2e stack fixture (fixtures/e2e-stack/stack in a Server release), when given.
@@ -330,6 +332,8 @@ exit 127
         if self.baseline:
             extra["baseline_agent"] = v(self.baseline)
         extra["person_side_agent"] = v(self.person_bin)
+        if self.a.scenario == "accounts":
+            extra["standalone_agent"] = v(self.standalone)
         if bundled_version:
             extra["bundled_agent"] = bundled_version
         for k, val in list(self.R.versions.items()) + list(extra.items()):
@@ -3194,9 +3198,157 @@ def wakes_once(g, h, item, person, key, label):
                 f"model saw each={seen}" + ("" if rc1 == rc2 == 0 else f" {raw1} {raw2}"))
 
 
+# ---------------------------------------------------------------- the person's own harklight-agent beside Tightbeam
+def footprint(paths):
+    """Every file, directory and link under `paths`, with its mode and content hash; a missing path maps to None."""
+    import hashlib
+    import stat
+    out = {}
+
+    def add(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            out[path] = ("link", os.readlink(path))
+        elif stat.S_ISDIR(st.st_mode):
+            out[path] = ("dir", st.st_mode)
+            for name in os.listdir(path):
+                add(os.path.join(path, name))
+        elif stat.S_ISREG(st.st_mode):
+            with open(path, "rb") as f:
+                out[path] = ("file", st.st_mode, hashlib.file_digest(f, "sha256").hexdigest())
+        else:
+            out[path] = ("other", st.st_mode)
+
+    for root in paths:
+        if os.path.lexists(root):
+            add(root)
+        else:
+            out[root] = None
+    return out
+
+
+def changed(before, after):
+    """The paths whose entry differs between two footprints."""
+    return sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+
+
+class DecoySession:
+    """A `.tightbeam-session` in the person's home naming a listener that counts every connection made to it."""
+
+    def __init__(self, directory):
+        self.hits, self.sock = 0, socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+        self.path = f"{directory}/.tightbeam-session"
+        with open(self.path, "w") as f:
+            json.dump({"url": f"http://127.0.0.1:{port}", "token": "decoy-token", "sessionKey": "decoy-session"}, f)
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            self.hits += 1
+            conn.close()
+
+
+class Standalone:
+    """The person's own harklight-agent on the same machine and Harklight account as Tightbeam: installed in their home
+    and set up with its own `harklight-agent setup --server`, approved in the browser, into its default directories.
+    The person uses Claude Code and Codex (~/.claude and ~/.codex exist, so setup installs its skill for both; the real
+    CLIs are on PATH when the machine has them), and Tightbeam's CLI is on PATH too. The service manager's commands are
+    stood in for, as for DirectAgent, and the reply service setup would start runs in the foreground. With more than
+    one harness in use, the Agent's setup asks for an account name; the person sets up the one its README gives for
+    Claude Code, and every command uses it."""
+
+    SENDER, ACCOUNT = "Claude Code", "claude-code"
+
+    def __init__(self, w, home):
+        self.w, self.home = w, home
+        self.bin_dir, self.stand_in = f"{home}/.local/bin", f"{home}/.compat-service-manager"
+        for d in (self.bin_dir, self.stand_in, f"{home}/.claude", f"{home}/.codex"):
+            os.makedirs(d, exist_ok=True)
+        shutil.copy2(w.standalone, f"{self.bin_dir}/harklight-agent")
+        for cmd, text in (("systemctl", "exit 0"), ("loginctl", "echo yes")):
+            with open(f"{self.stand_in}/{cmd}", "w") as f:
+                f.write(f"#!/bin/sh\n{text}\n")
+            os.chmod(f"{self.stand_in}/{cmd}", 0o755)
+        self.clis = {name: shutil.which(name) for name in ("claude", "codex")}
+        node = shutil.which("node")
+        dirs = [self.bin_dir, self.stand_in, *(os.path.dirname(p) for p in self.clis.values() if p),
+                *([os.path.dirname(node)] if node else []), f"{w.tb_dir}/bin", "/usr/bin", "/bin"]
+        self.env = w.base_env(HOME=home, PATH=":".join(dict.fromkeys(dirs)))
+        self.cli_versions = {name: " ".join(w.run([path, "--version"], env=self.env, cwd=home)[1].split()[:3]) if path else "absent"
+                             for name, path in self.clis.items()}
+        self.service = None
+        self.paths = []
+
+    def setup(self, browser):
+        """The documented setup, approved by the person in the browser. Returns (exit status, approved, what it changed
+        in the home directory)."""
+        before = footprint([self.home])
+        argv = [f"{self.bin_dir}/harklight-agent", "--account", self.ACCOUNT, "setup", "--server", browser.origin,
+                "--ca-file", self.w.ca, "--browser", "link", "--json"]
+        rc, lines = Approval(self.w, argv, self.env, self.home).approve(browser, self.w.penv)
+        made = changed(before, footprint([self.home]))
+        data, state = f"{self.home}/.local/share/harklight-agent", f"{self.home}/.local/state/harklight-agent"
+        # Its directories and skills, and anything else its setup wrote in the home directory.
+        self.paths = sorted(set(made) | {data, state, f"{self.home}/.claude/skills", f"{self.home}/.agents/skills",
+                                         f"{self.home}/.config/systemd/user", f"{self.bin_dir}/harklight-agent"})
+        return rc, any(j.get("event") == "enrollment" and j.get("state") == "approved" for j in lines), made
+
+    def start(self):
+        log = open(f"{self.w.logs}/standalone-reply-service.log", "a")
+        self.service = subprocess.Popen([f"{self.bin_dir}/harklight-agent", "service", "run"], env=self.env, cwd=self.home,
+                                        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+    def stop(self):
+        if self.service and self.service.poll() is None:
+            self.service.terminate()
+            self.service.wait(30)
+
+    def run(self, *args):
+        rc, out, err = self.w.run([f"{self.bin_dir}/harklight-agent", "--account", self.ACCOUNT, *args], env=self.env, cwd=self.home)
+        return rc, out, " ".join((out + err).split())[-300:]
+
+    def send(self, title):
+        rc, out, raw = self.run("send", "--session", "new", "--sender-id", self.SENDER, "--type", "request", "--title", title,
+                                "--body", "pick", "--choice", "Proceed", "--choice", "Defer", "--reply")
+        d = parse(out) or next((j for j in json_lines(out) if j.get("item_id")), {})
+        return rc == 0 and bool(d.get("item_id")), d.get("session_handle"), d.get("item_id"), raw
+
+    def read(self, handle=None):
+        """One catch-up read of its own conversation, or of every conversation it can see. Returns (exit status, the
+        (item id, Chat text or None) pairs served)."""
+        rc, out, raw = self.run("read", *(["--session", handle] if handle else ["--all-sessions"]))
+        served = []
+        for line in json_lines(out):
+            data = line.get("data") or {}
+            entry = data.get("entry") or {}
+            if data.get("item_id"):
+                served.append((data["item_id"], data.get("text") or entry.get("text")))
+        return rc, served
+
+    def identity(self):
+        return f"{self.home}/.local/share/harklight-agent/accounts/{self.ACCOUNT}/identity"
+
+    def device(self):
+        return device_id(self.w, self.identity())
+
+    def journal(self):
+        """Its own connection's journal, which its running reply service keeps writing as it follows the feed."""
+        import hashlib
+        device = json.load(open(f"{self.identity()}/enrollment.json"))["device_id"]
+        return f"{self.home}/.local/state/harklight-agent/{hashlib.sha256(device.encode()).hexdigest()}"
+
+
 # ---------------------------------------------------------------- accounts: another person's account, and resets
 ACCOUNTS_REQUIRED = ["accounts.user_connect", "accounts.other_person", "accounts.other_person_wakes", "accounts.user_default",
-                     "restart.gateway", "restart.server", "reset.base", "reset.identity"]
+                     "side.setup", "side.conversations", "side.marks", "side.dirs", "side.decoy",
+                     "restart.gateway", "restart.agent_service", "restart.server", "reset.base", "reset.identity"]
 
 
 def scenario_accounts(w):
@@ -3204,7 +3356,13 @@ def scenario_accounts(w):
     it with harklight-default. A session of that user finds the account in `tightbeam user-accounts` and sends to it; the
     person's answer and Chat wake that session once each, and the installation default is untouched, with no gateway
     restart. Then the Tightbeam base is wiped with the Agent identity kept, and the Agent identity and state are wiped
-    and the Server connection revoked: re-running the documented setup alone makes sends round-trip again."""
+    and the Server connection revoked: re-running the documented setup alone makes sends round-trip again.
+
+    Throughout, the person's own harklight-agent runs beside Tightbeam on the same machine and Harklight account, set up
+    first in its default directories with Claude Code and Codex in use. Each side gets only its own conversations' Chat
+    and answers and marks only its own Chat delivered; neither side's setup, resets or restarts change the other's
+    directories or skills; after a gateway, reply service or Server restart both work again with no other action; and a
+    decoy .tightbeam-session in the home directory is never contacted."""
     assert w.fixture, "accounts needs --stack-fixture from the Server release"
     R = w.R
     R.scope = "accounts"
@@ -3232,8 +3390,38 @@ def scenario_accounts(w):
     g = Gateway(w, "accounts", identity="(set up below)")
     g.identity, g.state = f"{g.d}/identity", f"{g.d}/state"
     g.hlenv = w.base_env(HARKLIGHT_IDENTITY_DIR=g.identity, HARKLIGHT_AGENT_STATE_DIR=g.state)
-    rc, approved = documented_setup(w, g, owner_browser, g.identity, g.state)
+
+    # The person's own Agent was there first: set up with its documented setup in its default directories in the home
+    # directory Tightbeam also runs with, on the same Harklight account. A decoy Tightbeam session file sits in that home.
+    home = w.base_env()["HOME"]
+    decoy = DecoySession(home)
+    side = Standalone(w, home)
+    rc_s, approved_s, made = side.setup(owner_browser)
+    side.start()
+    skills = {name: os.path.isfile(f"{home}/{d}/harklight/SKILL.md") for name, d in (("Claude Code", ".claude/skills"), ("Codex", ".agents/skills"))}
+    in_default = os.path.isfile(f"{side.identity()}/identity.pem")
+    R.check("side.setup", rc_s == 0 and approved_s and all(skills.values()) and in_default,
+            f"the person's own Agent {w.R.versions.get('standalone_agent')}: setup rc={rc_s} approved={approved_s}, identity in its "
+            f"default directory={in_default}, skill installed={skills}, CLIs on PATH={side.cli_versions}; "
+            f"setup wrote {len(made)} paths in the home directory")
+    tb_paths = [g.identity, g.state, g.base]
+
+    def untouched(op, what, fn):
+        """Runs `fn`, done by Tightbeam alone, and checks the person's own Agent's directories and skills are as they were."""
+        before = footprint(side.paths)
+        result = fn()
+        # Its own reply service, running throughout, writes its own connection's journal; nothing else may change.
+        own = side.journal() + "/"
+        diff = [p for p in changed(before, footprint(side.paths)) if not p.startswith(own)]
+        R.check(op, not diff, f"{what}: the person's own Agent's directories and skills unchanged; changed="
+                f"{[os.path.relpath(p, home) for p in diff][:8]}")
+        return result
+
+    rc, approved = untouched("side.dirs", "Tightbeam's documented setup",
+                             lambda: documented_setup(w, g, owner_browser, g.identity, g.state))
     assert rc == 0 and approved, f"documented setup of the gateway's connection did not approve: rc={rc}"
+    R.check("side.setup", device_id(w, g.identity) not in (None, side.device()) and side.device() is not None,
+            "Tightbeam's connection and the person's own Agent's are separate connections on the same account")
     g.start()
     try:
         g.setup_org()
@@ -3313,6 +3501,89 @@ def scenario_accounts(w):
                     + ("" if ok_a and ok_b else f" {raw_b} {raw_a}"))
         step(R, "accounts.user_default", user_default)
 
+        def delivered(item, text):
+            entry = next((e for e in g.item(item)[1] if e.get("text") == text), {})
+            return (entry.get("delivery") or {}).get("delivered") is True
+
+        s = {}
+
+        def conversations():
+            """Tightbeam and the person's own Agent each start a conversation; the person Chats and answers on both."""
+            ok, sent, raw = g.send("--type", "request", "--title", "side by side: Tightbeam", "--body", "pick", "--choices-json", CHOICES, "--reply")
+            ok_s, sh, sitem, raw_s = side.send("side by side: the person's own Agent")
+            assert ok and ok_s, f"sends: Tightbeam {raw}; the person's own Agent {raw_s}"
+            s.update(h=sent["handle"], item=sent["messageId"], sh=sh, sitem=sitem)
+            ts, tt = f"own-agent-chat-{uuid.uuid4().hex[:8]}", f"tightbeam-chat-{uuid.uuid4().hex[:8]}"
+            rc1, _, r1 = g.person("person-reply", "--item-id", sitem, "--text", ts)
+            rc2, _, r2 = g.person("person-reply", "--item-id", s["item"], "--text", tt)
+            chat = g.wait_event(s["h"], is_chat(tt), 90)
+            g.wait(lambda: delivered(s["item"], tt), 30)
+            time.sleep(5)
+            waiting = not delivered(sitem, ts)
+            rc_r, served = side.read(sh)
+            own_chat, own_marked = (sitem, ts) in served, delivered(sitem, ts)
+            rc3, _, r3 = g.person("answer", "--item-id", sitem, "--request-revision", "1", "--choice", "choice-1")
+            rc4, _, r4 = g.person("answer", "--item-id", s["item"], "--request-revision", "1", "--choice", "choice-1")
+            answer = g.wait_event(s["h"], is_terminal(s["item"]), 90)
+            time.sleep(5)
+            rc_a, served_a = side.read(sh)
+            own_answer = any(i == sitem and t is None for i, t in served_a)
+            foreign = [x for x in served + served_a if x[0] == s["item"]]
+            stray = [e for e in g.events() if e.get("session_handle") == sh] + ([ts] if g.model_saw(ts) else [])
+            chat, answer = g.wait_event(s["h"], is_chat(tt), 5), g.wait_event(s["h"], is_terminal(s["item"]), 5)
+            R.check("side.conversations", rc1 == rc2 == rc3 == rc4 == rc_r == rc_a == 0 and len(chat) == 1 and len(answer) == 1
+                    and own_chat and own_answer and not foreign and not stray,
+                    f"Tightbeam's session: turns carrying its Chat={len(chat)}, its answer={len(answer)}, turns or prompts carrying the "
+                    f"other conversation={len(stray)}; the person's own Agent's reads: its Chat served={own_chat}, its answer served="
+                    f"{own_answer}, entries of Tightbeam's conversation served={len(foreign)}"
+                    + ("" if rc1 == rc2 == rc3 == rc4 == 0 else f" {r1} {r2} {r3} {r4}"))
+            R.check("side.marks", delivered(s["item"], tt) and waiting and own_marked,
+                    f"Tightbeam's Chat marked delivered by Tightbeam={delivered(s['item'], tt)}; the person's own Agent's Chat, while "
+                    f"Tightbeam listened: left waiting={waiting}, marked delivered after its own read={own_marked}")
+        step(R, "side.conversations", conversations)
+
+        def other_way():
+            """The reverse: with the gateway stopped, the person Chats on Tightbeam's conversation, and the person's own Agent
+            reads everything it can see and runs its setup again. That read is not served Tightbeam's Chat, which is handed to
+            Tightbeam's session once the gateway starts, and nothing of Tightbeam's directories changes. (Tightbeam's
+            conversation listeners outlive a gateway stop, so Tightbeam's own listener may mark the Chat delivered first.)"""
+            if not needs(R, ["side.marks", "side.dirs"], "the side-by-side conversations", s.get("item")):
+                return
+            g.stop()
+            text = f"tightbeam-while-down-{uuid.uuid4().hex[:8]}"
+            rc, _, raw = g.person("person-reply", "--item-id", s["item"], "--text", text)
+            before = footprint(tb_paths)
+            rc_r, served = side.read()
+            rc_set, _, raw_set = side.run("setup")
+            diff = changed(before, footprint(tb_paths))
+            foreign = [x for x in served if x[0] == s["item"]]
+            g.start()
+            got = g.wait_event(s["h"], is_chat(text), 120)
+
+            def handed():
+                entry = next((e for e in g.item(s["item"])[1] if e.get("text") == text), {})
+                d = entry.get("delivery") or {}
+                return d.get("delivered") is True and d.get("outcome") == "handed" and d.get("agent") == "compat receiver"
+            g.wait(handed, 30)
+            R.check("side.marks", rc == 0 and rc_r == 0 and not foreign and len(got) == 1 and handed(),
+                    f"Chat on Tightbeam's conversation while the gateway was stopped: served to the person's own Agent's read of all it "
+                    f"can see={len(foreign)}; after the gateway's start: turns carrying it={len(got)}, delivered and handed to "
+                    f"Tightbeam's session={handed()}" + ("" if rc == 0 else f" {raw}"))
+            R.check("side.dirs", rc_set == 0 and not diff,
+                    f"the person's own Agent's setup (rc={rc_set}) and reads: Tightbeam's identity, state and base directories unchanged; "
+                    f"changed={[os.path.relpath(p, g.d) for p in diff][:8]}" + ("" if rc_set == 0 else f" {raw_set}"))
+        step(R, "side.marks", other_way)
+
+        def own_agent_works(op):
+            """The person's own Agent sends, the person Chats, and its own read gets the Chat; Tightbeam never sees it."""
+            ok, sh, sitem, raw = side.send(f"{op}: the person's own Agent")
+            text = f"{op}-own-agent-{uuid.uuid4().hex[:8]}"
+            rc = g.person("person-reply", "--item-id", sitem, "--text", text)[0] if ok else None
+            rc_r, served = side.read(sh) if ok else (None, [])
+            R.check(op, ok and rc == 0 and rc_r == 0 and (sitem, text) in served and delivered(sitem, text) and not g.model_saw(text),
+                    f"the person's own Agent: send ok={ok}, its Chat served to its read={(sitem, text) in served}, marked delivered="
+                    f"{ok and delivered(sitem, text)}, seen by Tightbeam={g.model_saw(text)}" + ("" if ok else f" {raw}"))
+
         def after_restart(op, restart):
             """After a restart and no other action: Chat on the conversation to the other person, opened before it, still
             reaches its session once; and new sends on the user's own connection and on the default connection round-trip."""
@@ -3328,6 +3599,7 @@ def scenario_accounts(w):
             good, detail = wakes_once(g, sent.get("handle"), sent.get("messageId"), other_person, b["key"], f"{op}-user") if ok else (False, raw)
             R.check(op, ok and good, f"second user's own connection: {detail}")
             round_trip(op, f"{op}-default", "default connection: ")
+            own_agent_works(op)
 
         def restart_server():
             w.server_stop()
@@ -3341,35 +3613,47 @@ def scenario_accounts(w):
             R.check(op, good, extra + detail)
 
         step(R, "restart.gateway", lambda: after_restart("restart.gateway", lambda: (g.stop(), g.start())))
+        # The person's own Agent's reply service: stopped and started again, as its service manager restarts it.
+        step(R, "restart.agent_service", lambda: after_restart("restart.agent_service", lambda: (side.stop(), side.start())))
         step(R, "restart.server", lambda: after_restart("restart.server", restart_server))
 
         def reset_base():
             # Reset A: the Tightbeam base goes and the Agent identity stays; then the documented install steps only.
-            g.stop()
-            shutil.rmtree(g.base)
-            g.start()
-            g.setup_org()
+            def wipe():
+                g.stop()
+                shutil.rmtree(g.base)
+                g.start()
+                g.setup_org()
+            untouched("side.dirs", "Reset A and the documented install steps", wipe)
             round_trip("reset.base", "after-base-reset",
                        f"base wiped, Agent identity kept={os.path.isfile(f'{g.identity}/identity.pem')}: ")
+            own_agent_works("reset.base")
         step(R, "reset.base", reset_base)
 
         def reset_identity():
             # Reset B: Tightbeam's Agent identity and state go, and the Server owner revokes that connection.
             old = device_id(w, g.identity)
-            g.stop()
-            shutil.rmtree(g.identity)
-            shutil.rmtree(g.state)
-            w.stack("owner", "revoke-device", "--device", old)
-            # The same documented setup as at the start, then a gateway start.
-            rc, approved = documented_setup(w, g, owner_browser, g.identity, g.state)
+
+            def wipe():
+                g.stop()
+                shutil.rmtree(g.identity)
+                shutil.rmtree(g.state)
+                w.stack("owner", "revoke-device", "--device", old)
+                # The same documented setup as at the start, then a gateway start.
+                result = documented_setup(w, g, owner_browser, g.identity, g.state)
+                g.start()
+                return result
+            rc, approved = untouched("side.dirs", "Reset B, the revocation and the documented setup", wipe)
             new = device_id(w, g.identity)
-            g.start()
             round_trip("reset.identity", "after-identity-reset",
                        f"setup rc={rc} approved={approved}; new connection differs from the revoked one={bool(new) and new != old}: ")
+            own_agent_works("reset.identity")
             R.check("reset.identity", rc == 0 and approved and bool(new) and new != old and old is not None,
                     f"revoked connection={old is not None}, setup rc={rc}, approved={approved}, new connection={bool(new)}")
         step(R, "reset.identity", reset_identity)
+        R.check("side.decoy", decoy.hits == 0, f"connections to the decoy .tightbeam-session in the home directory={decoy.hits}")
     finally:
+        side.stop()
         g.stop()
 
 
@@ -4247,6 +4531,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--legacy-dir", help="old releases (fetch.sh --legacy) used to create protocol-0.1 messages")
     ap.add_argument("--baseline-agent-binary", help="also run the in-place upgrade from this Agent, and back")
+    ap.add_argument("--standalone-agent-binary", help="the person's own harklight-agent that the accounts scenario sets up beside Tightbeam (default: --agent-binary)")
     ap.add_argument("--person-binary", help="Agent used to act as the person (default: the one under test; needs the person commands)")
     ap.add_argument("--pi-prefix", help="existing npm prefix that already has the pi CLI")
     ap.add_argument("--sender-prefix", default="", help="prefix for the sender ids the run uses, e.g. app:tightbeam-e2e/<run-id>/ (senders become <prefix>compat and <prefix>legacy)")

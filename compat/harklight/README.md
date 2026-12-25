@@ -157,6 +157,23 @@ The compatibility cells never run these.
   Tightbeam's Agent identity and state and the Server owner revokes that connection; after each, the documented
   steps alone (`add-user`, `onboard`, `spawn`; for Reset B the same `tightbeam harklight-agent setup --server`
   and a gateway start) make a send's Chat and answer wake the sender once again.
+  Throughout, the person's own `harklight-agent` (`--standalone-agent-binary`, default `--agent-binary`) runs
+  beside Tightbeam on the same machine and Harklight account. It is set up first, with its own
+  `harklight-agent --account claude-code setup --server` approved in the browser, into its default directories in
+  the home directory the gateway also uses. In that home, `~/.claude` and `~/.codex` exist, the real Claude Code
+  and Codex CLIs are on its PATH when the machine has them, and Tightbeam's CLI is on PATH too. Setup must
+  install its skill for both. Its reply service runs in the foreground with the service manager stood in for.
+  A decoy `.tightbeam-session` sits in that home directory. Checks:
+  - Tightbeam and the person's Agent each start a conversation and the person Chats and answers on both: each
+    side is served only its own, and the person's Agent's Chat is not marked delivered until its own read.
+  - Chat on Tightbeam's conversation sent while the gateway is stopped is not served to the person's Agent's
+    read of every conversation, and is handed to Tightbeam's session after the start.
+  - Tightbeam's documented setup, Reset A and Reset B leave the person's Agent's directories, skills, unit file
+    and binary unchanged. Only its own connection's journal, which its running reply service writes, may change.
+    The person's Agent running setup again leaves Tightbeam's identity, state and base directories unchanged.
+  - After a gateway restart, a reply service restart (`restart.agent_service`) and a Server restart, and after
+    each reset, the person's Agent still sends and reads its Chat with no other action, and Tightbeam never sees it.
+  - Nothing contacts the decoy session's listener.
 - `decision-relay` (about eight minutes, needs Agent 0.2.30 or newer and the released Server's
   `--stack-fixture`): the decision requests Tightbeam files while every coordinator is held go to the owner's
   Harklight through the bundled relay. Two admin users each get a session of a `deliverator` archetype on
