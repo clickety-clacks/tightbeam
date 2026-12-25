@@ -1355,7 +1355,7 @@ function removeBackup(directory) {
 }
 
 // Runs with the service stopped, so the copy holds everything Tightbeam accepted.
-async function backUp(tag) {
+async function backUp({ tag, mode }) {
   if (!fs.existsSync(database)) throw new Error('The database is missing.');
   const directory = path.join(backups, tag);
   removeBackup(directory);
@@ -1363,7 +1363,11 @@ async function backUp(tag) {
   const { DatabaseSync, backup } = await sqlite();
   const source = new DatabaseSync(database);
   try {
-    await backup(source, path.join(directory, 'state.db'), { rate: 65536 });
+    await backup(source, path.join(directory, 'state.db'), {
+      rate: 65536,
+      // Keep sudo's sign-in, so a long copy does not end at a password.
+      progress: () => { if (mode === 'full') command('sudo', ['-n', '-v']); },
+    });
   } finally {
     source.close();
   }
@@ -1672,7 +1676,7 @@ async function upgrade({ dryRun = false, ifInstalled = false } = {}) {
         console.log('Stopping Tightbeam and backing up its database.');
         if (gateway.stop()) interrupted = true;
         check();
-        await backUp(receipt.tag);
+        await backUp(receipt);
         check();
         selectBuild(receipt.mode, target);
         console.log('Starting the new version.');
