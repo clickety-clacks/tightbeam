@@ -218,6 +218,14 @@ The compatibility cells never run these.
   answer still makes one turn. The set runs with a listener per conversation and again with
   `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`. In the e2e `harklight` area the second Agent is the support window's
   other release (`window.mjs`): the current one, unless the package bundles it.
+- `direct-service` (Linux only; run it only on a disposable machine with an SSH server, from a login
+  session rather than a user service): the same direct sends, but nothing is stood in for. Setup installs
+  and starts the Agent's reply service in the machine's real systemd user manager with no input, and the
+  service runs under the user manager rather than any shell. A person's answer wakes the sending session
+  exactly once, by whichever delivery the Agent uses. Then the user manager exits and a new login (SSH to
+  the same machine with a throwaway key) starts it again with the service, and another answer again wakes
+  the session exactly once, with no answer delivered twice. The scenario installs a user unit, restarts the
+  user manager and briefly adds its throwaway key to the user's authorized keys.
 
 
 ### Mementos released-package qualification
