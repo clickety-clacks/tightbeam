@@ -99,7 +99,11 @@ The compatibility cells never run these.
   its key and journal and completes when the Server is back.
 - `threads` (about two minutes): `harklight-send --thread` stores the value on the message exactly as given,
   and the message keeps it when it is revised, when its Progress is updated, when the person answers it, and
-  when its send lost the response and was settled.
+  when its send lost the response and was settled. A send without `--thread`, and the settlement of one
+  that lost its response, report the thread the Server assigned as a top-level `thread` with the Agent's
+  `thread_reminder` naming it; a send with `--thread` reports neither. Against a Server older than 0.2.95,
+  which assigns no thread, the result carries neither; an Agent older than 0.2.52 does not report the
+  assigned thread, so its `send.thread` and `settle.thread` rows fail and name both versions.
 - `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
   `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
