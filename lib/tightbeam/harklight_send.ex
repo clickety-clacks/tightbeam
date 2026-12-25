@@ -361,6 +361,7 @@ defmodule Tightbeam.HarklightSend do
               result: HarklightMessageView.send_result(committed),
               message_id: item_id
             })
+            |> Map.merge(Map.take(committed, ["thread", "thread_reminder"]))
             |> maybe_put_possible_contradictions(command, committed)
             |> put_message_type(request_type(request))
             |> progress_chat_notice(request)
