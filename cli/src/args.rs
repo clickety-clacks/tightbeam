@@ -1960,7 +1960,15 @@ COMMANDS:
       Read a session's process metadata without querying or changing the database.
 
   setup [--mode quick|full] [--yes] [--dry-run]
-      Set up this machine from a verified Tightbeam release.
+      Set up this machine from a verified Tightbeam release. When that release is
+      newer than a finished installation, upgrade it in place without questions.
+
+  upgrade [--if-installed] [--dry-run]
+      Upgrade an installation made by setup to the newest release from where it
+      came: its Homebrew package or npm. The service restarts with a backup of the
+      database; if the new version does not start, the old one comes back with its
+      data. In full mode sudo may ask for a password. With --if-installed, do
+      nothing and print nothing when there is no installation or nothing newer.
 
   doctor [--json] [--base-dir p] [--as <role> | --as-user <userId> | --as-process <name>]
       Check the local Tightbeam installation and report its health, with each

@@ -39,7 +39,32 @@ ${resource('linux', 'linux-x64')}
   end
 
   def caveats
-    "Run tightbeam setup to configure Tightbeam."
+    home = Pathname(Dir.home)
+    if OS.mac?
+      system_service = Pathname("/Library/LaunchDaemons/com.tightbeam.gateway.plist")
+      user_service = home/"Library/LaunchAgents/com.tightbeam.gateway.plist"
+      watcher = home/"Library/LaunchAgents/com.tightbeam.upgrade.plist"
+    else
+      system_service = Pathname("/etc/systemd/system/tightbeam.service")
+      user_service = home/".config/systemd/user/tightbeam.service"
+      watcher = home/".config/systemd/user/tightbeam-upgrade.path"
+    end
+
+    if system_service.exist?
+      "To upgrade your running Tightbeam, run: #{opt_bin}/tightbeam upgrade"
+    elsif user_service.exist? && watcher.exist?
+      <<~EOS
+        Your running Tightbeam upgrades itself in the background within a moment.
+        To do it now and see the result, run: #{opt_bin}/tightbeam upgrade
+      EOS
+    elsif user_service.exist?
+      <<~EOS
+        To upgrade your running Tightbeam, run: #{opt_bin}/tightbeam upgrade
+        After that, it upgrades itself in the background after each brew upgrade.
+      EOS
+    else
+      "Run tightbeam setup to configure Tightbeam."
+    end
   end
 
   test do

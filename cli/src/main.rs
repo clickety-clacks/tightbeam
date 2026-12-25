@@ -316,10 +316,14 @@ fn main() {
         std::process::exit(0);
     }
 
-    if args.first().is_some_and(|arg| arg == "setup")
+    // Both run the same script, which takes `upgrade` as its first argument.
+    if args
+        .first()
+        .is_some_and(|arg| arg == "setup" || arg == "upgrade")
         && !args.iter().any(|arg| arg == "--help" || arg == "-h")
     {
-        match setup::run(&args[1..]) {
+        let skipped = usize::from(args[0] == "setup");
+        match setup::run(&args[skipped..]) {
             Ok(status) => std::process::exit(status),
             Err(error) => {
                 eprintln!("{error}");

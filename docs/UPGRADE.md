@@ -1,5 +1,67 @@
 # Upgrading a running instance
 
+## Installations made by `tightbeam setup`
+
+One command upgrades them, in quick or full mode:
+
+```sh
+npx tightbeam@latest          # installed with npx
+brew upgrade tightbeam        # installed with Homebrew
+```
+
+`tightbeam upgrade` does the same from either: it finds the newest release
+where yours came from. `tightbeam upgrade --dry-run` prints the plan and
+changes nothing. (`npx` may ask before it downloads the installer; `npx --yes`
+skips that.)
+
+The upgrade takes everything it needs from the installation and asks no
+questions. In full mode, `sudo` may ask for your password. It:
+
+1. copies the new release beside the running one;
+2. stops the service, which first lets running turns finish as described in
+   [What the stop actually does](#what-the-stop-actually-does);
+3. backs up the database to `<base_dir>/upgrade-backups/<previous release>/`;
+4. starts the new release and waits until it answers. The first start migrates
+   the database, which can take several minutes when it is large;
+5. removes releases older than the previous one, and older database
+   backups;
+6. on macOS, updates Tightbeam Chat if a newer one is published. On Linux, Chat
+   updates itself.
+
+If the new release does not start, or you interrupt the upgrade, the previous
+release, its database and its service come back. The command then says so,
+names the service log and exits with an error. Your service settings stay as
+setup wrote them.
+
+If other machines are registered, the last line names them: update each as in
+[Refreshing satellite CLIs](#refreshing-satellite-clis).
+
+### After `brew upgrade`
+
+A quick installation upgrades itself in the background after `brew upgrade`:
+setup registers a small watcher with your service manager
+(`com.tightbeam.upgrade` on macOS, `tightbeam-upgrade.path` on Linux). Its
+output goes to `<base_dir>/upgrade.log`. To upgrade at once and see the
+result, run `tightbeam upgrade`.
+
+Two cases need the command after each `brew upgrade`:
+
+- A full installation, because its service needs administrator access.
+- A quick installation made before this watcher existed, once. That run also
+  registers the watcher. The `tightbeam` on your PATH may be the installed
+  older release, which does not know the command, so use the path Homebrew
+  prints: `$(brew --prefix)/opt/tightbeam/bin/tightbeam upgrade`.
+
+### When an agent runs it
+
+Stopping the gateway ends the agents it runs. When one of them runs the
+upgrade, it continues in the background and writes its result to
+`<base_dir>/upgrade.log`. A full installation needs a terminal for `sudo`, so
+run that one yourself.
+
+The rest of this document is the manual procedure, for installations that
+setup did not make.
+
 ## Harness and provider identifiers
 
 The upgrade replaces the closed harness and provider checks in sessions and subagent markers with nonempty identifier checks. Existing values are copied verbatim. Enabled adapters and valid provider pairs for new routes are checked by the runtime registry.

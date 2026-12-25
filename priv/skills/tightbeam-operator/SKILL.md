@@ -43,6 +43,11 @@ When they name a machine or organization, use that one. The CLI finds its gatewa
   read-only stream described below.
 - Starting, stopping, or upgrading the gateway changes the whole organization. Report a
   gateway that is down; change its state only when the person asks.
+- To upgrade an installation that `tightbeam setup` made, run `tightbeam upgrade`. It
+  restarts the gateway, keeps the data and puts the old version back if the new one does
+  not start. Run by an agent of that gateway, it continues in the background and writes
+  its result to `<base_dir>/upgrade.log`; a full installation needs the person to run it
+  in a terminal, because it uses sudo.
 
 ## Records
 

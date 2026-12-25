@@ -29,7 +29,7 @@ Setup shows its plan, asks you to confirm it, and then asks you to sign in to yo
 
 ## Full install
 
-Use full mode for a permanent installation. Switching from quick to full mode on the same release keeps your data. If you’re also updating to a newer release, run quick setup on that release before switching to full mode.
+Use full mode for a permanent installation. Switching from quick to full mode on the same release keeps your data. If you’re also updating to a newer release, [upgrade](#upgrade) before switching to full mode.
 
 With npx:
 
@@ -45,6 +45,20 @@ tightbeam setup --mode full
 ```
 
 Setup shows its plan and asks for confirmation before proceeding. If your coding agent is installing for you, stay available to confirm the plan and authorize administrator access when prompted. Signing in with a subscription needs a terminal: if your agent runs setup without one, run the same setup command again yourself in a terminal, or give setup an API key in `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`.
+
+## Upgrade
+
+One command upgrades an installation made by setup, in either mode. Use the one you installed with:
+
+```sh
+npx tightbeam@latest
+```
+
+```sh
+brew upgrade tightbeam
+```
+
+It asks no setup questions and keeps your data. Tightbeam restarts during the upgrade, and if the new version does not start, the previous one comes back with its data. After `brew upgrade`, a quick installation upgrades itself in the background within a moment; for a full installation, run `tightbeam upgrade`, which may ask for your password. The [upgrade guide](docs/UPGRADE.md) has the details, including what to do once for an installation made before this command existed.
 
 For releases without `tightbeam setup`, follow the [install instructions for your release](https://github.com/clickety-clacks/tightbeam/blob/v0.1.16%2B4304/README.md#from-a-release-package).
 

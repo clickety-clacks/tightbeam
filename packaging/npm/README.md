@@ -4,10 +4,16 @@ Run `npx tightbeam --mode quick` to install and run setup on Apple Silicon
 macOS or x86-64 Linux. The installer requires Node.js 24 or newer and tar.
 Other arguments are passed through to `tightbeam setup`.
 
+Run `npx tightbeam@latest` to upgrade an installation made by setup. It keeps
+your data, asks no setup questions and puts the previous version back if the
+new one does not start. `tightbeam upgrade` does the same. See the
+[upgrade guide](https://github.com/clickety-clacks/tightbeam/blob/main/docs/UPGRADE.md).
+
 npm's `latest` tag selects the newest published installer. Each installer
 downloads the exact GitHub release it was built for, verifies the archive
 against that release's `SHA256SUMS`, and keeps the verified payload under
-`~/.local/share/tightbeam-install`. The installer prints the executable's path.
+`~/.local/share/tightbeam-install`. An upgrade removes payloads older than the
+previous release. The installer prints the executable's path.
 
 GitHub release tags use the form `vX.Y.Z+BUILD`. To select an exact release, run
 `npx tightbeam@X.Y.Z-build.BUILD`. In a project with a local Tightbeam dependency,
