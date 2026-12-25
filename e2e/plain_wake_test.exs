@@ -57,6 +57,68 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     assert_rows(ctx, rows)
   end
 
+  # A program such as the Harklight Agent's reply service runs from a directory
+  # that is not a session's: a person's home, which may hold a .tightbeam-session
+  # left there by something else. The program names its gateway with
+  # TIGHTBEAM_BASE_DIR, and that gateway is the one it must reach.
+  test "a program reaches the gateway its base dir names past a stray session file",
+       %{ctx: ctx, rows: rows, agent: agent} do
+    {:ok, decoy} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    {:ok, decoy_port} = :inet.port(decoy)
+    connections = :counters.new(1, [])
+    spawn_link(fn -> count_connections(decoy, connections) end)
+
+    home = Path.join(ctx.sandbox.dir, "person-home")
+    below = Path.join(home, "below")
+    File.mkdir_p!(below)
+
+    File.write!(
+      Path.join(home, ".tightbeam-session"),
+      JSON.encode!(%{url: "http://127.0.0.1:#{decoy_port}", token: "stray", sessionKey: "stray"})
+    )
+
+    # Plain keyed wake, from the directory holding the file and from below it.
+    for {dir, n} <- [{home, 0}, {below, 1}] do
+      text = "program delivery past a stray session file #{n}"
+
+      cli!(
+        ctx,
+        ["wake", "--session", agent, "--prompt", text, "--key", "stray-#{n}"] ++
+          ["--as-process", "harklight-agent"],
+        dir
+      )
+
+      assert_arrived_once(ctx, agent, text)
+    end
+
+    # gateway-version: the probe that picks between wake and capture asks the
+    # same gateway.
+    assert %{"features" => features} = cli!(ctx, ["gateway-version"], home)
+    assert "wake-successor-v1" in features
+
+    # harklight-capture: the gateway the base dir names judges the envelope.
+    path = Path.join(ctx.sandbox.dir, "capture-envelope")
+    File.write!(path, JSON.encode!(%{version: 0}))
+
+    {out, code} =
+      System.cmd(
+        "sh",
+        ["-c", "exec \"$0\" \"$@\" < '#{path}'", Path.join(ctx.base_dir, "bin/tightbeam")] ++
+          ["harklight-capture", "--session", agent],
+        cd: home,
+        env: cli_env(ctx),
+        stderr_to_stdout: true
+      )
+
+    assert code != 0
+    assert out =~ "invalid_harklight_capture"
+    assert :counters.get(connections, 1) == 0, "a call went to the stray session file's url"
+    :gen_tcp.close(decoy)
+    assert_rows(ctx, rows)
+  end
+
   test "a wake takes a prompt too long for one argument from stdin",
        %{ctx: ctx, rows: rows, agent: agent} do
     prompt = "long message\n" <> String.duplicate("0123456789", 20_000)
@@ -404,6 +466,18 @@ defmodule Tightbeam.E2E.PlainWakeTest do
       "SELECT wakeId, sessionKey FROM wakes WHERE prompt LIKE '%#{text}%' " <>
         "AND wakeId NOT LIKE 'w\\_nb\\_%' ESCAPE '\\'"
     )
+  end
+
+  defp count_connections(listener, connections) do
+    case :gen_tcp.accept(listener) do
+      {:ok, socket} ->
+        :counters.add(connections, 1, 1)
+        :gen_tcp.close(socket)
+        count_connections(listener, connections)
+
+      {:error, _closed} ->
+        :ok
+    end
   end
 
   # Runs the command as the agent itself, with its own credential.
