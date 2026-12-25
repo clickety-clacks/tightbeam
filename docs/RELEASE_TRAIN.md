@@ -102,7 +102,8 @@ Do not build a release candidate until all three gates hold.
    through Chat. It then runs setup again in a terminal with the real Claude
    and Codex CLIs and no credentials, presses Ctrl-C at each provider's
    sign-in as a terminal does, and checks that setup skips that provider,
-   keeps the terminal, reaches the Tour Guide welcome and returns. It removes
+   keeps the terminal and carries on to its end: the first setup already
+   sent the Tour Guide's welcome, so it prints its closing line and returns. It removes
    the install before the next. Publication accepts
    only a successful candidate run, so both platforms' setup results are known
    before a release is published.

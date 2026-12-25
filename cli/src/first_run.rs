@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -201,15 +201,22 @@ pub(crate) fn run() -> Result<(), String> {
     );
     let fact_read = dispatch::facts_read_request(&identity, &fact_kind, None);
     let signal = SessionSignalGuard::install()?;
-    let tour_link = chat_link(&chat, &gateway, session);
+    let tour_link = chat_link(&chat, session);
+    // A coding agent or script can run setup without a terminal. The welcome
+    // is still sent; only opening a browser tab needs a person at a terminal.
+    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     let opened = base.join("first-run-onboarding.opened");
-    if !opened.try_exists().map_err(|error| error.to_string())? {
+    if terminal && !opened.try_exists().map_err(|error| error.to_string())? {
         // Save the launch before dispatch so a refused wake can be retried without a second tab.
         fs::write(opened, b"")
             .map_err(|error| format!("could not record Tour Guide Chat launch: {error}"))?;
         open_browser(&tour_link);
     }
     println!("Open Tightbeam Chat (Tour Guide): {tour_link}");
+    println!(
+        "Bookmark {} to find your agents again.",
+        chat.join("tuner").expect("validated Chat origin")
+    );
 
     let prompt = welcome_prompt(&chat, &gateway, &fact_kind);
     let wake = dispatch::build_request(&CliCommand::Wake {
@@ -251,9 +258,13 @@ pub(crate) fn run() -> Result<(), String> {
         .map_err(|error| format!("could not record onboarding completion: {error}"))?;
     drop(lock);
 
+    // Without a terminal there is no tab to open for the project's exec.
+    if !terminal {
+        return Ok(());
+    }
     println!("Waiting up to 30 minutes to open your project in Chat. Press Ctrl-C to leave setup.");
     if let Some(project) = wait_for_project(&endpoint, &fact_read, session, &signal, PROJECT_WAIT) {
-        show_chat("project exec", &chat, &gateway, &project);
+        show_chat("project exec", &chat, &project);
     }
     Ok(())
 }
@@ -406,16 +417,20 @@ fn ready_project<'a>(response: &'a Value, tour_session: &str) -> Option<&'a str>
         .filter(|session| !session.trim().is_empty() && *session != tour_session)
 }
 
-fn chat_link(chat: &Url, gateway: &Url, session: &str) -> Url {
-    let mut link = chat.clone();
-    link.query_pairs_mut()
-        .append_pair("gateway", &gateway.origin().ascii_serialization())
-        .append_pair("session", session);
+// Tuner opened on the conversation: `<chat>/tuner?session=<key>`, with the key
+// percent-encoded (`:` as %3A, a space as %20). Tuner lists every agent, so
+// the person can get back to the others from the same tab.
+fn chat_link(chat: &Url, session: &str) -> Url {
+    let mut link = chat.join("tuner").expect("validated Chat origin");
+    let session = url::form_urlencoded::byte_serialize(session.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    link.set_query(Some(&format!("session={session}")));
     link
 }
 
-fn show_chat(label: &str, chat: &Url, gateway: &Url, session: &str) {
-    let link = chat_link(chat, gateway, session);
+fn show_chat(label: &str, chat: &Url, session: &str) {
+    let link = chat_link(chat, session);
     open_browser(&link);
     println!("Open Tightbeam Chat ({label}): {link}");
 }
@@ -510,16 +525,17 @@ mod tests {
         assert!(origin("https://chat.example/?token=test").is_err());
         assert!(origin("file:///").is_err());
         let chat = origin("https://chat.example").unwrap();
-        let gateway = origin("http://127.0.0.1:4321").unwrap();
         let session = "agent:exec:sample /+?#";
-        let link = chat_link(&chat, &gateway, session);
+        let link = chat_link(&chat, session);
         assert_eq!(link.origin(), chat.origin());
+        assert_eq!(link.path(), "/tuner");
         assert_eq!(
             link.query_pairs().collect::<Vec<_>>(),
-            vec![
-                ("gateway".into(), "http://127.0.0.1:4321".into()),
-                ("session".into(), session.into())
-            ]
+            vec![("session".into(), session.into())]
+        );
+        assert_eq!(
+            chat_link(&chat, "agent:main:clawline:alex:main s_c6d1273e").as_str(),
+            "https://chat.example/tuner?session=agent%3Amain%3Aclawline%3Aalex%3Amain%20s_c6d1273e"
         );
     }
 

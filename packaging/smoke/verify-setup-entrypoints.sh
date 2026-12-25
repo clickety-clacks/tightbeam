@@ -5,6 +5,9 @@ smoke_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 setup_model=
 # Set just before the first real setup; only then may exit remove an install.
 setup_armed=
+# Set by a smoke of an already published release, which may predate setup's
+# Tuner links; packages built from this checkout always get the Tuner checks.
+published_setup_links=
 # Set by the candidate and published-release smokes, whose package is built
 # from this checkout. The PR installer smoke runs a published release that may
 # predate what this checks, so it leaves it unset.
@@ -44,7 +47,7 @@ verify_real_setup() {
   local scratch=$1 name=$2
   shift 2
   local base=${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam} log="$scratch/$name-quick.log"
-  local gateway=http://127.0.0.1:11373 chat=http://127.0.0.1:4178 main token link config body id
+  local gateway=http://127.0.0.1:11373 chat=http://127.0.0.1:4178 main token link session config body id
   test -n "$setup_model"
   setup_armed=1
   "$@" --mode quick --yes | tee "$log"
@@ -62,9 +65,22 @@ verify_real_setup() {
   curl -fsS -H "Authorization: Bearer $token" "$gateway/api/streams" |
     jq -e --arg main "$main" 'any(.streams[]; .kind == "main" and .sessionKey == $main)' >/dev/null
 
-  link=$(grep '^Open Main in Chat' "$log" | grep -o 'http://[^ ]*$')
-  node -e 'const url = new URL(process.argv[1]);
-    process.exit(url.searchParams.get("session") === process.argv[2] ? 0 : 1)' "$link" "$main"
+  if [ -n "$published_setup_links" ] && grep -q '^Open Main in Chat' "$log"; then
+    # A release from before setup's Tuner links prints Main's Chat link.
+    link=$(grep '^Open Main in Chat' "$log" | grep -o 'http://[^ ]*$')
+    node -e 'const url = new URL(process.argv[1]);
+      process.exit(url.searchParams.get("session") === process.argv[2] ? 0 : 1)' "$link" "$main"
+  else
+    # Setup run without a terminal still welcomes a new person: it prints the
+    # Tour Guide's Tuner link instead of Main's.
+    link=$(grep -E '^Open Tightbeam (Chat \(Tour Guide\)|to get started): ' "$log" | grep -o 'http://[^ ]*$')
+    session=$(node -e 'const url = new URL(process.argv[1]);
+      if (url.pathname !== "/tuner" || !url.searchParams.get("session")) process.exit(1);
+      console.log(url.searchParams.get("session"))' "$link")
+    curl -fsS -H "Authorization: Bearer $token" "$gateway/api/streams" |
+      jq -e --arg session "$session" 'any(.streams[]; .sessionKey == $session)' >/dev/null
+    grep -qx "Bookmark $chat/tuner to find your agents again." "$log"
+  fi
   curl -fsS "$link" >"$scratch/$name-chat.html"
   grep -qi '<!doctype html' "$scratch/$name-chat.html"
   config=$(curl -fsS "$chat/chat-config.json")
@@ -157,8 +173,8 @@ verify_interrupted_setup() {
 # After verify_real_setup, runs setup again in a terminal with the real Claude
 # and Codex CLIs on PATH and no credentials, as for someone with both CLIs but
 # only one plan. Ctrl-C at each provider's sign-in must skip that provider,
-# and setup must carry on in the foreground to the Tour Guide welcome and
-# return. The CLIs stay off PATH elsewhere, so the journey above still models
+# and setup must carry on in the foreground to its end. The setup before it
+# already sent the Tour Guide's welcome, so this one ends with its closing line. The CLIs stay off PATH elsewhere, so the journey above still models
 # a new user with no harness CLIs.
 verify_sign_in_interrupt() {
   local scratch=$1 name=$2
@@ -168,7 +184,7 @@ verify_sign_in_interrupt() {
   fi
   PATH="$scratch/sign-in-clis/node_modules/.bin:$PATH" \
     python3 "$smoke_dir/setup-sign-in-interrupt.py" "$@" --mode quick --yes | tee "$scratch/$name-sign-in.log"
-  echo "Real $name setup in a terminal: Ctrl-C at each provider's sign-in skipped it, and setup reached the Tour Guide."
+  echo "Real $name setup in a terminal: Ctrl-C at each provider's sign-in skipped it, and setup carried on to its end."
 }
 
 # Removes a quick install as docs/OPERATING.md describes, so the next entry

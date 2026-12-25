@@ -391,7 +391,24 @@ fn onboarding_keeps_the_chat_link_when_the_browser_launcher_is_missing() {
         }
     });
 
-    let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+    // Setup opens a browser only when a person is at a terminal, so the
+    // installer runs on a pseudo-terminal here.
+    let (mut master, slave) = {
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) }
+    };
+    let child = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
         .args(["onboard", "--first-run"])
         .env("TIGHTBEAM_BASE_DIR", &base)
         .env("TIGHTBEAM_CHAT_URL", &url)
@@ -399,12 +416,25 @@ fn onboarding_keeps_the_chat_link_when_the_browser_launcher_is_missing() {
         .env("PATH", &base)
         .env_remove("SSH_CONNECTION")
         .env_remove("CHAT_GATEWAY_MAP_FILE")
-        .output()
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut stdout = Vec::new();
+        // The read ends with EIO once the installer closes the terminal.
+        let _ = master.read_to_end(&mut stdout);
+        stdout
+    });
+    let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.starts_with("Open Tightbeam Chat (Tour Guide): "));
-    assert!(stdout.contains("session=fixture-tour"));
+    let stdout = String::from_utf8(reader.join().unwrap()).unwrap();
+    assert!(
+        stdout.starts_with("Open Tightbeam Chat (Tour Guide): "),
+        "{stdout}"
+    );
+    assert!(stdout.contains("/tuner?session=fixture-tour"), "{stdout}");
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("could not start browser launcher (NotFound)"));
     assert!(
