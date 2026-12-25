@@ -57,7 +57,10 @@ one Agent and one Server. Its `scenarios` input (`scenarios` in the workflow) is
   its row is `not_run`.
 - `incompatibility`: the reports described under Opt-in scenarios, with the Agent 0.1 release that
   `fetch.sh --legacy` downloads as `--mismatch-agent-binary`.
-- any other name: that opt-in scenario (`--scenario NAME`), for example `direct-sends` or `shared-feed`.
+- `direct-sends`: that opt-in scenario, with the other Agent of the support window as
+  `--baseline-agent-binary`: the newest Agent release in `window.mjs harklight-agent` that is not this
+  cell's Agent, as the e2e suite picks it.
+- any other name: that opt-in scenario (`--scenario NAME`), for example `shared-feed`.
 
 `cell.json` keeps one entry per scenario in `scenarios` (`name`, `passed`, the number of operations and
 those not passing) and every operation in `operations`, each with its `scenario`. The compatibility set
