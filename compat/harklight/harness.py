@@ -2441,7 +2441,8 @@ def threads(g):
         # Tightbeam copies the Agent's thread and thread_reminder unchanged. A Server that assigns no
         # thread (before 0.2.95) stores none, and then the result carries neither; an Agent before 0.2.52
         # does not report the assigned thread, so the result misses the one the Server stored.
-        got = (g.item(d.get("messageId"))[0].get("message") or {}).get("thread") if changed else None
+        # The person's read hides a thread while its message is alone in it, so read it as the sender.
+        got = ((parse(g.cli("message-get", "--item-id", d.get("messageId"))[1]) or {}).get("message") or {}).get("thread") if changed else None
         out, reminder = d.get("thread"), d.get("thread_reminder")
         ok = changed and out == got and (reminder is None if got is None else isinstance(reminder, str) and got in reminder)
         R.check(op, ok, f"{what}: changed={changed} server thread={got!r} result thread={out!r} thread_reminder={reminder!r}"
