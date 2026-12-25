@@ -5,7 +5,14 @@ long-lived development branch, and release changes land through reviewed pull
 requests to `main`. Each release is cut from a `release-candidate/*` branch
 created at a recent `main` commit. The candidate's CI and full tests run on
 that branch, so later merges to `main` cannot cancel them. The exact candidate
-bytes that soak are the bytes published from it. The publisher also still
+bytes that soak are the bytes published from it.
+
+The order for each release is: candidate run, full end-to-end run, stage
+(before the soak), the user's approval to install, the final soak, then
+promotion. Staging publishes the candidate as a GitHub prerelease and under the
+npm dist-tag `candidate-<npm-version>`, so the final soak installs it the same
+way users do. GitHub and npm `latest` change only at promotion, after a
+`healthy` soak of that exact candidate. The publisher also still
 accepts a candidate built directly from the `main` tip.
 
 ## Prepare the release commit
@@ -159,59 +166,102 @@ and the "Needs a real signed-in Pi/Cursor test" banner, do not stop a pass;
 whoever records the result sends the banner to the release owner and the
 product's executive.
 
+## Stage the candidate before the soak
+
+After the full end-to-end run passes, manually dispatch
+`.github/workflows/publish-release.yml` from `main` with phase `stage` and:
+
+- The successful candidate workflow run ID and exact candidate SHA.
+- The release tag, matching the version in `cli/Cargo.toml`.
+- `publication_confirmation` set to `stage:<release-tag>:<full-candidate-sha>`,
+  plus the publication authority SHA-256 and window approved for staging.
+
+Staging does not use the install-approval or soak inputs and records no
+approval or soak claim. Leave them empty, or at their defaults.
+
+The publisher verifies that the selected run completed successfully as a manual
+dispatch of the candidate workflow, takes the candidate's ref from that run's
+branch (`main` or `release-candidate/*`), and checks the run, ref, source SHA,
+proof manifest, and `SHA256SUMS` against it. It downloads both artifacts from
+that exact run, verifies the selector-ready stage against the proof, and copies
+those package files into the release payload without rebuilding them. The
+provenance records the candidate run, candidate workflow, source SHA,
+proof-manifest hash, and publication workflow at top level. The assets include
+the same native package bytes, candidate manifest, checksums, and provenance,
+plus `known-models-v1.json`, the candidate commit's `priv/known-models-v1.json`
+byte for byte and listed in `SHA256SUMS`.
+
+Staging creates the release tag and a GitHub prerelease with those assets, and
+publishes the sealed npm tarball under the dist-tag `candidate-<npm-version>`
+(for example `candidate-0.1.18-build.6000`). npm `latest`, GitHub's latest
+release and the Homebrew tap are unchanged. The stage run's sealed payload is
+kept for 30 days, so promote within that time or build a new candidate.
+
 ## Approve, install, and soak the exact candidate
 
 After the user separately approves installing that exact candidate SHA,
 install those bytes and complete the soak on the maintainers' production
-deployment. Every candidate or release installation requires the user's exact
-approval. Keep the full candidate SHA in the approval and soak records. A
-`healthy` outcome applies only to the bytes identified by that SHA. The soak
-is the final check; other testing stays in CI and isolated environments.
+deployment. The final soak installs the staged npm candidate:
 
-If the soak fails or finds a defect, do not publish the candidate. Fix the
-source through a reviewed change to `main` and build a fresh candidate. The
-failed candidate remains unpublished.
+```sh
+npx tightbeam@candidate-<npm-version> --mode full
+```
+
+Every candidate or release installation requires the user's exact approval.
+Keep the full candidate SHA in the approval and soak records. A `healthy`
+outcome applies only to the bytes identified by that SHA. The soak is the
+final check; other testing stays in CI and isolated environments.
+
+If the soak fails or finds a defect, do not promote the candidate. See
+[Failed soak](#failed-soak) below, then fix the source through a reviewed
+change to `main` and build a fresh candidate.
 
 ## Fourth release gate: production health
 
-Before publishing or promoting a release, record a health check with a
-`healthy` result for the exact candidate build running on the maintainers'
-production deployment under real load, and close the installed acceptance for
-that build. Do not publish or promote until the check is recorded and the
-acceptance is closed.
+Before promoting a release to latest, record a health check with a `healthy`
+result for the exact candidate build running on the maintainers' production
+deployment under real load, and close the installed acceptance for that build.
+Do not promote until the check is recorded and the acceptance is closed.
 
-This gate applies to publishing or promoting a release, not installing an
-unpublished candidate for testing. The separate exact-install approval still
-applies.
+This gate applies to promoting a release, not to staging a candidate as a
+prerelease or installing it for testing. The separate exact-install approval
+still applies.
 
-## Publish the same bytes
+## Promote the same bytes
 
-After a `healthy` soak, manually dispatch `.github/workflows/publish-release.yml`
-from `main` with these values:
+After a `healthy` soak, use the stage run's sealed formula for the separately
+authorized Homebrew tap update and record the exact tap `main` commit. Do not
+update the tap before the soak passes: the tap has no candidate channel.
 
-- The successful candidate workflow run ID and exact candidate SHA.
-- The release tag, matching the version in `cli/Cargo.toml`.
+Then dispatch `.github/workflows/publish-release.yml` from `main` with phase
+`promote` and:
+
+- The same candidate run ID, candidate SHA and release tag.
+- The successful stage run ID as `prepared_run_id`, and the tap commit.
 - The candidate SHA that received separate install approval.
 - `healthy` as the soak outcome and the exact soaked SHA.
+- `publication_confirmation` set to
+  `promote:<release-tag>:<full-candidate-sha>:<stage-run-id>:<tap-commit>`,
+  plus the publication authority SHA-256 and window approved for promotion.
 
-The publisher requires the approval SHA and soaked SHA to equal the candidate
-SHA. It verifies that the selected run completed successfully as a manual
-dispatch of the candidate workflow, takes the candidate's ref from that run's
-branch (`main` or `release-candidate/*`), and checks the run, ref, source SHA,
-proof manifest, and `SHA256SUMS` against it. It downloads both artifacts from that exact run, verifies the
-selector-ready stage against the proof, and copies those package files into the
-release payload without rebuilding them. It rechecks the payload before
-creating the GitHub Release. The provenance records the candidate run,
-candidate workflow, source SHA, proof-manifest hash, approval SHA, `healthy`
-soak, and publication workflow at top level. The published assets include the
-same native package bytes, candidate manifest, checksums, and provenance, plus
-`known-models-v1.json`, the candidate commit's `priv/known-models-v1.json`
-byte for byte and listed in `SHA256SUMS`. The web server copies the latest
-release's `known-models-v1.json` to `https://tightbeam.ing/known-models/v1.json`
-every 5 minutes (`packaging/known-models-site-pull`). After the release is
-published, the `known-models-site-check` job waits up to 15 minutes for that URL
-to serve the released bytes. It publishes nothing; if it goes red, the release
-stands and the web server's pull needs a look.
+Promotion refuses unless the approval SHA and soaked SHA equal the candidate
+SHA and the soak outcome is `healthy`. It verifies the staged GitHub
+prerelease, the npm candidate and the tap against the sealed stage payload,
+runs setup through the published npm and Homebrew commands, then makes the same
+GitHub release full and latest and moves npm `latest` to the same version.
+Nothing is rebuilt. The promotion receipt records the approval and soak.
+
+The web server copies the latest release's `known-models-v1.json` to
+`https://tightbeam.ing/known-models/v1.json` every 5 minutes
+(`packaging/known-models-site-pull`). After promotion, the
+`known-models-site-check` job waits up to 15 minutes for that URL to serve the
+released bytes. It publishes nothing; if it goes red, the release stands and
+the web server's pull needs a look.
+
+A candidate that predates install channels (no
+`packaging/prepare-install-channels.mjs`) has no stage: it is published
+straight to latest, so its dispatch still needs the install-approval SHA,
+`healthy` soak outcome and soaked SHA, and its provenance records them.
 
 Use an unused tag exactly in the form
 `v<major>.<minor>.<patch>+<build>`. Its version must match
@@ -219,14 +269,29 @@ Use an unused tag exactly in the form
 must point to the exact selected candidate: the head of its
 `release-candidate/*` branch, or a commit in `main` history for a `main`
 candidate. The publisher validates these
-conditions and creates the release tag and GitHub Release together. Do not
+conditions and creates the release tag and GitHub Release together at staging. Do not
 create the tag separately. Never update, delete, or reuse a release tag.
 
-## Failed and defective releases
+## Failed soak
 
-A failed candidate or unhealthy soak is never published. After a source fix,
-prepare a new candidate from the new `main` tip and repeat the exact-commit
-checks, separate install approval, and soak.
+A candidate whose soak fails is never promoted, and the tap is never updated
+for it. Its GitHub prerelease and npm candidate tag are already public, so
+withdraw them by hand:
+
+- Keep the GitHub prerelease, and put a do-not-install warning at the top of
+  its notes naming the failure and the safe release to use instead:
+  `gh release edit <release-tag> --notes-file <notes-with-warning>`.
+- Remove the npm candidate tag so `npx tightbeam@candidate-<npm-version>` stops
+  resolving: `npm dist-tag rm tightbeam candidate-<npm-version>`.
+- Optionally deprecate the exact version, which warns anyone who installs it
+  by version: `npm deprecate tightbeam@<npm-version> "Do not install: <reason>"`.
+
+Do not unpublish the npm version or delete the tag or release. After a source
+fix, prepare a new candidate from the new `main` tip and repeat the
+exact-commit checks, end-to-end run, stage, separate install approval, and
+soak.
+
+## Failed and defective releases
 
 Retain a broken published release in the release list. Put a do-not-install warning at the top
 of its notes naming the failure and safe replacement, and mark it prerelease

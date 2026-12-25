@@ -47,20 +47,24 @@ Do not merge a pull request with either check red;
 at present, the checks report results but do not block merges automatically.
 A missing feature blocks the candidate; a **Breaking changes** entry does not
 replace release parity. Then CI builds a candidate and `SHA256SUMS` from the
-exact release commit without publishing a release. After the user separately
-approves installing that exact candidate, soak those bytes on the maintainers’
-production deployment. The soak is the final check; other testing stays in CI
-and isolated environments. Publish the identical bytes only if the soak is
-healthy. Failed candidates remain unpublished; fix the problem and build a new
-candidate. Record the candidate hash, soak outcome and publication identity.
-Every candidate or release installation needs the user's exact approval. If
-the release tooling cannot support this flow, report the gap rather than
-substitute a rebuild or publish before the soak.
+exact release commit without publishing a release. Those exact bytes are then
+staged as a GitHub prerelease and under the npm `candidate-<version>` dist-tag,
+so the soak installs them the way users do; GitHub and npm `latest` stay on
+the previous release. After the user separately approves installing that exact
+candidate, soak those bytes on the maintainers’ production deployment. The
+soak is the final check; other testing stays in CI and isolated environments.
+Promote the identical bytes to latest only if the soak is healthy. A failed
+candidate is never promoted; mark its prerelease do-not-install, remove its
+npm candidate tag, fix the problem and build a new candidate. Record the
+candidate hash, soak outcome and publication identity. Every candidate or
+release installation needs the user's exact approval. If the release tooling
+cannot support this flow, report the gap rather than substitute a rebuild or
+promote before the soak.
 
 The fourth release gate requires a recorded health check with a `healthy`
 result for the exact candidate running on the maintainers' production
 deployment under real load, with its installed acceptance closed, before
-publishing or promoting. It does not prevent installing an unpublished
+promoting. It does not prevent installing an unpublished
 candidate for testing; the exact-install approval still applies.
 
 Keep a broken published release available. Put a clear do-not-install warning at

@@ -15,26 +15,30 @@ use `npx tightbeam@latest` to explicitly select npm's latest tag.
 
 ## Release publication
 
-Candidate workflows render and dry-run the npm package. After an approved
+Candidate workflows render and dry-run the npm package. Before the final
 release soak, **publish-release.yml** stages the exact GitHub assets as a public
-prerelease and publishes the sealed npm tarball under a per-release candidate
-tag. npm writes use the source repository's **NPM_TOKEN** Actions secret.
+prerelease and publishes the sealed npm tarball under the per-release dist-tag
+`candidate-<npm-version>`, which the soak installs with
+`npx tightbeam@candidate-<npm-version> --mode full`. Staging needs no
+install-approval or soak inputs. npm writes use the source repository's **NPM_TOKEN** Actions secret.
 For an approved stage dispatch, set `publication_confirmation` to
 `stage:<release-tag>:<full-candidate-sha>`.
 
-Use the successful stage run's sealed formula for the separately authorized
-tap update. Record the exact tap main commit. The new formula and exact npm
+After a healthy soak, use the successful stage run's sealed formula for the
+separately authorized tap update. Record the exact tap main commit. The new formula and exact npm
 version are publicly installable at this point. GitHub and npm `latest` still
 refer to their previous releases.
 
 Dispatch the promotion phase with the successful stage run ID and tap
-commit, and set `publication_confirmation` to
+commit, the install-approval SHA, `healthy` soak outcome and soaked SHA, and
+set `publication_confirmation` to
 `promote:<release-tag>:<full-candidate-sha>:<stage-run-id>:<tap-commit>`.
 These confirmations bind the requested inputs to each phase. Follow the
 release approval process before dispatch. For each phase provide the SHA-256
 of its separately approved release receipt and the approved UTC epoch window
 in `START:EXPIRY` form. Retries use the same approval and stop after expiry.
-The promotion phase verifies both
+The promotion phase refuses unless the approval and soak name the exact
+candidate SHA and the soak is healthy. It verifies both
 public installers against the exact candidate,
 promotes the same GitHub release, and then advances npm `latest`. Keep the
 original stage and verification receipts. Within their 30-day retention
