@@ -773,16 +773,20 @@ defmodule Tightbeam.HarnessProcess do
   @doc "Explicitly lift the fence for an authorized operator repair."
   @spec complete_park(DB.server(), tuple()) :: :ok
   def complete_park(db, key) do
-    {:ok, :ok} = DB.transaction(db, &delete_fence_in_txn(&1, key_name(key)))
+    {:ok, :ok} =
+      DB.transaction(db, &delete_fence_in_txn(&1, key_name(key), true, "operator_repair"))
 
     :ok
   end
 
-  defp delete_fence_in_txn(txn, adapter_key, resume? \\ true) do
+  # With a rate-limit incident still open, a lifted fence can only be that
+  # incident's reset (or an operator's repair): its hold is lifted.
+  defp delete_fence_in_txn(txn, adapter_key, resume? \\ true, lift_reason \\ "reset_passed") do
     DB.Txn.q(txn, "DELETE FROM harness_park_fences WHERE adapterKey = ?1", [adapter_key])
 
     if DB.Txn.changes(txn) == 1 do
       Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+      Tightbeam.RowReactions.CapacityEvents.fence_lifted_in_txn(txn, adapter_key, lift_reason)
 
       # Every lift of a shared route's park, whatever released it, resumes the
       # sessions it held at the paced rate; none waits for the lane manager's

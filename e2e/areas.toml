@@ -50,6 +50,9 @@ paths = [
   "lib/tightbeam/harness_health/**",
   "lib/tightbeam/rate_limit_reset.ex",
   "lib/tightbeam/capacity/**",
+  "lib/tightbeam/row_reactions/capacity_events.ex",
+  "docs/saved-rules/capacity-*.toml",
+  "docs/saved-rules/harness-recovered.toml",
 ]
 
 [area.streams]
