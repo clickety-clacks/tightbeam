@@ -492,7 +492,7 @@ defmodule Tightbeam.E2E.FirstRun do
   """
   def assert_tuner_link!(link, chat, session) do
     expected =
-      URI.merge(chat.origin, "tuner").to_string() <>
+      to_string(URI.merge(chat.origin, "tuner")) <>
         "?session=" <> URI.encode(session, &URI.char_unreserved?/1)
 
     assert link == expected, "the installer printed #{link}, not #{expected}"
