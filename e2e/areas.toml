@@ -288,10 +288,13 @@ paths = [
 ]
 
 [area.rules]
-# Facts that organization-written rules read, on real sessions through the
-# packaged CLI (e2e/vendor_rules_test.exs).
+# Facts that organization-written rules read, rails that refuse a tool call and
+# rules saved while the gateway runs, on real sessions through the packaged CLI
+# (e2e/vendor_rules_test.exs).
 paths = [
   "lib/tightbeam/rules.ex",
+  "lib/tightbeam/rails.ex",
+  "lib/tightbeam/saved_rules.ex",
   "lib/tightbeam/rule_fact_catalog.ex",
   "priv/rule_facts.json",
   "docs/saved-rules/cross-vendor-review-*.toml",
