@@ -46,8 +46,12 @@ if config_env() != :test do
     config :tightbeam, :credentials_directory, value
   end
 
+  # Kept as the name given and resolved at start (`Tightbeam.Harness.default/0`),
+  # once this file's settings are applied: Antigravity is enabled only by
+  # settings read above, which are not in effect while this file runs. An
+  # unknown or disabled name is still refused before the gateway starts.
   if value = System.get_env("TIGHTBEAM_DEFAULT_HARNESS") do
-    config :tightbeam, :default_harness, Tightbeam.Harness.parse!(value).id()
+    config :tightbeam, :default_harness, value
   end
 
   # The default selection is FIELDS, not one packed string: a packed default is one

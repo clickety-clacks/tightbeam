@@ -165,6 +165,10 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   # native profile, so Tightbeam never makes a sign-in home for it. A launch on
   # it must not need one. `agy` cannot reach Google here, so this shows that the
   # session's process starts, not that a turn is answered.
+  #
+  # The gateway is started with Antigravity as its default harness, as an
+  # installation that uses only Antigravity sets it, and the session is spawned
+  # without naming a harness, so it runs on that default.
   @tag stands_in: "Nothing: the real pinned agy is launched and cannot reach Google"
   test "an Antigravity session on the native profile starts with renewal on", context do
     ctx = journey_ctx(context)
@@ -188,16 +192,25 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
         {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
         {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
         {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
-        {"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}
+        {"TIGHTBEAM_SIGN_IN_RENEWAL", "true"},
+        {"TIGHTBEAM_DEFAULT_HARNESS", "antigravity"},
+        {"TIGHTBEAM_DEFAULT_MODEL", "auto"}
       ])
 
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
 
     spawn = ["spawn", "--display", "Antigravity launch", "--name", "e2e:antigravity"]
-    out = cli!(ctx, spawn ++ ["--harness", "antigravity", "--key", "antigravity-launch"])
+    out = cli!(ctx, spawn ++ ["--key", "antigravity-launch"])
     spawned = JSON.decode!(out)
     session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
     assert is_binary(session), "spawn returned no session: #{out}"
+
+    assert [%{"harness" => "antigravity"}] =
+             Substrate.query(
+               ctx.base_dir,
+               "SELECT harness FROM sessions WHERE sessionKey='#{session}'"
+             ),
+           "a spawn naming no harness did not run on the default, Antigravity"
     cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer"])
 
     assert await(fn -> launches(ctx) != [] and Enum.all?(launches(ctx), &settled?/1) end),
