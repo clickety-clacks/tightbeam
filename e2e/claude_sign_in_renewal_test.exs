@@ -24,7 +24,7 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
 
   alias Tightbeam.ClientE2E.Substrate
   alias Tightbeam.E2E
-  alias Tightbeam.E2E.Sandbox
+  alias Tightbeam.E2E.{ClaudeKeychain, Sandbox}
 
   @tag stands_in: "claude.ai (its browser sign-in and the service that renews a login)"
   test "an idle Claude sign-in is renewed and its rejected mark cleared", context do
@@ -70,7 +70,7 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     real = System.find_executable("claude") || flunk("no claude CLI on PATH")
     stand_in_dir = Path.join(ctx.sandbox.dir, "claude-stand-in")
     wrapper = write_stand_in!(stand_in_dir, real, answer)
-    if answer == :renewed_to_keychain, do: create_keychain!(stand_in_dir)
+    if answer == :renewed_to_keychain, do: ClaudeKeychain.create!(stand_in_dir)
     path = stand_in_dir <> ":" <> System.get_env("PATH", "")
 
     # A fresh Claude sign-in, with renewal on. One in the shared home is there
@@ -236,34 +236,6 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
       assert await(fn -> login_state(ctx) == ["signed_in", "ok"] end),
              "the rejected mark was not cleared: #{inspect(login_state(ctx))}"
     end
-  end
-
-  # A real Keychain holding only the placeholder login, which goes with the
-  # sandbox, and a `security` that runs each command on it. Claude saves a login
-  # with `security -i`, which reads its command from stdin.
-  defp create_keychain!(dir) do
-    keychain = Path.join(dir, "e2e.keychain-db")
-
-    for args <- [
-          ["create-keychain", "-p", "e2e", keychain],
-          ["set-keychain-settings", keychain]
-        ] do
-      {out, code} = System.cmd("/usr/bin/security", args, stderr_to_stdout: true)
-      assert code == 0, "security #{hd(args)} failed: #{out}"
-    end
-
-    security = Path.join(dir, "security")
-
-    File.write!(security, """
-    #!/bin/sh
-    if [ "$1" = -i ]; then
-      sed '/^add-generic-password/ s#$# "#{keychain}"#' | /usr/bin/security -i
-      exit
-    fi
-    exec /usr/bin/security "$@" '#{keychain}'
-    """)
-
-    File.chmod!(security, 0o755)
   end
 
   defp renewed_line, do: "sign-in for claude on #{E2E.machine()} renewed before it expired"
