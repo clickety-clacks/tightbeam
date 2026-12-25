@@ -122,6 +122,10 @@ the map.
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses
   the ordinary answers for Main's order and the live-delivery checks.
+  On the Claude leg only, wakes also has agents wait for a fact, for the end of
+  their own turn and for another assignment to close. Each wait must stay
+  pending until that happens, then wake its agent in a turn that names the
+  event, not the fallback. Completing an assignment must wake its opener.
   On the Claude leg only, converse also signs a fresh install in through
   `tightbeam onboard anthropic` (a Claude subscription) and requires its first
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
