@@ -57,6 +57,7 @@ defmodule Tightbeam.ClientE2E.SimClient do
           streams: [map()] | nil,
           frames: [map()],
           closed: boolean(),
+          submitter: map() | nil,
           counter: non_neg_integer()
         }
 
@@ -69,6 +70,7 @@ defmodule Tightbeam.ClientE2E.SimClient do
     :user_id,
     :device_id,
     :streams,
+    :submitter,
     is_admin: false,
     frames: [],
     closed: false,
@@ -326,12 +328,16 @@ defmodule Tightbeam.ClientE2E.SimClient do
       "verb" => "post",
       "sessionKey" => session_key,
       "asUser" => client.user_id,
-      "params" => %{
-        "clientMessageId" => id,
-        "deviceId" => client.device_id,
-        "content" => content,
-        "attachments" => attachments
-      }
+      "params" =>
+        Map.merge(
+          %{
+            "clientMessageId" => id,
+            "deviceId" => client.device_id,
+            "content" => content,
+            "attachments" => attachments
+          },
+          if(client.submitter, do: %{"submitter" => client.submitter}, else: %{})
+        )
     }
 
     case post_json_as(client, client.cli_token, "/agent/dispatch", body) do
@@ -339,6 +345,16 @@ defmodule Tightbeam.ClientE2E.SimClient do
       other -> {:error, other}
     end
   end
+
+  @doc """
+  Sets the display name Chat keeps on this device and sends with each post as
+  `submitter`; nil sends none.
+  """
+  @spec named(t(), String.t() | nil) :: t()
+  def named(client, nil), do: %{client | submitter: nil}
+
+  def named(client, name),
+    do: %{client | submitter: %{"identity" => client.user_id, "displayName" => name}}
 
   @doc "Uploads a file with the device bearer; returns the attachment `post/4` takes."
   @spec upload(t(), String.t(), String.t(), binary()) :: {:ok, map()} | {:error, term()}
@@ -362,6 +378,21 @@ defmodule Tightbeam.ClientE2E.SimClient do
 
       other ->
         {:error, other}
+    end
+  end
+
+  @doc "Downloads an uploaded file with the device bearer; returns its type and exact bytes."
+  @spec download(t(), String.t()) :: {:ok, String.t(), binary()} | {:error, term()}
+  def download(client, asset_id) do
+    path = "/download/" <> URI.encode(asset_id, &URI.char_unreserved?/1)
+
+    case http_raw(client.host, client.port, client.token, :get, path, nil) do
+      {200, headers, bytes} ->
+        {_, type} = List.keyfind(headers, ~c"content-type", 0, {nil, ~c""})
+        {:ok, to_string(type), bytes}
+
+      {status, _headers, body} ->
+        {:error, {status, body}}
     end
   end
 
@@ -504,6 +535,13 @@ defmodule Tightbeam.ClientE2E.SimClient do
     do: http(client.host, client.port, client.token, method, path, body)
 
   defp http(host, port, token, method, path, body) do
+    case http_raw(host, port, token, method, path, body) do
+      {0, _headers, error} -> {0, error}
+      {status, _headers, response} -> {status, decode_body(response)}
+    end
+  end
+
+  defp http_raw(host, port, token, method, path, body) do
     _ = Application.ensure_all_started(:inets)
     url = ~c"http://#{host}:#{port}#{path}"
     # The sim client is a CLI client and the wire refuses one that will not say what
@@ -521,11 +559,11 @@ defmodule Tightbeam.ClientE2E.SimClient do
       end
 
     case :httpc.request(method, request, [{:timeout, @http_timeout_ms}], body_format: :binary) do
-      {:ok, {{_version, status, _reason}, _headers, response}} ->
-        {status, decode_body(response)}
+      {:ok, {{_version, status, _reason}, headers, response}} ->
+        {status, headers, response}
 
       {:error, reason} ->
-        {0, %{"error" => %{"code" => "transport", "message" => inspect(reason)}}}
+        {0, [], %{"error" => %{"code" => "transport", "message" => inspect(reason)}}}
     end
   end
 

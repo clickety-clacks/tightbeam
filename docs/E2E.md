@@ -110,6 +110,14 @@ the map.
 - **converse, streams, cancel, queueing, concurrency, slash-commands,
   restart-recovery, wakes**: the client journeys J1–J8 of
   [SMOKE.md](SMOKE.md).
+  J1 also sends an image and a text file in one message: the agent must read the
+  file, the model must be given the image, and both must download unchanged.
+  J2 also approves a second person's device and has both people post in one chat:
+  each must see both posts, with the right sender, and both replies, live and in
+  history. J6 also moves a session that has a conversation and an open assignment
+  to the other harness with `tightbeam tune`, and back with the request Chat
+  sends: history and the assignment must survive, and the scripted model server
+  must see each next turn come from the new harness's CLI.
   J5 matches observed assistant messages to stored rows by stream and server
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses

@@ -55,7 +55,8 @@ defmodule Tightbeam.ClientE2E.Substrate do
   def turn_for_client_message(base_dir, client_message_id) do
     base_dir
     |> query("""
-    SELECT t.seq, t.sessionKey, t.status, t.origin, t.error, t.createdAt, t.startedAt, t.endedAt
+    SELECT t.seq, t.sessionKey, t.status, t.origin, t.error, t.createdAt, t.startedAt, t.endedAt,
+           t.harness
     FROM turns t JOIN messages m ON m.id = t.messageId
     WHERE m.clientMessageId = #{quote_string(client_message_id)}
     """)
@@ -246,11 +247,44 @@ defmodule Tightbeam.ClientE2E.Substrate do
   """
   @spec messages(base_dir(), String.t()) :: [map()]
   def messages(base_dir, session_key) do
-    query(base_dir, """
-    SELECT seq, id, role, content, sender, deviceId, clientMessageId,
+    base_dir
+    |> query("""
+    SELECT seq, id, role, content, sender, submitter, deviceId, clientMessageId,
            replyToMessageId, replyToClientMessageId, timestamp
     FROM messages WHERE sessionKey = #{quote_string(session_key)} ORDER BY seq
     """)
+    |> Enum.map(&Map.update!(&1, "submitter", fn json -> json && JSON.decode!(json) end))
+  end
+
+  @doc "The attachment references stored on the post with this clientMessageId."
+  @spec attachments(base_dir(), String.t()) :: [map()]
+  def attachments(base_dir, client_message_id) do
+    [%{"attachments" => json}] =
+      query(
+        base_dir,
+        "SELECT attachments FROM messages WHERE clientMessageId = #{quote_string(client_message_id)}"
+      )
+
+    JSON.decode!(json)
+  end
+
+  @doc "The latest delivery outcome of each file on that post, by asset id."
+  @spec attachment_outcomes(base_dir(), String.t()) :: %{String.t() => String.t()}
+  def attachment_outcomes(base_dir, client_message_id) do
+    base_dir
+    |> query("""
+    SELECT assetId, outcome FROM message_attachment_delivery_results
+    WHERE clientMessageId = #{quote_string(client_message_id)} ORDER BY seq
+    """)
+    |> Map.new(&{&1["assetId"], &1["outcome"]})
+  end
+
+  @doc "The assignment row, or nil."
+  @spec assignment(base_dir(), String.t()) :: map() | nil
+  def assignment(base_dir, id) do
+    base_dir
+    |> query("SELECT id, state, holderKey FROM assignments WHERE id = #{quote_string(id)}")
+    |> List.first()
   end
 
   @doc "The identified human source and its persisted batch/carrier provenance."
