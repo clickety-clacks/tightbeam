@@ -97,6 +97,7 @@ if (process.env.SETUP_FAILURE_CASE) {
     }
     if (url.endsWith('/chat-config.json')) return Response.json({ sessionKey: 'fixture', gateway: origin });
     assert.ok(url.endsWith('/api/setup-readiness'));
+    if (scenario === 'not-ready') return Response.json({ ready: false, lines: ['NOT READY: fixture'] });
     return Response.json({ ready: true, lines: [] });
   };
   syncBuiltinESMExports();
@@ -122,6 +123,7 @@ if (process.env.SETUP_FAILURE_CASE) {
     ['cleanup', 'Could not clean up setup scratch files: Error (EBUSY)\nThe gateway did not become ready. Check the service log and run setup again. (120 attempts; last observed failure: HTTP 503)'],
     ['cleanup-only', 'Could not clean up setup scratch files: Error (EBUSY)'],
     ['not-eligible', ''],
+    ['not-ready', 'The model catalog did not confirm turn readiness.'],
   ];
   for (const [scenario, expected] of cases) {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-diagnostics-'));
@@ -175,7 +177,7 @@ if (process.env.SETUP_FAILURE_CASE) {
           SETUP_TEST_CLI: process.env.SETUP_TEST_CLI },
         encoding: 'utf8',
       });
-      const succeeds = scenario.startsWith('welcome') || ['path', 'not-eligible'].includes(scenario);
+      const succeeds = scenario.startsWith('welcome') || ['path', 'not-eligible', 'not-ready'].includes(scenario);
       assert.equal(result.status, succeeds ? 0 : 1, `${scenario}: ${result.stderr}`);
       if (expected) assert.ok(result.stderr.includes(expected), `${scenario}: ${result.stderr}`);
       else assert.equal(result.stderr, '');
@@ -183,6 +185,13 @@ if (process.env.SETUP_FAILURE_CASE) {
         assert.ok(!result.stderr.includes(privateValue), `${scenario}: private input in diagnostic`);
       }
       if (scenario.startsWith('welcome')) assert.match(result.stdout, /^Open Tightbeam to get started: http:\/\/127\.0\.0\.1:4178\/tuner\?session=fixture$/m);
+      if (scenario === 'not-ready') {
+        // No agent can answer: no chat link, one sign-in command, then setup again.
+        assert.ok(!result.stdout.includes('http://127.0.0.1:4178'), `${scenario}: ${result.stdout}`);
+        assert.ok(result.stdout.endsWith('NOT READY: fixture\n' +
+          'To let your agents answer, run: tightbeam onboard fixture --as-user fixture\n' +
+          'Then run tightbeam setup again.\n'), `${scenario}: ${result.stdout}`);
+      }
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

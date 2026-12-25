@@ -221,8 +221,10 @@ the map.
   the packaged `tightbeam onboard anthropic`. Seeding Main
   (`POST /api/setup/main-session`) must create the Tour Guide as Main's child,
   with the `tour-guide` archetype and role. With the gateway ready for turns,
-  the packaged `tightbeam onboard --first-run` must print and open a Tour Guide
-  link into Chat and start the welcome. The person reads the conversation over
+  the packaged `tightbeam onboard --first-run`, run on a pseudo-terminal as a
+  person runs setup, must print and open the Tour Guide's link, exactly
+  `<chat>/tuner?session=<key>` with the key percent-encoded, print
+  `Bookmark <chat>/tuner to find your agents again.`, and start the welcome. The person reads the conversation over
   the gateway's REST wire and writes through Chat. The welcome must name the
   Tour Guide, Main, kungfu and Uncle Enzo and ask something, with Uncle Enzo not
   yet learned. Told the person wants to do software development, the Tour Guide
@@ -231,12 +233,16 @@ the map.
   exist, and the project-ready fact, filed by the Tour Guide, must name it. The
   Tour Guide's Markdown link must open exactly that session on this gateway.
   The waiting `onboard --first-run` must finish and print and open the exec's
-  chat. Then the link must work: Chat serves its page and opens the exec's
+  Tuner link. Then the link must work: Chat serves its page and opens the exec's
   conversation, and a message sent through Chat gets the exec's reply. Links
   are followed in the real Tightbeam Chat server, from the Chat release marked
   latest (checked against its `SHA256SUMS`, as setup checks it), run on a free
   port with the variables setup gives it. claude.ai's browser sign-in and the
-  person's web browser are stood in for. On the scripted model, the Tour
+  person's web browser are stood in for. A second scripted test runs
+  `onboard --first-run` without a terminal, as a coding agent runs setup: it
+  must finish at once with exit 0 without waiting for the project, print the
+  Tour Guide's Tuner link and the bookmark line, open no browser, and the
+  Tour Guide must still receive the welcome and answer it. On the scripted model, the Tour
   Guide's work is its own shell tool calls to the packaged CLI (`learn`,
   `spawn`, `condition`), and the model request for the welcome must carry the
   installer's welcome (with the Chat root, the gateway and the project-ready
