@@ -3199,13 +3199,15 @@ def wakes_once(g, h, item, person, key, label):
 
 
 # ---------------------------------------------------------------- the person's own harklight-agent beside Tightbeam
-def footprint(paths):
-    """Every file, directory and link under `paths`, with its mode and content hash; a missing path maps to None."""
+def footprint(paths, skip=()):
+    """Every file, directory and link under `paths` but `skip`, with its mode and content hash; a missing path maps to None."""
     import hashlib
     import stat
     out = {}
 
     def add(path):
+        if path in skip:
+            return
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
             out[path] = ("link", os.readlink(path))
@@ -3233,10 +3235,15 @@ def changed(before, after):
 
 
 class DecoySession:
-    """A `.tightbeam-session` in the person's home naming a listener that counts every connection made to it."""
+    """A `.tightbeam-session` in the person's home. Every open and read of the file is counted (inotify on the file
+    itself), and so is every connection to the listener it names."""
+
+    IN_ACCESS, IN_OPEN = 0x1, 0x20
 
     def __init__(self, directory):
-        self.hits, self.sock = 0, socket.socket()
+        import ctypes
+        self.hits, self.opened, self.read = 0, 0, 0
+        self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(16)
         port = self.sock.getsockname()[1]
@@ -3244,6 +3251,11 @@ class DecoySession:
         self.path = f"{directory}/.tightbeam-session"
         with open(self.path, "w") as f:
             json.dump({"url": f"http://127.0.0.1:{port}", "token": "decoy-token", "sessionKey": "decoy-session"}, f)
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = libc.inotify_init1(0)
+        assert self.fd >= 0 and libc.inotify_add_watch(self.fd, self.path.encode(), self.IN_ACCESS | self.IN_OPEN) >= 0, \
+            "could not watch the decoy .tightbeam-session"
+        threading.Thread(target=self.watch, daemon=True).start()
 
     def serve(self):
         while True:
@@ -3253,6 +3265,22 @@ class DecoySession:
                 return
             self.hits += 1
             conn.close()
+
+    def watch(self):
+        import struct
+        while True:
+            data = os.read(self.fd, 4096)
+            while data:
+                _, mask, _, size = struct.unpack("iIII", data[:16])
+                self.opened += bool(mask & self.IN_OPEN)
+                self.read += bool(mask & self.IN_ACCESS)
+                data = data[16 + size:]
+
+    def untouched(self):
+        return self.hits == self.opened == self.read == 0
+
+    def detail(self):
+        return f"opens of the decoy .tightbeam-session={self.opened}, reads={self.read}, connections to the listener it names={self.hits}"
 
 
 class Standalone:
@@ -3286,14 +3314,14 @@ class Standalone:
         self.service = None
         self.paths = []
 
-    def setup(self, browser):
+    def setup(self, browser, skip=()):
         """The documented setup, approved by the person in the browser. Returns (exit status, approved, what it changed
-        in the home directory)."""
-        before = footprint([self.home])
+        in the home directory, apart from `skip`)."""
+        before = footprint([self.home], skip)
         argv = [f"{self.bin_dir}/harklight-agent", "--account", self.ACCOUNT, "setup", "--server", browser.origin,
                 "--ca-file", self.w.ca, "--browser", "link", "--json"]
         rc, lines = Approval(self.w, argv, self.env, self.home).approve(browser, self.w.penv)
-        made = changed(before, footprint([self.home]))
+        made = changed(before, footprint([self.home], skip))
         data, state = f"{self.home}/.local/share/harklight-agent", f"{self.home}/.local/state/harklight-agent"
         # Its directories and skills, and anything else its setup wrote in the home directory.
         self.paths = sorted(set(made) | {data, state, f"{self.home}/.claude/skills", f"{self.home}/.agents/skills",
@@ -3310,6 +3338,13 @@ class Standalone:
             self.service.terminate()
             self.service.wait(30)
 
+    def pause(self):
+        """Freezes the reply service, so nothing of the person's own Agent writes until resume()."""
+        os.killpg(self.service.pid, signal.SIGSTOP)
+
+    def resume(self):
+        os.killpg(self.service.pid, signal.SIGCONT)
+
     def run(self, *args):
         rc, out, err = self.w.run([f"{self.bin_dir}/harklight-agent", "--account", self.ACCOUNT, *args], env=self.env, cwd=self.home)
         return rc, out, " ".join((out + err).split())[-300:]
@@ -3319,6 +3354,17 @@ class Standalone:
                                 "--body", "pick", "--choice", "Proceed", "--choice", "Defer", "--reply")
         d = parse(out) or next((j for j in json_lines(out) if j.get("item_id")), {})
         return rc == 0 and bool(d.get("item_id")), d.get("session_handle"), d.get("item_id"), raw
+
+    def routed_send(self, g, key, title):
+        """A Tightbeam session sending with the person's own Agent, as the Agent's Tightbeam skill says: the reply service
+        delivers that conversation's Chat and answers to the session. Without a model call, this is the reply service's
+        delivery the run can observe (delivery to a Codex thread needs a Codex conversation)."""
+        env = dict(self.env, TIGHTBEAM_HARKLIGHT_SESSION=key, TIGHTBEAM_BASE_DIR=g.base)
+        rc, out, err = self.w.run([f"{self.bin_dir}/harklight-agent", "--account", self.ACCOUNT, "send", "--session", "new",
+                                   "--sender-id", SENDER, "--type", "request", "--title", title, "--body", "pick",
+                                   "--choice", "Proceed", "--choice", "Defer"], env=env, cwd=self.home)
+        d = parse(out) or next((j for j in json_lines(out) if j.get("item_id")), {})
+        return rc == 0 and bool(d.get("item_id")), d.get("session_handle"), d.get("item_id"), " ".join((out + err).split())[-300:]
 
     def read(self, handle=None):
         """One catch-up read of its own conversation, or of every conversation it can see. Returns (exit status, the
@@ -3338,11 +3384,31 @@ class Standalone:
     def device(self):
         return device_id(self.w, self.identity())
 
-    def journal(self):
-        """Its own connection's journal, which its running reply service keeps writing as it follows the feed."""
-        import hashlib
-        device = json.load(open(f"{self.identity()}/enrollment.json"))["device_id"]
-        return f"{self.home}/.local/state/harklight-agent/{hashlib.sha256(device.encode()).hexdigest()}"
+
+
+def tightbeam_listeners_stop(g):
+    """Stops what this gateway leaves running after it stops: its Harklight children (`tightbeam harklight-child`) and the
+    Agent followers they run (`listen --follow`, `focus --follow`). Returns whether none is left."""
+    def mine():
+        found = []
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                args = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+                ours = f"={g.d}/".encode() in open(f"/proc/{pid}/environ", "rb").read()
+            except OSError:
+                continue
+            if ours and (b"harklight-child" in args or b"--follow" in args):
+                found.append(int(pid))
+        return found
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in mine():
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        if g.wait(lambda: not mine(), 15, 1):
+            return True
+    return not mine()
 
 
 # ---------------------------------------------------------------- accounts: another person's account, and resets
@@ -3396,23 +3462,28 @@ def scenario_accounts(w):
     home = w.base_env()["HOME"]
     decoy = DecoySession(home)
     side = Standalone(w, home)
-    rc_s, approved_s, made = side.setup(owner_browser)
+    rc_s, approved_s, made = side.setup(owner_browser, skip={decoy.path})
     side.start()
     skills = {name: os.path.isfile(f"{home}/{d}/harklight/SKILL.md") for name, d in (("Claude Code", ".claude/skills"), ("Codex", ".agents/skills"))}
     in_default = os.path.isfile(f"{side.identity()}/identity.pem")
-    R.check("side.setup", rc_s == 0 and approved_s and all(skills.values()) and in_default,
+    # XJ-4 needs the person's real Claude Code and Codex: a run without them does not count.
+    real = "Claude Code" in side.cli_versions["claude"] and side.cli_versions["codex"].startswith("codex-cli")
+    R.check("side.setup", rc_s == 0 and approved_s and all(skills.values()) and in_default and real,
             f"the person's own Agent {w.R.versions.get('standalone_agent')}: setup rc={rc_s} approved={approved_s}, identity in its "
-            f"default directory={in_default}, skill installed={skills}, CLIs on PATH={side.cli_versions}; "
+            f"default directory={in_default}, skill installed={skills}, real CLIs on PATH={real} {side.cli_versions}; "
             f"setup wrote {len(made)} paths in the home directory")
     tb_paths = [g.identity, g.state, g.base]
 
     def untouched(op, what, fn):
-        """Runs `fn`, done by Tightbeam alone, and checks the person's own Agent's directories and skills are as they were."""
-        before = footprint(side.paths)
-        result = fn()
-        # Its own reply service, running throughout, writes its own connection's journal; nothing else may change.
-        own = side.journal() + "/"
-        diff = [p for p in changed(before, footprint(side.paths)) if not p.startswith(own)]
+        """Runs `fn`, done by Tightbeam alone, and checks the person's own Agent's directories and skills, its journal
+        included, are as they were. Its reply service is frozen meanwhile, so any change is Tightbeam's."""
+        side.pause()
+        try:
+            before = footprint(side.paths)
+            result = fn()
+            diff = changed(before, footprint(side.paths))
+        finally:
+            side.resume()
         R.check(op, not diff, f"{what}: the person's own Agent's directories and skills unchanged; changed="
                 f"{[os.path.relpath(p, home) for p in diff][:8]}")
         return result
@@ -3543,20 +3614,25 @@ def scenario_accounts(w):
         step(R, "side.conversations", conversations)
 
         def other_way():
-            """The reverse: with the gateway stopped, the person Chats on Tightbeam's conversation, and the person's own Agent
-            reads everything it can see and runs its setup again. That read is not served Tightbeam's Chat, which is handed to
-            Tightbeam's session once the gateway starts, and nothing of Tightbeam's directories changes. (Tightbeam's
-            conversation listeners outlive a gateway stop, so Tightbeam's own listener may mark the Chat delivered first.)"""
+            """The reverse: with Tightbeam wholly stopped (the gateway, and the conversation listeners that otherwise outlive
+            it), the person Chats on Tightbeam's conversation, and the person's own Agent reads everything it can see and runs
+            its setup again. The Chat stays waiting, unserved to that read; the gateway's start hands it to Tightbeam's session
+            once; and nothing of Tightbeam's directories changes."""
             if not needs(R, ["side.marks", "side.dirs"], "the side-by-side conversations", s.get("item")):
                 return
             g.stop()
+            stopped = tightbeam_listeners_stop(g)
+            # The Server shows the conversation as listened to until its follower's connection is gone.
+            idle = g.wait(lambda: (g.item(s["item"])[0].get("availability") or {}).get("state") != "listening", 120, 3)
             text = f"tightbeam-while-down-{uuid.uuid4().hex[:8]}"
             rc, _, raw = g.person("person-reply", "--item-id", s["item"], "--text", text)
+            pending = not delivered(s["item"], text)
             before = footprint(tb_paths)
             rc_r, served = side.read()
             rc_set, _, raw_set = side.run("setup")
             diff = changed(before, footprint(tb_paths))
             foreign = [x for x in served if x[0] == s["item"]]
+            still = not delivered(s["item"], text)
             g.start()
             got = g.wait_event(s["h"], is_chat(text), 120)
 
@@ -3565,10 +3641,12 @@ def scenario_accounts(w):
                 d = entry.get("delivery") or {}
                 return d.get("delivered") is True and d.get("outcome") == "handed" and d.get("agent") == "compat receiver"
             g.wait(handed, 30)
-            R.check("side.marks", rc == 0 and rc_r == 0 and not foreign and len(got) == 1 and handed(),
-                    f"Chat on Tightbeam's conversation while the gateway was stopped: served to the person's own Agent's read of all it "
-                    f"can see={len(foreign)}; after the gateway's start: turns carrying it={len(got)}, delivered and handed to "
-                    f"Tightbeam's session={handed()}" + ("" if rc == 0 else f" {raw}"))
+            R.check("side.marks", rc == 0 and rc_r == 0 and stopped and idle and pending and still and not foreign and len(got) == 1 and handed(),
+                    f"Chat on Tightbeam's conversation with Tightbeam stopped (its listeners stopped={stopped}, Server shows it not "
+                    f"listened to={bool(idle)}): waiting before="
+                    f"{pending} and after the person's own Agent's read of all it can see={still}, served to that read={len(foreign)}; "
+                    f"after the gateway's start: turns carrying it={len(got)}, delivered and handed to Tightbeam's session={handed()}"
+                    + ("" if rc == 0 else f" {raw}"))
             R.check("side.dirs", rc_set == 0 and not diff,
                     f"the person's own Agent's setup (rc={rc_set}) and reads: Tightbeam's identity, state and base directories unchanged; "
                     f"changed={[os.path.relpath(p, g.d) for p in diff][:8]}" + ("" if rc_set == 0 else f" {raw_set}"))
@@ -3613,8 +3691,37 @@ def scenario_accounts(w):
             R.check(op, good, extra + detail)
 
         step(R, "restart.gateway", lambda: after_restart("restart.gateway", lambda: (g.stop(), g.start())))
-        # The person's own Agent's reply service: stopped and started again, as its service manager restarts it.
-        step(R, "restart.agent_service", lambda: after_restart("restart.agent_service", lambda: (side.stop(), side.start())))
+        def routed_chat(op, h, item, label):
+            """The person Chats on a conversation a Tightbeam session started with the person's own Agent; the reply
+            service must deliver it to that session exactly once."""
+            text = f"{label}-{uuid.uuid4().hex[:8]}"
+            rc, _, raw = g.person("person-reply", "--item-id", item, "--text", text)
+            got = direct_wait(g, h, is_chat(text), 90)
+            return rc == 0 and len(got) == 1, f"{label}: rc={rc} turns carrying it={len(got)}" + ("" if rc == 0 else f" {raw}")
+
+        def agent_service():
+            """The person's own Agent's reply service, stopped and started again as its service manager restarts it. Before
+            and after, it delivers Chat on a conversation a Tightbeam session started with that Agent; after, with no other
+            action, on the conversation started before the restart and on a new one."""
+            ok, h, item, raw = side.routed_send(g, g.key, "through the person's own Agent, before its reply service restarts")
+            good, before = routed_chat("restart.agent_service", h, item, "routed-before") if ok else (False, raw)
+            R.check("restart.agent_service", ok and good, f"the reply service delivers before its restart: {before}")
+
+            def restart():
+                old = side.service.pid
+                side.stop()
+                side.start()
+                time.sleep(10)
+                s["service"] = (old, side.service.pid, side.service.poll() is None)
+            after_restart("restart.agent_service", restart)
+            old, new, alive = s["service"]
+            good_old, d_old = routed_chat("restart.agent_service", h, item, "routed-earlier") if ok else (False, "no conversation")
+            ok2, h2, item2, raw2 = side.routed_send(g, g.key, "through the person's own Agent, after its reply service restarted")
+            good_new, d_new = routed_chat("restart.agent_service", h2, item2, "routed-new") if ok2 else (False, raw2)
+            R.check("restart.agent_service", alive and new != old and good_old and good_new,
+                    f"reply service restarted (pid {old} -> {new}, running={alive}); with no other action it delivers Chat on the "
+                    f"conversation started before ({d_old}) and on a new one ({d_new})")
+        step(R, "restart.agent_service", agent_service)
         step(R, "restart.server", lambda: after_restart("restart.server", restart_server))
 
         def reset_base():
@@ -3651,7 +3758,7 @@ def scenario_accounts(w):
             R.check("reset.identity", rc == 0 and approved and bool(new) and new != old and old is not None,
                     f"revoked connection={old is not None}, setup rc={rc}, approved={approved}, new connection={bool(new)}")
         step(R, "reset.identity", reset_identity)
-        R.check("side.decoy", decoy.hits == 0, f"connections to the decoy .tightbeam-session in the home directory={decoy.hits}")
+        R.check("side.decoy", decoy.untouched(), decoy.detail())
     finally:
         side.stop()
         g.stop()
