@@ -281,7 +281,10 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     assert_still_waiting(ctx, agent, wait, "record message")
 
     attest!(ctx, lead, awaited, "completion")
-    assert await_turn(ctx, agent, "record message")["content"] =~ "path success;"
+    content = await_turn(ctx, agent, "record message")["content"]
+    assert content =~ "path success;"
+    assert content =~ "resolver assignment:#{awaited} holder="
+    refute content =~ "resolver assignment:#{waiting_work} holder="
     assert_arrived_once(ctx, agent, "record message")
     assert_rows(ctx, rows)
   end
