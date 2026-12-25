@@ -524,7 +524,7 @@ function providerActions(host, variables, receipt) {
       const metadata = native ? undefined : jsonFile(path.join(base, 'homes', host, harness, '.tightbeam', file));
       return [{
         harness, enabled, provider: entry.command, key, subscription, daemon_credential, native,
-        endpoint: endpoint_env && env[endpoint_env], namespaceEnv: row.setup_namespace_env,
+        endpoint: endpoint_env && env[endpoint_env], endpointEnv: endpoint_env, namespaceEnv: row.setup_namespace_env,
         needed: native ? receipt?.nativeOnboarded?.[harness] !== true :
           !metadata?.onboarded || metadata.terminal === true,
       }];
@@ -1025,11 +1025,19 @@ async function setup() {
         // No agent can answer, so a chat link is not a next step yet.
         const harness = variables.TIGHTBEAM_DEFAULT_HARNESS;
         const provider = usableEnabled.find((item) => item.harness === harness) ?? usableEnabled[0];
-        if (provider) {
-          const flag = provider.daemon_credential ? ' --daemon-credential'
-            : provider.key && !provider.subscription && !provider.native ? ' --api-key' : '';
-          console.log(`To let your agents answer, run: tightbeam onboard ${provider.provider} --as-user ${state.admin}${flag}`);
+        // An unreadable readiness check says nothing about sign-in, so rerunning setup is the repair.
+        if (!report || !provider) {
+          console.log('Tightbeam could not confirm that your agents can answer. Run tightbeam setup again.');
+          return;
         }
+        // The same sign-in setup runs, with the key read from its variable, as onboard --api-key requires.
+        const { key, subscription, daemon_credential, endpoint, endpointEnv } = provider;
+        const pipeKey = key && (env[key] || !(subscription || daemon_credential || endpoint));
+        const repair = [`tightbeam onboard ${provider.provider} --as-user ${state.admin}`];
+        if (endpoint) repair.push(`--name local --endpoint "$${endpointEnv}"`);
+        if (pipeKey) repair.push('--api-key');
+        else if (daemon_credential) repair.push('--daemon-credential');
+        console.log(`To let your agents answer, run: ${pipeKey ? `printenv ${key} | ` : ''}${repair.join(' ')}`);
         console.log('Then run tightbeam setup again.');
         return;
       }

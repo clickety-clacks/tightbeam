@@ -5,6 +5,9 @@ smoke_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 setup_model=
 # Set just before the first real setup; only then may exit remove an install.
 setup_armed=
+# Set by a smoke of an already published release, which may predate setup's
+# Tuner links; packages built from this checkout always get the Tuner checks.
+published_setup_links=
 
 # Setup installs Pi as Main's harness against the local fake model. Real setup
 # changes this account's home and user service manager, so it runs only on a
@@ -58,15 +61,22 @@ verify_real_setup() {
   curl -fsS -H "Authorization: Bearer $token" "$gateway/api/streams" |
     jq -e --arg main "$main" 'any(.streams[]; .kind == "main" and .sessionKey == $main)' >/dev/null
 
-  # Setup run without a terminal still welcomes a new person: it prints the
-  # Tour Guide's Tuner link instead of Main's.
-  link=$(grep -E '^Open Tightbeam (Chat \(Tour Guide\)|to get started): ' "$log" | grep -o 'http://[^ ]*$')
-  session=$(node -e 'const url = new URL(process.argv[1]);
-    if (url.pathname !== "/tuner" || !url.searchParams.get("session")) process.exit(1);
-    console.log(url.searchParams.get("session"))' "$link")
-  curl -fsS -H "Authorization: Bearer $token" "$gateway/api/streams" |
-    jq -e --arg session "$session" 'any(.streams[]; .sessionKey == $session)' >/dev/null
-  grep -qx "Bookmark $chat/tuner to find your agents again." "$log"
+  if [ -n "$published_setup_links" ] && grep -q '^Open Main in Chat' "$log"; then
+    # A release from before setup's Tuner links prints Main's Chat link.
+    link=$(grep '^Open Main in Chat' "$log" | grep -o 'http://[^ ]*$')
+    node -e 'const url = new URL(process.argv[1]);
+      process.exit(url.searchParams.get("session") === process.argv[2] ? 0 : 1)' "$link" "$main"
+  else
+    # Setup run without a terminal still welcomes a new person: it prints the
+    # Tour Guide's Tuner link instead of Main's.
+    link=$(grep -E '^Open Tightbeam (Chat \(Tour Guide\)|to get started): ' "$log" | grep -o 'http://[^ ]*$')
+    session=$(node -e 'const url = new URL(process.argv[1]);
+      if (url.pathname !== "/tuner" || !url.searchParams.get("session")) process.exit(1);
+      console.log(url.searchParams.get("session"))' "$link")
+    curl -fsS -H "Authorization: Bearer $token" "$gateway/api/streams" |
+      jq -e --arg session "$session" 'any(.streams[]; .sessionKey == $session)' >/dev/null
+    grep -qx "Bookmark $chat/tuner to find your agents again." "$log"
+  fi
   curl -fsS "$link" >"$scratch/$name-chat.html"
   grep -qi '<!doctype html' "$scratch/$name-chat.html"
   config=$(curl -fsS "$chat/chat-config.json")
