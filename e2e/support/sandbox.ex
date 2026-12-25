@@ -260,6 +260,32 @@ defmodule Tightbeam.E2E.Sandbox do
     end
   end
 
+  @doc """
+  The gateway environment for starting `package` on the sandbox's base in an
+  upgrade (`restart/4`). Only a candidate or tag carries the release provenance
+  that lets a package take over an existing base by itself; any other build
+  needs the operator to authorize the exact transition: this base, from the
+  build that owns it to `package`'s build.
+  """
+  def upgrade_env(_sandbox, %{release_evidence: true}), do: []
+
+  def upgrade_env(sandbox, package) do
+    {base, 0} = System.cmd("pwd", ["-P"], cd: sandbox.base)
+    owner = sandbox.base |> Path.join("build-owner.json") |> File.read!() |> JSON.decode!()
+
+    [manifest] =
+      Path.wildcard(Path.join(package.dir, "release/lib/tightbeam-*/build-manifest.json"))
+
+    [
+      {"TIGHTBEAM_LIVE_BASE_TRANSITION",
+       JSON.encode!(%{
+         "base" => String.trim(base),
+         "source" => owner["buildIdentity"],
+         "target" => manifest |> File.read!() |> JSON.decode!() |> Map.fetch!("buildIdentity")
+       })}
+    ]
+  end
+
   @doc "Stops the sandbox gateway (test teardown). The directory is left for the recorder."
   def stop(key) do
     case lookup(key) do
