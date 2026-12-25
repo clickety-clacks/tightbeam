@@ -281,24 +281,15 @@ defmodule Tightbeam.RowReactions.CapacityEvents do
         """,
         [episode.harness, episode.host, Map.get(episode, :own_incident)]
       ) != [] or
-      (credential_table?(txn) and
-         Txn.q(
-           txn,
-           """
-           SELECT 1 FROM terminal_credential_incidents
-           WHERE harness=?1 AND host=?2 AND state='open' AND id IS NOT ?3 LIMIT 1
-           """,
-           [episode.harness, episode.host, Map.get(episode, :own_credential)]
-         ) != [])
-  end
-
-  defp credential_table?(txn),
-    do:
       Txn.q(
         txn,
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='terminal_credential_incidents'"
-      ) ==
-        [[1]]
+        """
+        SELECT 1 FROM terminal_credential_incidents
+        WHERE harness=?1 AND host=?2 AND state='open' AND id IS NOT ?3 LIMIT 1
+        """,
+        [episode.harness, episode.host, Map.get(episode, :own_credential)]
+      ) != []
+  end
 
   @doc "An account usage limit was cleared."
   def account_limit_cleared_in_txn(txn, limit_id) do
