@@ -146,6 +146,8 @@ async function compose(spec) {
   // OpenCode installs its plugin types from npm beside any plugin, and waits for
   // that before it starts. The plugin needs none, so say they are there.
   fs.mkdirSync(path.join(configDir, 'node_modules'), { recursive: true });
+  // It also adds this file when it is missing, which a sandbox refuses.
+  write(path.join(configDir, '.gitignore'), '*\n', 0o600);
   const dependencies = { '@opencode-ai/plugin': '*' };
   write(path.join(configDir, 'package.json'), JSON.stringify({ private: true, dependencies }), 0o600);
   write(path.join(configDir, 'package-lock.json'),
