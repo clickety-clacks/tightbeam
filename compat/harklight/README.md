@@ -122,8 +122,9 @@ The compatibility cells never run these.
   Tightbeam itself, so no session is woken. The next request still goes out after gateway and Server restarts.
   Moved with `TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT` to a named account set up the same way, the relay
   sends that request from the named connection, takes the default connection's message down, and records the
-  tap there once. The "retry now" choice is offered only for Claude and Codex routes, which this harness does
-  not run, so it is not covered.
+  tap there once (Harklight result `applied` again). **Not covered yet:** that tapping "retry now" starts the
+  retry. Tightbeam offers that choice only for Claude and Codex routes, which this harness does not run yet;
+  a follow-up adds it.
 - `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:
