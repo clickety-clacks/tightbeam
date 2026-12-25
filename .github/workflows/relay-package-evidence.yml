@@ -15,6 +15,9 @@ on:
       - "packaging/smoke/relay-*"
       - "packaging/smoke/named-relay/**"
       - "packaging/smoke/bundled-agent/**"
+      - ".github/workflows/people-relay.yml"
+      - "compat/harklight/window.mjs"
+      - "compat/harklight/fetch-input.sh"
       - "packaging/stage-harklight-agent.sh"
       - "cli/src/harklight_agent.rs"
       - "lib/tightbeam/harklight_agent.ex"
@@ -30,14 +33,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  package:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.runner }}
+  package-linux:
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
-    steps:
+    steps: &package-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -119,66 +118,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          server=$(bash compat/harklight/fetch-input.sh harklight-server "$RUNNER_TEMP/harklight-server" latest |
+            sed -n 's/^file=//p')
           for archive in _build/npm/tightbeam-*.tgz; do
-            bash packaging/smoke/bundled-agent/run-named-account.sh "$archive"
+            bash packaging/smoke/bundled-agent/run-named-account.sh "$archive" "$server"
           done | tee "$RUNNER_TEMP/bundled-agent.log"
 
-      - name: Pair the packaged group relay with the bundled Agent and released Server
+      # The people-relay job below pairs this package with released Servers.
+      - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          driver=packaging/smoke/named-relay/run-named-archive-evidence.sh
-          smoke=packaging/gateway-smoke.py
-          pair_log=$(mktemp)
-          trap 'rm -f "$pair_log"' EXIT
-          verify_teardown() {
-            local scenario_exit=$1
-            test "$(grep '^archive SHA-256 ' "$pair_log")" = "archive SHA-256 $archive_sha"
-            grep -Fx 'server/harklight-server-0.2.34-linux-x86_64.tar.gz: OK' "$pair_log"
-            grep -q '^Disposable self-hosted Server listening on loopback ports ' "$pair_log"
-            grep -q '^packaged gateway .*: verified owned process and sole loopback listener$' "$pair_log"
-            grep -Fx 'PASS bounded authenticated packaged people-wait' "$pair_log"
-            awk '
-              /^PAIR_TEARDOWN / {
-                split($4, groups, "=")
-                split($5, ports, "=")
-                if (NF == 5 && $2 == "processes=absent" && $3 == "listeners=absent" &&
-                    groups[1] == "groups_checked" && groups[2] ~ /^[0-9]+$/ && groups[2] >= 3 &&
-                    ports[1] == "ports_checked" && ports[2] ~ /^[0-9]+$/ && ports[2] >= 4) pass++
-                total++
-              }
-              END { exit !(total == 1 && pass == 1) }
-            ' "$pair_log"
-            test "$(grep '^PAIR_CLEANUP ' "$pair_log")" = \
-              "PAIR_CLEANUP scenario_exit=$scenario_exit cleanup_exit=0 scratch=absent"
-          }
-          for archive in _build/npm/tightbeam-*.tgz; do
-            archive_sha=$(sha256sum "$archive" | cut -d ' ' -f 1)
-            bash "$driver" "$archive" "$smoke" | tee "$pair_log" | tee -a "$RUNNER_TEMP/relay-pair.log"
-            verify_teardown 0
-
-            status=0
-            timeout --kill-after=10s 180s bash "$driver" "$archive" "$smoke" --fail-after-watcher-ready \
-              >"$pair_log" 2>&1 || status=$?
-            {
-              printf 'Failure fixture observed exit=%s\n' "$status"
-              sed -nE '/^(archive SHA-256 |server\/harklight-[^ ]+\.tar\.gz: OK$|Disposable self-hosted Server listening |packaged gateway .*: verified owned process and sole loopback listener$|PASS bounded authenticated packaged people-wait$|PAIR_(FAULT|TEARDOWN|TEARDOWN_SCOPE|CLEANUP) )/p' "$pair_log"
-            } | tee -a "$RUNNER_TEMP/relay-pair-failure.log"
-            if [[ "$status" == 124 || "$status" == 137 ]]; then
-              echo "::error::Failure fixture was timed out or killed. Detached-process cleanup is unverified."
-              exit 1
-            fi
-            test "$status" -eq 47
-            grep -Fx 'PAIR_FAULT authenticated gateway ready and watcher active' "$pair_log"
-            verify_teardown 47
-          done
+        with:
+          name: relay-linux-package
+          path: |
+            _build/npm/tightbeam-*.tgz
+            _build/npm/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: relay-package-evidence-${{ matrix.runner }}
+          name: relay-package-evidence-${{ runner.os }}
           path: |
             _build/npm/toolchain.txt
             _build/npm/SHA256SUMS
@@ -186,5 +146,17 @@ jobs:
             ${{ runner.temp }}/linux-package-bookworm.log
             ${{ runner.temp }}/relay-boundary.log
             ${{ runner.temp }}/bundled-agent.log
-            ${{ runner.temp }}/relay-pair.log
-            ${{ runner.temp }}/relay-pair-failure.log
+
+  # The same steps on macOS, in a job nothing waits for: GitHub may take long to provide a macOS runner, or
+  # never provide one.
+  package-macos:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps: *package-steps
+
+  people-relay:
+    needs: package-linux
+    uses: ./.github/workflows/people-relay.yml
+    with:
+      harness_ref: ${{ github.event.pull_request.head.sha }}
+      tightbeam_artifact: relay-linux-package

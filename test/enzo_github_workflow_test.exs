@@ -380,7 +380,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     assert {:ok, [["closed"]]} = state.(id)
   end
 
-  test "the e2e rule refuses a code completion in its subtree until it names its e2e tests",
+  test "the e2e rule refuses a code completion in its subtree until a separate agent answers for its e2e tests",
        ctx do
     previous = Application.get_env(:tightbeam, :subtree_rules)
 
@@ -398,7 +398,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
              cli!(ctx, ["rule", "set", "--role", "exec:fixture", "--file", "e2e.toml"])
 
     item = work!(ctx, "E2E line on code completion")
-    remedy = "--memento uncle-enzo/e2e-updated=<e2e tests you added or changed>"
+    remedy = "--verdict e2e-updated"
     other = "--memento uncle-enzo/no-e2e-needed=<reason>"
     state = fn id -> DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id]) end
 
@@ -429,12 +429,96 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     assert refusal =~ other
     assert {:ok, [["open"]]} = state.(bare)
 
+    # The builder's own word, in a memento or a verdict, does not count.
     tests = "journeys/signup.spec.ts"
-    filed = cli!(ctx, args ++ ["--memento", "uncle-enzo/e2e-updated=" <> tests])
-    assert {:ok, [["closed"]]} = state.(bare)
+    updated = ["--memento", "uncle-enzo/e2e-updated=" <> tests]
+    assert {_, status} = run_cli(ctx, args ++ updated)
+    assert status != 0
+
+    own =
+      ["attest", bare, "--kind", "verdict", "--verdict", "e2e-updated", "--note", "Mine"] ++
+        updated
+
+    assert %{"attest" => _} = cli!(ctx, own)
+    assert {_, status} = run_cli(ctx, args)
+    assert status != 0
+
+    linked = fn builder, holder ->
+      cli!(ctx, [
+        "assign",
+        "--subject",
+        "E2E for " <> @pull <> "7",
+        "--session",
+        holder,
+        "--work-item",
+        item,
+        "--reviews",
+        builder
+      ])
+      |> Map.fetch!("id")
+    end
+
+    # Neither does a linked assignment the builder holds itself.
+    self_held = linked.(bare, "fixture-deliverator")
+
+    cli!(
+      ctx,
+      ["attest", self_held, "--kind", "verdict", "--verdict", "e2e-updated", "--note", "Mine"] ++
+        updated
+    )
+
+    assert {_, status} = run_cli(ctx, args)
+    assert status != 0
+
+    # A separate agent's code review alone does not answer for the e2e tests.
+    tester = reviewer_context(ctx)
+    code_review = linked.(bare, "fixture-reviewer")
+
+    cli!(tester, [
+      "attest",
+      code_review,
+      "--kind",
+      "verdict",
+      "--verdict",
+      "reviewed-clean",
+      "--note",
+      "Read the diff"
+    ])
+
+    assert {_, status} = run_cli(ctx, args)
+    assert status != 0
+
+    # The separate agent's verdict on its linked assignment does, and a later
+    # code review does not undo it.
+    e2e = linked.(bare, "fixture-reviewer")
+
+    filed =
+      cli!(
+        tester,
+        ["attest", e2e, "--kind", "verdict", "--verdict", "e2e-updated", "--note", "Extended"] ++
+          updated
+      )
 
     assert metadata_for(ctx, "attest:" <> filed["attest"]["id"])["uncle-enzo/e2e-updated"] ==
              [tests]
+
+    # Its own completion is not held to the rule.
+    assert %{"attest" => _} =
+             cli!(tester, ["attest", e2e, "--kind", "completion", "--note", "Done"])
+
+    cli!(tester, [
+      "attest",
+      code_review,
+      "--kind",
+      "verdict",
+      "--verdict",
+      "reviewed-clean",
+      "--note",
+      "Read the tests"
+    ])
+
+    assert %{"attest" => _} = cli!(ctx, args)
+    assert {:ok, [["closed"]]} = state.(bare)
 
     {none, args} =
       complete.(inside, "code", ["--memento", "uncle-enzo/no-e2e-needed=build script only"])
@@ -447,7 +531,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     assert {:ok, [["closed"]]} = state.(policy)
 
     # A code assignment opened outside the role's subtree is not covered.
-    outside = reviewer_context(ctx) |> Map.put(:holder, "fixture-reviewer")
+    outside = Map.put(tester, :holder, "fixture-reviewer")
     {id, args} = complete.(outside, "code", [])
     assert %{"attest" => _} = cli!(outside, args)
     assert {:ok, [["closed"]]} = state.(id)

@@ -135,6 +135,9 @@ defmodule Tightbeam.E2E.Runner do
           }),
         else: {:not_run, "no harness available"}
 
+    previous =
+      previous_release(package, selection, scripted, harnesses, run_root, out_dir, repo_root)
+
     legs =
       for h <- harnesses,
           source <- ["scripted", "real"],
@@ -207,6 +210,7 @@ defmodule Tightbeam.E2E.Runner do
       checkout_commit: git(repo_root, ["rev-parse", "HEAD"]),
       github_run: github_run(),
       leg_free_areas: leg_free_areas,
+      previous: previous,
       warnings: []
     }
 
@@ -253,6 +257,41 @@ defmodule Tightbeam.E2E.Runner do
       "nothing_run" -> 3
     end
   end
+
+  # The release a user upgrades from, for core's upgrade test: fetched,
+  # verified and given its own scripted template once per run. `{:ok, %{package,
+  # scripted}}`, or `{:error, reason}`, which fails that test; nil when the run
+  # has no scripted core test.
+  defp previous_release(package, selection, {:ok, _}, harnesses, run_root, out_dir, repo_root) do
+    if "core" in selection.areas do
+      root = Path.join(run_root, "previous")
+
+      try do
+        tag = Package.previous_release!(package)
+        previous = Package.resolve!("tag:" <> tag, root, repo_root, out_dir)
+
+        IO.puts(
+          "e2e: previous release #{tag} #{Path.basename(previous.tarball)} sha256 #{previous.sha256}"
+        )
+
+        case ModelSource.prepare(%{
+               package_dir: previous.dir,
+               run_root: root,
+               machine: E2E.machine(),
+               harnesses: for(h <- harnesses, h.available == :ok, do: h.name),
+               npm_cache: Path.join(run_root, "npm-cache")
+             }) do
+          {:ok, scripted} -> {:ok, %{package: previous, scripted: scripted}}
+          other -> {:error, "the scripted template for #{tag} failed: #{inspect(other)}"}
+        end
+      rescue
+        error -> {:error, Exception.message(error)}
+      end
+    end
+  end
+
+  defp previous_release(_package, _selection, _scripted, _harnesses, _run_root, _out_dir, _repo),
+    do: nil
 
   defp leg_ready("scripted", _h, {:ok, _}, _run_root), do: :ok
   defp leg_ready("scripted", _h, {:not_run, reason}, _run_root), do: {:not_run, reason}

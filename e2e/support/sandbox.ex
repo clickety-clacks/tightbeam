@@ -51,11 +51,15 @@ defmodule Tightbeam.E2E.Sandbox do
   `prepare` runs just before that first boot, with everything else in place, and
   returns gateway environment variables to add.
 
+  `opts` may start another package than the one under test: `:package`, its
+  extracted directory, and `:scripted`, the scripted source prepared from it.
+
   Returns the sandbox map, with `:gateway` set when boot succeeded. A failed
   boot raises after the sandbox is registered, so its evidence is kept.
   """
-  def start!(context, prepare \\ fn _sandbox -> [] end) do
+  def start!(context, prepare \\ fn _sandbox -> [] end, opts \\ []) do
     config = E2E.config()
+    config = if opts[:scripted], do: %{config | scripted: opts[:scripted]}, else: config
     harness = E2E.harness!(context.harness)
     source = context.source
     key = key(context.module, context.test, harness.name, source)
@@ -82,7 +86,7 @@ defmodule Tightbeam.E2E.Sandbox do
       device_id: "e2e-#{System.unique_integer([:positive])}",
       harness: harness,
       source: source,
-      package: config.package.dir,
+      package: Keyword.get(opts, :package, config.package.dir),
       gateway: nil,
       scripted: nil,
       credential_holder: nil,
@@ -219,14 +223,25 @@ defmodule Tightbeam.E2E.Sandbox do
   `while_stopped` runs after the stop and before the start, for a test that
   changes the stopped store. `env` adds gateway environment variables from
   this start on, for a test that changes the installation's configuration.
+  `package` starts another extracted package instead, with its CLI, as an
+  upgrade does.
   Returns `{:ok, sandbox}` with the new gateway, or `{:error, reason}`.
   """
-  def restart(sandbox, while_stopped \\ fn -> :ok end, env \\ []) do
+  def restart(sandbox, while_stopped \\ fn -> :ok end, env \\ [], package \\ nil) do
     old = sandbox.gateway
     boot_opts = Keyword.update!(old.boot_opts, :env, &(&1 ++ env))
 
     with :ok <- packaged_stop(sandbox),
          :ok <- while_stopped.() do
+      {sandbox, boot_opts} =
+        if package do
+          sandbox = %{sandbox | package: package}
+          place_cli!(sandbox)
+          {sandbox, Keyword.put(boot_opts, :package_dir, package)}
+        else
+          {sandbox, boot_opts}
+        end
+
       case LegGateway.boot(sandbox.base, sandbox.port, boot_opts) do
         {:ok, gateway} ->
           sandbox = put_gateway(sandbox, gateway)
