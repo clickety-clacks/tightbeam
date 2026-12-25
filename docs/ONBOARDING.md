@@ -41,6 +41,12 @@ see `priv/skills/tightbeam-harnesses/SKILL.md`.
 `--api-key` will not read from a terminal — a key typed at a prompt lands in
 shell scrollback.
 
+A key the provider refuses is never echoed back. The error gives the HTTP
+status and what it means in Tightbeam's own words, not the provider's response
+body, which can quote the key. Input that no HTTP header can carry, such as a
+multi-line JSON file piped in place of the key, is refused as an invalid API key
+format before any request is made, again without quoting it.
+
 ### The pinned Cursor bundle is an obtainable operand
 
 Cursor support is pinned to one `cursor-agent` version, `2026.12.23-045d656`,
