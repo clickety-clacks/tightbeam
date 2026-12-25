@@ -1060,7 +1060,9 @@ defmodule Tightbeam.PlacementTest do
     File.mkdir_p!(cursor_auth)
     File.write!(Path.join(cursor_auth, "api-key"), "fixture-cursor-key\n")
 
-    for module <- Tightbeam.Harness.all() do
+    # A harness that runs the host's own program has no adapter to resolve.
+    for module <- Tightbeam.Harness.all(),
+        is_nil(Tightbeam.Harness.adapter_path(module, config)) do
       opts = Placement.adapter_opts!(config, {module.id(), "shared", "testhost"})
       binary = hd(opts[:cmd])
 

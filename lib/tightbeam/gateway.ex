@@ -826,7 +826,8 @@ defmodule Tightbeam.Gateway do
         # — a credential written to disk and a verification that could never
         # pass (a production session, 2026-08-04). Present and runnable are two
         # different facts; probing both and reporting one is the house defect.
-        for {harness, {:error, reason}} <- results do
+        for {harness, {:error, reason}} <- results,
+            not Harness.not_installed?(Harness.module!(harness), reason) do
           Logger.warning(
             "harness #{harness} CANNOT RUN: " <>
               describe_probe_failure(reason) <>
@@ -895,7 +896,10 @@ defmodule Tightbeam.Gateway do
     for module <- Harness.all() do
       credential_status = fn provider -> local_credential_status(provider, local) end
 
-      unless Harness.optional_unconfigured?(module, credential_status) do
+      # Nothing is installed for a harness that borrows its sign-ins: its own
+      # launch checks for its program and for a key it can use.
+      unless Harness.borrows_sign_ins?(module) or
+               Harness.optional_unconfigured?(module, credential_status) do
         case Tightbeam.Spinup.ensure_ready(config, module.id(), local, db: gateway_db(config)) do
           :ok ->
             :ok
@@ -13236,9 +13240,15 @@ defmodule Tightbeam.Gateway do
   end
 
   defp start_provider_runtime(provider, kind, machine) do
+    # A harness that borrows the sign-in starts with its next turn, so whether it
+    # can run here never decides whether the sign-in worked.
+    owners =
+      provider
+      |> Harness.harnesses_for_provider_runtime()
+      |> Enum.reject(&Harness.borrows_sign_ins?/1)
+
     {started, failed} =
-      Enum.reduce(Harness.harnesses_for_provider_runtime(provider), {[], []}, fn module,
-                                                                                 {started, failed} ->
+      Enum.reduce(owners, {[], []}, fn module, {started, failed} ->
         key = {module.id(), "shared", machine}
 
         case AdapterCoordinator.adapter_for(

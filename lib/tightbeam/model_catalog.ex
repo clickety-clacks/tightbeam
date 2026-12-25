@@ -167,7 +167,9 @@ defmodule Tightbeam.ModelCatalog do
     answers = Enum.map(harness_names(), &{&1, route(host, &1, selection, server)})
     routable = for {_harness, {:ok, routed}} <- answers, do: routed
 
-    case routable do
+    # A model a harness serves with its own sign-in runs there. One that borrows
+    # the sign-in is an alternative to name, never a reason to refuse the model.
+    case prefer_sign_in_owners(routable) do
       [routed] -> {:ok, routed}
       [] -> {:error, fold_refusals(host, selection, answers)}
       _many -> {:error, ambiguous(host, selection, answers)}
@@ -176,6 +178,13 @@ defmodule Tightbeam.ModelCatalog do
 
   def route(host, harness, %Model{} = selection) when is_binary(host) and is_binary(harness),
     do: route(host, harness, selection, __MODULE__)
+
+  defp prefer_sign_in_owners(routable) do
+    case Enum.reject(routable, &Harness.borrows_sign_ins?(Harness.parse!(&1.harness))) do
+      [] -> routable
+      owners -> owners
+    end
+  end
 
   @doc "One harness's answer, against a named catalog server."
   @spec route(String.t(), String.t(), Model.t(), GenServer.server()) ::
@@ -569,8 +578,8 @@ defmodule Tightbeam.ModelCatalog do
         do: {host, harness}
   end
 
-  defp catalog_uses_provider?(Tightbeam.Harness.Pi, :local_openai), do: true
-  defp catalog_uses_provider?(module, provider), do: module.credential_provider() == provider
+  defp catalog_uses_provider?(module, provider),
+    do: provider in Harness.credential_providers(module)
 
   defp background_info({:catalog_result, key, version, message}, state) do
     if Map.get(state.versions, key, 0) == version do
@@ -726,6 +735,10 @@ defmodule Tightbeam.ModelCatalog do
 
   defp optional_harness_absence?(harness, {:needs_onboarding, :missing}),
     do: Harness.optional?(Harness.parse!(harness))
+
+  # Its program is not on the host, so nobody has asked for it there.
+  defp optional_harness_absence?(harness, {:executable_not_found, _program}),
+    do: Harness.borrows_sign_ins?(Harness.parse!(harness))
 
   defp optional_harness_absence?(_harness, _reason), do: false
 
@@ -1316,62 +1329,68 @@ defmodule Tightbeam.ModelCatalog do
     if redacted == rendered, do: reason, else: redacted
   end
 
-  defp catalog_onboarding_status(Tightbeam.Harness.Pi, _catalog_state, state, host) do
-    go = credential_status(state, :opencode_go, host)
-    local = credential_status(state, :local_openai, host)
-
-    cond do
-      go == {:needs_onboarding, :credential_server_unavailable} ->
-        {:needs_onboarding, :credential_server_unavailable}
-
-      local == {:needs_onboarding, :credential_server_unavailable} ->
-        {:needs_onboarding, :credential_server_unavailable}
-
-      go == :onboarded or local == :onboarded ->
-        :onboarded
-
-      match?({:unavailable, _}, go) ->
-        go
-
-      match?({:unavailable, _}, local) ->
-        local
-
-      go == {:pending, nil} or local == {:pending, nil} ->
-        {:pending, nil}
-
-      true ->
-        {:needs_onboarding, :missing}
-    end
-  end
-
   defp catalog_onboarding_status(Tightbeam.Harness.Antigravity, target, _state, _host) do
     if Tightbeam.Harness.Antigravity.credential_ready?(target, nil),
       do: :onboarded,
       else: {:needs_onboarding, :native_antigravity_profile_unavailable}
   end
 
+  # A harness that serves several providers is onboarded once one of them is.
   defp catalog_onboarding_status(module, _catalog_state, state, host) do
-    credential_status(state, module.credential_provider(), host)
+    statuses =
+      module
+      |> Harness.credential_providers()
+      |> Enum.map(&provider_onboarding_status(module, state, &1, host))
+
+    case statuses do
+      [status] ->
+        status
+
+      _ ->
+        find = fn wanted -> Enum.find(statuses, wanted) end
+
+        find.(&(&1 == {:needs_onboarding, :credential_server_unavailable})) ||
+          find.(&(&1 == :onboarded)) ||
+          find.(&match?({:unavailable, _}, &1)) ||
+          find.(&(&1 == {:pending, nil})) ||
+          {:needs_onboarding, :missing}
+    end
   end
 
-  defp catalog_credential_kind(Tightbeam.Harness.Pi, _catalog_state, state, host) do
-    cond do
-      credential_status(state, :opencode_go, host) == :onboarded ->
-        credential_kind(state, :opencode_go, host)
+  # A borrowed sign-in counts only when it is a kind the borrower can use.
+  defp provider_onboarding_status(module, state, provider, host) do
+    status = credential_status(state, provider, host)
+    fixed = Harness.borrows_sign_ins?(module) && Harness.fixed_credential_kind(module)
 
-      credential_status(state, :local_openai, host) == :onboarded ->
-        :api_key
+    if (status == :onboarded and fixed) && provider != named_provider(module) &&
+         credential_kind(state, provider, host) != fixed,
+       do: {:needs_onboarding, :missing},
+       else: status
+  end
 
-      true ->
-        :api_key
-    end
+  defp named_provider(module) do
+    if function_exported?(module, :named_credential_provider, 0),
+      do: module.named_credential_provider()
   end
 
   defp catalog_credential_kind(Tightbeam.Harness.Antigravity, _target, _state, _host),
     do: Tightbeam.Harness.Antigravity.native_account_kind()
 
   defp catalog_credential_kind(module, _catalog_state, state, host) do
-    credential_kind(state, module.credential_provider(), host)
+    provider = module.credential_provider()
+
+    cond do
+      Harness.borrows_sign_ins?(module) ->
+        Harness.fixed_credential_kind(module)
+
+      # One of its other providers, which take API keys alone, is what is onboarded.
+      length(Harness.credential_providers(module)) > 1 and
+          credential_status(state, provider, host) != :onboarded ->
+        :api_key
+
+      true ->
+        credential_kind(state, provider, host)
+    end
   end
 
   defp credential_status(%{credential_status: status}, provider, _host)
@@ -1472,28 +1491,31 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
-  # Pi can derive from either the OpenCode Go subscription or a named local
-  # OpenAI provider. PiProvider preserves the exact provider that returned the
-  # sole failed catalog result; never infer it from onboarding precedence.
-  defp terminal_provider(
-         Tightbeam.Harness.Pi,
-         {:pi_catalog_provider_failed, provider_key, raw_reason}
-       )
-       when is_atom(provider_key) or is_binary(provider_key) do
-    if final_401?(raw_reason), do: {:ok, to_string(provider_key)}, else: :error
-  end
-
-  defp terminal_provider(Tightbeam.Harness.Pi, _reason), do: :error
-
+  # A harness with several providers names the one that returned the sole failed
+  # result; never infer it from onboarding precedence.
   defp terminal_provider(module, reason) do
-    if final_401?(reason),
-      do: {:ok, module.credential_provider() |> Atom.to_string()},
-      else: :error
+    providers = Harness.credential_providers(module)
+
+    case {final_401?(reason), providers, reason} do
+      {false, _providers, _reason} ->
+        :error
+
+      {true, [_only], _reason} ->
+        {:ok, module.credential_provider() |> Atom.to_string()}
+
+      {true, _several, {tag, provider, _reason}}
+      when tag in [:pi_catalog_provider_failed, :catalog_provider_failed] ->
+        {:ok, to_string(provider)}
+
+      _ ->
+        :error
+    end
   end
 
   defp final_401?({:http_status, 401, _body}), do: true
   defp final_401?({:local_openai_catalog_failed, _name, reason}), do: final_401?(reason)
   defp final_401?({:pi_catalog_provider_failed, _provider_key, reason}), do: final_401?(reason)
+  defp final_401?({:catalog_provider_failed, _provider_key, reason}), do: final_401?(reason)
 
   defp final_401?(_reason), do: false
 

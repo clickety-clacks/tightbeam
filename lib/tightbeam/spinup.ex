@@ -456,8 +456,15 @@ defmodule Tightbeam.Spinup do
     end
   end
 
+  # A borrowed sign-in is ready when its owner's is.
   defp credential_ready?(target, module, home, provider, names) do
-    route_credential_ready?(target, module, home, provider, names)
+    if provider != :local_openai and Harness.borrows_sign_ins?(module) do
+      owner = Harness.account_module(provider)
+      home = Homes.home_path(target.host_config.base_dir, target.host_name, owner.id())
+      owner.credential_ready?(target, home)
+    else
+      route_credential_ready?(target, module, home, provider, names)
+    end
   end
 
   # A registry-validated local route always names its endpoint file.

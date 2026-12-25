@@ -282,6 +282,17 @@ defmodule Tightbeam.Application do
     model =
       Keyword.get_lazy(opts, :model, fn -> Application.get_env(:tightbeam, :default_model) end)
 
+    # A harness that borrows its sign-ins is never what an install defaults to
+    # while one that owns them is there.
+    installed =
+      case Enum.reject(
+             installed,
+             &Tightbeam.Harness.borrows_sign_ins?(Tightbeam.Harness.module!(&1))
+           ) do
+        [] -> installed
+        owners -> owners
+      end
+
     onboarded = Enum.filter(installed, &onboarded_harness?(config.base_dir, &1))
     runnable = if onboarded == [], do: installed, else: onboarded
 

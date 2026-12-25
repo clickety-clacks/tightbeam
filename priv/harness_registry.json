@@ -32,6 +32,7 @@
     "id": "cursor",
     "wire_name": "cursor",
     "install_package": "cursor-agent",
+    "adapter": "host-program",
     "cli_binary": "cursor-agent",
     "process_markers": ["cursor-agent acp"],
     "setup_order": 40,
@@ -46,6 +47,7 @@
     "id": "pi",
     "wire_name": "pi",
     "install_package": "pi-acp",
+    "optional": true,
     "cli_binary": "pi",
     "process_markers": ["pi-acp"],
     "setup_order": 30,
@@ -62,6 +64,7 @@
     "id": "antigravity",
     "wire_name": "antigravity",
     "install_package": "agy",
+    "adapter": "host-program",
     "cli_binary": "agy",
     "process_markers": ["agy acp"],
     "satellite": false,
@@ -73,5 +76,17 @@
        "setup": {"subscription": true, "native": true, "enable_env": "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE",
                  "platforms": ["darwin-arm64", "linux-x64", "linux-arm64"]}}
     ]
+  },
+  {
+    "module": "Tightbeam.Harness.OpenCode",
+    "id": "opencode",
+    "wire_name": "opencode",
+    "install_package": "opencode-ai",
+    "adapter": "host-program",
+    "optional": true,
+    "borrows_sign_ins": true,
+    "cli_binary": "opencode",
+    "process_markers": ["tightbeam-launch-opencode.cjs"],
+    "providers": []
   }
 ]

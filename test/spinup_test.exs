@@ -97,6 +97,9 @@ defmodule Tightbeam.SpinupTest do
     refute File.exists?(Path.join([ctx.base_dir, "auth", "pi", "auth.json"]))
   end
 
+  defp npm_harnesses,
+    do: Enum.filter(Tightbeam.Harness.all(), &Tightbeam.Harness.npm_adapter?/1)
+
   # The gateway host used to be the only machine that could not supply its own adapters:
   # it refused and told the operator to go install them by hand, on the host tightbeam
   # was standing on. It provisions now, through the same mechanism the remote path uses
@@ -134,8 +137,9 @@ defmodule Tightbeam.SpinupTest do
     assert script =~ "npm install --prefix"
     assert script =~ Path.join(ctx.base_dir, "adapters")
 
-    # Every enabled harness is npm-provisioned. Dormant Cursor does not enter this registry.
-    for module <- Tightbeam.Harness.all() do
+    # Every enabled harness with an npm adapter. One that runs the host's own
+    # program installs nothing.
+    for module <- npm_harnesses() do
       assert script =~ "#{module.install_package()}@#{module.adapter_version()}",
              "#{module.wire_name()} is not installed at its pinned version"
     end
@@ -337,7 +341,7 @@ defmodule Tightbeam.SpinupTest do
     # provision installed whatever was published that day while @adapter_version
     # documented a pin nothing enforced. Measured on main: claude-agent-acp 0.62.0
     # and codex-acp 1.1.7 against pins of 0.59.0 and 1.1.4.
-    for module <- Tightbeam.Harness.all() do
+    for module <- npm_harnesses() do
       assert List.last(install) =~ "#{module.install_package()}@#{module.adapter_version()}",
              "#{module.wire_name()} is not installed at its pinned version"
     end

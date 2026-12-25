@@ -612,7 +612,7 @@ defmodule Tightbeam.Credentials do
   @doc "Classify only pinned terminal evidence. Unknown is always non-terminal."
   @spec terminal_evidence?(provider(), term()) :: boolean()
   def terminal_evidence?(provider, evidence) do
-    case Enum.find(Harness.known(), &(&1.credential_provider() == provider)) do
+    case Harness.account_module(provider) do
       nil -> false
       module -> module.classify_auth_event(evidence) == :terminal
     end
@@ -2303,10 +2303,11 @@ defmodule Tightbeam.Credentials do
   defp harnesses_for_provider(:local_openai), do: [Tightbeam.Harness.Pi]
 
   defp harnesses_for_provider(provider),
-    do: Enum.filter(Harness.known(), &(&1.credential_provider() == provider))
+    do: Enum.filter(Harness.sign_in_owners(), &(&1.credential_provider() == provider))
 
   defp default_park_targets(machine) do
     Harness.all()
+    |> Enum.reject(&Harness.borrows_sign_ins?/1)
     |> Enum.group_by(& &1.credential_provider(), &{&1.id(), "shared", machine})
   end
 
@@ -3160,7 +3161,10 @@ defmodule Tightbeam.Credentials do
   # The harness and credential file for a provider come from the registered
   # adapters' own declarations, so registering a harness needs no edit here.
   defp harness_id(provider) do
-    case Enum.find(Harness.known(), &(provider in Harness.runtime_credential_providers(&1))) do
+    case Enum.find(
+           Harness.sign_in_owners(),
+           &(provider in Harness.runtime_credential_providers(&1))
+         ) do
       nil -> raise ArgumentError, "no registered harness uses provider #{inspect(provider)}"
       module -> module.id()
     end

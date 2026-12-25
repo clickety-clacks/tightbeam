@@ -63,16 +63,24 @@ defmodule Tightbeam.HarnessSeamTest do
       projection = Map.fetch!(projected, module.wire_name())
       providers = Enum.map(row["providers"], &Map.delete(&1, "setup"))
 
-      assert row |> Map.drop(~w(module enabled setup_order setup_namespace_env providers)) ==
+      assert row
+             |> Map.drop(
+               ~w(module enabled setup_order setup_namespace_env providers adapter optional borrows_sign_ins)
+             ) ==
                JSON.decode!(module.wire_projection())
 
       assert projection["providers"] == providers
 
-      assert Enum.sort(Enum.map(providers, & &1["id"])) ==
-               module
-               |> Harness.credential_providers()
-               |> Enum.map(&Atom.to_string/1)
-               |> Enum.sort()
+      used = module |> Harness.credential_providers() |> Enum.map(&Atom.to_string/1)
+
+      # A harness that borrows its sign-ins onboards none of its own.
+      if Harness.borrows_sign_ins?(module) do
+        owned = for %{"providers" => owned} <- enabled_rows, %{"id" => id} <- owned, do: id
+        assert providers == []
+        assert used -- owned == []
+      else
+        assert Enum.sort(Enum.map(providers, & &1["id"])) == Enum.sort(used)
+      end
     end)
 
     assert Enum.find(rows, &(&1["wire_name"] == "cursor"))["enabled"] == false

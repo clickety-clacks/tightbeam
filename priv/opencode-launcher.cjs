@@ -1,0 +1,352 @@
+#!/usr/bin/env node
+// Runs OpenCode for Tightbeam. Three modes, each given one JSON specification:
+//
+//   compose  write OpenCode's configuration and sign-ins into its private home
+//   catalog  compose, then print the models OpenCode offers with them
+//   acp      run `opencode acp`, adding what its ACP replies leave out
+//
+// The sign-ins belong to other harnesses on this host. compose reads the API
+// keys from their files and never writes to those files.
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+
+const REQUEST_TIMEOUT_MS = 10000;
+
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+function readText(file) {
+  try { return fs.readFileSync(file, 'utf8').trim(); }
+  catch (error) { if (error.code === 'ENOENT' || error.code === 'EPERM') return ''; throw error; }
+}
+function text(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+function write(file, content, mode) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const staged = `${file}.${process.pid}.new`;
+  fs.writeFileSync(staged, content, { mode });
+  fs.renameSync(staged, file);
+}
+
+function places(home) {
+  return {
+    XDG_CONFIG_HOME: path.join(home, 'config'),
+    XDG_DATA_HOME: path.join(home, 'data'),
+    XDG_STATE_HOME: path.join(home, 'state'),
+    XDG_CACHE_HOME: path.join(home, 'cache'),
+  };
+}
+function childEnv(home) {
+  const env = {};
+  // Settings OpenCode would take from the gateway's own environment.
+  for (const [name, value] of Object.entries(process.env)) {
+    if (!name.startsWith('OPENCODE')) env[name] = value;
+  }
+  return Object.assign(env, places(home), {
+    // OpenCode looks for the user's own skills, instructions and settings here.
+    OPENCODE_TEST_HOME: home,
+    OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
+    OPENCODE_DISABLE_AUTOUPDATE: '1',
+  });
+}
+
+// An API key from another harness's sign-in file. A subscription sign-in is
+// not one, and `metadata` is the authority on which of the two a file holds.
+function apiKey(source) {
+  if (source.metadata && readJson(source.metadata)?.kind !== 'api_key') return null;
+  const bytes = readText(source.file);
+  if (!bytes) return null;
+  let value = null;
+  try { value = JSON.parse(bytes); } catch { return bytes; }
+  if (value === null || typeof value !== 'object') return bytes;
+  for (const field of source.field ?? []) value = value?.[field];
+  return text(value);
+}
+
+async function localProvider(record) {
+  const headers = record.apiKey ? { authorization: `Bearer ${record.apiKey}` } : {};
+  const response = await fetch(`${record.endpoint}/models`, {
+    headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const body = await response.text();
+  if (!response.ok) throw Object.assign(new Error(body.slice(0, 500)), { status: response.status });
+  let listed;
+  try { listed = JSON.parse(body).data; } catch { listed = null; }
+  const models = {};
+  for (const model of Array.isArray(listed) ? listed : []) {
+    const id = text(model?.id);
+    if (!id) continue;
+    const context = Number.isInteger(model.max_model_len) && model.max_model_len > 0 ? model.max_model_len : 131072;
+    models[id] = { name: id, tool_call: true, limit: { context, output: Math.min(32768, context) } };
+  }
+  if (Object.keys(models).length === 0) throw new Error('the endpoint lists no models');
+  return models;
+}
+
+async function compose(spec) {
+  const home = spec.home;
+  const xdg = places(home);
+  const configDir = path.join(xdg.XDG_CONFIG_HOME, 'opencode');
+  const configFile = path.join(configDir, 'opencode.json');
+  const authFile = path.join(xdg.XDG_DATA_HOME, 'opencode', 'auth.json');
+  const previous = readJson(configFile)?.provider ?? {};
+  const auth = {};
+  const provider = {};
+  const errors = {};
+
+  for (const source of spec.sources) {
+    const key = apiKey(source);
+    if (!key) continue;
+    auth[source.id] = { type: 'api', key };
+    if (source.baseURL) provider[source.id] = { options: { baseURL: source.baseURL } };
+  }
+
+  let names = [];
+  try { names = fs.readdirSync(spec.local).filter(name => name.endsWith('.json')).sort(); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await Promise.all(names.map(async file => {
+    const record = readJson(path.join(spec.local, file));
+    const name = path.basename(file, '.json');
+    if (record?.name !== name || !text(record.endpoint)) return;
+    let models;
+    try { models = await localProvider(record); }
+    catch (error) {
+      errors[name] = { status: error.status ?? null, message: String(error.cause?.code ?? error.message) };
+      // An endpoint that is down for the moment keeps the models it had.
+      models = previous[name]?.models;
+      if (!models) return;
+    }
+    const baseURL = record.endpoint.endsWith('/v1') ? record.endpoint : `${record.endpoint}/v1`;
+    provider[name] = { name, npm: '@ai-sdk/openai-compatible', options: { baseURL }, models };
+    // A keyless endpoint still needs a value, or OpenCode leaves it out.
+    auth[name] = { type: 'api', key: text(record.apiKey) ?? 'local' };
+  }));
+
+  const config = {
+    $schema: 'https://opencode.ai/config.json',
+    autoupdate: false,
+    share: 'disabled',
+    // Only what Tightbeam has a sign-in for, whatever the environment holds.
+    enabled_providers: Object.keys(auth).sort(),
+    provider,
+    // Tightbeam's rails decide; the plugin runs them before every tool call.
+    permission: { '*': 'allow', skill: { '*': 'allow', [spec.identitySkill]: 'deny' } },
+    // Relative paths are looked up in each session's directory.
+    skills: { paths: [path.join(home, 'skills'), '.agents/skills', spec.sessionSkills] },
+    // Titles are for OpenCode's own screens and cost a model call.
+    agent: { title: { disable: true } },
+  };
+  write(configFile, JSON.stringify(config, null, 2), 0o600);
+  write(authFile, JSON.stringify(auth), 0o600);
+
+  // OpenCode installs its plugin types from npm beside any plugin, and waits for
+  // that before it starts. The plugin needs none, so say they are there.
+  fs.mkdirSync(path.join(configDir, 'node_modules'), { recursive: true });
+  const dependencies = { '@opencode-ai/plugin': '*' };
+  write(path.join(configDir, 'package.json'), JSON.stringify({ private: true, dependencies }), 0o600);
+  write(path.join(configDir, 'package-lock.json'),
+    JSON.stringify({ lockfileVersion: 3, packages: { '': { dependencies } } }), 0o600);
+  return { providers: config.enabled_providers, errors };
+}
+
+function catalogModels(output) {
+  const models = [];
+  let lines = null;
+  for (const line of output.split('\n')) {
+    if (line === '{') lines = [];
+    if (lines) lines.push(line);
+    if (line === '}' && lines) {
+      const model = JSON.parse(lines.join('\n'));
+      models.push({
+        provider: model.providerID, id: model.id, name: model.name, status: model.status,
+        limit: model.limit, variants: Object.keys(model.variants ?? {}),
+        input: Object.entries(model.capabilities?.input ?? {}).filter(([, on]) => on).map(([kind]) => kind),
+        tools: model.capabilities?.toolcall === true,
+      });
+      lines = null;
+    }
+  }
+  return models;
+}
+
+async function catalog(spec) {
+  const composed = await compose(spec);
+  let models = [];
+  if (composed.providers.length > 0) {
+    const run = spawnSync('opencode', ['models', '--verbose', '--pure'], {
+      cwd: spec.home, env: childEnv(spec.home), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (run.error) throw run.error;
+    if (run.status !== 0) throw new Error(`opencode models exited ${run.status}: ${run.stderr.trim().slice(0, 500)}`);
+    models = catalogModels(run.stdout);
+  }
+  return { ...composed, models };
+}
+
+// --- acp ---------------------------------------------------------------------
+
+function real(directory) {
+  try { return fs.realpathSync(directory); } catch { return path.resolve(directory); }
+}
+
+function acp(spec) {
+  const home = spec.home;
+  const original = {};
+  for (const name of Object.keys(places(home))) original[name] = process.env[name] ?? null;
+  // The plugin appends here before OpenCode sends the reply the line belongs to,
+  // so a reply that has arrived finds its line already written.
+  const events = path.join(home, 'state', `tightbeam-events-${process.pid}.jsonl`);
+  fs.mkdirSync(path.dirname(events), { recursive: true });
+  fs.writeFileSync(events, '', { mode: 0o600 });
+  const env = childEnv(home);
+  env.TIGHTBEAM_OPENCODE_PLUGIN = JSON.stringify({ events, original });
+  const child = spawn('opencode', ['acp'], { cwd: home, env, stdio: ['pipe', 'pipe', 'inherit'] });
+
+  const keys = Object.values(readJson(path.join(home, 'data', 'opencode', 'auth.json')) ?? {})
+    .map(entry => entry.key).filter(key => key && key !== 'local');
+  const mask = value => keys.reduce((result, key) => result.split(key).join('[REDACTED]'), String(value ?? ''));
+
+  let offset = 0;
+  let server = null;
+  const loaded = new Set();
+  const failures = new Map();
+  function readEvents() {
+    const bytes = fs.readFileSync(events);
+    const end = bytes.lastIndexOf(10) + 1;
+    if (end <= offset) return;
+    for (const line of bytes.subarray(offset, end).toString('utf8').split('\n').filter(Boolean)) {
+      const event = JSON.parse(line);
+      if (event.type === 'loaded') { loaded.add(real(event.directory)); server = event.server; }
+      else failures.set(event.sessionID, event);
+    }
+    offset = end;
+  }
+
+  function turnError(failure) {
+    if (failure.type === 'limit') {
+      const message = mask(failure.message);
+      return {
+        code: -32603, message: `OpenCode stopped at a provider limit: ${message}`,
+        data: {
+          errorKind: 'opencode_provider_limit', plan: failure.plan, provider: failure.provider,
+          resetAt: failure.resetAt, finalError: message,
+        },
+      };
+    }
+    const data = failure.error?.data ?? {};
+    const message = mask(data.message ?? failure.error?.name ?? 'unknown error').slice(0, 1000);
+    return {
+      code: -32603, message: `OpenCode turn failed: ${message}`,
+      data: {
+        errorKind: 'opencode_turn_failed', errorName: failure.error?.name ?? null,
+        statusCode: data.statusCode ?? null, finalError: message,
+        responseBody: data.responseBody ? mask(data.responseBody).slice(0, 2000) : null,
+        retryAfter: data.responseHeaders?.['retry-after'] ?? null,
+      },
+    };
+  }
+
+  // OpenCode gives a missing conversation and a broken one the same answer.
+  async function missing(sessionID) {
+    if (!server) return false;
+    try {
+      const response = await fetch(new URL(`/session/${encodeURIComponent(sessionID)}`, server), {
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      return response.status === 404;
+    } catch { return false; }
+  }
+
+  const requests = new Map();
+  async function reply(message) {
+    const request = requests.get(message.id);
+    if (!request) return message;
+    requests.delete(message.id);
+    readEvents();
+    const sessionID = request.params?.sessionId;
+    if (request.method === 'session/prompt') {
+      const failure = failures.get(sessionID);
+      failures.delete(sessionID);
+      if (failure && (message.error || failure.type === 'limit')) {
+        return { jsonrpc: '2.0', id: message.id, error: turnError(failure) };
+      }
+      return message;
+    }
+    if (message.error) {
+      if (sessionID && message.error.data?.service === 'session' && await missing(sessionID)) {
+        return {
+          jsonrpc: '2.0', id: message.id,
+          error: { code: -32602, message: `Invalid params: session not found: ${sessionID}`, data: { sessionId: sessionID } },
+        };
+      }
+      return message;
+    }
+    // Without the plugin, nothing would run the rails.
+    if (request.params?.cwd && !loaded.has(real(request.params.cwd))) {
+      return {
+        jsonrpc: '2.0', id: message.id,
+        error: { code: -32603, message: 'OpenCode did not load the Tightbeam plugin, so its rails would not run', data: { errorKind: 'opencode_plugin_missing' } },
+      };
+    }
+    return message;
+  }
+
+  function lines(stream, handle) {
+    let rest = '';
+    stream.setEncoding('utf8');
+    stream.on('data', chunk => {
+      const parts = (rest + chunk).split('\n');
+      rest = parts.pop();
+      for (const part of parts) if (part.trim()) handle(part);
+    });
+  }
+
+  lines(process.stdin, line => {
+    const message = JSON.parse(line);
+    if (message.method && message.id !== undefined) {
+      requests.set(message.id, message);
+      if (message.method === 'session/prompt') { readEvents(); failures.delete(message.params?.sessionId); }
+    }
+    child.stdin.write(line + '\n');
+  });
+  process.stdin.on('end', () => child.stdin.end());
+  child.stdin.on('error', () => {});
+
+  // One at a time, so nothing overtakes a reply that is still being looked at.
+  let queue = Promise.resolve();
+  lines(child.stdout, line => {
+    queue = queue.then(async () => {
+      let out = line;
+      let message = null;
+      try { message = JSON.parse(line); } catch { process.stderr.write(line + '\n'); return; }
+      if (message.id !== undefined && !message.method) out = JSON.stringify(await reply(message));
+      process.stdout.write(out + '\n');
+    });
+  });
+
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => child.kill(signal));
+  child.on('error', error => {
+    console.error(`OpenCode could not start: ${error.message}`);
+    fs.rmSync(events, { force: true });
+    process.exit(1);
+  });
+  child.on('close', async (code, signal) => {
+    await queue;
+    fs.rmSync(events, { force: true });
+    if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); }
+    else process.exit(code);
+  });
+}
+
+async function main() {
+  const [mode, argument] = process.argv.slice(2);
+  const spec = JSON.parse(argument);
+  process.umask(0o077);
+  if (mode === 'acp') return acp(spec);
+  const result = mode === 'catalog' ? await catalog(spec) : await compose(spec);
+  process.stdout.write(JSON.stringify(result) + '\n');
+}
+main().catch(error => { console.error(`OpenCode ${process.argv[2]} failed: ${error.message}`); process.exitCode = 1; });
