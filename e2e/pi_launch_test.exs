@@ -16,7 +16,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
   alias Tightbeam.ClientE2E.{LegGateway, Substrate}
   alias Tightbeam.E2E
-  alias Tightbeam.E2E.{ArchetypeSandbox, Sandbox, Satellite}
+  alias Tightbeam.E2E.{ArchetypeSandbox, PiCli, Sandbox, Satellite}
 
   @moduletag stands_in: "language model: e2e/fake_model on Tightbeam's local-model provider"
   @moduletag timeout: 30 * 60_000
@@ -237,10 +237,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     end
   end
 
-  defp start_satellite! do
-    repo = Path.expand("..", __DIR__)
-    Satellite.start!(install_pi!(E2E.config().run_root, repo))
-  end
+  defp start_satellite!, do: Satellite.start!(PiCli.install!())
 
   # Runs the satellite's own CLI there, as its operator would.
   defp on_satellite!(satellite, args, stdin \\ ""),
@@ -454,7 +451,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     :ets.insert(:tightbeam_e2e_sandboxes, {key, sandbox})
     on_exit({:sandbox, key}, fn -> Sandbox.stop(key) end)
 
-    pi_bin = install_pi!(config.run_root, repo)
+    pi_bin = PiCli.install!()
     model_port = start_fake_model!(repo, dir, model_log)
 
     bin = Path.join(sandbox.base, "bin")
@@ -1144,41 +1141,6 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     |> Enum.drop_while(&(not String.starts_with?(&1, "{")))
     |> Enum.join("\n")
     |> JSON.decode!()
-  end
-
-  # The pi CLI, installed once per run from the compatibility harness's pin
-  # and run once so its first start is warm.
-  defp install_pi!(run_root, repo) do
-    dir = Path.join(run_root, "pi-launch-cli")
-    pi = Path.join(dir, "node_modules/.bin/pi")
-
-    :global.trans({__MODULE__, :install_pi}, fn ->
-      unless File.exists?(pi) do
-        [_, package] =
-          Regex.run(
-            ~r/^PI_PACKAGE = "([^"]+)"/m,
-            File.read!(Path.join(repo, "compat/harklight/harness.py"))
-          )
-
-        home = Path.join(dir, "home")
-        File.mkdir_p!(home)
-
-        {out, code} =
-          System.cmd("npm", ["install", "--prefix", dir, package],
-            env: [{"HOME", home}],
-            stderr_to_stdout: true
-          )
-
-        if code != 0,
-          do:
-            raise("could not install #{package} (exit #{code}): #{String.slice(out, -800, 800)}")
-
-        {out, code} = System.cmd(pi, ["--version"], env: [{"HOME", home}], stderr_to_stdout: true)
-        if code != 0, do: raise("the installed pi CLI did not run (exit #{code}): #{out}")
-      end
-    end)
-
-    Path.dirname(pi)
   end
 
   defp start_fake_model!(repo, dir, log) do

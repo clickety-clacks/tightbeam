@@ -236,7 +236,11 @@ defmodule Tightbeam.E2E.CoreRealTest do
   # boot readiness verdict). Only `full` runs these. Claude and Codex run
   # their CLIs from PATH; Antigravity runs the pinned agy release with its
   # Google sign-in in a private native home, and has no scripted leg.
-  use Tightbeam.E2E.Case, area: "core", source: "real"
+  # OpenCode's are in e2e/opencode_real_test.exs.
+  use Tightbeam.E2E.Case,
+    area: "core",
+    source: "real",
+    harnesses: ["claude", "codex", "antigravity"]
 
   alias Tightbeam.ClientE2E.Journeys
 

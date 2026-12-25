@@ -264,6 +264,28 @@ paths = [
   "e2e/support/satellite.ex",
 ]
 
+[area.opencode]
+# An OpenCode agent on a fake model: streaming, a command, tune, restart, plan
+# and key failures, rails, the archetype sandbox, a satellite, and what adding
+# OpenCode leaves unchanged on an existing installation (e2e/opencode*_test.exs).
+# They install their own OpenCode and need no harness leg or credential. `full`
+# also runs one real agent on each of Anthropic and OpenAI.
+paths = [
+  "lib/tightbeam/harness/opencode.ex",
+  "lib/tightbeam/harness/opencode/**",
+  "lib/tightbeam/harness/recovery_probe.ex",
+  "lib/tightbeam/harness_process.ex",
+  "lib/tightbeam/model_catalog.ex",
+  "lib/tightbeam/sandbox.ex",
+  "cli/src/sandbox/**",
+  "priv/harness_registry.json",
+  "priv/opencode-launcher.cjs",
+  "priv/opencode-plugin.js",
+  "e2e/opencode*_test.exs",
+  "e2e/support/opencode.ex",
+  "e2e/support/satellite.ex",
+]
+
 [area.satellite-cli]
 # The CLI copy the gateway installs in <base>/bin knows its release build, so
 # update-clients run from it replaces a satellite CLI on an older build of the
