@@ -106,9 +106,14 @@ echoes the tool output, so Tightbeam's hook refusal marker comes back verbatim.
 A shell reply for a request with no shell tool (a side request such as a title)
 falls back to "default".
 
+"probes" is {"name": "text"}: each model request's log line lists, under
+"probes", the names whose text occurs anywhere in the request body (system
+prompt, messages, tool definitions). A test uses it to show what a model was
+given without logging the content itself.
+
 Each request is logged as one JSON line: method, path, API, header names (never
 values), the account and the conversation it names, model, stream flag, tool
-names, the rule applied and the reply kind.
+names, the rule applied, the reply kind and the probes found.
 """
 import argparse
 import base64
@@ -303,6 +308,24 @@ class Request:
     def logged_tools(self):
         return self.tool_names + [n for n in self.nested_tools if n not in self.tool_names]
 
+    def all_text(self):
+        """Every string in the request body (system prompt, messages, tools),
+        one per line, for the script's probes."""
+        out = []
+
+        def walk(value):
+            if isinstance(value, str):
+                out.append(value)
+            elif isinstance(value, dict):
+                for item in value.values():
+                    walk(item)
+            elif isinstance(value, list):
+                for item in value:
+                    walk(item)
+
+        walk(self.body)
+        return "\n".join(out)
+
 
 def choose(script, req):
     """Return (rule id, reply dict) for a request."""
@@ -356,6 +379,10 @@ class Handler(BaseHTTPRequestHandler):
                 rec.update(service_tier=req.body["service_tier"])
         if rule is not None:
             rec.update(rule=rule, reply=reply_kind)
+        probes = self.script.get("probes") if req is not None else None
+        if probes:
+            text = req.all_text()
+            rec.update(probes=sorted(name for name, needle in probes.items() if needle in text))
         self.log_file.write(json.dumps(rec) + "\n")
         self.log_file.flush()
 

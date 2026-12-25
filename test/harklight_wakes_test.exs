@@ -1402,7 +1402,9 @@ defmodule Tightbeam.HarklightWakesTest do
              DB.query(db, "SELECT rev FROM harklight_feed_checkpoints") == {:ok, [[3]]}
            end)
 
-    assert File.read!(agent <> ".calls") == "listen --follow --session #{@handle} --snapshot\n"
+    # Every listener start asks an Agent it has not yet asked its version.
+    assert File.read!(agent <> ".calls") ==
+             "--version\nlisten --follow --session #{@handle} --snapshot\n"
 
     assert {:ok, []} =
              DB.query(db, "SELECT name FROM sqlite_master WHERE name='harklight_pending_opens'")
@@ -11482,7 +11484,13 @@ defmodule Tightbeam.HarklightWakesTest do
 
     assert String.starts_with?(event_id, "v2_")
     assert session_key == session.session_key
-    assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM wakes")
+
+    # The untested-Agent notice to Main is a separate wake, sent on its own.
+    assert {:ok, [[1]]} =
+             DB.query(
+               db,
+               "SELECT COUNT(*) FROM wakes WHERE wakeId NOT LIKE 'w_harklight_agent_untested_%'"
+             )
 
     assert eventually(fn ->
              DB.query(db, "SELECT state,lastError FROM harklight_wake_handles WHERE handle=?1", [

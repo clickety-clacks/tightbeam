@@ -4,6 +4,8 @@
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-25
 # 2026-12-25: Described harness_recovered stillHeld and hold expiry in the law-minting skill.
+# 2026-12-24: Checked onboarding guidance for never echoing a refused API key; no shipped skill quotes provider refusal bodies (docs/ONBOARDING.md describes the errors).
+# 2026-12-24: Checked Tour Guide guidance: it already names the available kungfu bundles section, which its served guidance now carries.
 # 2026-12-24: Checked guidance for setup skipping a provider whose sign-in is backed out of; no shipped guidance describes setup's sign-in steps.
 # 2026-12-24: Described the capacity and recovery rail events (capacity_remaining_changed, harness_recovered, account_recovered) in the law-minting skill.
 # 2026-12-23: Described archetype sandboxes in the harnesses and archetype-cultivation skills.
