@@ -259,6 +259,13 @@ on 2026-07-25:
    it says").
    PASS: a tool call shows during the turn (`tool_call.started` on the change
    stream); assistant bubble reports the output; indicator clears.
+4b. [auto: J1] Attach a PNG and a text file to one message and ask for the text
+   file's contents. Then download both files from the conversation.
+   PASS: the bubble shows both files; the reply holds the text file's
+   contents, which only an agent that received the file can know; history marks
+   both files `delivered`; each downloaded file has the bytes and type that were
+   sent. DB: the message row's `attachments` holds both references; each file's
+   latest `message_attachment_delivery_results` row is `delivered`.
 
 ## 2. Session lifecycle
 
@@ -267,6 +274,16 @@ on 2026-07-25:
    PASS: `session.spawned` lands live — the new stream appears in the catalog
    WITHOUT reconnecting. Post in it; assistant replies. DB: sessions row,
    `origin` = the creator.
+5b. [auto: J2] Pair a second person's device under another name, and approve it as
+   the admin (⌥ `tb approve-device <deviceId> --as-user <admin>`). Each person
+   sets their display name in Chat. The second person creates a session; the
+   admin posts in it, then the second person does, asking for different replies.
+   PASS: the device is refused with `pair_pending` until it is approved, then
+   enrolls as a different, non-admin user. Both people see both posts and both
+   replies live, and the same four messages, with the same text, in history. Each
+   post shows its own sender's display name. DB: the second device is
+   `allowlisted` for its own user; each message row's `sender` is its poster and
+   its `submitter` holds their display name.
 6. [auto: J2] Rename it (client stream UI; ⌥ `tb`/PATCH via session sheet).
    PASS: `session.updated` — name changes in the catalog live.
 7. [auto: J2] Delete it (client stream UI; ⌥ `tb retire <key> --as-user <admin>`).
@@ -353,6 +370,17 @@ once: a `/new` that died pre-model with `Session not found`).
     FOOTER populates (this asserts the Swift decode contract, which raw
     JSON checks miss — a missing required field like sessionKey fails the
     whole decode and the footer silently never fills).
+13d. [auto: J6] With a conversation and an open assignment in Main, move Main to
+    another harness the org is signed in to: `tightbeam tune --session <main>
+    --harness <other> --model <model> --as-user <admin>`. Then post again.
+    PASS: `GET /api/session-status` shows the new harness; every earlier message
+    is still in history, unchanged; the assignment is still open with the same
+    holder; the post is answered, and the reply names the new harness.
+    DB: `sessions.harness` and the new turn's `harness` are the new harness; the
+    assignment row is `open` with the same `holderKey`.
+13e. [auto: J6] Move Main back with the request Chat's model choice makes (⌥ POST
+    /agent/dispatch verb `tune`, setting `set_harness`, `asUser` the person).
+    PASS: as 13d, now on the first harness.
 
 ## 7. Restart resilience (deploy semantics)
 

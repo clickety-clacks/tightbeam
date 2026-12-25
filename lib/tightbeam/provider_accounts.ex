@@ -630,6 +630,8 @@ defmodule Tightbeam.ProviderAccounts do
     now = System.system_time(:millisecond)
 
     DB.transaction(db, fn txn ->
+      episode = Tightbeam.RowReactions.CapacityEvents.login_recovery_episode_in_txn(txn, account_id)
+
       Txn.q(
         txn,
         """
@@ -654,6 +656,15 @@ defmodule Tightbeam.ProviderAccounts do
       if Txn.changes(txn) == 1 do
         publish_home_in_txn(txn, account_id, home)
         Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+
+        :ok =
+          Tightbeam.RowReactions.CapacityEvents.account_login_recovered_in_txn(
+            txn,
+            episode,
+            "signed_in_again",
+            now
+          )
+
         Tightbeam.AccountSelection.request_probe_if_parked_in_txn(txn, account_id, now)
       else
         {:error, :account_not_available_for_sign_in}
