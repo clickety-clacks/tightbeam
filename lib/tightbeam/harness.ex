@@ -48,9 +48,6 @@ defmodule Tightbeam.Harness do
   @host_programs for row <- @registry_rows,
                      row["adapter"] == "host-program",
                      do: Map.fetch!(@registered_modules, String.to_atom(row["id"]))
-  @spawn_probe_rails for row <- @registry_rows,
-                         row["spawn_probe_rails"] == true,
-                         do: row["id"]
   @bundle_checklist Enum.map_join(@bundle["obligations"], "\n", fn obligation ->
                       "- `#{obligation["id"]}` — #{obligation["title"]}: " <>
                         obligation["description"]
@@ -966,10 +963,6 @@ defmodule Tightbeam.Harness do
   """
   @spec borrows_sign_ins?(module()) :: boolean()
   def borrows_sign_ins?(module), do: module in @borrowers
-
-  @doc "Whether a harness runs the rails whose check is `spawn-probe`."
-  @spec spawn_probe_rails?(atom() | String.t()) :: boolean()
-  def spawn_probe_rails?(harness), do: to_string(harness) in @spawn_probe_rails
 
   @doc "The known harnesses with sign-ins of their own, in registry order."
   @spec sign_in_owners() :: [module()]
