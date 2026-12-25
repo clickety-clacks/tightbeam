@@ -249,9 +249,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
       step: "14a",
       label: "connection drop",
       action:
-        "post a slow prompt; once its turn has started, lose the change stream's connection (a TCP reset, no WebSocket close) while the gateway keeps running; let the reply be produced while the client is away; reconnect the same client with the same device identity and token, without pairing again; then post again",
+        "after an answered exchange, post a slow prompt; once its turn has started, lose the change stream's connection (a TCP reset, no WebSocket close) while the gateway keeps running; let the reply be produced while the client is away; reconnect the same client with the same device identity and token, without pairing again; then post again",
       client:
-        "the client reconnects onto a healed connection (auth_result for the same user, subscription_ready, GET /api/streams carrying Main); GET history returns every message from before the drop and the reply produced while disconnected exactly once; the next post is answered and its reply arrives live on the new change stream",
+        "the client reconnects onto a healed connection (auth_result for the same user, subscription_ready, GET /api/streams carrying Main); GET history returns every message stored at the moment of the drop (the slow prompt included) and the reply produced while disconnected exactly once in every response; the next post is answered and its reply arrives live on the new change stream",
       substrate:
         "the SAME gateway process (same pid, still serving); the same number of devices rows; no message rows lost; the turn running at the drop reaches `delivered` with one stored reply stamped after the drop"
     },
@@ -2167,8 +2167,24 @@ defmodule Tightbeam.ClientE2E.Journeys do
   # A turn is in flight when it drops, so its reply is produced while nobody is
   # connected; the same client then reconnects with the token it already has.
   defp j7_connection_drop(ctx) do
+    # An earlier exchange, so "nothing earlier is lost" has something to lose.
+    {ctx, earlier} = observe_turn(ctx, ctx.main_key, "say exactly: BEFORE THE DROP")
+
+    if earlier.error do
+      {ctx,
+       Scorecard.incomplete(
+         "14a",
+         "connection drop",
+         "the conversation before the drop could not be established: #{earlier.error}",
+         journey: "J7"
+       )}
+    else
+      j7_drop_mid_turn(ctx)
+    end
+  end
+
+  defp j7_drop_mid_turn(ctx) do
     gateway = ctx.gateway
-    before_ids = ctx.base_dir |> Substrate.messages(ctx.main_key) |> MapSet.new(& &1["id"])
     devices_before = length(Substrate.devices(ctx.base_dir))
     user_id = ctx.client.user_id
     watermark = SimClient.mark(ctx.client)
@@ -2185,7 +2201,12 @@ defmodule Tightbeam.ClientE2E.Journeys do
          )}
 
       {:ok, _started, client} ->
+        echo = SimClient.find(client, watermark, &echo?(&1, cmid))
         replied_before_drop? = SimClient.find(client, watermark, &reply_to?(&1, cmid)) != nil
+        # Every message present at the moment of the drop, the prompt included.
+        before_ids =
+          ctx.base_dir |> Substrate.messages(ctx.main_key) |> MapSet.new(& &1["id"])
+
         dropped_at = System.system_time(:millisecond)
         ctx = %{ctx | client: SimClient.drop(client)}
 
@@ -2213,6 +2234,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
               turn: turn,
               dropped_at: dropped_at,
               replied_before_drop?: replied_before_drop?,
+              prompt_id: echo && SimClient.message(echo)["id"],
               still_up?: still_up?,
               before_ids: before_ids,
               devices_before: devices_before,
@@ -2237,20 +2259,22 @@ defmodule Tightbeam.ClientE2E.Journeys do
     main = Enum.find(ctx.client.streams || [], &(&1["sessionKey"] == ctx.main_key))
     sync = connected?(ctx.client)
 
-    history =
-      case SimClient.history(ctx.client, ctx.main_key) do
-        {:ok, rows} -> rows
+    # Each history response as returned, so a row a response repeats is counted
+    # twice; the walk's pages are separate responses.
+    pages =
+      case SimClient.history_pages(ctx.client, ctx.main_key) do
+        {:ok, pages} -> pages
         {:error, _reason} -> []
       end
 
-    replayed_ids = MapSet.new(history, & &1["id"])
+    replayed_ids = pages |> List.flatten() |> MapSet.new(& &1["id"])
     unreplayed = MapSet.difference(observed.before_ids, replayed_ids)
 
-    replayed_replies =
-      Enum.filter(
-        history,
-        &away_reply?(&1, observed.cmid)
-      )
+    page_replies =
+      Enum.map(pages, fn page -> Enum.filter(page, &away_reply?(&1, observed.cmid)) end)
+
+    replayed_replies = page_replies |> List.flatten() |> Enum.uniq_by(& &1["id"])
+    repeated_in_a_response? = Enum.any?(page_replies, &(length(&1) > 1))
 
     stored = Substrate.messages(ctx.base_dir, ctx.main_key)
     lost = MapSet.difference(observed.before_ids, MapSet.new(stored, & &1["id"]))
@@ -2310,6 +2334,14 @@ defmodule Tightbeam.ClientE2E.Journeys do
             journey: "J7"
           )
 
+        is_nil(observed.prompt_id) or not MapSet.member?(observed.before_ids, observed.prompt_id) ->
+          Scorecard.fail(
+            "14a",
+            "connection drop",
+            "the post made before the drop was not stored by the time its turn started",
+            journey: "J7"
+          )
+
         length(stored_replies) != 1 ->
           Scorecard.fail(
             "14a",
@@ -2365,12 +2397,13 @@ defmodule Tightbeam.ClientE2E.Journeys do
             journey: "J7"
           )
 
-        length(replayed_replies) != 1 or hd(replayed_replies)["id"] != hd(stored_replies)["id"] ->
+        repeated_in_a_response? or length(replayed_replies) != 1 or
+            hd(replayed_replies)["id"] != hd(stored_replies)["id"] ->
           Scorecard.fail(
             "14a",
             "connection drop",
-            "history after reconnect carried the reply produced while disconnected " <>
-              "#{length(replayed_replies)} times, expected exactly once",
+            "history after reconnect did not carry the reply produced while disconnected " <>
+              "exactly once: #{inspect(Enum.map(page_replies, &length/1))} per response",
             journey: "J7"
           )
 
