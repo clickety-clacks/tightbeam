@@ -401,8 +401,8 @@ fn onboarding_keeps_the_chat_link_when_the_browser_launcher_is_missing() {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());

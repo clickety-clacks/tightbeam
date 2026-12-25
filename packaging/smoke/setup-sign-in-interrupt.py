@@ -8,8 +8,8 @@ from a shell. When a provider's sign-in starts, this writes Ctrl-C to the
 terminal, so the terminal interrupts the whole foreground job. Setup must say
 it skipped that provider, keep the terminal for its next step and carry on to
 its end: an earlier setup already sent the Tour Guide's welcome, so setup
-prints its closing line and returns 0. Setup's output goes to stdout. Exits 0
-only when every check passed.
+prints its closing line and returns (npx may then end by the earlier
+SIGINT). Setup's output goes to stdout. Exits 0 only when every check passed.
 """
 
 import os
@@ -145,8 +145,11 @@ def main():
     code = os.waitstatus_to_exitcode(status)
     if not interrupted:
         fail("no provider sign-in started")
-    if CLOSING not in text() or code != 0:
+    if CLOSING not in text():
         fail(f"setup exited with status {code} without reaching its closing line")
+    # npx passes the earlier Ctrl-C on once setup has ended, so it may end by SIGINT.
+    if code not in (0, 130, -signal.SIGINT):
+        fail(f"setup reached its closing line but exited with status {code}")
     print(f"\nsign-in interrupt: skipped {', '.join(skipped())}; setup reached its closing line "
           f"and returned status {code}", file=sys.stderr)
 

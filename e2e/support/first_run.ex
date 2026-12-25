@@ -752,8 +752,22 @@ defmodule Tightbeam.E2E.FirstRun do
         sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))
         """)
 
+        # A shell leads the terminal's session, as the person's shell does, and
+        # stays a moment after the installer exits: when a session leader exits
+        # the terminal hangs up, which would kill the browser the installer
+        # just started before it opened the link.
         {System.find_executable("python3") || flunk("no python3 on PATH"),
-         ["-I", on_terminal, cli, "onboard", "--first-run"]}
+         [
+           "-I",
+           on_terminal,
+           "sh",
+           "-c",
+           "\"$@\"; code=$?; sleep 5; exit $code",
+           "sh",
+           cli,
+           "onboard",
+           "--first-run"
+         ]}
       else
         {cli, ["onboard", "--first-run"]}
       end
