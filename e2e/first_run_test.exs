@@ -4,6 +4,8 @@ defmodule Tightbeam.E2E.FirstRunTest do
   # the offer of Uncle Enzo for software development, learning it only after
   # the person agrees, the project's exec, and a working link to the exec's
   # chat (`Tightbeam.E2E.FirstRun` has the steps and what is stood in for).
+  # The installer runs at a pseudo-terminal, as a person runs setup; a second
+  # test runs it without one, as a coding agent does.
   #
   # `tightbeam setup` is not run, because it installs user services on the
   # machine; the journey makes the calls setup makes, in setup's order.
@@ -75,6 +77,18 @@ defmodule Tightbeam.E2E.FirstRunTest do
       assert Enum.any?(requests, &(&1["rule"] == rule and &1["reply"] == "shell")),
              "the Tour Guide made no #{rule} tool call"
     end
+  end
+
+  # Setup run by a coding agent or a script has no terminal. The Tour Guide
+  # still gets the installer's welcome; the installer prints its Tuner link,
+  # opens no browser and finishes without waiting for the project.
+  @tag stands_in:
+         "claude.ai's browser sign-in (the claude CLI's auth login and auth status) " <>
+           "and the person's web browser (xdg-open and open)"
+  test "without a terminal the installer still sends the welcome and prints the link",
+       context do
+    record = FirstRun.welcome_without_terminal!(context, &script/1)
+    assert record.welcome =~ "I'm your Tour Guide"
   end
 
   # The scripted Tour Guide. Each rule answers the person's latest message.

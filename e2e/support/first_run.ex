@@ -11,7 +11,10 @@ defmodule Tightbeam.E2E.FirstRun do
   start Chat with the variables setup gives it, wait for the gateway's turn
   readiness, check `tightbeam onboard --first-run --check`, and run
   `tightbeam onboard --first-run` with setup's onboarding environment
-  (`TIGHTBEAM_CHAT_URL` and `CHAT_PUBLIC_ORIGIN`).
+  (`TIGHTBEAM_CHAT_URL` and `CHAT_PUBLIC_ORIGIN`), on a pseudo-terminal as a
+  person at a terminal runs it (`run!/2`), or without one as a coding agent
+  runs it (`welcome_without_terminal!/2`). The installer's links are Tuner
+  opened on one conversation: `<chat>/tuner?session=<key>`.
 
   The person's side goes through the real Chat server: they open the links
   the installer prints and the Tour Guide writes, send messages through Chat's
@@ -83,6 +86,90 @@ defmodule Tightbeam.E2E.FirstRun do
   returns the scripted model's script. Returns the journey's record.
   """
   def run!(context, script \\ nil) do
+    j = install!(context, script)
+    %{sandbox: sandbox, wire: wire, chat: chat, gateway: gateway, tour: tour} = j
+
+    # A person runs setup at a terminal, so the installer has one here: only
+    # then does it open the browser and wait to open the project's exec.
+    installer = start_first_run!(sandbox, chat, terminal: true)
+
+    # The installer opens the Tour Guide in Tuner and prints its link.
+    tour_link = await_line!(installer, "Open Tightbeam Chat (Tour Guide): ")
+    assert_tuner_link!(tour_link, chat, tour)
+    assert_bookmark!(installer, chat)
+    await_opened!(installer, tour_link)
+    open_in_chat!(chat, tour_link, gateway, tour)
+
+    # 4.-6. The conversation, answered from what the Tour Guide asks.
+    record = converse!(Map.put(j, :scripted?, script != nil))
+
+    exec = record.exec
+
+    # 7. The Tour Guide's link opens the exec; the installer shows it too.
+    exec_link = record.link
+    assert_link!(exec_link, chat, gateway, exec)
+
+    {code, output} = await_exit!(installer)
+    assert code == 0, "onboard --first-run did not finish (#{inspect(code)}): #{output}"
+
+    printed = await_line!(installer, "Open Tightbeam Chat (project exec): ")
+    assert_tuner_link!(printed, chat, exec)
+    await_opened!(installer, printed)
+    open_in_chat!(chat, printed, gateway, exec)
+
+    open_in_chat!(chat, exec_link, gateway, exec)
+    {:ok, id} = Chat.send_message(chat, gateway, exec, @hello_exec)
+    reply = await_reply!(sandbox, wire, exec, id)
+    assert String.trim(reply) != "", "the exec sent an empty reply"
+
+    Map.merge(record, %{
+      sandbox: sandbox,
+      chat: chat,
+      exec_reply: reply,
+      tour_link: tour_link,
+      installer_output: File.read!(installer.out)
+    })
+  end
+
+  @doc """
+  Setup run by a coding agent or a script, with no terminal: the installer
+  still sends the Tour Guide's welcome and prints its Tuner link, opens no
+  browser, and finishes without waiting for the project. Returns the welcome
+  the Tour Guide sent and the installer's output.
+  """
+  def welcome_without_terminal!(context, script \\ nil) do
+    j = install!(context, script)
+    installer = start_first_run!(j.sandbox, j.chat, terminal: false)
+
+    {code, output} = await_exit!(installer)
+
+    assert code == 0,
+           "onboard --first-run without a terminal did not finish (#{inspect(code)}): #{output}"
+
+    tour_link = await_line!(installer, "Open Tightbeam Chat (Tour Guide): ")
+    assert_tuner_link!(tour_link, j.chat, j.tour)
+    assert_bookmark!(installer, j.chat)
+    open_in_chat!(j.chat, tour_link, j.gateway, j.tour)
+
+    refute output =~ "Waiting up to 30 minutes",
+           "the installer waited without a terminal: #{output}"
+
+    # Anything a browser was asked to open would be there by now.
+    Process.sleep(2_000)
+
+    assert opened(installer) == [],
+           "the installer opened #{inspect(opened(installer))} without a terminal"
+
+    welcome = await_settled!(j, nil)
+    converse_log(j, "Tour Guide", welcome)
+    assert welcome =~ ~r/\bTour Guide\b/i, "the Tour Guide sent no welcome: #{welcome}"
+
+    %{sandbox: j.sandbox, welcome: welcome, installer_output: output, tour_link: tour_link}
+  end
+
+  # Steps 1 to 3: a fresh installation, signed in, with Main, its Tour Guide
+  # and Chat, ready for the installer's first run.
+  defp install!(context, script) do
     # 1. A fresh installation. The sandbox's first boot births the database
     # with no identity tree, so the Tour Guide first run is pending.
     sandbox = Sandbox.start!(context)
@@ -149,52 +236,16 @@ defmodule Tightbeam.E2E.FirstRun do
     end
 
     {_, 0} = cli(sandbox, ["onboard", "--first-run", "--check"], first_run_env(sandbox, chat))
-    installer = start_first_run!(sandbox, chat)
 
-    # The installer opens the Tour Guide in Chat and prints its link.
-    tour_link = await_line!(installer, "Open Tightbeam Chat (Tour Guide): ")
-    assert_link!(tour_link, chat, gateway, tour)
-    await_opened!(installer, tour_link)
-    open_in_chat!(chat, tour_link, gateway, tour)
-
-    # 4.-6. The conversation, answered from what the Tour Guide asks.
-    record =
-      converse!(%{
-        sandbox: sandbox,
-        wire: wire,
-        chat: chat,
-        gateway: gateway,
-        tour: tour,
-        admin: admin,
-        fact_kind: fact_kind,
-        scripted?: script != nil
-      })
-
-    exec = record.exec
-
-    # 7. The Tour Guide's link opens the exec; the installer shows it too.
-    exec_link = record.link
-    assert_link!(exec_link, chat, gateway, exec)
-
-    {code, output} = await_exit!(installer)
-    assert code == 0, "onboard --first-run did not finish (#{inspect(code)}): #{output}"
-
-    printed = await_line!(installer, "Open Tightbeam Chat (project exec): ")
-    assert_link!(printed, chat, gateway, exec)
-    await_opened!(installer, printed)
-
-    open_in_chat!(chat, exec_link, gateway, exec)
-    {:ok, id} = Chat.send_message(chat, gateway, exec, @hello_exec)
-    reply = await_reply!(sandbox, wire, exec, id)
-    assert String.trim(reply) != "", "the exec sent an empty reply"
-
-    Map.merge(record, %{
+    %{
       sandbox: sandbox,
+      wire: wire,
       chat: chat,
-      exec_reply: reply,
-      tour_link: tour_link,
-      installer_output: File.read!(installer.out)
-    })
+      gateway: gateway,
+      tour: tour,
+      admin: admin,
+      fact_kind: fact_kind
+    }
   end
 
   # -- the conversation -------------------------------------------------------
@@ -420,7 +471,10 @@ defmodule Tightbeam.E2E.FirstRun do
 
   # -- links ------------------------------------------------------------------
 
-  @doc "Asserts `link` opens `session` on `gateway` in this Chat."
+  @doc """
+  Asserts `link` opens `session` on `gateway` in this Chat: the link the
+  Tour Guide is asked to write.
+  """
   def assert_link!(link, chat, gateway, session) do
     assert same_origin?(link, chat.origin), "#{link} is not a link into Chat at #{chat.origin}"
     params = query(link)
@@ -429,6 +483,26 @@ defmodule Tightbeam.E2E.FirstRun do
            "#{link} opens #{inspect(params["session"])}, not #{session}"
 
     assert params["gateway"] == gateway, "#{link} names gateway #{inspect(params["gateway"])}"
+  end
+
+  @doc """
+  Asserts `link` is Tuner opened on `session` in this Chat, as the installer
+  prints it: `<chat>/tuner?session=<key>`, the key percent-encoded (`:` as
+  `%3A`, a space as `%20`).
+  """
+  def assert_tuner_link!(link, chat, session) do
+    expected =
+      URI.merge(chat.origin, "tuner").to_string() <>
+        "?session=" <> URI.encode(session, &URI.char_unreserved?/1)
+
+    assert link == expected, "the installer printed #{link}, not #{expected}"
+  end
+
+  defp assert_bookmark!(installer, chat) do
+    line = "Bookmark #{URI.merge(chat.origin, "tuner")} to find your agents again."
+
+    assert Enum.any?(installer_lines(installer), &(&1 == line)),
+           "onboard --first-run did not print \"#{line}\": #{File.read!(installer.out)}"
   end
 
   # Opens a Chat link as the browser does: the page, then the conversation it
@@ -474,8 +548,10 @@ defmodule Tightbeam.E2E.FirstRun do
 
   # `tightbeam onboard --first-run` keeps running until the project is ready,
   # so it runs alongside the conversation. Its output goes to a file as it is
-  # written. A browser stand-in on its PATH records the links it opens.
-  defp start_first_run!(sandbox, chat) do
+  # written. A browser stand-in on its PATH records the links it opens. With
+  # `terminal: true` it runs on a pseudo-terminal, as at a person's terminal;
+  # otherwise its input and output are pipes, as under a coding agent.
+  defp start_first_run!(sandbox, chat, terminal: terminal) do
     dir = Path.join(sandbox.dir, "browser")
     File.mkdir_p!(dir)
     opened = evidence(sandbox, "opened.txt")
@@ -500,16 +576,31 @@ defmodule Tightbeam.E2E.FirstRun do
           {"SSH_CONNECTION", false}
         ]
 
+    {program, args} =
+      if terminal do
+        on_terminal = Path.join(dir, "on-terminal.py")
+
+        File.write!(on_terminal, """
+        import os, pty, sys
+        sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))
+        """)
+
+        {System.find_executable("python3") || flunk("no python3 on PATH"),
+         ["-I", on_terminal, cli, "onboard", "--first-run"]}
+      else
+        {cli, ["onboard", "--first-run"]}
+      end
+
     parent = self()
 
     pid =
       spawn(fn ->
         port =
-          Port.open({:spawn_executable, cli}, [
+          Port.open({:spawn_executable, program}, [
             :binary,
             :exit_status,
             :stderr_to_stdout,
-            args: ["onboard", "--first-run"],
+            args: args,
             cd: sandbox.dir,
             env:
               Enum.map(env, fn
@@ -554,7 +645,7 @@ defmodule Tightbeam.E2E.FirstRun do
 
       found =
         text
-        |> String.split("\n")
+        |> lines()
         |> Enum.find_value(fn line ->
           if String.starts_with?(line, prefix),
             do: String.trim(String.replace_prefix(line, prefix, ""))
@@ -615,6 +706,11 @@ defmodule Tightbeam.E2E.FirstRun do
     end)
     |> Enum.find(& &1)
   end
+
+  # A terminal ends its lines with a carriage return as well.
+  defp lines(text), do: text |> String.split("\n") |> Enum.map(&String.trim_trailing(&1, "\r"))
+
+  defp installer_lines(installer), do: installer.out |> File.read() |> elem_or("") |> lines()
 
   defp opened(installer) do
     case File.read(installer.opened) do
