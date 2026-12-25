@@ -273,6 +273,11 @@ defmodule Tightbeam.RowReactions.Snapshot do
     %{"hold" => harness_health_hold(txn, incident_id)}
   end
 
+  def current(txn, %{"kind" => kind} = event, _recorded)
+      when kind in ["capacity_remaining_changed", "harness_recovered", "account_recovered"] do
+    %{"sessions" => sessions(txn, [event["ownerMainSessionKey"]])}
+  end
+
   def current(txn, %{"kind" => "harness_health_recovery_check"} = event, _recorded) do
     %{
       "hold" => harness_health_hold(txn, event["holdId"]),

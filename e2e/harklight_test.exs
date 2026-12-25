@@ -21,7 +21,10 @@ end
 
 # The long scenarios (`run.sh --scenario NAME`): quiet-conversations is the
 # listener test from the listener stopgap; shared-feed is the one stream per
-# account; direct-sends is what a session sends with its own harklight-agent.
+# account; direct-sends is what a session sends with its own harklight-agent;
+# setup-naming connects Tightbeam to a self-hosted Server through browser
+# setup; accounts is another person's account and reset recovery;
+# decision-relay is the decision-request relay round trip.
 # A scenario this checkout's harness does not offer is reported not
 # run. Add a scenario here when compat/harklight gains one.
 for {scenario, module} <- [
@@ -32,7 +35,10 @@ for {scenario, module} <- [
       {"direct-sends", Tightbeam.E2E.HarklightDirectSendsTest},
       {"refused-receipt", Tightbeam.E2E.HarklightRefusedReceiptTest},
       {"threads", Tightbeam.E2E.HarklightThreadsTest},
-      {"display-names", Tightbeam.E2E.HarklightDisplayNamesTest}
+      {"display-names", Tightbeam.E2E.HarklightDisplayNamesTest},
+      {"setup-naming", Tightbeam.E2E.HarklightSetupNamingTest},
+      {"accounts", Tightbeam.E2E.HarklightAccountsTest},
+      {"decision-relay", Tightbeam.E2E.HarklightDecisionRelayTest}
     ] do
   defmodule module do
     use Tightbeam.E2E.Case, area: "harklight", legs: :none, async: false

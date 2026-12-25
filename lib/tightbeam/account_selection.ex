@@ -3,6 +3,7 @@ defmodule Tightbeam.AccountSelection do
 
   alias Tightbeam.{AccountSelectionReads, AccountServing, CoordinatorHoldDecisions, HarnessRouteCustody, Org}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.RowReactions.CapacityEvents
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
 
   @fresh_ms 30 * 60 * 1_000
@@ -326,6 +327,7 @@ defmodule Tightbeam.AccountSelection do
     if Txn.changes(txn) == 1 do
       CoordinatorHoldDecisions.changed_in_txn(txn)
       Tightbeam.Wakes.redeliver_pinned_account_holds_in_txn(txn, limit_id)
+      :ok = CapacityEvents.account_limit_cleared_in_txn(txn, limit_id)
     end
 
     :ok
@@ -456,9 +458,11 @@ defmodule Tightbeam.AccountSelection do
       UPDATE account_limits SET clearedAt=?2,clearCause='probe_succeeded'
       WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL
         AND EXISTS (SELECT 1 FROM provider_accounts account WHERE id=?1 AND #{AccountSelectionReads.plan_login_sql("account")})
+      RETURNING id
       """,
       [account_id, now]
     )
+    |> Enum.each(fn [id] -> :ok = CapacityEvents.account_limit_cleared_in_txn(txn, id) end)
 
     Txn.q(txn, "DELETE FROM account_recovery_due WHERE accountId=?1", [account_id])
     Txn.q(txn, "DELETE FROM account_reset_trials WHERE accountId=?1", [account_id])
@@ -502,11 +506,15 @@ defmodule Tightbeam.AccountSelection do
           WHERE delivered.seq=?1 AND delivered.status='delivered'
             AND delivered.accountId=standing.accountId AND delivered.startedAt>standing.observedAt
         )
+      RETURNING id
       """,
       [turn_seq, now]
     )
-
-    Txn.changes(txn)
+    |> Enum.map(fn [id] ->
+      :ok = CapacityEvents.account_limit_cleared_in_txn(txn, id)
+      id
+    end)
+    |> length()
   end
 
   def success_can_resolve_incident_in_txn?(txn, incident_id, turn_seq) do

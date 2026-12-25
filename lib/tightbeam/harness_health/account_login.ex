@@ -3,6 +3,7 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
 
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
+  alias Tightbeam.RowReactions.CapacityEvents
 
   @doc false
   def mark_login_unusable_in_txn(txn, id, signed_in_at, now) do
@@ -54,6 +55,7 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
   def clear_rejected_login(db, %{"id" => id, "signedInAt" => signed_in_at}) do
     DB.transaction(db, fn txn ->
       now = System.system_time(:millisecond)
+      episode = CapacityEvents.login_recovery_episode_in_txn(txn, id)
 
       Txn.q(
         txn,
@@ -76,6 +78,10 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
           )
 
           Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+
+          :ok =
+            CapacityEvents.account_login_recovered_in_txn(txn, episode, "sign_in_renewed", now)
+
           :ok = Tightbeam.AccountSelection.request_probe_if_parked_in_txn(txn, id, now)
           {:cleared, id}
 

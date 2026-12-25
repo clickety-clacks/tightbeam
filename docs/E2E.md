@@ -184,7 +184,17 @@ the map.
   automatic switching is off, the hold must stay while usage is out, lift by
   itself when usage returns, and let the queued messages run. A message refused
   on both accounts, once or repeatedly, must then have its answer in the chat
-  exactly once. An agent moved between accounts while a background task it
+  exactly once. With the `docs/saved-rules` capacity and recovery rails
+  installed, remaining usage dropping through 20% and 5% must prompt the
+  session each rail names once, readings further down nothing more, and a
+  rise back through 50% once. While the harness is held on a usage limit no
+  recovery prompt is sent; once the hold lifts the owner's Main gets one for
+  the episode, still one after it resolves. While another hold (an
+  unclassified outage) also stands on the harness, that rail stays quiet, and
+  it prompts once when the last hold lifts. On Claude, a usage limit hit again
+  after its reset is a new episode, with its own prompt. Without the rails,
+  none of these prompts anyone. With every account out, each account limit
+  that clears prompts the session the example account rail names once. An agent moved between accounts while a background task it
   started is still running must keep its conversation, leave one copy running,
   and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account
   and conversation through a gateway restart, and answer the messages it
@@ -205,8 +215,11 @@ the map.
   the package under test, the published Harklight Server release marked
   latest (tarball checked against its `SHA256SUMS`) and the `harklight-agent`
   bundled in the package as the Agent under test. It runs the compatibility
-  set and the scenarios `quiet-conversations`, `shared-feed` and
-  `agent-stderr` at the same time, and records one result row per operation, named
+  set and the long scenarios listed in `e2e/harklight_test.exs` (among them
+  `setup-naming`, which connects Tightbeam to the self-hosted Server through
+  browser setup, `accounts`, another person's account and reset recovery, and
+  `decision-relay`, the decision-request relay round trip) one after another,
+  and records one result row per operation, named
   `<run>: <operation>`. Its session's model is a local fake on Tightbeam's
   local-model provider, so it needs no harness leg or credential and runs
   even when no leg can. The run's `harklight` block records the Server tag
@@ -221,6 +234,9 @@ the map.
   - `shared-feed` tests an Agent feature that needs a bundled Agent 0.2.22
     or newer. For a package that bundles an older Agent, its run is recorded
     as `not_applicable` with that reason; from 0.2.22 on it runs and counts.
+  - `setup-naming` needs a bundled Agent 0.2.28 or newer, and `accounts` and
+    `decision-relay` 0.2.30 or newer; for an older one each is recorded as
+    `not_applicable`. All three need the stack fixture from the Server release.
   - The Harklight releases are Linux x86_64. On another platform each
     harklight run is recorded as `not_applicable`, which never affects the
     status.

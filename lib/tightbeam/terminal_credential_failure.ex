@@ -697,6 +697,7 @@ defmodule Tightbeam.TerminalCredentialFailure do
     )
 
     lifecycle(txn, "resolved", incident_id, incident.host, incident.harness, nil)
+    :ok = Tightbeam.RowReactions.CapacityEvents.credential_recovered_in_txn(txn, incident, now)
     {:resolved, get_in_txn(txn, incident_id)}
   end
 

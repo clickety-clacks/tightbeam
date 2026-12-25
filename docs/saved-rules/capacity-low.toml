@@ -1,0 +1,53 @@
+# Example rails: an account's remaining capacity on a usage window drops low.
+# Nothing ships on. To use one, copy this file into your identity repository's
+# rules/ directory (or a kungfu bundle's rules/ directory), change the
+# thresholds and recipients, and publish it. The event needs provider accounts
+# enabled, so that Tightbeam reads each account's usage windows.
+#
+# Each rail states its own threshold. "Was above, now at or below" makes it
+# fire once per crossing, never once per reading. Two rails with different
+# thresholds and families listen to the same reading independently.
+
+[[reaction]]
+name = "capacity-low-20"
+family = "capacity-low-20"
+policy_context = "organization"
+events = ["capacity_remaining_changed"]
+when = { op = "and", args = [
+  { op = "gt", args = [{ ref = "event.before.remainingPercent" }, 20] },
+  { op = "lte", args = [{ ref = "event.after.remainingPercent" }, 20] }
+] }
+english = """
+Trigger: a usage reading changes an account's remaining percent on a window.
+Conditions: it was above 20% and is now at or below 20%.
+Effect / recipient: one prompt to the named session below.
+"""
+
+[[reaction.effects]]
+slot = "notice"
+kind = "notice"
+when = true
+# Replace the session key and its owner with the session that should hear.
+value = { wake_id = { op = "concat", args = ["w_capacity_low_20_", { op = "sha256", args = [{ ref = "event.id" }] }] }, session_key = "agent:main:clawline:<user>:main s_<suffix>", owner_user_id = "<user>", origin = "process:tightbeam", prompt = { op = "concat", args = ["Capacity is running low. ", { ref = "event.summary" }] }, due_at = { ref = "event.at" }, on_unavailable = "schedule" }
+
+[[reaction]]
+name = "capacity-low-5-owner-main"
+family = "capacity-low-5-owner-main"
+policy_context = "organization"
+events = ["capacity_remaining_changed"]
+when = { op = "and", args = [
+  { op = "not", args = [{ op = "is_null", args = [{ ref = "event.ownerUserId" }] }] },
+  { op = "gt", args = [{ ref = "event.before.remainingPercent" }, 5] },
+  { op = "lte", args = [{ ref = "event.after.remainingPercent" }, 5] }
+] }
+english = """
+Trigger: a usage reading changes an account's remaining percent on a window.
+Conditions: the account has an owner, and its remaining percent was above 5% and is now at or below 5%.
+Effect / recipient: one prompt to the account owner's Main.
+"""
+
+[[reaction.effects]]
+slot = "notice"
+kind = "notice"
+when = true
+value = { wake_id = { op = "concat", args = ["w_capacity_low_5_", { op = "sha256", args = [{ ref = "event.id" }] }] }, session_key = { ref = "event.ownerMainSessionKey" }, owner_user_id = { ref = "event.ownerUserId" }, origin = "process:tightbeam", prompt = { op = "concat", args = ["Capacity is nearly out. ", { ref = "event.summary" }, " Consider moving work to another harness."] }, due_at = { ref = "event.at" }, on_unavailable = "schedule" }
