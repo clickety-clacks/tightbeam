@@ -2849,10 +2849,14 @@ def scenario_decision_relay(w):
             # session, so no session is woken for it.
             facts = g.db("SELECT COUNT(*) FROM condition_facts WHERE kind='escalation-ruled' AND scope=?", (r,))[0][0]
             woken = g.db("SELECT COUNT(*) FROM wakes WHERE prompt LIKE ?", (f"%{r}%",))[0][0]
+            # The relay reports the ruling back to Harklight as the answer's result.
+            applied = lambda: (g.item(item)[0].get("result") or {}).get("status") == "applied"
+            g.wait(applied, 120)
             result = (g.item(item)[0].get("result") or {}).get("status")
             row = ruled(r)
             R.check(op, rc == 0 and row is not None and row[2] == "ruled" and row[3] == label
-                    and "decision-request-relay" in f"{row[4]} {row[5]}" and facts == 1 and woken == 0,
+                    and "decision-request-relay" in f"{row[4]} {row[5]}" and facts == 1 and woken == 0
+                    and result == "applied",
                     f"{extra}tap rc={rc}; request status={row and row[2]} decision={row and row[3]} ruled by={row and row[4]} "
                     f"via={row and row[5]}; ruling facts={facts}; session wakes naming it={woken}; Harklight result={result}"
                     + ("" if rc == 0 else " " + raw))
