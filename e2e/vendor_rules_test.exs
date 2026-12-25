@@ -20,7 +20,8 @@ defmodule Tightbeam.E2E.VendorRulesTest do
   @completion_rule "cross-vendor-review-on-completion"
   @assign_rule "cross-vendor-review-on-assign"
   @slow_seconds 45
-  @rail_text "The release ledger is closed: ask its keeper to add the line."
+  # No full stop at the end: Codex drops one when it reports a refused call.
+  @rail_text "The release ledger is closed: ask its keeper to add the line"
 
   test "an organization's rule can require a reviewer on another vendor", context do
     ctx = journey_ctx(context)
