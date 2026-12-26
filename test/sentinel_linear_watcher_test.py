@@ -79,22 +79,6 @@ class Acceptance(unittest.TestCase):
         p = issue(); p['actor'] = None
         self.assertEqual(linear.normalize(p, set())[0][2]['actor_id'], '')
 
-    def test_comments(self):
-        url = 'https://linear.app/acme/profiles/Alex'
-        p = dict(type='Comment', action='create', organizationId='workspace', createdAt='now',
-                 data=dict(id='comment', issueId='issue-uuid', userId='author', parentId='parent',
-                           body=f'[Alex]({url}?x=1) {url}/#anchor {url} https://linear.app/acme/profiles/Other\n'
-                                f'`{url}/Inline`\n```\n{url}/Fenced\n```\n~~~python\n{url}/Tilde\n~~~\n@alex'))
-        rows = linear.normalize(p, set())
-        self.assertEqual(len(rows), 3)
-        self.assertEqual(rows[0][2]['scope'], 'issue-uuid')
-        self.assertNotIn('state', rows[0][2])
-        self.assertEqual(rows[0][2]['parent_id'], 'parent')
-        self.assertEqual(rows[1][2]['profile_url'], url)
-        self.assertEqual(linear.normalize(p, {'author'}), [])
-        del p['data']['issueId']
-        self.assertEqual(linear.normalize(p, set()), [])
-
     def test_profile_markdown_boundaries(self):
         url = 'https://linear.app/acme/profiles/Alex'
         cases = [

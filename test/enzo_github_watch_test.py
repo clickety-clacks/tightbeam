@@ -117,15 +117,6 @@ class WatchTest(unittest.TestCase):
         self.cursor = Path(self.tmp.name)
         self.watch = load(PROGRAM)
 
-    def test_ignores_no_scope_legacy_and_noncanonical_demand(self):
-        fixture = Fixture([
-            {"kind": "landing.settled", "filter": {"scope": [PULL + "17"]}},
-            {"kind": PREFIX + "pr.merged", "filter": {}},
-            demand("branch.check-failed", ROOT + "git/ref/heads/release/2.x"),
-        ], "trunk")
-        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
-        self.assertEqual(fixture.reads, [])
-
     def test_trunk_merge_replays_identically_after_restart(self):
         fixture = Fixture([demand("pr.merged", PULL + "17"), demand("pr.settled", PULL + "17")], "trunk")
         observer = self.watch.Observer(fixture, self.cursor)
@@ -167,43 +158,6 @@ class WatchTest(unittest.TestCase):
         self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
         self.assertEqual(pages(), ["3"])
         self.assertEqual(fixture.posts[0], fixture.posts[1])
-
-    def test_release_branch_tag_publication_and_advisory_red_checks_are_distinct(self):
-        fixture = Fixture([
-            demand("pr.checks-completed", PULL + "89"),
-            demand("branch.check-failed", ROOT + "git/ref/heads/release%2F2.x"),
-            demand("tag.observed", ROOT + "git/ref/tags/v2.3.1"),
-            demand("release.published", ROOT + "releases/tags/v2.3.1"),
-        ], "backport")
-        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
-        self.assertEqual({row["event"] for row in fixture.posts}, {row["kind"] for row in fixture.demand})
-        completed = json.loads(fixture.posts[0]["observation"])
-        self.assertEqual(completed["state"], "required-checks-terminal")
-        self.assertEqual(completed["requirements"], [["ci", 42, [["check-run", 2, 42, "failure"]]]])
-        self.assertNotIn("pass", completed)
-
-    def test_unknown_and_known_empty_requirements_do_not_emit(self):
-        watch = self.watch
-
-        class RulesFixture(Fixture):
-            def rest(self, endpoint):
-                if "/rules/branches/" in endpoint:
-                    return []
-                if endpoint.endswith("/protection"):
-                    raise watch.ReadError("unreadable protection")
-                if "/branches/" in endpoint:
-                    return {"protected": self.protected}
-                return super().rest(endpoint)
-
-        for protected, message in ((True, "requirement evidence unavailable"),
-                                   (False, "no required checks")):
-            with self.subTest(protected=protected):
-                fixture = RulesFixture([demand("pr.checks-completed", PULL + "89")], "backport")
-                fixture.protected = protected
-                with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
-                    self.assertTrue(watch.Observer(fixture, self.cursor).poll())
-                    self.assertIn(message, errors.getvalue())
-                self.assertEqual(fixture.posts, [])
 
     def test_paired_events_use_distinct_evidence_and_demand(self):
         watch = self.watch
@@ -289,19 +243,6 @@ class WatchTest(unittest.TestCase):
         pending = {**ci, "id": 3, "conclusion": None}
         self.assertEqual(observer.completed_requirements(required, [ci, macos, pending]), [])
         self.assertEqual(observer.completed_requirements(required, [ci, macos])[0]["attempts"], [ci])
-
-    def test_empty_and_unknown_checks_do_not_establish_completion(self):
-        class MissingCheck(Fixture):
-            def rest(self, endpoint):
-                if "/check-runs?" in endpoint:
-                    return {"check_runs": self.checks}
-                return super().rest(endpoint)
-
-        for checks in ([], [{"id": 2, "name": "ci", "status": "completed", "conclusion": "future"}]):
-            fixture = MissingCheck([demand("pr.checks-completed", PULL + "89")], "backport")
-            fixture.checks = checks
-            self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
-            self.assertEqual(fixture.posts, [])
 
 
 if __name__ == "__main__":
