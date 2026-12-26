@@ -4,6 +4,14 @@ defmodule Tightbeam.SchemaUpgradeRegistryTest do
   alias Tightbeam.Schema
   alias Tightbeam.Schema.UpgradeRegistry
 
+  test "registered transitions run from the declared predecessor in chain order" do
+    first = step(:first, "v1", "v2")
+    second = step(:second, "v2", "v3")
+
+    assert Enum.map(UpgradeRegistry.order!([second, first], %{global: "v1"}), & &1.id) ==
+             [:first, :second]
+  end
+
   test "a registered domain rejects duplicate IDs, forks, gaps and cycles" do
     first = step(:first, "v1", "v2")
 

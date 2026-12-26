@@ -1,7 +1,7 @@
 defmodule Tightbeam.RuleFactCatalogTest do
   use ExUnit.Case, async: true
 
-  alias Tightbeam.{RuleFactCatalog, Rules}
+  alias Tightbeam.RuleFactCatalog
 
   test "the memento provider is documented, and every memento fact names it" do
     assert %{"memento" => %{"patterns" => [_ | _]}} =
