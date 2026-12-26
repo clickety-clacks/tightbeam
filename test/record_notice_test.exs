@@ -329,4 +329,22 @@ defmodule Tightbeam.RecordNoticeTest do
       assert Projection.attention_name(tier) == to_string(attention)
     end
   end
+
+  test "a caller with an audience cannot record without electing attention or writing the line",
+       ctx do
+    assert_raise KeyError, fn ->
+      EventLog.notice(ctx.db, "probe", "s", nil, audience: {:session, "work"}, attention: :low)
+    end
+
+    assert_raise KeyError, fn ->
+      EventLog.notice(ctx.db, "probe", "s", nil, audience: {:session, "work"}, message: "x")
+    end
+
+    assert_raise KeyError, fn ->
+      EventLog.notice(ctx.db, "probe", "s", nil, attention: :low, message: "x")
+    end
+
+    # None of the refusals left a half-written record behind.
+    assert EventLog.lifecycle_events(ctx.db) == []
+  end
 end
