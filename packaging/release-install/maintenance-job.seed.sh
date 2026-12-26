@@ -29,8 +29,6 @@ FAIL_DETAIL=
 CAPTURED=
 LAST_RC=0
 LOG_READY=0
-FAILURE_STOP_ATTEMPTED=0
-SERVICE_STOPPED=0
 SERVICE_STOP_ATTEMPTED=0
 FAILURE_EVIDENCED=0
 FAILURE_EVIDENCE_DETAIL=
@@ -38,7 +36,6 @@ EXPECTED_PID=
 NO_WRITER=0
 PREDECESSOR_STAMP_OK=0
 NEW_BOOT=0
-OLD_START_ATTEMPTED=0
 SUCCESS=0
 OLD_RESTORABLE="not established; no change has been attempted"
 BASELINE_RESTARTS=
@@ -122,8 +119,8 @@ prop() {
   REPLY=$CAPTURED
   emit "OBSERVED $2 $1=$REPLY" || return 125
 }
-matches() { printf '%s\n' "$1" | /usr/bin/grep -Eq -- "$2"; }
-has() { printf '%s\n' "$1" | /usr/bin/grep -Fq -- "$2"; }
+matches() { /usr/bin/grep -Eq -- "$2" <<<"$1"; }
+has() { /usr/bin/grep -Fq -- "$2" <<<"$1"; }
 atomic_selector() {
   local expected=$1 replacement=$2 temporary=$ROOT/.current.$$
   [[ ! -e "$temporary" && ! -L "$temporary" ]] || return 1
@@ -141,12 +138,7 @@ old_schema_ok() {
   PREDECESSOR_STAMP_OK=1
 }
 no_open_database_process() {
-  if run "fuser no-writer check" /usr/bin/fuser -v "$DB"; then
-    if (( LAST_RC == 1 )) && [[ -z "$CAPTURED" ]]; then
-      emit "PASS fuser exit 1 with no output"
-      return 0
-    fi
-  elif (( LAST_RC == 1 )) && [[ -z "$CAPTURED" ]]; then
+  if ! run "fuser no-writer check" /usr/bin/fuser -v "$DB" && (( LAST_RC == 1 )) && [[ -z "$CAPTURED" ]]; then
     emit "PASS fuser exit 1 with no output"
     return 0
   fi
@@ -154,11 +146,6 @@ no_open_database_process() {
   return 1
 }
 restore_old_before_boot() {
-  if (( NO_WRITER != 1 || PREDECESSOR_STAMP_OK != 1 )); then
-    OLD_RESTORABLE="not established; no-writer or predecessor schema was not proven"
-    emit "Old service remains stopped; recovery preconditions incomplete"
-    return
-  fi
   if ! run "read selector for recovery" /usr/bin/readlink -e "$CURRENT"; then
     OLD_RESTORABLE="unknown; selector read failed"
     return
@@ -194,12 +181,11 @@ restore_old_before_boot() {
     return
   fi
   recovery_pid=$CAPTURED
-  if [[ "$recovery_state" != inactive || "$recovery_pid" != 0 || "$OLD_START_ATTEMPTED" == 1 ]]; then
+  if [[ "$recovery_state" != inactive || "$recovery_pid" != 0 ]]; then
     OLD_RESTORABLE="yes as an executable/database pair; service was not safely inactive for one restart"
     emit "Conditional old-service start skipped; no retry"
     return
   fi
-  OLD_START_ATTEMPTED=1
   if ! run "one conditional old-service start" /usr/bin/systemctl start "$UNIT"; then
     OLD_RESTORABLE="yes as an executable/database pair; old-service start failed and was not retried"
     return
@@ -220,9 +206,6 @@ restore_old_before_boot() {
   OLD_RESTORABLE="yes as an executable/database pair; old /version did not become ready within 30 seconds"
 }
 one_failure_stop() {
-  (( FAILURE_EVIDENCED == 1 )) || { emit "No gateway stop: no service or migration failure was evidenced" || true; return; }
-  (( FAILURE_STOP_ATTEMPTED == 1 )) && { emit "Failure stop already attempted; no second failure stop" || true; return; }
-  FAILURE_STOP_ATTEMPTED=1
   if /usr/bin/systemctl stop "$UNIT" >/dev/null 2>&1; then
     FAILURE_STOP_RESULT="completed successfully"
   else
@@ -257,7 +240,7 @@ finish() {
       fi
     elif (( NO_WRITER == 1 && PREDECESSOR_STAMP_OK == 1 )); then
       restore_old_before_boot
-    elif (( SERVICE_STOPPED == 1 || SERVICE_STOP_ATTEMPTED == 1 )); then
+    elif (( SERVICE_STOP_ATTEMPTED == 1 )); then
       OLD_RESTORABLE="not established; no-writer and predecessor schema checks did not both pass"
     fi
     final="RESULT: FAILED at $FAIL_STEP — $FAIL_DETAIL. 0.1.9 restorable: $OLD_RESTORABLE.$failure_action Durable log path: $LOG"
@@ -391,7 +374,6 @@ prop "$UNIT" ActiveState; eq "gateway remains active before stop" "$REPLY" activ
 STEP=stop-service
 SERVICE_STOP_ATTEMPTED=1
 run "single gateway stop" /usr/bin/systemctl stop "$UNIT" || stop_for "$STEP" "gateway stop failed; no retry"
-SERVICE_STOPPED=1
 prop "$UNIT" ActiveState; eq "gateway state after stop" "$REPLY" inactive
 prop "$UNIT" MainPID; eq "gateway PID after stop" "$REPLY" 0
 prop "$UNIT" ControlGroup; stopped_cgroup=$REPLY

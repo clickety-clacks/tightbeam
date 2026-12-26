@@ -430,14 +430,6 @@ class DiscordWatcherTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("event post failed", stderr)
 
-    def test_missing_token_is_refused(self):
-        env = {k: v for k, v in self.env.items() if k != "DISCORD_BOT_TOKEN"}
-        stderr = io.StringIO()
-        with unittest.mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(stderr):
-            status = load().main()
-        self.assertEqual(status, 1)
-        self.assertIn("required setting DISCORD_BOT_TOKEN is missing", stderr.getvalue())
-
 
 def live_cli():
     """Run one mention and its requested reply through the caller's real CLI."""

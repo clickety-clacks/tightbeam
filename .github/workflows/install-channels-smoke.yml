@@ -5,8 +5,13 @@ on:
     paths:
       - ".github/workflows/install-channels-smoke.yml"
       - "packaging/npm/**"
+      - "packaging/release-install/**"
       - "packaging/*install-channels*"
       - "packaging/smoke/install-channels.sh"
+      - "packaging/smoke/release-install.sh"
+      - "packaging/smoke/release-install-matching.sh"
+      - "packaging/smoke/fixture-claude.js"
+      - "packaging/smoke/setup-model.mjs"
       - "packaging/smoke/verify-setup-entrypoints.sh"
   workflow_dispatch:
     inputs:
@@ -52,3 +57,21 @@ jobs:
         run: |
           node -p 'process.execPath + " " + process.version'
           bash packaging/smoke/install-channels.sh
+
+  release-install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Match completion and failure markers in a long journal
+        run: bash packaging/smoke/release-install-matching.sh packaging/release-install/maintenance-job.seed.sh
+      - name: Install the rendered release bundle over a running predecessor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/smoke/release-install.sh
