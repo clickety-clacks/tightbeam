@@ -30,7 +30,7 @@ prepare_setup_smoke() {
   export TIGHTBEAM_DEFAULT_EFFORT=off
   npm install --silent --prefix "$scratch/harness" @earendil-works/pi-coding-agent
   export PATH="$scratch/harness/node_modules/.bin:$PATH"
-  node "$smoke_dir/relay-setup-model.mjs" &
+  node "$smoke_dir/setup-model.mjs" &
   setup_model=$!
 
   if [ "$(uname -s)" = Linux ]; then

@@ -4,7 +4,7 @@
 usage: bundled-agent.py <archive>
 
 A different harklight-agent sits first on PATH throughout and records any use.
-Run inside named-relay/setup-release.sh to also send through the default
+Run inside setup-release.sh to also send through the default
 connection and a named account against that disposable Harklight Server.
 """
 from contextlib import closing

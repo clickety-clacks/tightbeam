@@ -1044,13 +1044,3 @@ jobs:
             (($expected[0] - map(.label))[] | "::warning title=Harklight compatibility (report only)::\(.) wrote no result")
           ' reported.json
           [[ -n "${WINDOW_CELLS:-}" ]] || echo "::warning title=Harklight compatibility (report only)::the Agent and Server windows could not be read; the Agent × Server cells did not run"
-
-  # The candidate's people relay against Harklight Server {previous, current}. Flag only too.
-  people-relay:
-    needs: [metadata, proof-linux]
-    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
-    uses: ./.github/workflows/people-relay.yml
-    with:
-      harness_ref: ${{ github.workflow_sha }}
-      tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
-      report_only: true

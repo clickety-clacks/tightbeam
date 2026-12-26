@@ -14,7 +14,7 @@ defmodule Tightbeam.KnownModelsPackageTest do
     scratch = Path.expand(scratch)
 
     # Assembly cleans its own build tree. Keep it away from the running suite
-    # and use checkout permissions for the relay files that ship in the archive.
+    # and use checkout permissions for the files that ship in the archive.
     File.chmod!(scratch, 0o700)
     checkout = Path.join(scratch, "source")
     File.mkdir!(checkout)
