@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -2241,14 +2242,19 @@ def agent_version(w, binary):
 class DirectAgent:
     """harklight-agent as a person installs it: its accounts and state in the home directory and its
     reply service running. Only the service manager's commands are stood in for, unless `service`
-    is set: then setup installs and starts the reply service in the machine's real systemd user manager."""
+    is set: then setup installs and starts the reply service in the machine's real systemd user manager,
+    or on macOS in launchd as a LaunchAgent of the user's desktop session."""
 
     def __init__(self, g, binary=None, name="home", service=False):
         self.g, self.name, self.systemd = g, name, service
-        self.home, self.items, self.answers = f"{g.d}/{name}", [], []
+        # launchd loads LaunchAgents at login only from the user's own home, so on macOS the service runs
+        # with the user's real home, as a person's setup does; the installed Agent stays in scratch.
+        self.launchd = launchd = service and sys.platform == "darwin"
+        self.home = pwd.getpwuid(os.getuid()).pw_dir if launchd else f"{g.d}/{name}"
+        self.items, self.answers = [], []
         # How each conversation's events reach Tightbeam, decided by the Agent that started it.
         self.transports, self.devices = {}, {}
-        self.bin_dir = f"{self.home}/bin"
+        self.bin_dir = f"{g.d}/{name}-bin" if launchd else f"{self.home}/bin"
         os.makedirs(self.bin_dir)
         for cmd, text in () if service else (("systemctl", "exit 0"), ("loginctl", "echo yes")):
             with open(f"{self.bin_dir}/{cmd}", "w") as f:
@@ -2261,7 +2267,8 @@ class DirectAgent:
                                 PATH=f"{self.bin_dir}:{g.w.tb_dir}/bin:/usr/bin:/bin", **manager)
         rc, out, err = g.w.run([g.w.TB, "gateway-version"], env=self.env, cwd=self.home)
         self.gateway_keyed = "wake-successor-v1" in ((parse(out) or {}).get("features") or [])
-        data = f"{self.home}/.local/share/harklight-agent"
+        data = f"{self.home}/Library/Application Support/Harklight/Agent" if launchd else f"{self.home}/.local/share/harklight-agent"
+        self.data = data
         for account, directory in ((None, data), ("direct", f"{data}/accounts/direct")):
             enrolled = f"{g.d}/enrolled-{name}-{account or 'default'}"
             g.w.enroll(enrolled, f"compat {g.name} {name} {account or 'default'}")
@@ -2297,6 +2304,9 @@ class DirectAgent:
     def stop(self):
         if self.systemd:
             self.run(None, "service", "uninstall")
+            if self.launchd:
+                # The accounts this run put in the user's real home.
+                shutil.rmtree(self.data, ignore_errors=True)
             return
         self.service.terminate()
         self.service.wait(30)
@@ -2793,13 +2803,20 @@ def direct_cases(g, direct):
 # ---------------------------------------------------------------- the reply service under real systemd
 DIRECT_SERVICE_REQUIRED = ["direct_service.setup", "direct_service.answer", "direct_service.restart"]
 REPLY_UNIT = "harklight-agent-replies.service"
+REPLY_AGENT = "net.harklight.agent-replies"
+# How long the macOS run waits for the person to log the user in at the desktop again.
+LOGIN_AGAIN_S = 1800
 
 
 def scenario_direct_service(w):
     """The Agent's reply service as setup installs it beside Tightbeam, in the machine's real systemd
     user manager. Run it only on a disposable Linux machine with an SSH server, from a login session
     (not from a user service): it installs a user unit, restarts the user manager and logs in again
-    over SSH to this machine with a throwaway key."""
+    over SSH to this machine with a throwaway key.
+
+    On macOS the service is a LaunchAgent in the user's desktop session. Run it over SSH as a disposable
+    user who is logged in at the Mac's desktop: it installs the LaunchAgent in that user's home, logs the
+    desktop session out, and waits for a person to log the user in at the desktop again."""
     g = Gateway(w, "direct-service", ["TIGHTBEAM_DEFAULT_HARNESS=pi", "TIGHTBEAM_DEFAULT_MODEL=fake/echo"])
     g.start()
     direct = None
@@ -2819,15 +2836,49 @@ def direct_service_cases(g, direct):
     def sh(*argv):
         return g.w.run(list(argv), env=direct.env, cwd=direct.home)
 
+    launchd = sys.platform == "darwin"
+    desktop = f"gui/{os.getuid()}"
+    job = f"{desktop}/{REPLY_AGENT}"
+
+    def logged_in():
+        """Whether the user has a desktop login session: launchd's gui domain for the user."""
+        return subprocess.run(["launchctl", "print", desktop], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        return True
+
     def manager():
         out = sh("systemctl", "show", f"user@{os.getuid()}.service", "--property=MainPID", "--value")[1].strip()
         return int(out or 0)
 
     def service_pid():
+        if launchd:
+            rc, out, _ = sh("launchctl", "print", job)
+            found = re.search(r"^\s*pid = (\d+)$", out, re.M)
+            return int(found.group(1)) if rc == 0 and found else 0
         rc, out, _ = sh("systemctl", "--user", "show", REPLY_UNIT, "--property=MainPID", "--value")
         return int(out.strip() or 0) if rc == 0 else 0
 
+    def setup_launchd():
+        # DirectAgent ran setup for both accounts with no input and required it to succeed.
+        plist = f"{direct.home}/Library/LaunchAgents/{REPLY_AGENT}.plist"
+        loaded = sh("launchctl", "print", job)[0] == 0
+        R.check("direct_service.setup", os.path.isfile(plist) and loaded,
+                f"setup installed the LaunchAgent plist={os.path.isfile(plist)} loaded in the desktop session={loaded}")
+        pid = service_pid()
+        parent = int(sh("ps", "-o", "ppid=", "-p", str(pid))[1].strip() or 0) if pid else 0
+        R.check("direct_service.setup", pid != 0 and parent == 1,
+                f"the reply service runs under launchd, apart from any shell: pid={pid} parent pid={parent}")
+
     def setup():
+        if launchd:
+            return setup_launchd()
         # DirectAgent ran setup for both accounts with no input and required it to succeed.
         unit = f"{direct.home}/.config/systemd/user/{REPLY_UNIT}"
         enabled = sh("systemctl", "--user", "is-enabled", REPLY_UNIT)[1].strip()
@@ -2871,15 +2922,30 @@ def direct_service_cases(g, direct):
             with open(authorized, "w") as f:
                 f.writelines(kept)
 
-    def restart():
+    def restart_user_manager():
         # Restart the user session: the user manager exits, and a new login starts it again.
         before, pid = manager(), service_pid()
         sh("systemctl", "--user", "exit")
         stopped = g.wait(lambda: manager() != before and not os.path.exists(f"/proc/{pid}"), 60)
         rc = log_in_again()
         back = g.wait(lambda: manager() not in (0, before) and service_pid() not in (0, pid), 90)
-        if not R.check("direct_service.restart", stopped and rc == 0 and back,
-                       f"user manager stopped={bool(stopped)} login again rc={rc} service back={bool(back)}"):
+        return R.check("direct_service.restart", stopped and rc == 0 and back,
+                       f"user manager stopped={bool(stopped)} login again rc={rc} service back={bool(back)}")
+
+    def log_out_and_in():
+        # Log the user's desktop session out, then a person logs the user in at the Mac again, and launchd
+        # starts the LaunchAgent from the plist as part of that login.
+        pid = service_pid()
+        rc = sh("launchctl", "bootout", desktop)[0]
+        stopped = g.wait(lambda: not logged_in() and not alive(pid), 120)
+        if stopped:
+            print(f"COMPAT WAITING log this user in at the Mac's desktop again (up to {LOGIN_AGAIN_S // 60} minutes)", flush=True)
+        back = stopped and g.wait(lambda: logged_in() and service_pid() not in (0, pid), LOGIN_AGAIN_S, every=5)
+        return R.check("direct_service.restart", stopped and back,
+                       f"desktop session logged out={bool(stopped)} (bootout rc={rc}) logged in again with the service back={bool(back)}")
+
+    def restart():
+        if not (log_out_and_in() if launchd else restart_user_manager()):
             return
         answer("direct_service.restart", "after the restart")
         turns = {item: sum(is_terminal(item)(e) for e in direct_events(g, h)) for h, item in answered}
