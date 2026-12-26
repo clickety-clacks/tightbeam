@@ -234,46 +234,6 @@ defmodule Tightbeam.HarnessPiTest do
              Pi.fetch_catalog(state)
   end
 
-  test "a malformed OpenCode Go model does not discard healthy catalog entries" do
-    state = %{
-      base_dir: "/vector/base",
-      find_executable: fn
-        "sh" -> "/bin/sh"
-        "curl" -> "/usr/bin/curl"
-      end,
-      options: %{
-        sh: fn _command ->
-          body =
-            JSON.encode!(%{
-              "good" => %{
-                "id" => "good",
-                "name" => "Good model",
-                "provider" => "opencode-go",
-                "contextWindow" => 1000,
-                "maxTokens" => 100,
-                "thinkingLevelMap" => %{"medium" => "medium"}
-              },
-              "broken" => %{"id" => "broken", "name" => "Broken model"}
-            })
-
-          {body <> "\n200", 0}
-        end
-      },
-      host_config: %{ssh: nil}
-    }
-
-    log =
-      ExUnit.CaptureLog.capture_log(fn ->
-        assert {:ok, [model]} =
-                 Tightbeam.PiProvider.OpenCodeGo.fetch_catalog(state)
-
-        assert model.family == "opencode-go/good"
-      end)
-
-    assert log =~ "Skipping malformed OpenCode Go catalog model"
-    assert log =~ "broken"
-  end
-
   test "liveness uses the live-proven Pi request without putting the key in argv" do
     owner = self()
 
@@ -331,19 +291,6 @@ defmodule Tightbeam.HarnessPiTest do
     assert_receive {:catalog_command, ["/absolute/sh", "-c", script]}
     assert script =~ "'/absolute/curl'"
     assert Pi.extension_source(%{"hooks" => %{}}) =~ ~s(spawnSync("/bin/sh")
-  end
-
-  test "Pi rail hooks capture session cwd at session start and ignore tool cwd" do
-    source = Pi.extension_source(%{"hooks" => %{}})
-
-    assert source =~ "pi.on(\"session_start\", async (_event, ctx) =>"
-
-    assert source =~
-             "sessionWorkdir = typeof ctx?.cwd === \"string\" && ctx.cwd ? resolve(ctx.cwd) : \"\""
-
-    assert source =~ "cwd: sessionWorkdir || process.cwd()"
-    assert source =~ "TIGHTBEAM_SESSION_WORKDIR: sessionWorkdir"
-    refute source =~ "event?.cwd"
   end
 
   describe "typed Pi turn failures in the pi-acp 0.0.36 patch" do

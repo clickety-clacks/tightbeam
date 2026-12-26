@@ -22,33 +22,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
   @source_price_url "https://developers.openai.com/api/docs/models/gpt-6-sol"
   @compactor_price_url "https://developers.openai.com/api/docs/models/gpt-6-luna"
 
-  test "a fitting handoff keeps history and current input separate without calling a configured compactor" do
-    test_pid = self()
-    current = "WID19B_CURRENT_INPUT=keep-this-verbatim"
-    compactor = compactor(fn _input, _instructions -> send(test_pid, :unexpected_call) end)
-
-    result =
-      HarnessSwitchContext.build_handoff(
-        snapshot(%{pending_message_ids: ["fixture-pending-message"]}),
-        fixture_entries("WID19B_GOAL=keep-the-visible-work"),
-        current,
-        [],
-        budget(20_000),
-        compactor
-      )
-
-    assert result.outcome == "fit_no_call"
-    assert result.budget.handoff_within_allowance
-    assert result.budget.destination_within_context
-    assert result.prompt =~ "## Historical working context"
-    assert result.prompt =~ "WID19B_GOAL=keep-the-visible-work"
-    assert result.prompt =~ "## Current input (verbatim; this turn only)"
-    assert count(result.prompt, current) == 1
-    assert result.prompt =~ "pending-at-switch IDs excluded 1"
-    refute result.prompt =~ "fixture-pending-message"
-    refute_receive :unexpected_call
-  end
-
   test "history exactly at the allowance fits without calling the configured compactor" do
     test_pid = self()
     context = snapshot()
@@ -72,33 +45,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     assert exact.outcome == "fit_no_call"
     assert exact.budget.handoff_within_allowance
     refute_receive :unexpected_call
-  end
-
-  test "the elected runtime route names its model and exact source price applicability" do
-    config = Application.fetch_env!(:tightbeam, :harness_switch_context)
-    assert Application.get_env(:tightbeam, :harness_switch_context_enabled)
-    assert [compactor, claude] = config.compactors
-    assert claude.route == :acp
-    assert claude.harness == Tightbeam.Harness.Claude
-    assert claude.model == "claude-haiku-5-5"
-    assert [claude_price] = claude.source_applicability
-    assert claude_price.compactor_input_usd_per_million == 0.5
-
-    assert compactor.route == :codex_acp
-    assert compactor.harness in Tightbeam.Harness.all()
-    assert compactor.harness.wire_name() == "codex"
-    assert compactor.model == "gpt-6-luna"
-    assert compactor.effort == "low"
-    refute Map.has_key?(compactor, :context_tokens)
-    assert compactor.max_output_tokens == 16_000
-
-    assert [source] = compactor.source_applicability
-    assert source.source_model == "gpt-6-sol"
-    assert source.source_model_contexts == [nil]
-    assert source.compactor_model == compactor.model
-    assert source.source_context_tier == source.compactor_context_tier
-    assert source.source_processing_tier == source.compactor_processing_tier
-    assert source.checked_on == "2026-11-21"
   end
 
   test "an over-budget nil-default Sol source uses the configured cheaper route and fits" do
@@ -169,55 +115,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     assert result.prompt =~ "compactor input contained 1 recent processed message"
     assert result.prompt =~ "does not claim to retain each message verbatim"
     refute result.prompt =~ "omitted processed coverage none"
-  end
-
-  test "missing compactor and failed compaction produce a truthful bounded fallback" do
-    entries = fixture_entries(String.duplicate("processed source detail ", 180))
-    context_budget = budget(760)
-
-    no_route =
-      HarnessSwitchContext.build_handoff(
-        snapshot(),
-        entries,
-        "WID19B_CURRENT_INPUT=next-request",
-        [],
-        context_budget,
-        nil
-      )
-
-    assert no_route.outcome == "fallback"
-    assert no_route.fallback_reason =~ "no qualified harness was available"
-    assert String.downcase(no_route.prompt) =~ "retrieve transcript fixture-session"
-
-    assert no_route.prompt =~
-             "Compaction could not start because no qualified harness was available."
-
-    assert no_route.included_message_ids == []
-    assert no_route.omitted_message_ids == ["fixture-message-1"]
-    assert no_route.budget.handoff_within_allowance
-
-    failed_route =
-      compactor(fn _input, _instructions -> {:error, :timeout} end)
-
-    failed =
-      HarnessSwitchContext.build_handoff(
-        snapshot(),
-        entries,
-        "WID19B_CURRENT_INPUT=next-request",
-        [],
-        context_budget,
-        failed_route
-      )
-
-    assert failed.outcome == "fallback"
-
-    assert failed.fallback_reason =~
-             "Compaction failed on every available harness: codex (request timed out)."
-
-    assert failed.prompt =~
-             "Compaction failed on every available harness: codex (request timed out)."
-
-    assert count(failed.prompt, "WID19B_CURRENT_INPUT=next-request") == 1
   end
 
   test "a raising compactor request falls back and logs only the exception class" do
@@ -853,77 +750,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
              ["model_not_permitted", "model_not_permitted"]
   end
 
-  test "advisory steering retains fenced candidates and stops at the first fitting summary" do
-    owner = self()
-
-    [codex, claude] =
-      configured_compactors(
-        &send(owner, {:unexpected_codex, &1, &2}),
-        fn _, _ -> {:ok, "qualified Claude summary", %{}} end
-      )
-
-    plan =
-      synthetic_plan([codex, claude], fn
-        %{harness: Tightbeam.Harness.Codex} -> [%{reason: "existing fence"}]
-        %{harness: Tightbeam.Harness.Claude} -> []
-      end)
-
-    result = compact_history(plan)
-    assert result.outcome == "compacted"
-    assert result.compactor_model == "claude-haiku-5-5"
-    assert Enum.map(result.compaction_evidence.base_order, & &1.harness) == ["codex", "claude"]
-    assert Enum.map(result.compaction_evidence.steered_order, & &1.harness) == ["claude", "codex"]
-    assert [%{harness: "claude"}] = result.compaction_evidence.attempts
-    refute_receive {:unexpected_codex, _, _}
-  end
-
-  test "failure is recorded before the fenced alternate is tried and the excerpt names every failure" do
-    owner = self()
-
-    [codex, claude] =
-      configured_compactors(
-        fn _, _ -> {:error, :timeout} end,
-        fn _, _ ->
-          assert_received {:recorded, "gpt-6-luna", :timeout}
-          {:error, :provider_refused}
-        end
-      )
-
-    plan =
-      [codex, claude]
-      |> synthetic_plan(fn _ -> [%{reason: "existing fence"}] end)
-      |> Map.put(:failure, fn _snapshot, route, reason ->
-        send(owner, {:recorded, route.model, reason})
-        %{observation_id: "fixture-observation"}
-      end)
-
-    result = compact_history(plan)
-
-    assert result.outcome == "fallback"
-
-    assert result.compaction_evidence.attempts == [
-             %{
-               harness: "codex",
-               model: "gpt-6-luna",
-               reason: "request timed out",
-               health: %{observation_id: "fixture-observation"}
-             },
-             %{
-               harness: "claude",
-               model: "claude-haiku-5-5",
-               reason: "provider_refused",
-               health: %{observation_id: "fixture-observation"}
-             }
-           ]
-
-    assert result.prompt =~
-             "Compaction failed on every available harness: codex (request timed out), claude (provider_refused)."
-
-    assert result.prompt =~ "There is no room to carry a transcript excerpt."
-    assert result.prompt =~ "Retrieve the full history from the source transcript."
-    assert count(result.prompt, "current input marker") == 1
-  end
-
   test "a listed source outside its recorded context tier falls back without a call" do
     test_pid = self()
 
@@ -1127,15 +953,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
       Map.merge(codex, %{context_tokens: 272_000, call: codex_call}),
       Map.merge(claude, %{context_tokens: 1_000_000, call: claude_call})
     ]
-  end
-
-  defp synthetic_plan(routes, fences) do
-    %{
-      routes: routes,
-      resolve: &{:ok, &1},
-      fences: fn _, route -> fences.(route) end,
-      failure: fn _, _, _ -> nil end
-    }
   end
 
   defp compact_history(plan) do

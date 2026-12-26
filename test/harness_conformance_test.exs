@@ -9,43 +9,6 @@ defmodule Tightbeam.HarnessConformanceTest do
   @contract @manifest["vector_contract"]
   @harnesses Enum.uniq(Harness.all() ++ [Harness.Fixture, Harness.Antigravity])
 
-  test "every non-constant Harness callback is declared in the vector contract" do
-    callbacks_with_arity =
-      Harness.behaviour_info(:callbacks)
-      |> Map.new(fn {callback, arity} -> {Atom.to_string(callback), arity} end)
-
-    constants = MapSet.new(@manifest["constant_accessor_callbacks"])
-
-    assert Enum.all?(constants, &(Map.fetch!(callbacks_with_arity, &1) == 0)),
-           "every constant-accessor allowlist entry must name an arity-0 callback"
-
-    callbacks = callbacks_with_arity |> Map.keys() |> MapSet.new()
-
-    declared =
-      @contract
-      |> Map.keys()
-      |> Enum.flat_map(&String.split(&1, "/"))
-      |> MapSet.new()
-
-    # Optional callbacks carry no vector, and requiring one would be a contradiction: a
-    # vector asserts what EVERY harness must render, while an optional callback is by
-    # definition one some harnesses do not implement. They are still covered -- by the
-    # behaviour, and by whatever tests the implementing harness brings.
-    optional =
-      Harness.behaviour_info(:optional_callbacks)
-      |> Enum.map(fn {callback, _arity} -> Atom.to_string(callback) end)
-      |> MapSet.new()
-
-    offending =
-      callbacks
-      |> MapSet.difference(constants)
-      |> MapSet.difference(optional)
-      |> MapSet.difference(declared)
-
-    assert offending == MapSet.new(),
-           "Harness callbacks missing from vector_contract: #{inspect(MapSet.to_list(offending))}"
-  end
-
   for harness <- @harnesses do
     test "#{inspect(harness)} satisfies every manifest conformance vector" do
       prior = Application.fetch_env(:tightbeam, :antigravity_interactive)

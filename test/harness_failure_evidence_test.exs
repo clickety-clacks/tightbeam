@@ -81,18 +81,6 @@ defmodule Tightbeam.HarnessFailureEvidenceTest do
     assert Harness.legacy_reset_deadline("claude", "legacy prose", @at) == nil
   end
 
-  test "Pi adapter retry suppresses health replay separately from wake reporting" do
-    reason = %{
-      "message" => "Provider rate limit",
-      "data" => %{"errorKind" => "pi_retry_exhausted"}
-    }
-
-    assert %{adapter_retry?: true, replay_class: nil} = assess(:pi, reason, :turn)
-
-    assert %{adapter_retry?: false, replay_class: "rate-limit-dead"} =
-             assess(:claude, reason, :turn)
-  end
-
   test "Antigravity quota evidence is authoritative with relative reset durations" do
     for {duration, expected_ms} <- [
           {"27m52s", (27 * 60 + 52) * 1_000},

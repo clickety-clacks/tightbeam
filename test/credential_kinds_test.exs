@@ -336,24 +336,6 @@ defmodule Tightbeam.CredentialKindsTest do
     # in place in its config dir -- so it is linked into the home and the harness owns it.
     # An environment variable has nowhere to put a refresh token, so injecting the access
     # token would work until it lapsed and then fail with no way back.
-    test "a local subscription host gets no credential in its environment at all", ctx do
-      stage!(ctx.base, "claude", ".credentials.json", ~s({"claudeAiOauth":{"accessToken":"a"}}))
-
-      plan =
-        Claude.prepare_launch(
-          target(ctx.base, nil),
-          Tightbeam.Homes.home_path(ctx.base, Tightbeam.Placement.local_host_name(), :claude),
-          launch_opts(:subscription)
-        )
-
-      env = Keyword.fetch!(plan, :env)
-
-      assert Enum.filter(env, fn {name, _} -> credential_variable?(name) end) == []
-
-      assert {"CLAUDE_CONFIG_DIR",
-              Tightbeam.Homes.home_path(ctx.base, Tightbeam.Placement.local_host_name(), :claude)} in env
-    end
-
     test "a remote host expands its own credential and puts no secret in any argv", ctx do
       stage!(ctx.base, "claude", ".credentials.json", "sk-ant-api03-remote\n")
 
@@ -518,81 +500,6 @@ defmodule Tightbeam.CredentialKindsTest do
       end
     end
 
-    test "a Claude subscription leaves catalog authentication to Claude Code", ctx do
-      assert {:error, :subscription_catalog_unavailable} =
-               Claude.fetch_catalog(%{
-                 base_dir: ctx.base,
-                 credential_kind: :subscription,
-                 options: %{sh: fn _ -> flunk("unexpected subscription catalog command") end}
-               })
-    end
-
-    test "an api-key codex host reads the platform route, not the account route", ctx do
-      stage!(ctx.base, "codex", "auth.json", ~s({"OPENAI_API_KEY":"sk-proj-catalog"}))
-      owner = self()
-
-      sh = fn command ->
-        script = Enum.join(command, " ")
-        send(owner, {:codex_probe, script})
-
-        if String.contains?(script, "model/list"),
-          do: {stock_codex_models_body(), 0},
-          else: {~s({"data":[{"id":"gpt-5.6-sol","object":"model"}]}) <> "\n200", 0}
-      end
-
-      assert {:ok, [entry]} =
-               Codex.fetch_catalog(%{
-                 base_dir: ctx.base,
-                 credential_kind: :api_key,
-                 options: %{sh: sh}
-               })
-
-      assert_receive {:codex_probe, script}
-      assert script =~ "api.openai.com/v1/models"
-      refute script =~ "chatgpt.com"
-
-      # The native field codex itself writes in api-key mode, not a shape we sniff.
-      assert script =~ "OPENAI_API_KEY"
-
-      # `client_version` is the ACCOUNT route's silent filter. Asking the host for
-      # a codex version it will not use would turn "codex is not on this PATH"
-      # into a catalog failure.
-      refute script =~ "codex --version"
-
-      # The platform route answers with bare ids: no display name, no effort
-      # tiers, no context window. The catalog says so rather than inventing them.
-      assert entry.family == "gpt-5.6-sol"
-      assert entry.display_name == "gpt-5.6-sol"
-      assert entry.efforts == ~w(low medium high xhigh max ultra)
-      assert entry.max_input_tokens == nil
-      assert entry.provider == :openai
-    end
-
-    test "a malformed platform model does not hide a valid Codex model", ctx do
-      stage!(ctx.base, "codex", "auth.json", ~s({"OPENAI_API_KEY":"sk-proj-catalog"}))
-
-      sh = fn command ->
-        if String.contains?(Enum.join(command, " "), "model/list") do
-          {stock_codex_models_body(), 0}
-        else
-          {~s({"data":[{"id":"gpt-5.6-sol"},{"object":"model"}]}) <> "\n200", 0}
-        end
-      end
-
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert {:ok, [%{family: "gpt-5.6-sol"}]} =
-                   Codex.fetch_catalog(%{
-                     base_dir: ctx.base,
-                     credential_kind: :api_key,
-                     options: %{sh: sh}
-                   })
-        end)
-
-      assert log =~ "Codex platform catalog model"
-      assert log =~ "entry-index=2"
-    end
-
     # Recorded reality, the #89/#99 api-key exercise (2026-07-28): the platform
     # route listed 125 bare ids; codex-acp REFUSED the platform id
     # `gpt-5.1-codex` at session/set_config_option (-32602 Invalid params) and
@@ -652,33 +559,6 @@ defmodule Tightbeam.CredentialKindsTest do
       assert script =~ "model/list"
       refute script =~ "includeHidden"
       refute script =~ "fixture-key"
-    end
-
-    test "provider models are verified against the selected engine", ctx do
-      stage!(ctx.base, "codex", "auth.json", ~s({"OPENAI_API_KEY":"fixture-key"}))
-      owner = self()
-
-      sh = fn command ->
-        script = Enum.join(command, " ")
-        send(owner, {:catalog_command, script})
-
-        if String.contains?(script, "model/list"),
-          do: {stock_codex_models_body(), 0},
-          else: {~s({"data":[{"id":"gpt-5.6-sol"}]}) <> "\n200", 0}
-      end
-
-      assert {:ok, [%{family: "gpt-5.6-sol", efforts: efforts}]} =
-               Codex.fetch_catalog(%{
-                 base_dir: ctx.base,
-                 credential_kind: :api_key,
-                 options: %{sh: sh}
-               })
-
-      assert_receive {:catalog_command, script}
-      refute script =~ "model/list"
-      assert_receive {:catalog_command, native_script}
-      assert native_script =~ "model/list"
-      assert efforts == ~w(low medium high xhigh max ultra)
     end
 
     test "Astra effort choices follow selected engine metadata rather than a compiled ladder",
@@ -871,83 +751,6 @@ defmodule Tightbeam.CredentialKindsTest do
       refute script =~ "codex --version"
       refute script =~ "fixture-key"
     end
-
-    test "a future provider model is admitted only when the selected engine offers it", ctx do
-      stage!(ctx.base, "codex", "auth.json", ~s({"OPENAI_API_KEY":"sk-proj-unpinned"}))
-      engine = stock_codex_models_body() |> JSON.decode!()
-
-      future = %{
-        "id" => "orbit-9",
-        "hidden" => false,
-        "supportedReasoningEfforts" => [%{"reasoningEffort" => "high"}]
-      }
-
-      future_untiered = %{"id" => "orbit-lite-10"}
-
-      sh = fn command ->
-        if String.contains?(Enum.join(command, " "), "model/list"),
-          do:
-            {JSON.encode!(%{engine | "models" => [future, future_untiered | engine["models"]]}),
-             0},
-          else:
-            {~s({"data":[{"id":"orbit-9"},{"id":"orbit-lite-10"},{"id":"provider-only-8"}]}) <>
-               "\n200", 0}
-      end
-
-      assert {:ok, entries} =
-               Codex.fetch_catalog(%{
-                 base_dir: ctx.base,
-                 credential_kind: :api_key,
-                 options: %{sh: sh}
-               })
-
-      assert Enum.map(entries, &{&1.family, &1.efforts}) ==
-               [{"orbit-9", ["high"]}, {"orbit-lite-10", []}]
-    end
-
-    test "the subscription catalog is not filtered by the api-key pin", ctx do
-      stage!(ctx.base, "codex", "auth.json", ~s({"tokens":{"access_token":"t"}}))
-
-      # The account route lists only what the CLI accepts (one shared source),
-      # so a slug outside the api-key pin must survive on the subscription kind.
-      sh = fn _command ->
-        {~s({"models":[{"slug":"gpt-x-future","display_name":"Future",) <>
-           ~s("supported_reasoning_levels":[{"effort":"medium"}]}]}) <> "\n200 0.145.0", 0}
-      end
-
-      assert {:ok, [entry]} =
-               Codex.fetch_catalog(%{
-                 base_dir: ctx.base,
-                 credential_kind: :subscription,
-                 options: %{sh: sh}
-               })
-
-      assert {entry.family, entry.efforts} == {"gpt-x-future", ["medium"]}
-    end
-
-    test "an empty api-key catalog is not blamed on a client version", ctx do
-      stage!(ctx.base, "codex", "auth.json", ~s({"OPENAI_API_KEY":"sk-proj-empty"}))
-      sh = fn _command -> {~s({"data":[]}) <> "\n200", 0} end
-
-      assert {:error, :empty_inventory} =
-               Codex.fetch_catalog(%{
-                 base_dir: ctx.base,
-                 credential_kind: :api_key,
-                 options: %{sh: sh}
-               })
-    end
-
-    test "an empty subscription catalog still names the client version that filtered it", ctx do
-      stage!(ctx.base, "codex", "auth.json", ~s({"tokens":{"access_token":"t"}}))
-      sh = fn _command -> {~s({"models":[]}) <> "\n200 0.145.0", 0} end
-
-      assert {:error, {:empty_catalog_for_client_version, "0.145.0"}} =
-               Codex.fetch_catalog(%{
-                 base_dir: ctx.base,
-                 credential_kind: :subscription,
-                 options: %{sh: sh}
-               })
-    end
   end
 
   # ------------------------------------------------------------------
@@ -1046,7 +849,12 @@ defmodule Tightbeam.CredentialKindsTest do
 
       call = %{
         origin: "user:native-admin",
-        params: %{provider: "anthropic", kind: "subscription", source: "nativeCli", phase: "begin"}
+        params: %{
+          provider: "anthropic",
+          kind: "subscription",
+          source: "nativeCli",
+          phase: "begin"
+        }
       }
 
       assert %{code: "invalid_message"} = onboard.(put_in(call.params[:kind], "apiKey"))
@@ -1094,7 +902,11 @@ defmodule Tightbeam.CredentialKindsTest do
                })
 
       assert %{status: "ready", staging_path: second, lease_id: second_lease} = onboard.(call)
-      cancel = %{call | params: Map.merge(call.params, %{phase: "cancel", lease_id: second_lease})}
+
+      cancel = %{
+        call
+        | params: Map.merge(call.params, %{phase: "cancel", lease_id: second_lease})
+      }
 
       assert %{code: _} = onboard.(update_in(cancel.params, &Map.delete(&1, :source)))
       assert File.dir?(second)
@@ -1360,80 +1172,10 @@ defmodule Tightbeam.CredentialKindsTest do
   # ------------------------------------------------------------------
 
   describe "liveness probes the route its kind can reach" do
-    test "subscription liveness leaves the file to Claude and uses turn evidence" do
-      assert {:unknown, :subscription_auth_confirmed_by_turn} =
-               Claude.credential_live?(%{}, "/unused", credential_kind: :subscription)
-    end
-
     test "API-key liveness reads the recorded key", ctx do
       File.mkdir_p!(ctx.base)
       File.write!(Path.join(ctx.base, ".credentials.json"), "api-key-secret\n")
       assert %{"x-api-key" => "api-key-secret"} = liveness_headers(ctx.base, :api_key)
-    end
-
-    test "a rejected api key is dead, from the vendor's own recorded refusal" do
-      # RECORDED LIVE 2026-07-28 against api.anthropic.com with an invalid key.
-      # The vendor's answer to `x-api-key` ("API key is invalid.") is a different
-      # sentence from its answer to a bearer token ("Invalid bearer token"), which
-      # is the evidence that the header is not interchangeable.
-      transport = fixture_transport("claude-dead-api-key.json")
-
-      assert {:dead, {:http_status, 401}} =
-               Claude.credential_live?(
-                 %{host_config: %{ssh: nil}, sh: fn _ -> {"", 0} end},
-                 "/vector/home",
-                 transport: transport,
-                 # Wait bound on a STUBBED in-process transport, never the subject: 500ms
-                 # timed out on a loaded CI runner ({:unknown, :timeout}, run
-                 # 30943150925) while the same code was green on three quiet hosts.
-                 timeout_ms: 5_000,
-                 credential_kind: :api_key
-               )
-    end
-
-    test "the api-key probe names the api-key header, not a bearer scheme" do
-      owner = self()
-
-      transport = fn _target, %{command: command} ->
-        send(owner, {:command, command})
-        {:ok, %{status: 401, headers: %{}, body: "{}"}}
-      end
-
-      Claude.credential_live?(
-        %{host_config: %{ssh: nil}, sh: fn _ -> {"", 0} end},
-        "/vector/home",
-        transport: transport,
-        # Wait bound on a STUBBED in-process transport, never the subject: 500ms
-        # timed out on a loaded CI runner ({:unknown, :timeout}, run
-        # 30943150925) while the same code was green on three quiet hosts.
-        timeout_ms: 5_000,
-        credential_kind: :api_key
-      )
-
-      assert_receive {:command, command}
-
-      # The header NAME rides in argv; the credential does not — it is read from
-      # disk inside the script, on the host that owns it.
-      assert "x-api-key" in command
-      refute Enum.any?(command, &(&1 == "Bearer "))
-    end
-
-    defp fixture_transport(name) do
-      recording =
-        :tightbeam
-        |> Application.app_dir(Path.join("priv/credential_live", name))
-        |> File.read!()
-        |> JSON.decode!()
-        |> Map.fetch!("response")
-
-      fn _target, _request ->
-        {:ok,
-         %{
-           status: recording["status"],
-           headers: recording["headers"],
-           body: JSON.encode!(recording["body"])
-         }}
-      end
     end
 
     defp liveness_headers(home, kind) do

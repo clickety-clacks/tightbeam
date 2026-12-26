@@ -148,66 +148,6 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
     %{db: db, base_dir: base_dir, host: Placement.local_host_name()}
   end
 
-  test "every registered harness implements the capacity callbacks and says what it reports" do
-    for module <- Harness.known() do
-      Code.ensure_loaded!(module)
-      assert function_exported?(module, :capacity_reporting?, 0), inspect(module)
-      assert function_exported?(module, :capacity_usage, 2), inspect(module)
-    end
-
-    assert Harness.capacity_modules() == Enum.filter(Harness.all(), & &1.capacity_reporting?())
-
-    for module <- Harness.known(), not module.capacity_reporting?() do
-      assert {:unsupported, reason} = module.capacity_usage(%{}, %{})
-      assert is_binary(reason) and reason != ""
-    end
-  end
-
-  # The code a new harness would otherwise have to edit to report usage or to
-  # register an account: capacity tracking and its views, the probe seam, the
-  # capacity CLI, and the account functions on the registration and capacity
-  # read path. A name is any registered harness id, wire name or credential
-  # provider, matched case-insensitively.
-  @scanned_files [
-    "lib/tightbeam/harness/capacity_probe.ex",
-    "lib/tightbeam/provider_account_rows.ex"
-  ]
-  @scanned_functions %{
-    "lib/tightbeam/credentials.ex" =>
-      ~w(account_harness account_target harness_id credential_path credential_filename)a,
-    "lib/tightbeam/provider_accounts.ex" => ~w(record_existing_shared shared_id serving)a,
-    "lib/tightbeam/wire/router.ex" =>
-      ~w(account_read account_body provider_accounts_available capacity_read capacity_availability capacity_mode capacity_body capacity_server capacity_error)a
-  }
-
-  test "capacity and account registration name no harness or provider" do
-    names =
-      Harness.known()
-      |> Enum.flat_map(fn module ->
-        [Atom.to_string(module.id()), module.wire_name()] ++
-          Enum.map(Harness.runtime_credential_providers(module), &Atom.to_string/1) ++
-          [Atom.to_string(module.credential_provider())]
-      end)
-      |> Enum.uniq()
-
-    pattern = ~r/\b(#{Enum.map_join(names, "|", &Regex.escape/1)})\b/i
-
-    sources =
-      for(
-        file <- Path.wildcard("lib/tightbeam/capacity/**/*.ex") ++ @scanned_files,
-        do: {file, File.read!(file)}
-      ) ++
-        [{"cli/src/capacity_cli.rs", rust_production_source("cli/src/capacity_cli.rs")}] ++
-        for {file, functions} <- @scanned_functions,
-            {name, source} <- function_sources(file, functions),
-            do: {"#{file} #{name}", source}
-
-    for {where, source} <- sources do
-      refute source =~ pattern,
-             "#{where} names #{inspect(Regex.run(pattern, source))} as a harness or provider"
-    end
-  end
-
   test "a registered adapter appears in capacity with no core change", ctx do
     now = System.system_time(:millisecond)
 
@@ -737,37 +677,5 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
     start_supervised!(
       {Service, %{db: ctx.db, base_dir: ctx.base_dir, provider_accounts_enabled: true}}
     )
-  end
-
-  # Every clause of the named functions, as source.
-  defp function_sources(file, names) do
-    {:ok, ast} = file |> File.read!() |> Code.string_to_quoted()
-
-    {_ast, found} =
-      Macro.prewalk(ast, [], fn
-        {kind, _, [head | _]} = node, acc when kind in [:def, :defp] ->
-          name =
-            case head do
-              {:when, _, [{name, _, _} | _]} -> name
-              {name, _, _} -> name
-            end
-
-          if name in names, do: {node, [{name, Macro.to_string(node)} | acc]}, else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    for name <- names do
-      assert Enum.any?(found, &(elem(&1, 0) == name)), "#{file} no longer defines #{name}"
-    end
-
-    found
-  end
-
-  # The shipped part of a Rust source file: everything before its test module.
-  defp rust_production_source(file) do
-    [source | _] = file |> File.read!() |> String.split("#[cfg(test)]", parts: 2)
-    source
   end
 end

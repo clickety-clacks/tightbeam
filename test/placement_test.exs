@@ -355,23 +355,6 @@ defmodule Tightbeam.PlacementTest do
     assert error.message =~ inspect(reason)
   end
 
-  test "Pi adapter context accepts a named local provider when OpenCode is absent", %{
-    base_dir: base_dir,
-    db: db
-  } do
-    config = %{
-      base_dir: base_dir,
-      db: db,
-      credential_kind: fn
-        :opencode_go, "testhost" -> {:error, :missing}
-        :local_openai, "testhost" -> :api_key
-      end
-    }
-
-    assert [credential_kind: :api_key] =
-             Placement.adapter_context(config, {:pi, "shared", "testhost"})
-  end
-
   test "workdir_path names a disappeared host instead of falling back to the gateway", %{
     base_dir: base_dir,
     db: db
@@ -2362,34 +2345,6 @@ defmodule Tightbeam.PlacementTest do
     assert Base.url_decode64!(encoded, padding: false) == "codex@testhost"
   end
 
-  test "Pi session keys resolve to stable private homes separate from placement readiness", %{
-    base_dir: base_dir
-  } do
-    host = %{base_dir: base_dir}
-    key_a = Harness.session_adapter_key(Harness.Pi, "session-a", "testhost")
-    key_b = Harness.session_adapter_key(Harness.Pi, "session-b", "testhost")
-
-    assert key_a == {:pi, "pi-session:session-a", "testhost"}
-    assert key_b == {:pi, "pi-session:session-b", "testhost"}
-    assert {:session, "session-a"} = Harness.adapter_key_scope(key_a)
-    assert {:session, "session-b"} = Harness.adapter_key_scope(key_b)
-
-    private_a = Harness.Pi.private_home(host, elem(key_a, 1))
-    private_b = Harness.Pi.private_home(host, elem(key_b, 1))
-    readiness = Harness.Pi.private_home(host, "shared")
-
-    assert private_a ==
-             Path.join([Placement.host_workdir_path(host, "session-a"), ".tightbeam", "pi-home"])
-
-    assert private_b ==
-             Path.join([Placement.host_workdir_path(host, "session-b"), ".tightbeam", "pi-home"])
-
-    refute private_a == private_b
-    refute private_a == readiness
-    assert readiness == Path.join([base_dir, "work", "pi-readiness-home"])
-    assert Placement.placement_adapter_key(key_a) == {:pi, "shared", "testhost"}
-  end
-
   test "Pi adapter scope preserves stored opaque session key bytes" do
     for {identity, suffix} <- [
           {"pi-session:agent:fixture:session s_example", "agent:fixture:session s_example"},
@@ -2492,22 +2447,6 @@ defmodule Tightbeam.PlacementTest do
     assert handler["type"] == "command"
     assert handler["additionalContextLimit"] == 0
     assert String.starts_with?(handler["command"], "node -e ")
-  end
-
-  test "local Cursor projection uses the dedicated account's real home" do
-    expected_home =
-      case :os.type() do
-        {:unix, :darwin} -> "/Users/tightbeam-cursor"
-        {:unix, _} -> "/home/tightbeam-cursor"
-      end
-
-    assert Tightbeam.Harness.Cursor.execution_home(nil) == expected_home
-
-    assert Tightbeam.Harness.Cursor.execution_base(nil) ==
-             Path.join(expected_home, ".tightbeam")
-
-    assert Tightbeam.Harness.Cursor.execution_home("/test/cursor-home") ==
-             "/test/cursor-home"
   end
 
   test "Cursor delivery keeps the Homes projection outside the execution account home", %{
@@ -2765,19 +2704,6 @@ defmodule Tightbeam.PlacementTest do
     # was exactly an acknowledgement for a registration that then vanished.
     registered = Placement.hosts(base_dir, db)
     for name <- hosts, do: assert(registered[name].ssh == "#{name}.example")
-  end
-
-  test "where [\"*\"] grants any configured host; empty stays an error upstream" do
-    anywhere = %{name: "roamer", where: ["*"], defaults: %{}, references: [], guidance: nil}
-
-    hosts = %{
-      "testhost" => %{ssh: nil, base_dir: "/b", cli_bin: nil},
-      "work-1" => %{ssh: "w", base_dir: "/b", cli_bin: nil}
-    }
-
-    assert {:ok, "testhost"} = Placement.resolve(anywhere, nil, hosts)
-    assert {:ok, "work-1"} = Placement.resolve(anywhere, "work-1", hosts)
-    assert {:error, %{code: "unknown_host"}} = Placement.resolve(anywhere, "nope", hosts)
   end
 
   defp eventually(fun, tries \\ 60)

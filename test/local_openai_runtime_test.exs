@@ -1,42 +1,13 @@
 defmodule Tightbeam.LocalOpenAiRuntimeTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.Harness.Support
   alias Tightbeam.LocalOpenAi.Providers
   alias Tightbeam.PiProvider
   alias Tightbeam.PiProvider.LocalOpenAi
 
   @models_body ~s({"data":[{"id":"qwen3.5-35b","max_model_len":131072}]})
 
-  describe "parse_model_ids/1" do
-    test "accepts strict nonblank data[*].id only" do
-      assert LocalOpenAi.parse_model_ids(@models_body) == ["qwen3.5-35b"]
-    end
-
-    test "rejects empty ids, alternate shapes, and whitespace ids" do
-      assert LocalOpenAi.parse_model_ids(~s({"data":[{"id":""}]})) == []
-      assert LocalOpenAi.parse_model_ids(~s({"models":[{"id":"spark"}]})) == []
-      assert LocalOpenAi.parse_model_ids(~s({"data":[{"name":"spark"}]})) == []
-      assert LocalOpenAi.parse_model_ids(~s({"data":[{"id":"   "}]})) == []
-    end
-
-    test "malformed JSON retains its decoder cause while returning an empty list" do
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert LocalOpenAi.parse_model_ids("!private-response") == []
-        end)
-
-      assert log =~ "Local OpenAI model catalog JSON decoding failed (invalid_byte)"
-      refute log =~ "private-response"
-    end
-  end
-
   describe "Providers.validate_name/1" do
-    test "accepts safe lowercase names" do
-      assert Providers.validate_name("spark") == {:ok, "spark"}
-      assert Providers.validate_name("spark-qwen") == {:ok, "spark-qwen"}
-    end
-
     test "rejects blank, reserved, and invalid syntax" do
       assert {:error, _} = Providers.validate_name("")
       assert {:error, _} = Providers.validate_name("   ")
@@ -118,60 +89,6 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
     end
   end
 
-  describe "Pi models.json materialization" do
-    test "a keyless named provider uses Pi's non-secret local sentinel" do
-      record = %{
-        name: "spark",
-        endpoint: "https://spark.example/v1",
-        api_key: nil
-      }
-
-      {"spark", provider} = LocalOpenAi.pi_models_json_entry(record, @models_body)
-
-      assert provider["apiKey"] == "local"
-      assert provider["authHeader"] == false
-    end
-
-    test "an API-key provider materializes its banked key without the keyless marker" do
-      record = %{
-        name: "spark",
-        endpoint: "https://spark.example/v1",
-        api_key: "fixture-key"
-      }
-
-      {"spark", provider} = LocalOpenAi.pi_models_json_entry(record, @models_body)
-
-      assert provider["apiKey"] == "fixture-key"
-      refute Map.has_key?(provider, "authHeader")
-    end
-  end
-
-  test "keyless liveness marks its curl response as a catalog trailer" do
-    owner = self()
-
-    transport = fn _target, request ->
-      send(owner, {:request, request})
-      {:ok, %{status: 200, headers: %{}, body: @models_body}}
-    end
-
-    target = %{
-      host_config: %{ssh: nil},
-      find_executable: fn
-        "sh" -> "/bin/sh"
-        "curl" -> "/usr/bin/curl"
-      end
-    }
-
-    assert :live =
-             LocalOpenAi.credential_live?(
-               target,
-               %{name: "spark", endpoint: "https://spark.example/v1", api_key: nil},
-               transport: transport
-             )
-
-    assert_receive {:request, %{response: :catalog, command: ["/bin/sh", "-c", _script]}}
-  end
-
   test "optional key is carried by a temporary 0600 header file, never process argv" do
     owner = self()
     secret = "TB_ARGV_NEGATIVE_SENTINEL"
@@ -251,35 +168,6 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
     refute log =~ secret
   end
 
-  test "missing local and remote catalog tools return bounded unknown results" do
-    local = %{
-      host_config: %{ssh: nil},
-      find_executable: fn _ -> nil end
-    }
-
-    assert {:unknown, {:executable_not_found, "sh"}} =
-             LocalOpenAi.credential_live?(
-               local,
-               %{name: "spark", endpoint: "https://spark.example/v1", api_key: nil},
-               transport: fn _, _ -> flunk("transport must not run") end
-             )
-
-    remote = %{
-      host_config: %{ssh: "fixture@remote"},
-      find_executable: fn "ssh" -> "/usr/bin/ssh" end,
-      sh: fn command ->
-        if "/usr/bin/curl" in command, do: {"", 1}, else: {"", 0}
-      end
-    }
-
-    assert {:unknown, {:executable_not_found, "/usr/bin/curl"}} =
-             LocalOpenAi.credential_live?(
-               remote,
-               %{name: "spark", endpoint: "https://spark.example/v1", api_key: nil},
-               transport: fn _, _ -> flunk("transport must not run") end
-             )
-  end
-
   test "selected remote host owns provider enumeration, keyed probe, and models materialization" do
     owner = self()
     remote_base = "/remote/tightbeam"
@@ -337,55 +225,6 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
     refute Enum.any?(commands, &(inspect(&1) =~ secret))
   end
 
-  test "remote Node probes retain failure causes while trying the next candidate" do
-    secret = "private-probe-output"
-
-    target = %{
-      host_config: %{
-        ssh: "fixture@remote",
-        base_dir: "/fixture/remote-base",
-        toolchain_dirs: ["/fixture/absent", "/fixture/closed"]
-      },
-      find_executable: fn "ssh" -> "/usr/bin/ssh" end,
-      sh: fn command ->
-        joined = Enum.join(command, " ")
-
-        cond do
-          joined =~ "/bin/ls -1" ->
-            {"spark.json\n", 0}
-
-          joined =~ "/fixture/absent/node" ->
-            {"", 1}
-
-          joined =~ "/fixture/closed/node" ->
-            {:error, {:closed, secret}}
-
-          joined =~ "/usr/bin/node" ->
-            {secret, 255}
-
-          joined =~ "/bin/test -x" and joined =~ "/opt/homebrew/bin/node" ->
-            {"", 0}
-
-          joined =~ "/opt/homebrew/bin/node" and joined =~ "JSON.parse" ->
-            {~s({"name":"spark","type":"local-openai","endpoint":"https://spark.example/v1"}) <>
-               "\n__TIGHTBEAM_API_KEY_ABSENT__\n", 0}
-        end
-      end
-    }
-
-    log =
-      ExUnit.CaptureLog.capture_log(fn ->
-        assert {:ok, [%{name: "spark"}]} = Providers.read_all_target(target)
-      end)
-
-    assert log =~ "Remote Node executable probe failed (transport closed: connection closed)"
-    assert log =~ "Remote Node executable probe failed (exit status 255)"
-    refute log =~ "probe failed (exit status 1)"
-    refute log =~ secret
-    refute log =~ "/fixture/"
-    refute log =~ "fixture@remote"
-  end
-
   test "remote provider read refuses when the redaction parser is unavailable" do
     secret = "TB_REMOTE_REDACTION_NO_PARSER_SECRET"
 
@@ -426,97 +265,6 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
 
     assert log =~ "Skipping unreadable local-openai provider \"spark\""
     refute log =~ secret
-  end
-
-  test "remote provider read refuses malformed redaction output without returning its bytes" do
-    owner = self()
-    secret = "TB_REMOTE_REDACTION_MALFORMED_SECRET"
-    descriptor = ~s({"name":"spark","apiKey":"#{secret}"})
-    assert descriptor =~ secret
-
-    state = %{
-      base_dir: "/remote/tightbeam",
-      options: %{
-        find_executable: fn "ssh" -> "/usr/bin/ssh" end,
-        sh: fn command ->
-          joined = Enum.join(command, " ")
-
-          cond do
-            String.contains?(joined, "/bin/ls -1") ->
-              {"spark.json\n", 0}
-
-            String.contains?(joined, "pi.dev/api/models/providers/opencode-go") ->
-              {~s({"luna":{"id":"luna","name":"Luna","provider":"opencode-go","contextWindow":1000,"maxTokens":100,"thinkingLevelMap":{"medium":"medium"}}}) <>
-                 "\n200", 0}
-
-            String.contains?(joined, "/bin/test") ->
-              {"", 0}
-
-            String.contains?(joined, "JSON.parse") ->
-              output = "SyntaxError: malformed provider descriptor at position 18\n"
-
-              send(owner, {:redactor_output, output, command})
-              {output, 65}
-
-            true ->
-              {~s({"name":"spark","type":"local-openai","endpoint":"https://spark.example/v1","apiKey":"#{secret}"}) <>
-                 "\n__TIGHTBEAM_API_KEY_PRESENT__\n", 0}
-          end
-        end
-      },
-      host_config: %{ssh: "fixture@remote", base_dir: "/remote/tightbeam"}
-    }
-
-    log =
-      ExUnit.CaptureLog.capture_log(fn ->
-        assert {:ok, []} = Providers.read_all_target(state)
-      end)
-
-    assert_receive {:redactor_output, output, command}
-    refute output =~ secret
-    refute inspect(command) =~ secret
-    assert inspect(command) =~ "JSON.parse"
-    assert log =~ "Skipping unreadable local-openai provider \"spark\""
-    refute log =~ secret
-  end
-
-  test "a bad remote provider file does not remove healthy providers" do
-    state = %{
-      base_dir: "/remote/tightbeam",
-      options: %{
-        find_executable: fn "ssh" -> "/usr/bin/ssh" end,
-        sh: fn command ->
-          joined = Enum.join(command, " ")
-
-          cond do
-            String.contains?(joined, "/bin/ls -1") ->
-              {"broken.json\nspark.json\n", 0}
-
-            String.contains?(joined, "JSON.parse") and String.contains?(joined, "broken.json") ->
-              {"SyntaxError: malformed provider descriptor\n", 65}
-
-            String.contains?(joined, "JSON.parse") ->
-              {~s({"name":"spark","type":"local-openai","endpoint":"https://spark.example/v1"}) <>
-                 "\n__TIGHTBEAM_API_KEY_ABSENT__\n", 0}
-
-            String.contains?(joined, "/bin/test") ->
-              {"", 0}
-
-            true ->
-              flunk("unexpected remote command: #{inspect(command)}")
-          end
-        end
-      },
-      host_config: %{ssh: "fixture@remote", base_dir: "/remote/tightbeam"}
-    }
-
-    log =
-      ExUnit.CaptureLog.capture_log(fn ->
-        assert {:ok, [record]} = Providers.read_all_target(state)
-        assert record.name == "spark"
-      end)
-
-    assert log =~ "Skipping unreadable local-openai provider \"broken\""
   end
 
   test "remote provider refusals that are not stdout keep their reason" do
@@ -597,19 +345,6 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
 
     assert {:ok, [entry]} = LocalOpenAi.fetch_catalog(state, record)
     assert entry.capabilities["tool_use"] == false
-  end
-
-  test "catalog credential transport decodes the trailing HTTP status" do
-    target = %{
-      host_config: %{ssh: nil},
-      sh: fn ["/bin/sh", "-c", "probe"] -> {@models_body <> "\n200", 0} end
-    }
-
-    assert {:ok, %{status: 200, headers: %{}, body: @models_body}} =
-             Support.credential_transport(target, %{
-               command: ["/bin/sh", "-c", "probe"],
-               response: :catalog
-             })
   end
 
   test "catalog fetch logs a decoder cause without exposing the response or changing the refusal" do

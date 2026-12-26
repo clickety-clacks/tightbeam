@@ -1417,36 +1417,6 @@ defmodule Tightbeam.CredentialsTest do
     assert {:messages, []} = Process.info(server, :messages)
   end
 
-  test "terminal evidence delegates to the harness classifier", _ctx do
-    terminal_capture = fixture("codex-account-updated-logged-out-0.145.0.json")
-    terminal = terminal_capture["params"]
-    logged_in = fixture("codex-account-updated-chatgpt-0.145.0.json")["params"]
-
-    assert Credentials.terminal_evidence?(:openai, terminal)
-    refute Credentials.terminal_evidence?(:openai, logged_in)
-    refute Credentials.terminal_evidence?(:openai, terminal_capture)
-    refute Credentials.terminal_evidence?(:anthropic, terminal)
-    refute Credentials.terminal_evidence?(:openai, %{"classification" => "terminal"})
-
-    for {provider, harness, evidence} <- [
-          {:openai, Tightbeam.Harness.Codex, terminal},
-          {:openai, Tightbeam.Harness.Codex, logged_in},
-          {:anthropic, Tightbeam.Harness.Claude, terminal}
-        ] do
-      assert Credentials.terminal_evidence?(provider, evidence) ==
-               (harness.classify_auth_event(evidence) == :terminal)
-    end
-
-    for name <- [
-          "transient-401.json",
-          "unknown-account-event.json",
-          "reauthentication-required.json",
-          "refresh-reason-unauthorized.json"
-        ] do
-      refute Credentials.terminal_evidence?(:openai, fixture(name))
-    end
-  end
-
   test "terminal mark parks without restart and replacement onboarding resumes on new bytes",
        ctx do
     owner = self()

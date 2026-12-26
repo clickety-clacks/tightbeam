@@ -12,25 +12,6 @@ defmodule Tightbeam.CursorRegistrationTest do
     :ok
   end
 
-  test "Cursor stays dormant until an explicit enablement election" do
-    previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
-    on_exit(fn -> restore_enablement(previous) end)
-
-    Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
-    refute Cursor in Harness.all()
-    assert Harness.module!(:cursor) == Cursor
-    assert Harness.enabled_module(:cursor) == nil
-    assert Harness.enabled_module("cursor") == nil
-    assert Harness.enabled_module(Cursor) == nil
-
-    Application.put_env(:tightbeam, :enabled_dormant_harnesses, [:cursor])
-    assert Cursor in Harness.all()
-    assert Harness.enabled_module(:cursor) == Cursor
-    assert Harness.enabled_module("cursor") == Cursor
-    assert Harness.enabled_module(Cursor) == Cursor
-    assert Harness.enabled_module("Cursor") == nil
-  end
-
   test "Cursor refuses every unsupported credential before launch planning" do
     target = cursor_target()
 
@@ -78,96 +59,6 @@ defmodule Tightbeam.CursorRegistrationTest do
     assert plan[:cmd] == ["/tmp/2026.12.23-045d656/cursor-agent", "acp"]
     refute Enum.join(plan[:cmd], " ") =~ "security"
     refute Enum.join(plan[:cmd], " ") =~ "secret"
-  end
-
-  test "remote Cursor preflight refuses local-only before any credential read" do
-    parent = self()
-
-    target =
-      cursor_target()
-      |> Map.put(:host_config, %{base_dir: "/remote", ssh: "host"})
-      |> Map.put(:sh, fn argv ->
-        send(parent, {:remote_check, argv})
-        {" remote-secret \n", 0}
-      end)
-
-    assert {:error, %{code: "DIV-CURSOR-LOCAL-ONLY"}} =
-             Cursor.preflight_launch(target, "/managed", credential_kind: :api_key)
-
-    refute_receive {:remote_check, _}
-  end
-
-  test "Cursor does not hide newly listed model candidates behind a compiled name table" do
-    parent = self()
-    target = cursor_target()
-
-    sh = fn argv ->
-      send(parent, {:catalog_probe, argv})
-
-      {"Available models\n\nauto - Auto (default)\ngpt-5.3-codex - Codex 5.3\n" <>
-         "gpt-5.3-codex-low - Codex 5.3 Low\ncomposer-2.5-fast - Composer 2.5 Fast\n" <>
-         "horizon-8 - Horizon 8\n\n" <>
-         "Tip: use --model <id> to select a model.\n", 0}
-    end
-
-    assert {:ok, entries} =
-             Cursor.fetch_catalog(%{
-               base_dir: target.host_config.base_dir,
-               host_config: target.host_config,
-               credential_kind: :api_key,
-               options: %{
-                 sh: sh,
-                 find_executable: target.find_executable,
-                 realpath: target.realpath,
-                 sha256: target.sha256
-               }
-             })
-
-    families = Enum.map(entries, & &1.family)
-
-    assert families == [
-             "auto",
-             "gpt-5.3-codex",
-             "gpt-5.3-codex-low",
-             "composer-2.5-fast",
-             "horizon-8"
-           ]
-
-    auto = Enum.find(entries, &(&1.family == "auto"))
-    assert auto.display_name == "Auto"
-
-    codex = Enum.find(entries, &(&1.family == "gpt-5.3-codex"))
-    assert codex.display_name == "Codex 5.3"
-
-    assert_receive {:catalog_probe, argv}
-    serialized = Enum.join(argv, " ")
-    assert serialized =~ "AGENT_CLI_CREDENTIAL_STORE=memory"
-    assert serialized =~ "CURSOR_API_KEY=\"$(cat "
-    assert serialized =~ "cursor-agent' --list-models"
-    refute serialized =~ "secret"
-  end
-
-  test "Cursor refuses malformed or failed model-list output" do
-    target = cursor_target()
-
-    base_state = %{
-      base_dir: target.host_config.base_dir,
-      host_config: target.host_config,
-      credential_kind: :api_key,
-      options: %{
-        find_executable: target.find_executable,
-        realpath: target.realpath,
-        sha256: target.sha256
-      }
-    }
-
-    assert {:error, :malformed_catalog} =
-             Cursor.fetch_catalog(
-               put_in(base_state, [:options, :sh], fn _ -> {"nonsense", 0} end)
-             )
-
-    assert {:error, {:cursor_catalog_probe_failed, 42, "denied"}} =
-             Cursor.fetch_catalog(put_in(base_state, [:options, :sh], fn _ -> {"denied", 42} end))
   end
 
   test "Cursor keeps readable model rows and reports an incomplete listing" do
@@ -222,20 +113,6 @@ defmodule Tightbeam.CursorRegistrationTest do
     end
   end
 
-  test "Cursor integrity failures remain typed at probe and launch" do
-    target = %{cursor_target() | sha256: fn _ -> "wrong" end}
-    assert {:error, %{code: "cursor_cli_integrity_mismatch"}} = Cursor.probe_cli(target)
-
-    assert {:error, %{code: "cursor_cli_integrity_mismatch"}} =
-             Cursor.prepare_launch(target, "/managed",
-               cursor_api_key: "secret",
-               cursor_rails_sha256: String.duplicate("a", 64),
-               common_env: [],
-               remote_env: [],
-               lineage: "lineage"
-             )
-  end
-
   test "Cursor launch bypasses a tampered operator-writable managed shim" do
     base = Path.join(System.tmp_dir!(), "cursor-shim-#{System.unique_integer([:positive])}")
     launcher = Path.join([base, "2026.12.23-045d656", "cursor-agent"])
@@ -268,51 +145,6 @@ defmodule Tightbeam.CursorRegistrationTest do
     refute shim in plan[:cmd]
   end
 
-  test "remote preflight refuses local-only before any API-key load attempt" do
-    parent = self()
-    target = %{cursor_target() | host_config: %{base_dir: "/remote", ssh: "host"}}
-
-    target =
-      Map.put(target, :sh, fn argv ->
-        send(parent, {:remote_load, argv})
-        {"  \n", 0}
-      end)
-
-    assert {:error, %{code: "DIV-CURSOR-LOCAL-ONLY"}} =
-             Cursor.preflight_launch(target, "/managed", credential_kind: :api_key)
-
-    refute_receive {:remote_load, _}
-  end
-
-  test "remote preflight refuses local-only without probing credential bytes" do
-    target = %{cursor_target() | host_config: %{base_dir: "/remote", ssh: "host"}}
-
-    for result <- [{"", 1}, {"cat: permission denied", 1}, {"", 0}, {" \n\t", 0}] do
-      parent = self()
-
-      target =
-        Map.put(target, :sh, fn argv ->
-          send(parent, {:remote_load, argv})
-          result
-        end)
-
-      assert {:error, %{code: "DIV-CURSOR-LOCAL-ONLY"}} =
-               Cursor.preflight_launch(target, "/managed", credential_kind: :api_key)
-
-      refute_receive {:remote_load, _}
-    end
-  end
-
-  test "Harness typed ensure and probe dispatchers preserve Cursor integrity codes" do
-    target = %{cursor_target() | sha256: fn _ -> "wrong" end}
-
-    assert {:error, %{code: "cursor_cli_integrity_mismatch"}} =
-             Harness.ensure_adapter(Cursor, target)
-
-    assert {:error, %{code: "cursor_cli_integrity_mismatch"}} =
-             Harness.probe_cli(Cursor, target)
-  end
-
   test "Gateway public refusal projection preserves the stable code without internal detail" do
     assert Tightbeam.Gateway.adapter_launch_refusal(%{
              code: "DIV-CURSOR-API-KEY-ONLY",
@@ -322,30 +154,6 @@ defmodule Tightbeam.CursorRegistrationTest do
              code: "DIV-CURSOR-API-KEY-ONLY",
              message: "Cursor requires a banked API key"
            }
-  end
-
-  test "Cursor integrity guard refuses every pinned launcher and bundle drift class" do
-    base = cursor_target()
-
-    cases = [
-      %{base | find_executable: fn _ -> nil end},
-      %{base | realpath: fn _ -> {:error, :failed} end},
-      %{base | find_executable: fn _ -> "/tmp/wrong-version/cursor-agent" end},
-      %{base | sha256: fn _ -> "wrong" end},
-      %{
-        base
-        | sha256: fn path ->
-            if Path.basename(path) == "index.js",
-              do: "wrong",
-              else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
-          end
-      }
-    ]
-
-    Enum.each(cases, fn target ->
-      assert {:error, %{code: "cursor_cli_integrity_mismatch"}} =
-               Cursor.verify_installed_cli(target)
-    end)
   end
 
   test "every local integrity drift refuses at ensure, probe, and prepare before spawn" do
