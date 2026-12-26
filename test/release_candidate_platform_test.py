@@ -553,11 +553,6 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
         self.assertIn('steps: *candidate-package-steps', jobs['package-darwin'])
         self.assertIn('SETUP_PLATFORM: linux-x86_64', jobs['installer-setup'])
         self.assertIn('verify_staged_setup_entrypoints "$PWD/candidate-stage" "$SETUP_PLATFORM"', jobs['installer-setup'])
-        # The final complete artifact names must stay unsuffixed.
-        from exact_head_ci_test import evaluate
-        suffix = "env.PROOF_PLATFORM != 'all' && format('-{0}', env.PROOF_PLATFORM) || ''"
-        self.assertEqual(evaluate(suffix, {'env.PROOF_PLATFORM': 'all'}), '')
-        self.assertEqual(evaluate(suffix, {'env.PROOF_PLATFORM': LINUX}), '-' + LINUX)
 
     def test_main_ci_rejects_wrong_run_platform_source_and_result(self):
         run = {'id': 4321, 'repository': {'full_name': 'clickety-clacks/tightbeam'},

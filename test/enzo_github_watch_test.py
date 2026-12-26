@@ -163,7 +163,9 @@ class WatchTest(unittest.TestCase):
         watch = self.watch
         visible = "pr.observed-checks-terminal"
         required = "pr.checks-completed"
-        a = {"id": 4, "name": "A", "status": "completed", "conclusion": "failure"}
+        required_a = {"context": "A", "integration_id": 42}
+        required_b = {"context": "B"}
+        a = {"id": 4, "name": "A", "app": {"id": 42}, "status": "completed", "conclusion": "failure"}
         b = {"id": 5, "name": "B", "status": "completed", "conclusion": "success"}
         pending_b = {**b, "status": "queued", "conclusion": None}
 
@@ -171,7 +173,7 @@ class WatchTest(unittest.TestCase):
             def rest(self, endpoint):
                 if "/rules/branches/" in endpoint:
                     return [{"type": "required_status_checks", "parameters": {
-                        "required_status_checks": [{"context": name} for name in self.requirements or []]
+                        "required_status_checks": self.requirements or []
                     }}]
                 if endpoint.endswith("/protection"):
                     raise watch.ReadError("protection unavailable")
@@ -184,13 +186,14 @@ class WatchTest(unittest.TestCase):
         cases = [
             (None, [{**a, "isRequired": True}], {visible, required}, {visible}),
             ([], [a], {visible, required}, {visible}),
-            (["A", "B"], [a], {visible, required}, {visible}),
-            (["A"], [a, pending_b], {visible, required}, {required}),
-            (["A", "B"], [a, b], {visible, required}, {visible, required}),
+            ([required_a, required_b], [a], {visible, required}, {visible}),
+            ([required_a], [a, pending_b], {visible, required}, {required}),
+            ([required_a], [{**a, "conclusion": "unknown"}], {visible, required}, set()),
+            ([required_a, required_b], [a, b], {visible, required}, {visible, required}),
             (None, [], {visible, required}, set()),
             ([], [], {visible, required}, set()),
-            (["A", "B"], [a, b], {visible}, {visible}),
-            (["A", "B"], [a, b], {required}, {required}),
+            ([required_a, required_b], [a, b], {visible}, {visible}),
+            ([required_a, required_b], [a, b], {required}, {required}),
         ]
         for requirements, checks, kinds, expected in cases:
             with self.subTest(requirements=requirements, checks=checks, kinds=kinds):
@@ -205,7 +208,8 @@ class WatchTest(unittest.TestCase):
                     self.assertEqual(post["revision"], HEAD)
                     payload = json.loads(post["observation"])
                     if post["event"] == PREFIX + required:
-                        self.assertEqual(payload["requirements"][0][2][0][-1], "failure")
+                        self.assertEqual(payload["requirements"][0],
+                                         ["A", 42, [["check-run", 4, 42, "failure"]]])
                     else:
                         self.assertEqual(payload["count"], len(checks))
                 initial = fixture.posts.copy()

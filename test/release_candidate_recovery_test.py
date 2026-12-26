@@ -187,12 +187,18 @@ class RecoveryTest(unittest.TestCase):
         return recovery.validate(*(data or fixtures()), REPO, 'main', SHA, workflow=(ROOT / recovery.WORKFLOW).read_text())
 
     def test_completed_test_failure_reuses_the_passed_leg_at_exact_commit(self):
-        plan = self.validate()
-        self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [TEST])
-        self.assertEqual(plan['failed']['darwin-aarch64']['runner'], ['macos-latest'])
-        self.assertEqual(plan['source_sha'], SHA)
-        self.assertEqual(plan['reused'], [{'platform': 'linux-x86_64', 'job_id': 10}])
-        self.assertEqual(plan['target_attempt'], 2)
+        for labels, runner in ((['macos-latest'], ['macos-latest']),
+                               (['self-hosted', 'macOS', 'ARM64', 'tb-macos'], ['self-hosted', 'tb-macos'])):
+            with self.subTest(labels=labels):
+                data = fixtures()
+                darwin = next(job for job in data[1] if job['name'] == 'test darwin-aarch64')
+                darwin['labels'] = labels
+                plan = self.validate(data)
+                self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [TEST])
+                self.assertEqual(plan['failed']['darwin-aarch64']['runner'], runner)
+                self.assertEqual(plan['source_sha'], SHA)
+                self.assertEqual(plan['reused'], [{'platform': 'linux-x86_64', 'job_id': 10}])
+                self.assertEqual(plan['target_attempt'], 2)
 
     def test_cargo_compile_crash_and_incomplete_failure_lists_are_rejected(self):
         for log in (CARGO_LOG.replace('error\x1b[0m: test failed', 'error\x1b[0m: could not compile'),
@@ -284,14 +290,16 @@ class RecoveryTest(unittest.TestCase):
             self.assertIn('candidate-test-recovery-123-2', outputs)
 
     def test_prepare_binds_cargo_coverage_to_git_show_at_the_candidate_sha(self):
-        for complete in (False, True):
-            with self.subTest(complete=complete), tempfile.TemporaryDirectory() as directory:
+        mix_summary = LOG[LOG.index('Finished in'):].split('##[error]Process', 1)[0]
+        passed_mix = mix_summary.replace('1 failure,', '0 failures,')
+        for complete, prefix in ((False, ''), (True, ''), (True, passed_mix)):
+            with self.subTest(complete=complete, passed_mix=bool(prefix)), tempfile.TemporaryDirectory() as directory:
                 workflow = WORKFLOW_TEXT
                 if not complete:
                     workflow = workflow.replace('cargo test --no-fail-fast', 'cargo test')
                 requested = {'darwin-aarch64': [CARGO_TEST]}
                 if complete:
-                    plan, _ = self.prepare(directory, job_log(CARGO_LOG), requested, workflow)
+                    plan, _ = self.prepare(directory, job_log(prefix + CARGO_LOG), requested, workflow)
                     self.assertEqual(plan['failed']['darwin-aarch64']['cargo_targets'],
                                      {CARGO_TEST: ['--bin', 'tightbeam']})
                 else:

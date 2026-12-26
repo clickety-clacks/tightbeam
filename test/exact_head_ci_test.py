@@ -91,8 +91,17 @@ class ExactHeadCI(unittest.TestCase):
 
     def test_checkout_guard_rejects_mismatch(self):
         for name in ('test', 'release'):
-            guard = re.search(
-                r'run: (test .*CI_SOURCE_SHA")', self.jobs[name]).group(1)
+            job = self.jobs[name]
+            checkout = re.search(r'^      - uses: actions/checkout@\S+\n(?:        .*\n)*', job, re.M)
+            self.assertRegex(checkout.group(), r'(?m)^          ref: \$\{\{ env\.CI_SOURCE_SHA \}\}$')
+            verification = re.search(r'^        run: (test .*CI_SOURCE_SHA")$', job, re.M)
+            self.assertLess(checkout.start(), verification.start(), name)
+            # The fixture check reads the checkout before the first Python test.
+            # Release tag verification likewise consumes the checkout before assembly.
+            first_source_use = re.search(
+                r'^[^#\n]*(?:\b(?:test|scripts|packaging)/|run: (?:cargo|mix) |uses: \./)', job, re.M)
+            self.assertLess(verification.start(), first_source_use.start(), name)
+            guard = verification.group(1)
             for actual, expected in [('a' * 40, 0), ('b' * 40, 1)]:
                 with tempfile.TemporaryDirectory(prefix='exact-checkout-') as base:
                     result = subprocess.run(
@@ -148,11 +157,13 @@ class ExactHeadCI(unittest.TestCase):
     def test_docs_dispatch_is_hosted_read_only_and_subject_bound(self):
         job = self.text.split('\n  docs-validation:\n', 1)[1]
         condition = re.search(r'(?m)^    if: (.*)$', job).group(1)
+        full_matrix = re.search(r'(?m)^    if: (.*)$', self.jobs['test']).group(1)
         for event in ('push', 'pull_request', 'merge_group', 'workflow_dispatch'):
             for mode in ('', 'off', 'on'):
-                self.assertEqual(evaluate(condition, {
-                    'github.event_name': event, 'inputs.docs_validation': mode}),
-                    event == 'workflow_dispatch' and mode == 'on')
+                context = {'github.event_name': event, 'inputs.docs_validation': mode}
+                docs_only = event == 'workflow_dispatch' and mode == 'on'
+                self.assertEqual(evaluate(condition, context), docs_only)
+                self.assertEqual(evaluate(full_matrix, context), not docs_only)
         self.assertIn('runs-on: ${{ matrix.os }}', job)
         self.assertIn('os: [ubuntu-latest, macos-latest]', job)
         self.assertNotIn('self-hosted', job)
@@ -174,11 +185,20 @@ class ExactHeadCI(unittest.TestCase):
 
     def test_merge_group_never_packages_or_publishes(self):
         queue_ref = 'refs/heads/gh-readonly-queue/0.1.9/pr-12-' + 'a' * 40
-        condition = re.search(r'(?m)^    if: (.*)$', self.jobs['release']).group(1)
+        push = re.search(r'^  push:\n(?:    .*\n)+', self.text, re.M).group()
+        for key, pattern in (('branches', '0.1.*'), ('tags', 'v*.*.*')):
+            entries = re.search(rf'^    {key}: \[([^\]]*)\]$', push, re.M).group(1)
+            self.assertIn(pattern, [entry.strip().strip("'\"") for entry in entries.split(',')])
+        release = self.jobs['release']
+        self.assertRegex(release, r'(?m)^    needs: test$')
+        self.assertRegex(release, r'(?m)^ +mv "\$f" "[^"\n]*-\$\{CI_SOURCE_SHA::7\}\.tgz"$')
+        condition = re.search(r'(?m)^    if: (.*)$', release).group(1)
         # Packaging refuses the event itself, whatever ref it carries.
         for ref in (queue_ref, 'refs/heads/0.1.9', 'refs/tags/v0.1.9'):
             self.assertFalse(evaluate(condition, {
                 'github.event_name': 'merge_group', 'github.ref': ref}), ref)
+        for ref in ('refs/heads/0.1.9', 'refs/tags/v0.1.9'):
+            self.assertTrue(evaluate(condition, {'github.event_name': 'push', 'github.ref': ref}), ref)
         publish = (WORKFLOW.parent / 'publish-release.yml').read_text()
         self.assertIn('workflow_dispatch:', publish)
         self.assertNotIn('merge_group:', publish)

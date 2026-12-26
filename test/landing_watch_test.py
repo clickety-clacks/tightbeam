@@ -368,6 +368,17 @@ class RunningPath(WatcherCase):
         self.assertEqual(self.keys(), ['landing-fact:example/repo@main:red:tip1:C1'])
         self.assertFalse(any(args[0] == 'wake' for args in self.runner.filed))
 
+        self.runner.filed.clear()
+        self.runner.demand = []
+        self.assertEqual(self.run_once('example/repo@main=pdo:example'), 0)
+        wake, post = self.runner.filed
+        self.assertEqual(wake[0], 'wake')
+        self.assertEqual(wake[wake.index('--role') + 1], 'pdo:example')
+        self.assertEqual(wake[wake.index('--when-fact') + 1], lw.BRANCH_ATTENTION)
+        self.assertEqual(wake[wake.index('--when-scope') + 1], 'example/repo@main')
+        self.assertEqual(post[:4], ['sentinel', 'post', '--event', lw.BRANCH_ATTENTION])
+        self.assertIn('scope=example/repo@main', post)
+
     def test_real_missing_pr_error_is_skipped_and_other_pr_proceeds(self):
         self.github.add(pull(7, checks=[check_run('C1', 'build', 'SUCCESS', required=True)]))
         self.runner.demand = [{'kind': lw.CHECKS_COMPLETED, 'filter': {'scope': [f'example/repo#{n}']}} for n in (8, 7)]

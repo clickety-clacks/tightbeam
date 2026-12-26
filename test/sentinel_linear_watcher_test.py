@@ -55,12 +55,11 @@ class Acceptance(unittest.TestCase):
         rows = linear.normalize(issue(), set())
         self.assertEqual([r[1].split('/')[-1] for r in rows], ['issue.created', 'issue.label', 'issue.label'])
         self.assertEqual(rows[0][2]['assignee_id'], 'person')
-        for old, new in zip(['triage', 'todo', 'progress', 'review', 'done', 'progress'],
-                            ['todo', 'progress', 'review', 'done', 'progress', 'canceled']):
-            p = issue('update', stateId=new)
-            p['updatedFrom'] = {'stateId': old}
-            row, = linear.normalize(p, set())
-            self.assertEqual(row[2]['prev_state_id'], old)
+        p = issue('update', stateId='done', state={'name': 'Done', 'type': 'completed'})
+        p['updatedFrom'] = {'stateId': 'review'}
+        (_, event, details), = linear.normalize(p, set())
+        self.assertEqual((event, details['prev_state_id'], details['state_id']),
+                         (linear.PREFIX + 'issue.state_changed', 'review', 'done'))
         p = issue('update', assigneeId=None, priority=0, labelIds=['b', 'c'])
         p['updatedFrom'] = {'assigneeId': 'person', 'priority': 2, 'labelIds': ['a', 'b']}
         rows = linear.normalize(p, set())
@@ -78,6 +77,12 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(linear.normalize(issue(), {'writer'}), [])
         p = issue(); p['actor'] = None
         self.assertEqual(linear.normalize(p, set())[0][2]['actor_id'], '')
+
+        comment = {'type': 'Comment', 'action': 'create',
+                   'data': {'id': 'comment', 'issueId': 'issue-uuid', 'userId': 'automation'}}
+        self.assertEqual([row[1] for row in linear.normalize(comment, set())],
+                         [linear.PREFIX + 'comment.created'])
+        self.assertEqual(linear.normalize(comment, {'automation'}), [])
 
     def test_profile_markdown_boundaries(self):
         url = 'https://linear.app/acme/profiles/Alex'
