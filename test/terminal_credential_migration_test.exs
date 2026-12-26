@@ -134,6 +134,7 @@ defmodule Tightbeam.TerminalCredentialMigrationTest do
 
     assert [
              @successor,
+             "holder-role-provenance-v1-0118",
              "attest-lifecycle-actor-v1-0117",
              "session-custody-artifact-process-attribution-v1-0117",
              "session-custody-v1-0116",
