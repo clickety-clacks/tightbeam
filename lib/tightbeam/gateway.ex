@@ -1473,7 +1473,11 @@ defmodule Tightbeam.Gateway do
             error
 
           {request, true} ->
-            case Tightbeam.HarklightBriefings.associations(db, call, id) do
+            # An exact request read has no target session. The briefing lookup
+            # uses the authenticated caller session and checks its principal.
+            briefing_call = Map.put(call, :session_key, call[:transport_session_key])
+
+            case Tightbeam.HarklightBriefings.associations(db, briefing_call, id) do
               {:ok, associations} ->
                 %{decision_request: request, harklight_briefings: associations}
 
