@@ -337,6 +337,18 @@ paths = [
   "e2e/vendor_rules_test.exs",
 ]
 
+[area.updates]
+# The built-in tightbeam/updates sentinel wakes Main once per newer published
+# release (e2e/update_sentinel_test.exs).
+paths = [
+  "lib/tightbeam/updates.ex",
+  "lib/tightbeam/sentinels.ex",
+  "lib/tightbeam/sentinel_supervisor.ex",
+  "cli/src/update_watch.rs",
+  "priv/sentinels/**",
+  "e2e/update_sentinel_test.exs",
+]
+
 [area.workdir-other-disk]
 # An agent whose workdir is on another disk, and an agent's recorded artifact
 # kept on a small disk (e2e/workdir_other_disk_test.exs).

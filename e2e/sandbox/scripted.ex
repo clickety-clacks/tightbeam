@@ -138,6 +138,7 @@ defmodule Tightbeam.E2E.Scripted do
 
     handle = %{
       dir: dir,
+      url: fake,
       kept: Path.join([run.root, "egress", opts.test <> ".jsonl"]),
       script: Path.join(dir, "model-script.json"),
       requests: Path.join(dir, "requests.jsonl"),

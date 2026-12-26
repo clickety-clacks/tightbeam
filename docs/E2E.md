@@ -461,6 +461,15 @@ the map.
   rule saved with `tightbeam rule set` must apply at once, its edit must
   replace it and `rule withdraw` must end it, with no gateway restart.
   It runs on the Codex leg only and uses both harnesses.
+- **updates**: the built-in `tightbeam/updates` sentinel, against a release feed
+  stood in for by the scripted model server. On a fresh installation, and on one
+  upgraded from the previous release, it must be running with nobody having
+  enabled it, and wake Main once for a newer release, with both versions, the
+  release's link and how to upgrade. Checking again and restarting the gateway
+  must not wake Main again, and a prerelease must not wake it at all. Disabled,
+  it must stay off through a restart; enabled again, it must report the release
+  published meanwhile. Checks are forced by starting the sentinel; its hourly
+  repeat is not covered. It runs on the Claude leg only.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
