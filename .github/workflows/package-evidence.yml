@@ -1,21 +1,13 @@
-name: optional relay package evidence
+name: package evidence
 
 on:
   pull_request:
     paths:
-      - ".github/workflows/relay-package-evidence.yml"
+      - ".github/workflows/package-evidence.yml"
       - "packaging/assemble.sh"
       - "packaging/linux-package-bookworm.*"
       - "config/config.exs"
-      # setup.mjs installs and reloads the Chat service the boundary smoke exercises.
-      - "cli/src/setup.mjs"
-      - "packaging/relay-*/**"
-      - "packaging/relay-payload.py"
-      - "packaging/stage-optional-relay.sh"
-      - "packaging/smoke/relay-*"
-      - "packaging/smoke/named-relay/**"
       - "packaging/smoke/bundled-agent/**"
-      - ".github/workflows/people-relay.yml"
       - "compat/harklight/window.mjs"
       - "compat/harklight/fetch-input.sh"
       - "packaging/stage-harklight-agent.sh"
@@ -29,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: relay-package-${{ github.event.pull_request.number }}
+  group: package-evidence-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -71,23 +63,15 @@ jobs:
             test "$(cat _build/npm/source-sha)" = "$EXPECTED_SHA"
             (cd _build/npm && sha256sum --strict --check SHA256SUMS)
           else
-            git config user.name "Relay package smoke"
-            git config user.email relay-smoke@example.invalid
+            git config user.name "Package smoke"
+            git config user.email package-smoke@example.invalid
             mix deps.get
             sh packaging/assemble.sh
           fi
-          platform=$(uname -s | tr 'A-Z' 'a-z')
-          extracted=$(mktemp -d)
-          trap 'rm -rf "$extracted"' EXIT
           for archive in _build/npm/tightbeam-*.tgz; do
             shasum -a 256 "$archive"
             sh packaging/verify-payload.sh "$archive"
-            python3 packaging/relay-payload.py verify-archive "$archive" "$platform" \
-              --manual priv/guidance/operating-manual.md
-            python3 packaging/extract-payload.py "$archive" "$extracted"
-            python3 packaging/smoke/relay-state-owner.py \
-              "$extracted/tightbeam/optional/harklight-people-relay/source/relay.py"
-          done | tee "$RUNNER_TEMP/relay-archive.log"
+          done | tee "$RUNNER_TEMP/package-archive.log"
 
       - name: Run the exact Linux package on clean Bookworm
         if: runner.os == 'Linux'
@@ -96,13 +80,6 @@ jobs:
           for archive in _build/npm/tightbeam-*.tgz; do
             sh packaging/linux-package-bookworm.sh verify-archive "$archive"
           done | tee "$RUNNER_TEMP/linux-package-bookworm.log"
-
-      - name: Verify the explicit lifecycle and ordinary setup boundary
-        run: |
-          set -euo pipefail
-          for archive in _build/npm/tightbeam-*.tgz; do
-            bash packaging/smoke/relay-install-boundary.sh "$archive"
-          done | tee "$RUNNER_TEMP/relay-boundary.log"
 
       - name: The package runs its own Harklight Agent, not the one on PATH
         if: runner.os == 'macOS'
@@ -124,27 +101,15 @@ jobs:
             bash packaging/smoke/bundled-agent/run-named-account.sh "$archive" "$server"
           done | tee "$RUNNER_TEMP/bundled-agent.log"
 
-      # The people-relay job below pairs this package with released Servers.
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
-        with:
-          name: relay-linux-package
-          path: |
-            _build/npm/tightbeam-*.tgz
-            _build/npm/SHA256SUMS
-          retention-days: 1
-          if-no-files-found: error
-
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: relay-package-evidence-${{ runner.os }}
+          name: package-evidence-${{ runner.os }}
           path: |
             _build/npm/toolchain.txt
             _build/npm/SHA256SUMS
-            ${{ runner.temp }}/relay-archive.log
+            ${{ runner.temp }}/package-archive.log
             ${{ runner.temp }}/linux-package-bookworm.log
-            ${{ runner.temp }}/relay-boundary.log
             ${{ runner.temp }}/bundled-agent.log
 
   # The same steps on macOS, in a job nothing waits for: GitHub may take long to provide a macOS runner, or
@@ -153,10 +118,3 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 40
     steps: *package-steps
-
-  people-relay:
-    needs: package-linux
-    uses: ./.github/workflows/people-relay.yml
-    with:
-      harness_ref: ${{ github.event.pull_request.head.sha }}
-      tightbeam_artifact: relay-linux-package

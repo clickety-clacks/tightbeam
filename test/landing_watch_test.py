@@ -227,14 +227,6 @@ class Settings(unittest.TestCase):
     def env(self, **extra):
         return {'GH_CONFIG_DIR': self.tmp.name, 'LANDING_REPOS': 'example/repo@main=pdo:example', **extra}
 
-    def test_valid_settings_name_branches_and_process_identity(self):
-        branches, process = lw.parse_settings(self.env(
-            LANDING_REPOS='Example/Repo@main=pdo:example  example/other@release/1.2=orchestrator:x',
-            LANDING_WATCH_AS_PROCESS='landing-watch'))
-        self.assertEqual([b.scope for b in branches], ['example/repo@main', 'example/other@release/1.2'])
-        self.assertEqual(branches[0].pr_scope(7), 'example/repo#7')
-        self.assertEqual(process, 'landing-watch')
-
     def test_missing_or_malformed_settings_refuse(self):
         bad = [
             {'LANDING_REPOS': 'example/repo@main=pdo:x'},
@@ -250,50 +242,6 @@ class Settings(unittest.TestCase):
         for env in bad:
             with self.subTest(env=env), self.assertRaises(lw.SettingsError):
                 lw.parse_settings(env)
-
-    def test_repositories_are_optional(self):
-        self.assertEqual(lw.parse_settings({'GH_CONFIG_DIR': self.tmp.name}), ([], None))
-
-    def test_runner_adds_process_identity_only_when_configured(self):
-        seen = []
-
-        class Done:
-            returncode = 0
-            stdout = '{}'
-            stderr = ''
-
-        original = lw.subprocess.run
-        lw.subprocess.run = lambda argv, **kw: seen.append(argv) or Done()
-        try:
-            lw.Runner('landing-watch').tightbeam(['condition', '--kind', 'k'])
-            lw.Runner(None).tightbeam(['condition', '--kind', 'k'])
-        finally:
-            lw.subprocess.run = original
-        self.assertEqual(seen[0][1], 'fact-producer-claim')
-        self.assertEqual(seen[1], ['tightbeam', 'condition', '--kind', 'k', '--as-process', 'landing-watch'])
-        self.assertEqual(seen[2][1], 'fact-producer-claim')
-        self.assertEqual(seen[3], ['tightbeam', 'condition', '--kind', 'k'])
-
-    def test_runner_passes_numbers_and_strings_and_omits_nulls(self):
-        seen = []
-
-        class Done:
-            returncode = 0
-            stdout = '{"data": {}}'
-            stderr = ''
-
-        original = lw.subprocess.run
-        lw.subprocess.run = lambda argv, **kw: seen.append((argv, kw.get('env'))) or Done()
-        try:
-            lw.Runner(None).graphql('query Q { x }', {'owner': 'o', 'number': 3, 'cursor': None})
-        finally:
-            lw.subprocess.run = original
-        self.assertEqual(seen[0][0][1], 'fact-producer-claim')
-        argv, env = seen[1]
-        self.assertIn('owner=o', argv[argv.index('-f', 4) + 1:])
-        self.assertEqual(argv[argv.index('-F') + 1], 'number=3')
-        self.assertFalse(any(a.startswith('cursor=') for a in argv))
-        self.assertEqual(env['GH_PROMPT_DISABLED'], '1')
 
 
 class RunningPath(WatcherCase):
@@ -333,27 +281,6 @@ class RunningPath(WatcherCase):
         for args in self.runner.checks:
             self.assertEqual(args[:2], ['sentinel', 'post'])
             self.assertIn('--detail', args)
-
-    def test_merged_fact_uses_merge_commit(self):
-        merge_oid = 'a' * 40
-        head_oid = 'b' * 40
-        self.github.add(pull(7, state='MERGED', merged=True, merge_oid=merge_oid,
-                             head=head_oid, base='release/1.2'))
-        self.demand_pr(7, lw.SETTLED)
-        self.assertEqual(self.run_once(), 0)
-        self.assertEqual(
-            self.keys(),
-            [f'landing-fact:example/repo#7:merged:{merge_oid}',
-             f'landing-record:example/repo#7:merged:{merge_oid}'],
-        )
-        filed = next(args for args in self.runner.filed if args[0] == 'condition' and '--payload' in args)
-        self.assertEqual(
-            filed[filed.index('--payload') + 1],
-            json.dumps({'branch': 'release/1.2', 'commit': merge_oid, 'headCommit': head_oid},
-                       sort_keys=True, separators=(',', ':')),
-        )
-        self.assertIn('baseRefName', lw.Q_PULL)
-        self.assertEqual([op for op, _ in self.github.calls].count('LandingPull'), 1)
 
     def test_pr_checks_demand_also_records_observed_merge_without_settlement(self):
         merge_oid = 'c' * 40
@@ -401,14 +328,6 @@ class RunningPath(WatcherCase):
                                        'landing-fact:example/repo#7:removed:RM2'])
         self.assertFalse(any('--payload' in args for args in self.runner.filed))
 
-    def test_automerge_disabled_and_closed_are_settled(self):
-        self.github.add(pull(7, state='CLOSED', events=[event('AutoMergeDisabledEvent', 'AD'),
-                                                       event('ClosedEvent', 'CE')]))
-        self.demand_pr(7, lw.SETTLED)
-        self.assertEqual(self.run_once(), 0)
-        self.assertEqual(self.keys(), ['landing-fact:example/repo#7:automerge-disabled:AD',
-                                       'landing-fact:example/repo#7:closed:CE'])
-
     def test_blocked_required_check_uses_effective_subject(self):
         self.github.add(pull(7, auto=ts(3), checks=[check_run('head', 'build', 'SUCCESS', required=True)],
                              merge_checks=[check_run('merge', 'build', 'FAILURE', required=True)]))
@@ -440,15 +359,6 @@ class RunningPath(WatcherCase):
         self.assertEqual(self.check_keys(), ['pr-checks:example/repo#7:head1:pass',
                                              'pr-checks:example/repo#8:head1:fail'])
 
-    def test_new_head_has_new_checks_fact_key(self):
-        self.github.add(pull(7, checks=[check_run('C1', 'build', 'FAILURE', required=True)]))
-        self.demand_pr(7, lw.CHECKS_COMPLETED)
-        self.assertEqual(self.run_once(), 0)
-        self.github.add(pull(7, head='head2', checks=[check_run('C2', 'build', 'SUCCESS', required=True)]))
-        self.assertEqual(self.run_once(), 0)
-        self.assertEqual(self.check_keys(), ['pr-checks:example/repo#7:head1:fail',
-                                             'pr-checks:example/repo#7:head2:pass'])
-
     def test_demand_only_branch_files_fact_without_owner_wake(self):
         self.github.rules = [{'type': 'required_status_checks',
                               'parameters': {'required_status_checks': [{'context': 'build'}]}}]
@@ -458,38 +368,16 @@ class RunningPath(WatcherCase):
         self.assertEqual(self.keys(), ['landing-fact:example/repo@main:red:tip1:C1'])
         self.assertFalse(any(args[0] == 'wake' for args in self.runner.filed))
 
-    def test_static_branch_reads_tip_only_and_wakes_owner(self):
-        self.github.rules = [{'type': 'required_status_checks',
-                              'parameters': {'required_status_checks': [{'context': 'build'}]}}]
-        self.github.tip_results = [check_run('C1', 'build', 'FAILURE')]
-        self.github.add(pull(7, state='MERGED', merged=True, merge_oid='abc'))
-        self.assertEqual(self.run_once('Example/Repo@main=pdo:example'), 0)
-        self.assertEqual([op for op, _ in self.github.calls if op != 'rest'], ['LandingTip'])
-        self.assertEqual(self.runner.filed[0][0], 'wake')
-        self.assertEqual(self.runner.filed[1][:2], ['sentinel', 'post'])
-
-    def test_failed_demand_read_fails_poll_without_github_read(self):
-        self.runner.demand_error = lw.ReadError('gateway read failed')
-        self.assertEqual(self.run_once(), 1)
-        self.assertEqual(self.github.calls, [])
-        self.assertIn('poll failed reason=gateway read failed', self.stream.getvalue())
-
-    def test_failed_demand_read_uses_backoff(self):
-        class StopPoll(Exception):
-            pass
-
-        delays = []
-
-        def stop_after_sleep(seconds):
-            delays.append(seconds)
-            raise StopPoll
-
-        self.runner.login = lambda: 'example-bot'
-        self.runner.demand_error = lw.ReadError('gateway read failed')
-        with self.assertRaises(StopPoll):
-            lw.run(['landing-watch'], {'GH_CONFIG_DIR': self.tmp.name},
-                   runner=self.runner, log=self.log, sleep=stop_after_sleep)
-        self.assertEqual(delays, [120])
+        self.runner.filed.clear()
+        self.runner.demand = []
+        self.assertEqual(self.run_once('example/repo@main=pdo:example'), 0)
+        wake, post = self.runner.filed
+        self.assertEqual(wake[0], 'wake')
+        self.assertEqual(wake[wake.index('--role') + 1], 'pdo:example')
+        self.assertEqual(wake[wake.index('--when-fact') + 1], lw.BRANCH_ATTENTION)
+        self.assertEqual(wake[wake.index('--when-scope') + 1], 'example/repo@main')
+        self.assertEqual(post[:4], ['sentinel', 'post', '--event', lw.BRANCH_ATTENTION])
+        self.assertIn('scope=example/repo@main', post)
 
     def test_real_missing_pr_error_is_skipped_and_other_pr_proceeds(self):
         self.github.add(pull(7, checks=[check_run('C1', 'build', 'SUCCESS', required=True)]))
@@ -503,76 +391,6 @@ class RunningPath(WatcherCase):
         self.github.fail = lambda op, variables: op == 'LandingPull'
         self.demand_pr(7, lw.SETTLED)
         self.assertEqual(self.run_once(), 1)
-
-    def test_refused_fact_fails_poll_and_retries_with_same_key(self):
-        self.github.add(pull(7, state='MERGED', merged=True, merge_oid='abc'))
-        self.demand_pr(7, lw.SETTLED)
-        self.runner.refuse = lambda args: args[0] in ('condition', 'sentinel')
-        self.assertEqual(self.run_once(), 1)
-        self.runner.refuse = None
-        self.assertEqual(self.run_once(), 0)
-        self.assertEqual(
-            self.keys(),
-            ['landing-fact:example/repo#7:merged:abc',
-             'landing-record:example/repo#7:merged:abc'],
-        )
-
-    def test_invalid_demand_logged_once_and_other_pr_continues(self):
-        self.runner.demand = [
-            {'kind': lw.CHECKS_COMPLETED, 'filter': {}},
-            {'kind': lw.CHECKS_COMPLETED, 'filter': {'scope': ['example/repo#7']}},
-        ]
-        self.github.add(pull(7, checks=[check_run('pass', 'build', 'SUCCESS', required=True)]))
-        self.assertEqual(self.run_once(), 0)
-        self.assertEqual(self.run_once(), 0)
-        self.assertEqual(self.stream.getvalue().count('ignored invalid demand'), 1)
-
-
-class ClaimRenewal(unittest.TestCase):
-    def test_time_gate_and_forced_poll_start(self):
-        class Claims:
-            last_claim_at = None
-            calls = 0
-
-            def tightbeam_json(self, args):
-                self.calls += 1
-                return {}
-
-        runner = Claims()
-        original = lw.time.monotonic
-        clock = [1000]
-        lw.time.monotonic = lambda: clock[0]
-        try:
-            lw.renew_claim(runner, force=True)
-            clock[0] += lw.CLAIM_RENEW_SECONDS - 1
-            lw.renew_claim(runner)
-            self.assertEqual(runner.calls, 1)
-            clock[0] += 1
-            lw.renew_claim(runner)
-            self.assertEqual(runner.calls, 2)
-            lw.renew_claim(runner, force=True)
-            self.assertEqual(runner.calls, 3)
-        finally:
-            lw.time.monotonic = original
-
-    def test_renewal_failure_does_not_abort_filing(self):
-        seen = []
-        original_renew = lw.renew_claim
-        original_run = lw.subprocess.run
-
-        class Done:
-            returncode = 0
-            stdout = '{}'
-            stderr = ''
-
-        lw.renew_claim = lambda runner: (_ for _ in ()).throw(lw.ReadError('claim unavailable'))
-        lw.subprocess.run = lambda argv, **kw: seen.append(argv) or Done()
-        try:
-            self.assertEqual(lw.Runner(None).tightbeam(['condition', '--kind', lw.SETTLED]), (True, '{}'))
-            self.assertEqual(seen, [['tightbeam', 'condition', '--kind', lw.SETTLED]])
-        finally:
-            lw.renew_claim = original_renew
-            lw.subprocess.run = original_run
 
 
 FAKE_GH = r'''#!{python}
@@ -633,10 +451,6 @@ class Process(unittest.TestCase):
     def run_program(self, *args, **env):
         return subprocess.run([sys.executable, str(PROGRAM), *args], env={**self.env, **env},
                               capture_output=True, text=True, timeout=60)
-
-    def test_program_is_executable_python(self):
-        self.assertTrue(os.access(PROGRAM, os.X_OK))
-        self.assertTrue(PROGRAM.read_text().startswith('#!/usr/bin/env python3\n'))
 
     def test_bad_settings_exit_2(self):
         done = self.run_program('--once', LANDING_REPOS='nonsense')

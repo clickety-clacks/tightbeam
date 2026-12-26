@@ -666,6 +666,19 @@ defmodule Tightbeam.SessionReparent do
   def current_coordination_ref(db, assignment),
     do: session_ref(current_coordination_parent(db, assignment))
 
+  # The CLI execution map reads every assignment. Resolve their latest events
+  # in one pass, using the same eventSeq order as current_coordination_parent/2.
+  def current_coordination_refs(db) do
+    {:ok, rows} =
+      DB.query(db, """
+      SELECT assignmentId, newCurrentCoordinationParentSessionKey
+      FROM session_reparent_events
+      WHERE eventSeq IN (SELECT MAX(eventSeq) FROM session_reparent_events GROUP BY assignmentId)
+      """)
+
+    Map.new(rows, fn [id, key] -> {id, session_ref(key)} end)
+  end
+
   def timeline(db, work_item) do
     {:ok, rows} =
       DB.query(

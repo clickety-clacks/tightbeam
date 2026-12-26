@@ -58,4 +58,4 @@ Build what the ask says. Don't add limits, thresholds, caps, quotas, guards, ref
 
 ## Prefer end-to-end tests over unit tests
 
-We prefer not to write unit tests. Test functionality using end-to-end tests instead.
+We prefer not to write unit tests, except for code implementing complicated algorithms or calculations. Unit test coverage is not a goal, but end-to-end test coverage is. Test functionality using end-to-end tests instead.

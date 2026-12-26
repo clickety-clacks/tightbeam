@@ -8374,10 +8374,8 @@ defmodule Tightbeam.Gateway do
 
   defp role_list_result(db) do
     roles =
-      Enum.map(Roles.list(db), fn role ->
-        role
-        |> Map.put(:fallback_target, Org.personal_session_key(role.owner_user_id))
-        |> Map.put(:bound_session_current_parent, Org.current_parent(db, role.bound_session_key))
+      Enum.map(Roles.list_with_parents(db), fn role ->
+        Map.put(role, :fallback_target, Org.personal_session_key(role.owner_user_id))
       end)
 
     %{roles: roles}
