@@ -71,8 +71,8 @@ proof and installer setup jobs pass. These jobs do not wait for Darwin.
 The stage contains selector-ready package names,
 the same package bytes, candidate manifest, candidate provenance and
 `SHA256SUMS`. The top-level `workflow` field binds the candidate run; the
-planned release tag in that provenance is metadata only. Neither a Git tag nor
-a GitHub Release is created before the soak. The macOS test, package and proof
+planned release tag in that provenance is metadata only. The candidate run
+creates neither a Git tag nor a GitHub Release. The macOS test, package and proof
 jobs run independently when a runner is available, followed by the macOS
 installer setup job. Both installer setup jobs run a real quick setup through
 the staged npx and Homebrew commands and check that Main answers a first Chat
@@ -88,20 +88,28 @@ must match `cli/Cargo.toml`, and the build number is `git rev-list --count`
 for the candidate commit. If a candidate check or soak fails, prepare a new
 candidate from the current `main` tip.
 
+The release order is: candidate run, full end-to-end run, stage, the user's
+install approval, the final soak, promotion. After the end-to-end run passes,
+dispatch `.github/workflows/publish-release.yml` from `main` with phase `stage`,
+the candidate run ID and SHA, and the release tag. Staging needs no approval or
+soak inputs. The publisher rechecks the successful candidate run, manifest, and
+checksums, checks the downloaded package bytes against the proof artifact, and
+publishes them without rebuilding as a GitHub prerelease and under the npm
+dist-tag `candidate-<npm-version>`. npm and GitHub `latest` are unchanged.
+
 After the user separately approves installing that exact candidate SHA, install
-those bytes and complete the soak on the maintainers' production deployment.
-Every candidate or release installation requires the user's exact approval.
-The soak is the final check; other testing stays in CI and isolated
-environments. If the soak is `healthy`, manually dispatch
-`.github/workflows/publish-release.yml` from `main` with the candidate run ID
-and SHA, release tag, the matching install-approval SHA, `healthy` soak
-outcome, and the matching soaked SHA. The publisher rechecks the successful
-candidate run, manifest, and checksums, then publishes the downloaded package
-bytes from the selector-ready stage artifact without rebuilding them. It
-checks those bytes against the proof artifact, then records the candidate,
-approval, soak, checksums, and publication workflow at top level in the release
-provenance. A failed candidate or unhealthy soak remains unpublished; fix the
-source through a reviewed change to `main` and build a fresh candidate.
+it with `npx tightbeam@candidate-<npm-version> --mode full` and complete the
+soak on the maintainers' production deployment. Every candidate or release
+installation requires the user's exact approval. The soak is the final check;
+other testing stays in CI and isolated environments. If the soak is `healthy`,
+update the tap and dispatch the `promote` phase with the stage run ID, tap
+commit, the matching install-approval SHA, `healthy` soak outcome, and the
+matching soaked SHA. Promotion refuses without them, then moves the same
+release and npm version to `latest` and records the approval and soak in its
+receipt. A candidate whose soak fails is never promoted: warn on its
+prerelease and remove its npm candidate tag as described in
+[RELEASE_TRAIN.md](RELEASE_TRAIN.md#failed-soak), fix the source through a
+reviewed change to `main`, and build a fresh candidate.
 Release tags are immutable and must not be reused or moved.
 
 Retain a broken published release. Put a do-not-install warning at the top of

@@ -40,18 +40,15 @@ on:
         required: true
         type: string
       install_approved_sha:
-        description: "Full candidate SHA that received separate approval for exact installation"
-        required: true
+        description: "Full candidate SHA that received separate approval for exact installation (required for promotion; staging does not use it)"
         type: string
       soak_outcome:
-        description: "Select healthy only after the exact candidate completes a production soak; a failed candidate must be fixed and rebuilt"
-        required: true
+        description: "Select healthy only after the exact candidate completes a production soak (required for promotion; staging does not use it)"
         default: failed
         type: choice
         options: [failed, healthy]
       soaked_sha:
-        description: "Full candidate SHA that completed the production soak"
-        required: true
+        description: "Full candidate SHA that completed the production soak (required for promotion; staging does not use it)"
         type: string
 
 permissions:
@@ -95,18 +92,6 @@ jobs:
             echo "release: candidate SHA must be exact lower-case 40-hex" >&2
             exit 1
           }
-          [ "$INSTALL_APPROVED_SHA" = "$CANDIDATE_SHA" ] || {
-            echo "release: install approval must name the exact candidate SHA" >&2
-            exit 1
-          }
-          [ "$SOAKED_SHA" = "$CANDIDATE_SHA" ] || {
-            echo "release: production soak must name the exact candidate SHA" >&2
-            exit 1
-          }
-          [ "$SOAK_OUTCOME" = healthy ] || {
-            echo "release: only a healthy production soak can be published" >&2
-            exit 1
-          }
 
       - uses: actions/checkout@v4
         with:
@@ -129,6 +114,28 @@ jobs:
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # A candidate with install channels is staged before its soak as a GitHub
+      # prerelease and an npm candidate tag; promotion requires the healthy soak.
+      # An older candidate without install channels is published straight to
+      # latest, so it still needs the approval and healthy soak here.
+      - name: Require install approval and a healthy soak for direct publication
+        if: steps.channels.outputs.enabled != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$INSTALL_APPROVED_SHA" = "$CANDIDATE_SHA" ] || {
+            echo "release: install approval must name the exact candidate SHA" >&2
+            exit 1
+          }
+          [ "$SOAKED_SHA" = "$CANDIDATE_SHA" ] || {
+            echo "release: production soak must name the exact candidate SHA" >&2
+            exit 1
+          }
+          [ "$SOAK_OUTCOME" = healthy ] || {
+            echo "release: only a healthy production soak can be published" >&2
+            exit 1
+          }
 
       - name: Verify successful candidate workflow run
         env:
@@ -260,6 +267,8 @@ jobs:
             --require-embedded-provenance
 
       - name: Prepare release from the verified candidate bytes
+        env:
+          INSTALL_CHANNELS: ${{ steps.channels.outputs.enabled }}
         shell: bash
         run: |
           set -euo pipefail
@@ -307,7 +316,9 @@ jobs:
             candidate_workflow_sha=$(jq -er '.candidate.workflow_sha' "$GITHUB_WORKSPACE/candidate-stage/release-provenance.json")
             publication_workflow="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             harklight_agent=$(jq -c '.harklight_agent // null' "$GITHUB_WORKSPACE/candidate-stage/release-provenance.json")
-            jq -n --argjson harklight_agent "$harklight_agent" --arg repository "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" --arg commit "$CANDIDATE_SHA" --arg candidate_run "$CANDIDATE_RUN_ID" --arg candidate_workflow "$candidate_workflow" --arg candidate_workflow_sha "$candidate_workflow_sha" --arg ci_run "$CANDIDATE_CI_RUN_ID" --arg manifest_sha "$manifest_sha" --arg install_approval_sha "$INSTALL_APPROVED_SHA" --arg soak_outcome "$SOAK_OUTCOME" --arg soak_sha "$SOAKED_SHA" --arg publication_run "$GITHUB_RUN_ID" --arg publication_workflow "$publication_workflow" --arg darwin "$darwin" --arg linux "$linux" '
+            # A candidate with install channels is staged before its soak, so its
+            # provenance records no approval or soak claim; the promotion receipt does.
+            jq -n --argjson harklight_agent "$harklight_agent" --arg repository "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" --arg commit "$CANDIDATE_SHA" --arg candidate_run "$CANDIDATE_RUN_ID" --arg candidate_workflow "$candidate_workflow" --arg candidate_workflow_sha "$candidate_workflow_sha" --arg ci_run "$CANDIDATE_CI_RUN_ID" --arg manifest_sha "$manifest_sha" --arg install_approval_sha "$INSTALL_APPROVED_SHA" --arg soak_outcome "$SOAK_OUTCOME" --arg soak_sha "$SOAKED_SHA" --arg presoak "${INSTALL_CHANNELS:-}" --arg publication_run "$GITHUB_RUN_ID" --arg publication_workflow "$publication_workflow" --arg darwin "$darwin" --arg linux "$linux" '
               {
                 format: "tightbeam-release-provenance/v1",
                 repository: $repository,
@@ -320,12 +331,15 @@ jobs:
                   workflow_sha: $candidate_workflow_sha,
                   proof_manifest_sha256: $manifest_sha
                 } + (if $ci_run == "" then {} else {ci_run_id: $ci_run} end)),
-                install_approval: {approved_source_sha: $install_approval_sha},
-                soak: {outcome: $soak_outcome, source_sha: $soak_sha},
                 publication: {run_id: $publication_run, workflow: $publication_workflow},
                 assets: [$darwin, $linux, "release-candidate-manifest.json", "known-models-v1.json"],
                 checksums: "SHA256SUMS"
-              } + (if $harklight_agent == null then {} else {harklight_agent: $harklight_agent} end)
+              }
+              + (if $presoak == "true" then {} else {
+                  install_approval: {approved_source_sha: $install_approval_sha},
+                  soak: {outcome: $soak_outcome, source_sha: $soak_sha}
+                } end)
+              + (if $harklight_agent == null then {} else {harklight_agent: $harklight_agent} end)
             ' > release-provenance.json
           )
 
@@ -706,7 +720,12 @@ jobs:
           [[ "$STAGE_RUN" =~ ^[0-9]+$ && "$CANDIDATE_RUN" =~ ^[0-9]+$ ]]
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$TAP_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]
-          [[ "$APPROVED_SHA" == "$CANDIDATE_SHA" && "$SOAKED_SHA" == "$CANDIDATE_SHA" && "$SOAK_OUTCOME" == healthy ]]
+          # The soak gate: npm and GitHub latest change only for the exact candidate
+          # that was approved for installation and soaked healthy.
+          [[ "$APPROVED_SHA" == "$CANDIDATE_SHA" && "$SOAKED_SHA" == "$CANDIDATE_SHA" && "$SOAK_OUTCOME" == healthy ]] || {
+            echo "release: promotion requires install approval and a healthy production soak of the exact candidate SHA" >&2
+            exit 1
+          }
           if [[ -n "$RECOVERY_RUN" ]]; then
             test "$CONFIRMATION" = "promote:$RELEASE_TAG:$CANDIDATE_SHA:$STAGE_RUN:$TAP_COMMIT:$RECOVERY_RUN"
             [[ "$RECOVERY_RUN" == 46555840704 && "$STAGE_RUN" == 46521628814 ]]
@@ -871,6 +890,9 @@ jobs:
       TAP_COMMIT: ${{ inputs.tap_commit }}
       RECOVERY_RUN: ${{ inputs.recovery_run_id }}
       VERIFIED_ATTEMPT: ${{ needs.verify-installers.outputs.verified_attempt }}
+      APPROVED_SHA: ${{ inputs.install_approved_sha }}
+      SOAKED_SHA: ${{ inputs.soaked_sha }}
+      SOAK_OUTCOME: ${{ inputs.soak_outcome }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -950,8 +972,12 @@ jobs:
           cp payload/payload.sha256 receipts/
           cp verification/setup.json receipts/verification.json
           jq -n --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            --argjson promoted_at "$(date -u +%s)" \
-            '{run_id: $run, attempt: $attempt, promoted_at: $promoted_at}' > receipts/promotion.json
+            --argjson promoted_at "$(date -u +%s)" --arg approved "$APPROVED_SHA" \
+            --arg soak_outcome "$SOAK_OUTCOME" --arg soak_sha "$SOAKED_SHA" '
+              {run_id: $run, attempt: $attempt, promoted_at: $promoted_at,
+               install_approval: {approved_source_sha: $approved},
+               soak: {outcome: $soak_outcome, source_sha: $soak_sha}}
+            ' > receipts/promotion.json
       - uses: actions/upload-artifact@v4
         with:
           name: installer-promotion-${{ github.run_attempt }}
