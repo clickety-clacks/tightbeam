@@ -5366,7 +5366,7 @@ defmodule Tightbeam.Wire.Router do
     "artifact-content-tombstone" => ~w(sha256 reason)a,
     "artifact-content-promote" => ~w(artifact_id)a,
     "artifact-content-capacity" => [],
-    "workspace-cleanup" => ~w(action session_key)a,
+    "workspace-cleanup" => ~w(action reason session_key)a,
     "artifact-get" => ~w(artifact_id)a,
     "artifact-record" =>
       ~w(allow_unpinned content_base64 content_sha256 description kind origin_path produced_by_assignment_id title work_item_id)a,
