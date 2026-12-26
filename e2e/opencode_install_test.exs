@@ -75,8 +75,23 @@ defmodule Tightbeam.E2E.OpenCodeExistingInstallTest do
   # A test never calls OpenCode Go, so this reads the key OpenCode was given.
   test "opencode uses the OpenCode Go key of the account serving pi", context do
     path = Enum.join([install!(), Tightbeam.E2E.PiCli.install!(), System.get_env("PATH")], ":")
-    gw = boot!(context, path: path, env: [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}])
-    onboard_key!(gw, "opencode-go", "e2e-go-key-one")
+    keys = Path.join([Tightbeam.E2E.config().run_root, "tests", "opencode-go-keys"])
+    File.mkdir_p!(keys)
+    File.chmod!(keys, 0o700)
+    file = Path.join(keys, "opencode-go-api-key")
+    File.write!(file, "e2e-go-key-one")
+    File.chmod!(file, 0o600)
+
+    gw =
+      boot!(context,
+        path: path,
+        env: [
+          {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+          {"TIGHTBEAM_CREDENTIALS_DIRECTORY", keys}
+        ]
+      )
+
+    cli!(gw, ["onboard", "opencode-go", "--daemon-credential"])
     onboard_key!(gw, "opencode-go", "e2e-go-key-two", ["--account", "new", "--label", "Added"])
     accounts = gw |> cli!(["accounts", "list", "--json"]) |> json!()
     accounts = accounts["accounts"] || get_in(accounts, ["result", "accounts"])
@@ -90,12 +105,15 @@ defmodule Tightbeam.E2E.OpenCodeExistingInstallTest do
 
     session = spawn_opencode!(gw)
 
-    for {account, key} <- [{pi["shared"], "e2e-go-key-one"}, {added, "e2e-go-key-two"}] do
+    accounts = [{pi["shared"], "e2e-go-key-one"}, {added, "e2e-go-key-two"}]
+
+    Enum.reduce(accounts, gw, fn {account, key}, gw ->
       cli!(gw, ["accounts", "use", account])
       gw = restart!(gw)
       assert ["OK"] = answer!(gw, session, "Say OK")
       assert go_key(gw) == key
-    end
+      gw
+    end)
   end
 
   defp go_key(gw) do
