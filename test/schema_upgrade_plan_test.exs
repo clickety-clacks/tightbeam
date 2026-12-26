@@ -118,6 +118,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
       ~r/\AALTER TABLE decision_requests ADD COLUMN current(Raiser|Expecter)SessionKey TEXT REFERENCES sessions\(sessionKey\)\z/,
       ~r/\AALTER TABLE harklight_(wake_deliveries|wake_handles|send_operations) ADD COLUMN current(Recipient|Receiver)SessionKey TEXT REFERENCES sessions\(sessionKey\)\z/
     ],
+    {:stamp, "decision-request-concise-ask-v1"} => [
+      ~r/\AALTER TABLE decision_requests ADD COLUMN conciseAsk TEXT\z/
+    ],
     {:stamp, "attest-lifecycle-actor-v1-0117"} => [
       ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='attests'\z/
     ]

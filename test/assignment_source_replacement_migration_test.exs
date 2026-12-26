@@ -4,7 +4,7 @@ defmodule Tightbeam.AssignmentSourceReplacementMigrationTest do
   alias Tightbeam.{DB, Schema}
 
   @predecessor "work-item-delivery-owner-v1-019"
-  @successor "holder-role-provenance-v1-0118"
+  @successor "decision-request-concise-ask-v1"
   @replacement_route ~r/\(requesterId = 'tightbeam:assignments' AND reasonKind = 'superseded' AND\s+causalSourceKind = 'wake' AND outcomeKind = 'replacement'\)\s+OR/
 
   setup do

@@ -56,7 +56,7 @@ defmodule Tightbeam.FirehoseR1SchemaTest do
     assert :ok = Schema.ensure_all(db)
 
     assert rows(db, "SELECT shape FROM schema_stamp") ==
-             [["holder-role-provenance-v1-0118"]]
+             [["decision-request-concise-ask-v1"]]
 
     for {table, column} <- [
           {"assignments", "reminderState"},
