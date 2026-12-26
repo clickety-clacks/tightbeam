@@ -42,7 +42,7 @@ defmodule Tightbeam.ArtifactBlobStore do
     GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
   end
 
-  def begin_upload(store, opts \\ []), do: GenServer.call(store, {:begin_upload, opts})
+  def begin_upload(store, opts \\ []), do: GenServer.call(store, {:begin_upload, opts}, :infinity)
   def append(store, upload, bytes), do: GenServer.call(store, {:append, upload, bytes}, :infinity)
   def finish(store, upload), do: GenServer.call(store, {:finish, upload}, :infinity)
   def abort(store, upload), do: GenServer.call(store, {:abort, upload})
