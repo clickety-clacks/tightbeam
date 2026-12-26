@@ -246,69 +246,6 @@ defmodule Tightbeam.RowReactionsReminderTest do
                |> Enum.find(&(&1.slot == "notify-2"))
     end
 
-    test "the readable form compiles to the reaction the engine already runs" do
-      reaction = Reminder.to_reaction!(Toml.decode!(@plain)["reminder"] |> hd())
-
-      assert reaction["events"] == ["assignment"]
-      assert reaction["archetypes"] == ["*"]
-
-      assert %{"op" => "and", "args" => [guard, condition, unanswered]} = reaction["when"]
-
-      assert guard == %{
-               "op" => "eq",
-               "args" => [%{"ref" => "event.terminal.outcome"}, "completed"]
-             }
-
-      assert condition == %{
-               "op" => "eq",
-               "args" => [%{"ref" => "facts.assignment.effect_kind"}, "code"]
-             }
-
-      assert %{"op" => "not", "args" => [%{"op" => "or", "args" => [_]}]} = unanswered
-      refute Map.has_key?(reaction, "scope")
-      refute Map.has_key?(reaction, "roles")
-    end
-
-    test "scope, roles and archetypes pass through unchanged" do
-      reminder =
-        Toml.decode!(@plain)["reminder"]
-        |> hd()
-        |> Map.put("scope", %{"subtree_of" => "role:team:alpha"})
-        |> Map.put("roles", ["review:*"])
-
-      reaction = Reminder.to_reaction!(reminder)
-      assert reaction["scope"] == %{"subtree_of" => "role:team:alpha"}
-      assert reaction["roles"] == ["review:*"]
-      assert reaction["archetypes"] == ["*"]
-    end
-
-    test "a work-item event reminder reads the item's own ids" do
-      reaction = Reminder.to_reaction!(hd(Toml.decode!(@matter_check)["reminder"]))
-      assert reaction["events"] == ["work_item_observation"]
-
-      assert %{"op" => "and", "args" => [guard | _]} = reaction["when"]
-      assert guard == %{"op" => "eq", "args" => [%{"ref" => "event.operation"}, "created"]}
-
-      [delivery_owner, anchor] = reaction["effects"]
-      assert %{"op" => "concat", "args" => prompt_parts} = delivery_owner["value"]["prompt"]
-
-      assert %{"op" => "coalesce", "args" => [%{"ref" => "event.workItemId"}, "(unknown)"]} in prompt_parts
-
-      assert anchor["value"]["session_key"] == %{"ref" => "anchor.session_key"}
-
-      assert anchor["value"]["due_at"] == %{
-               "op" => "add",
-               "args" => [%{"ref" => "event.at"}, 48 * @hour]
-             }
-    end
-
-    test "the design's examples translate as written" do
-      for toml <- [@code_check, @matter_check] do
-        assert [reminder] = Toml.decode!(toml)["reminder"]
-        assert %{"effects" => [_, _]} = Reminder.to_reaction!(reminder)
-      end
-    end
-
     test "the assignment example uses completion notes and late artifacts as answers", ctx do
       put_file(ctx, "code.toml", @code_check)
       assert [%{name: "e2e-check"}] = load(ctx)

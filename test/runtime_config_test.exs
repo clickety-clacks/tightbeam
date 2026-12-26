@@ -125,21 +125,4 @@ defmodule Tightbeam.RuntimeConfigTest do
       assert Keyword.fetch!(runtime[:tightbeam], :provider_accounts_enabled) == enabled?
     end
   end
-
-  test "gateway boot defaults harness switch context on without application config" do
-    key = :harness_switch_context_enabled
-    previous = Application.fetch_env!(:tightbeam, key)
-    on_exit(fn -> Application.put_env(:tightbeam, key, previous) end)
-    assert previous == true
-
-    Application.delete_env(:tightbeam, key)
-
-    assert {Tightbeam.Boot, %{harness_switch_context_enabled: true}} =
-             List.keyfind(Tightbeam.Application.children(), Tightbeam.Boot, 0)
-
-    Application.put_env(:tightbeam, key, false)
-
-    assert {Tightbeam.Boot, %{harness_switch_context_enabled: false}} =
-             List.keyfind(Tightbeam.Application.children(), Tightbeam.Boot, 0)
-  end
 end

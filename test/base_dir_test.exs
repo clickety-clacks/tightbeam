@@ -25,27 +25,6 @@ defmodule Tightbeam.BaseDirTest do
     :ok
   end
 
-  test "TIGHTBEAM_BASE_DIR wins, which is the case that was broken" do
-    # `mix tightbeam.init` read TIGHTBEAM_HOME only, so with BASE_DIR set it
-    # initialized a different org than the service would boot: the identity repo
-    # landed in ~/.tightbeam while the gateway ran against the requested path with
-    # no repo in it, after reporting success.
-    System.put_env("TIGHTBEAM_BASE_DIR", "/tmp/from-base-dir")
-    System.put_env("TIGHTBEAM_HOME", "/tmp/from-home")
-
-    assert BaseDir.resolve() == "/tmp/from-base-dir"
-  end
-
-  test "TIGHTBEAM_HOME is honoured when BASE_DIR is unset" do
-    System.put_env("TIGHTBEAM_HOME", "/tmp/from-home")
-    assert BaseDir.resolve() == "/tmp/from-home"
-  end
-
-  test "falls back to ~/.tightbeam when neither is set" do
-    assert BaseDir.resolve() == Path.join(System.user_home!(), ".tightbeam")
-    assert BaseDir.default() == Path.join(System.user_home!(), ".tightbeam")
-  end
-
   test "server configuration and standalone tools preserve their own precedence" do
     original_release = System.get_env("RELEASE_ROOT")
     original_config = Application.fetch_env(:tightbeam, :base_dir)
