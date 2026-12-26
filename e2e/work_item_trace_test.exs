@@ -1,9 +1,9 @@
 defmodule Tightbeam.E2E.WorkItemTraceTest do
   # `work-item-trace` reads back a work item's whole history whoever opened its
   # assignments: a person, an agent, or a process, which leaves both opener
-  # fields empty. The history includes the decision requests filed on the work,
-  # read back with their concise asks. Every call is the packaged CLI against
-  # the packaged gateway.
+  # fields empty. The history includes decision requests linked to assignments.
+  # The decision-request and decision-requests commands return their concise
+  # asks. Every call is the packaged CLI against the packaged gateway.
   use Tightbeam.E2E.Case, area: "work-item-trace", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.Substrate
@@ -64,8 +64,8 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
   # Decision requests filed on the work, with and without a concise ask: the
   # full question carries the context, the concise ask is just the ask. The
-  # concise ask is optional and stored whole, however long; each read surface
-  # returns it next to the question. A cannot-proceed request the gateway
+  # concise ask is optional and stored whole, however long. The detail and list
+  # commands return it next to the question. A cannot-proceed request the gateway
   # files carries its own concise ask.
   defp decision_requests_on_the_work(ctx, item, user_part, lead_part, lead, worker) do
     owner = ["--as-user", ctx.client.user_id]
@@ -79,7 +79,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
         "or move to the new one and update the scripts?"
 
     # Far past one or two sentences: the length is guidance, never a limit.
-    long_ask = String.duplicate("Keep the old export folder name? ", 600)
+    long_ask = String.trim_trailing(String.duplicate("Keep the old export folder name? ", 600))
     assert String.length(long_ask) > 16_000
 
     concise =
