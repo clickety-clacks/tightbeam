@@ -60,19 +60,13 @@ defmodule Tightbeam.Updates do
   def sentinel?(qualified), do: Enum.any?(sentinels(), &(&1.qualified == qualified))
 
   @doc """
-  Refuse the event until `release/0`. The gateway holds it while it installs its
-  adapters at start: after an upgrade that changes one, Main cannot run a turn before
-  that, and the wake would be spent on a failed turn.
+  Refuse the event while `pid` is alive, replacing any earlier hold; nil holds nothing.
+  The gateway holds it while it installs its adapters at start: after an upgrade that
+  changes one, Main cannot run a turn before that, and the wake would be spent on a
+  failed turn. Ending with the process, a hold cannot outlast an install that is killed.
   """
-  @spec hold() :: :ok
-  def hold, do: :persistent_term.put({__MODULE__, :held}, true)
-
-  @doc "Accept the event again; the sentinel posts a refused one until it is accepted."
-  @spec release() :: :ok
-  def release do
-    :persistent_term.erase({__MODULE__, :held})
-    :ok
-  end
+  @spec hold_while(pid() | nil) :: :ok
+  def hold_while(pid), do: :persistent_term.put({__MODULE__, :holder}, pid)
 
   @doc """
   Refuse the event while it is held or no administrator has an active Main, so the
@@ -81,7 +75,7 @@ defmodule Tightbeam.Updates do
   @spec admission(Txn.t(), map()) :: :ok | {:error, map()}
   def admission(%Txn{} = txn, %{kind: @event}) do
     cond do
-      :persistent_term.get({__MODULE__, :held}, false) ->
+      held?() ->
         {:error,
          %{code: "gateway_starting", message: "the gateway is still installing its adapters"}}
 
@@ -94,6 +88,11 @@ defmodule Tightbeam.Updates do
   end
 
   def admission(_txn, _input), do: :ok
+
+  defp held? do
+    holder = :persistent_term.get({__MODULE__, :holder}, nil)
+    is_pid(holder) and Process.alive?(holder)
+  end
 
   @doc "Wake each administrator's Main about a newly filed release."
   @spec wake_in_txn(Txn.t(), map()) :: :ok
