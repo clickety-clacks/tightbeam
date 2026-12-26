@@ -8,6 +8,8 @@ on:
       - "packaging/release-install/**"
       - "packaging/*install-channels*"
       - "packaging/smoke/install-channels.sh"
+      - "packaging/smoke/release-install.sh"
+      - "packaging/smoke/fixture-claude.js"
       - "packaging/smoke/setup-model.mjs"
       - "packaging/smoke/verify-setup-entrypoints.sh"
   workflow_dispatch:
@@ -50,12 +52,23 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      - name: Render the release install bundle and check the launcher proof
-        if: runner.os == 'Linux'
-        run: >-
-          python3 test/release_candidate_platform_test.py
-          PlatformProofTest.test_complete_proof_still_renders_and_passes_launcher_for_release_install
       - name: Install, upgrade and refuse a mismatched SHA-256
         run: |
           node -p 'process.execPath + " " + process.version'
           bash packaging/smoke/install-channels.sh
+
+  release-install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install the rendered release bundle over a running predecessor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/smoke/release-install.sh
