@@ -16,6 +16,11 @@ on:
       - "lib/tightbeam/harklight_accounts.ex"
       - "lib/tightbeam/harklight_connection.ex"
       - "priv/guidance/operating-manual.md"
+      - "packaging/gateway-smoke.py"
+      - "cli/src/update_watch.rs"
+      - "lib/tightbeam/updates.ex"
+      - "lib/tightbeam/sentinel_supervisor.ex"
+      - "priv/sentinels/**"
 
 permissions:
   contents: read
@@ -81,6 +86,15 @@ jobs:
             sh packaging/linux-package-bookworm.sh verify-archive "$archive"
           done | tee "$RUNNER_TEMP/linux-package-bookworm.log"
 
+      # Linux runs this on clean Bookworm above.
+      - name: The packaged gateway runs, and its update sentinel wakes Main
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          for archive in _build/npm/tightbeam-*.tgz; do
+            python3 packaging/gateway-smoke.py "$archive"
+          done | tee "$RUNNER_TEMP/gateway-smoke.log"
+
       - name: The package runs its own Harklight Agent, not the one on PATH
         if: runner.os == 'macOS'
         run: |
@@ -111,6 +125,7 @@ jobs:
             ${{ runner.temp }}/package-archive.log
             ${{ runner.temp }}/linux-package-bookworm.log
             ${{ runner.temp }}/bundled-agent.log
+            ${{ runner.temp }}/gateway-smoke.log
 
   # The same steps on macOS, in a job nothing waits for: GitHub may take long to provide a macOS runner, or
   # never provide one.
