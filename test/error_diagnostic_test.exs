@@ -223,7 +223,6 @@ defmodule Tightbeam.ErrorDiagnosticTest do
       refute log =~ "private-frame-argument"
       refute log =~ "invalid_location"
     end
-
   end
 
   describe "from_reason/2" do
@@ -242,7 +241,6 @@ defmodule Tightbeam.ErrorDiagnosticTest do
       assert node["reason"]["message"] == "quota for [REDACTED:token]"
       assert node["reason"]["data"] == %{"retryAfter" => 30, "vendorField" => true}
     end
-
   end
 
   describe "carriers leave classification unchanged" do
@@ -316,6 +314,5 @@ defmodule Tightbeam.ErrorDiagnosticTest do
       same = ErrorDiagnostic.new("denial", details: %{"ruleName" => "r1"})
       assert ErrorDiagnostic.for_error(%{code: "x", diagnostic: same, ruleName: "r1"}) == same
     end
-
   end
 end

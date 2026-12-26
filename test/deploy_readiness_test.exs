@@ -137,7 +137,6 @@ defmodule Tightbeam.DeployReadinessTest do
     assert [%{"replyId" => "answer", "status" => "delivered"}] =
              Ready.observe!(db, "new-session", "new-wake")
   end
-
 end
 
 defmodule Tightbeam.DeployReadinessRuntimeTest do

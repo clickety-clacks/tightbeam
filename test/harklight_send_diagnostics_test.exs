@@ -25,5 +25,4 @@ defmodule Tightbeam.HarklightSendDiagnosticsTest do
       refute log =~ marker
     end
   end
-
 end
