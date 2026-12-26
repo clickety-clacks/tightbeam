@@ -55,6 +55,10 @@ defmodule Tightbeam.Updates do
     end
   end
 
+  @doc "Whether `qualified` names the shipped sentinel, which needs no identity (git) read."
+  @spec sentinel?(String.t()) :: boolean()
+  def sentinel?(qualified), do: Enum.any?(sentinels(), &(&1.qualified == qualified))
+
   @doc """
   Refuse the event while no administrator has an active Main, so the sentinel posts
   it again once there is someone to wake.

@@ -23,6 +23,7 @@ defmodule Tightbeam.SentinelSupervisor do
   alias Tightbeam.Org
   alias Tightbeam.Placement
   alias Tightbeam.Sentinels
+  alias Tightbeam.Updates
   alias Tightbeam.Wakes
 
   @fast_exit_ms 60_000
@@ -132,8 +133,8 @@ defmodule Tightbeam.SentinelSupervisor do
       |> Enum.reduce(state, &stop_child(&2, &1))
 
     learned =
-      if MapSet.size(enabled) == 0,
-        do: %{revision: nil, sentinels: []},
+      if Enum.all?(enabled, &Updates.sentinel?/1),
+        do: %{revision: nil, sentinels: Updates.sentinels()},
         else: Sentinels.declared(state.base_dir)
 
     Enum.reduce(enabled, state, fn qualified, acc ->

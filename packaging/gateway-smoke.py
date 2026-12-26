@@ -15,11 +15,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 from urllib.error import HTTPError
 from urllib.parse import quote
 from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 LOOPBACK = "127.0.0.1"
 
@@ -415,6 +417,79 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
         raise SmokeError("generated provider did not receive exactly the two Chat turns")
 
 
+def packaged_updates(gateway, root, env, port, lsof, log, expected):
+    """A fresh installation wakes Main about a newer release, once, by itself."""
+    class Feed(BaseHTTPRequestHandler):
+        polls = 0
+
+        def do_GET(self):
+            body = json.dumps({"tag_name": "v999.0.0+1", "html_url": "https://example.invalid/v999",
+                               "draft": False, "prerelease": False}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            Feed.polls += 1
+
+        def log_message(self, *_args):
+            pass
+
+    # A Mac without the Command Line Tools has only stand-ins for git and python3.
+    # These refuse the sentinel and pass every other caller through.
+    tools, used = root / "updates-tools", root / "updates-tools-used"
+    tools.mkdir()
+    for name in ("git", "python3", "curl", "jq", "gh"):
+        tool = tools / name
+        tool.write_text(f"""#!/bin/sh
+if [ "${{TIGHTBEAM_AS_PROCESS:-}}" = sentinel:tightbeam/updates ]; then
+  echo {name} >> '{used}'
+  exit 1
+fi
+exec '{shutil.which(name) or "/usr/bin/false"}' "$@"
+""")
+        tool.chmod(0o700)
+    base = root / "updates-base"
+    base.mkdir(mode=0o700)
+    feed = HTTPServer((LOOPBACK, 0), Feed)
+    threading.Thread(target=feed.serve_forever, daemon=True).start()
+    env = dict(env, TIGHTBEAM_BASE_DIR=str(base), PATH=str(tools) + os.pathsep + env["PATH"],
+               TIGHTBEAM_UPDATE_FEED_URL=f"http://{LOOPBACK}:{feed.server_port}/")
+
+    def wait_for(label, ready):
+        deadline = time.monotonic() + 30
+        while not ready():
+            if time.monotonic() >= deadline:
+                raise SmokeError(f"update sentinel: {label}")
+            time.sleep(0.25)
+
+    def wakes():
+        with closing(sqlite3.connect((base / "state.db").as_uri() + "?mode=ro", uri=True,
+                                     timeout=3)) as connection:
+            return connection.execute(
+                "SELECT sessionKey FROM wakes WHERE prompt LIKE 'Tightbeam 999.0.0+1 is available.%'"
+            ).fetchall()
+
+    try:
+        with start_gateway(gateway, root, env, port, lsof, log, expected) as origin:
+            device = ordinary_http(origin, "/api/setup/device", {}, {
+                "deviceId": "packaged-smoke-updates", "claimedName": "updates",
+                "deviceInfo": {"platform": "smoke", "model": "smoke"}})
+            main = ordinary_http(origin, "/api/setup/main-session",
+                                 {"Authorization": "Bearer " + device["token"]}, {})["sessionKey"]
+            wait_for("no wake for a newer release", wakes)
+        polls = Feed.polls
+        with start_gateway(gateway, root, env, port, lsof, log, expected):
+            wait_for("no poll after a restart", lambda: Feed.polls > polls)
+            time.sleep(2)
+        if wakes() != [(main,)]:
+            raise SmokeError("update sentinel did not wake Main exactly once")
+        if used.exists():
+            raise SmokeError("update sentinel used a tool an installation may lack")
+    finally:
+        feed.shutdown()
+        feed.server_close()
+
+
 def smoke_cleanup_details(root):
     # Print relative names only. Escape control characters in directory entries
     # and keep process command lines and absolute paths out of the CI log.
@@ -530,6 +605,7 @@ def smoke(archive, lsof):
                 if not isinstance(result, (dict, list)):
                     raise SmokeError("authenticated Chat session read was not JSON")
             packaged_chat(gateway, root, env, port, lsof, log, expected, token)
+            packaged_updates(gateway, root, env, port, lsof, log, expected)
             packaged_listener_control(gateway, root, env, origin, port, lsof, log, expected)
 
 
@@ -547,7 +623,7 @@ def main():
         if hashlib.file_digest(archive, "sha256").hexdigest() != digest:
             raise SmokeError("archive changed during package smoke")
     print(f"package smoke: OK sha256={digest} elapsed_s={time.monotonic() - started:.2f} "
-          "archive inventory/control, packaged start/CLI/Chat/durable restart/stop, packaged listener control")
+          "archive inventory/control, packaged start/CLI/Chat/durable restart/stop, update sentinel, packaged listener control")
 
 
 def failure_context(error):

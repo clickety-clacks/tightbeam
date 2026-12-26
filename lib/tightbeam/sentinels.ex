@@ -119,9 +119,11 @@ defmodule Tightbeam.Sentinels do
 
   @doc "Resolve a qualified event name against the declared events."
   def resolve_event(base_dir, reference) when is_binary(reference) do
-    events = learned_events(base_dir)
+    named = &(&1.qualified == reference)
+    shipped = Enum.flat_map(Updates.sentinels(), & &1.events)
 
-    case Enum.find(events, &(&1.qualified == reference)) do
+    # The shipped event resolves without reading the identity, which takes git.
+    case Enum.find(shipped, named) || Enum.find(learned_events(base_dir), named) do
       nil ->
         {:error,
          %{
