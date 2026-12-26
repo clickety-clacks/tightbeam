@@ -625,7 +625,7 @@ function selectGateway(build) {
   selector(['select', '--root', root, '--build', build, '--base-dir', base]);
 }
 
-async function getJson(url, token, timeout = 1500, reportFailure) {
+async function getJson(url, reportFailure = () => {}, token, timeout = 1500) {
   try {
     const response = await fetch(url, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -878,7 +878,6 @@ async function setup() {
         .map(({ cli_binary }) => cli_binary);
       missing.push(`at least one enabled harness CLI (${binaries.join(', ')})`);
     }
-    if (!['darwin', 'linux'].includes(process.platform)) missing.push('a supported operating system');
     if (Number(process.versions.node.split('.')[0]) < 24) missing.push('Node.js 24 or later');
     if (mode === 'full' && !available('sudo')) missing.push('sudo');
     if (!(stage || stageQuick) && !fs.existsSync(binary)) missing.push('the bundled tightbeam-gateway binary');
@@ -891,7 +890,7 @@ async function setup() {
     const provisionNative = antigravityOptIn && !variables.TIGHTBEAM_ANTIGRAVITY_CLI &&
       enabledProviders.some(({ native }) => native);
     add(provisionNative, 'Download and verify the pinned Antigravity CLI from storage.googleapis.com.');
-    add(namespaceFix && !appArmor && sysctlKey, `Enable Linux user namespaces through ${sysctlKey} for the Codex sandbox.`);
+    add(!appArmor && sysctlKey, `Enable Linux user namespaces through ${sysctlKey} for the Codex sandbox.`);
     if (sandboxUnavailable && !appArmor && !sysctlKey) {
       const installBubblewrap = !bwrap ? ' An administrator also needs to install bubblewrap.' : '';
       let fix;
@@ -920,7 +919,7 @@ async function setup() {
     add(linkCli, `Expose the Tightbeam command at ${commandLink}.`);
     add(needsPair, `Pair this computer and create the first Tightbeam administrator for ${account.username}.`);
     for (const { provider, harness, key, subscription } of pending) {
-      add(true, `Set up your ${provider} credential for agent turns.${subscription && !env[key]
+      install.push(`Set up your ${provider} credential for agent turns.${subscription && !env[key]
         ? ` You sign in once for Tightbeam, separately from any ${harness} login you already have.` : ''}`);
     }
     for (const { provider, key, native, subscription } of withoutKeys) {
@@ -1036,7 +1035,7 @@ async function setup() {
       else if (startGateway) gateway.start();
       await waitFor(async (reportFailure) => {
         const descriptor = jsonFile(path.join(base, 'gateway.json'));
-        const response = await getJson(`${localOrigin}/version`, undefined, undefined, reportFailure);
+        const response = await getJson(`${localOrigin}/version`, reportFailure);
         return descriptor?.port === port && response?.server === 'tightbeam' && response.version === version;
       }, 'The gateway did not become ready. Check the service log and run setup again.');
       if (versionChanged) {
@@ -1113,8 +1112,8 @@ async function setup() {
         if (needsMain) {
           if (refused) throw new Error('The gateway refused the local Chat setup request.');
           if (!auth.ok) throw new Error('Could not set up the main Tightbeam session.');
-          const streams = await getJson(`${localOrigin}/api/streams`, fs.readFileSync(credentials, 'utf8'), undefined,
-            (reason) => console.error(`Could not read Tightbeam sessions: ${reason}`));
+          const streams = await getJson(`${localOrigin}/api/streams`,
+            (reason) => console.error(`Could not read Tightbeam sessions: ${reason}`), fs.readFileSync(credentials, 'utf8'));
           state.main = streams?.streams?.find((stream) => stream.kind === 'main')?.sessionKey;
           if (!state.main) throw new Error('Could not find the main Tightbeam session.');
           save();
@@ -1137,14 +1136,14 @@ async function setup() {
         chat.start();
       }
       await waitFor(async (reportFailure) => {
-        const target = await getJson(`${chatUrl}/chat-config.json`, undefined, undefined, reportFailure);
+        const target = await getJson(`${chatUrl}/chat-config.json`, reportFailure);
         return target?.sessionKey === state.main && target?.gateway === chatOrigin;
       }, 'Chat did not serve the installed Main conversation. Check its service log.');
       // Tuner opened on one conversation lists every agent, so a closed tab is not a dead end.
       const tuner = new URL('/tuner', chatUrl);
       const tunerLink = (session) => `${tuner}?session=${encodeURIComponent(session)}`;
       const credential = fs.readFileSync(credentials, 'utf8');
-      const checkReadiness = (reportFailure = (reason) => console.error(`Could not read gateway readiness: ${reason}`)) => getJson(`${localOrigin}/api/setup-readiness`, credential, 8000, reportFailure);
+      const checkReadiness = (reportFailure = (reason) => console.error(`Could not read gateway readiness: ${reason}`)) => getJson(`${localOrigin}/api/setup-readiness`, reportFailure, credential, 8000);
       let report = await checkReadiness();
       if (!report?.ready && usableEnabled.length) {
         try {
@@ -1317,7 +1316,7 @@ async function gatewayAnswers(gateway, receipt, version, interrupted = () => fal
   let checked = Date.now();
   let cpu;
   for (;;) {
-    const answer = await getJson(`http://127.0.0.1:${receipt.port}/version`, undefined, undefined, () => {});
+    const answer = await getJson(`http://127.0.0.1:${receipt.port}/version`);
     if (answer?.server === 'tightbeam' && answer.version === version) return;
     if (interrupted()) throw new Error('The upgrade was interrupted.');
     const now = gateway.process();
@@ -1548,7 +1547,7 @@ async function updateChat(receipt, scratch) {
     }
   }
   if (restart) {
-    await waitFor(async (reportFailure) => await getJson(`${chatUrl}/chat-config.json`, undefined, undefined, reportFailure),
+    await waitFor(async (reportFailure) => await getJson(`${chatUrl}/chat-config.json`, reportFailure),
       'Chat did not answer after its update.');
   }
 }

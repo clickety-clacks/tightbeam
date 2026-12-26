@@ -160,14 +160,9 @@ do_pid() {
 verb="${1:-}"
 case "$verb" in
   "" | -*)
-    # A LEADING FLAG STILL MEANS `start`. `tightbeam-gateway --erl "+sbwt none"`
-    # passes that option to start; treating a leading `-` as a subcommand would
-    # answer it with `Unknown command --erl`. Only a bare word is a subcommand.
-    verb=start
+    # A leading flag is an argument to start.
+    exec "$REL" start "$@"
     ;;
-esac
-
-case "$verb" in
   stop)
     do_stop
     ;;
@@ -188,9 +183,6 @@ case "$verb" in
     refuse "refusing to $verb: this release runs without Erlang distribution."
     ;;
   *)
-    case "${1:-}" in
-      "" | -*) set -- start "$@" ;;
-    esac
     exec "$REL" "$@"
     ;;
 esac
