@@ -3542,12 +3542,20 @@ defmodule Tightbeam.EscalationTest do
     assert terminal.status in ["answered", "returned"]
 
     assert {:ok, [["decision-request-filed", _], ["decision-request-lifecycle", payload]]} =
-             DB.query(ctx.db, "SELECT kind,payload FROM condition_facts WHERE scope=?1 ORDER BY id", [
-               request.id
-             ])
+             DB.query(
+               ctx.db,
+               "SELECT kind,payload FROM condition_facts WHERE scope=?1 ORDER BY id",
+               [
+                 request.id
+               ]
+             )
 
-    assert %{"requestId" => request.id, "transition" => terminal.status, "status" => terminal.status}
-           == Map.take(JSON.decode!(payload), ~w(requestId transition status))
+    assert %{
+             "requestId" => request.id,
+             "transition" => terminal.status,
+             "status" => terminal.status
+           } ==
+             Map.take(JSON.decode!(payload), ~w(requestId transition status))
 
     assert Enum.count(EventLog.lifecycle_events(ctx.db), fn event ->
              event.subject == request.id and
