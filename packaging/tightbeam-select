@@ -54,15 +54,17 @@ function run(command, args) {
   return result.stdout || '';
 }
 
-function regularFile(file, label) {
-  let stat;
+function entryStat(file, label) {
   try {
-    stat = fs.lstatSync(file);
+    return fs.lstatSync(file);
   } catch (error) {
     if (error.code === 'ENOENT') refuse(`${label} is missing: ${file}`);
     throw error;
   }
-  if (!stat.isFile() || stat.isSymbolicLink()) refuse(`${label} is not a regular file: ${file}`);
+}
+
+function regularFile(file, label) {
+  if (!entryStat(file, label).isFile()) refuse(`${label} is not a regular file: ${file}`);
 }
 
 function executableFile(file, label) {
@@ -71,14 +73,7 @@ function executableFile(file, label) {
 }
 
 function directory(dir, label) {
-  let stat;
-  try {
-    stat = fs.lstatSync(dir);
-  } catch (error) {
-    if (error.code === 'ENOENT') refuse(`${label} is missing: ${dir}`);
-    throw error;
-  }
-  if (!stat.isDirectory() || stat.isSymbolicLink()) refuse(`${label} is not a directory: ${dir}`);
+  if (!entryStat(dir, label).isDirectory()) refuse(`${label} is not a directory: ${dir}`);
 }
 
 function ensureDirectory(dir) {
