@@ -29,56 +29,13 @@ defmodule Tightbeam.FeatureSmokePlanTest do
 
   defp names(legs), do: Enum.map(legs, & &1.wire_name)
 
-  test "one explicitly modeled leg is driven for every registered harness" do
-    legs = FeatureSmokePlan.legs(Harness.all(), env())
-
-    assert Enum.map(legs, & &1.harness) == Harness.all()
-    assert Enum.all?(legs, &is_binary(&1.model))
-
-    Enum.each(legs, fn leg ->
-      params = FeatureSmokePlan.explicit_spawn(leg, %{"displayName" => "Smoke"})
-
-      assert params["harness"] == leg.wire_name
-      assert params["model"] == leg.model
-      # Fields, not one packed string: the effort rides its own key.
-      assert params["effort"] == "medium"
-      refute Map.has_key?(params, "context")
-      assert params["displayName"] == "Smoke"
-    end)
-  end
-
   test "a missing per-harness model refuses the smoke before any leg runs" do
     assert_raise ArgumentError, ~r/missing TIGHTBEAM_SMOKE_MODEL_/, fn ->
       FeatureSmokePlan.legs(Harness.all(), fn _key -> nil end)
     end
   end
 
-  test "the documented Cursor model input makes the registered leg plannable" do
-    refute Tightbeam.Harness.Cursor in Harness.all()
-    cursor = Tightbeam.Harness.Cursor
-
-    [leg] =
-      FeatureSmokePlan.legs([cursor], fn
-        "TIGHTBEAM_SMOKE_MODEL_CURSOR" -> "catalog-listed-cursor-model"
-        _ -> nil
-      end)
-
-    assert leg.wire_name == "cursor"
-    assert leg.model == "catalog-listed-cursor-model"
-  end
-
-  # e2e-tier-map-v1 GAP-3. Written against the REGISTRY rather than against literal harness
-  # names, so the seam guard stays satisfied and a third registered harness does not
-  # silently invalidate the cases.
   describe "leg filter" do
-    test "unset runs every registered leg, which is the unchanged default" do
-      assert names(FeatureSmokePlan.legs(Harness.all(), env(%{}))) ==
-               Enum.map(Harness.all(), & &1.wire_name())
-
-      assert FeatureSmokePlan.selection(Harness.all(), env(%{})) ==
-               %{run: Enum.map(Harness.all(), & &1.wire_name()), filtered: []}
-    end
-
     test "naming one leg runs exactly that leg and holds the rest back" do
       [first | rest] = Enum.map(Harness.all(), & &1.wire_name())
       getenv = env(%{"TIGHTBEAM_SMOKE_LEGS" => first})

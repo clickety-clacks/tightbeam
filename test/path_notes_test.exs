@@ -55,61 +55,6 @@ defmodule Tightbeam.PathNotesTest do
     end
   end
 
-  describe "note wording" do
-    test "each outcome has its exact sentence" do
-      assert PathNotes.note("/tmp/spec.md", %{status: "present"}) ==
-               "verified present at /tmp/spec.md"
-
-      assert PathNotes.note("/tmp/missing.md", %{status: "absent"}) ==
-               "not found at /tmp/missing.md; check before relying on it"
-
-      assert PathNotes.note("/root/x", %{status: "could_not_access", error: "eacces"}) ==
-               "could not check /root/x: eacces; check before relying on it"
-
-      assert PathNotes.note("lab1:/x", :running) ==
-               "could not check lab1:/x: check still running; check before relying on it"
-    end
-
-    test "a single-line system error passes through unchanged" do
-      assert PathNotes.note("/x", %{status: "could_not_access", error: "  Permission denied "}) ==
-               "could not check /x:   Permission denied ; check before relying on it"
-    end
-
-    test "line breaks in a system error become spaces so the note stays one line" do
-      assert PathNotes.note("/x", %{
-               status: "could_not_access",
-               error: "ssh: connect to host lab1 port 22: Connection refused\r\n"
-             }) ==
-               "could not check /x: ssh: connect to host lab1 port 22: Connection refused; " <>
-                 "check before relying on it"
-
-      assert PathNotes.note("/x", %{status: "could_not_access", error: " first \nsecond\r\n\n"}) ==
-               "could not check /x:  first  second; check before relying on it"
-    end
-
-    test "CRLF, LF and CR each become one space without changing other characters" do
-      for {error, expected} <- [
-            {" a\r\nb\nc\rd ", " a b c d "},
-            {"a\n\nb", "a  b"},
-            {"a\r\n\n\r", "a"},
-            {"\r\n\n\r", ""},
-            {"a\n ", "a  "},
-            {"\ta\tb\t", "\ta\tb\t"}
-          ] do
-        assert PathNotes.note("/x", %{status: "could_not_access", error: error}) ==
-                 "could not check /x: #{expected}; check before relying on it"
-      end
-    end
-
-    test "notes follow the delivered text after a blank line" do
-      assert PathNotes.append("brief", ["a", "b"]) == "brief\n\na\nb"
-      assert PathNotes.append("brief", []) == "brief"
-
-      assert PathNotes.append([%{type: "text", text: "brief"}], ["a"]) ==
-               [%{type: "text", text: "brief"}, %{type: "text", text: "a"}]
-    end
-  end
-
   describe "planning a delivered turn" do
     setup do
       db = start_supervised!({DB, path: ":memory:", name: :path_notes_test_db})

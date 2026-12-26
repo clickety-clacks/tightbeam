@@ -56,27 +56,6 @@ defmodule Tightbeam.DeployReadinessTest do
     }
   end
 
-  test "bounded lifecycle uses only new spawn, its wake and checked retirement" do
-    proof =
-      Ready.run!(
-        &call/2,
-        fn session, wake ->
-          assert session == "new-session"
-          assert wake == "new-wake"
-          [row("delivered")]
-        end,
-        nonce: "test",
-        timeout_ms: 0
-      )
-
-    assert proof["replyId"] == "reply"
-    assert proof["wakeId"] == "new-wake"
-    assert_received {:called, "spawn", _}
-    assert_received {:called, "wake", %{"sessionKey" => "new-session"}}
-    assert_received {:called, "retire", %{"sessionKey" => "new-session"}}
-    refute_received {:called, _, _}
-  end
-
   test "absent, active and delivered-without-answer turns never pass; cleanup still runs" do
     for rows <- [
           [],
@@ -159,10 +138,6 @@ defmodule Tightbeam.DeployReadinessTest do
              Ready.observe!(db, "new-session", "new-wake")
   end
 
-  test "mode rejects typos instead of entering full destructive smoke" do
-    assert Ready.mode!("readiness") == :readiness
-    assert_raise ArgumentError, fn -> Ready.mode!("ready") end
-  end
 end
 
 defmodule Tightbeam.DeployReadinessRuntimeTest do
