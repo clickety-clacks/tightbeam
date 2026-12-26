@@ -8,12 +8,16 @@ set -eu
 
 payload=$1
 case "$2-$3" in
-  linux-x86_64) target=x86_64-unknown-linux-gnu ;;
-  darwin-aarch64) target=aarch64-apple-darwin ;;
+  linux-x86_64)
+    target=x86_64-unknown-linux-gnu
+    pinned=59f1a8caf34cf1ed78c225d664b246109b1c14987366016440d7e492a8721de8 ;;
+  darwin-aarch64)
+    target=aarch64-apple-darwin
+    pinned=83aada473120cd181e728340e5eeaff15954083a81c6713931b661f576fabdba ;;
   *) echo "harklight agent: unsupported platform $2-$3" >&2; exit 1 ;;
 esac
 repository=https://github.com/clickety-clacks/harklight-agent
-tag=v0.2.52
+tag=v0.2.54
 download=$(mktemp -d)
 trap 'rm -rf "$download"' EXIT HUP INT TERM
 fetch() {
@@ -28,6 +32,10 @@ fetch --output "$download/SHA256SUMS" "$repository/releases/download/$tag/SHA256
 fetch --output "$download/$asset" "$repository/releases/download/$tag/$asset"
 expected=$(awk -v asset="$asset" '$2 == asset { print $1 }' "$download/SHA256SUMS")
 actual=$(shasum -a 256 "$download/$asset" | cut -d ' ' -f 1)
+if [ "$actual" != "$pinned" ]; then
+  echo "harklight agent: SHA-256 mismatch for $asset: pinned '$pinned', got $actual" >&2
+  exit 1
+fi
 if [ "$actual" != "$expected" ]; then
   echo "harklight agent: SHA-256 mismatch for $asset: SHA256SUMS says '$expected', got $actual" >&2
   exit 1

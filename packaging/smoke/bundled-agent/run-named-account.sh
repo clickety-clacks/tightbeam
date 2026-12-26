@@ -11,4 +11,4 @@ trap 'cd /; rm -rf -- "$sandbox"' EXIT
 cd "$sandbox"
 mkdir server
 cp "$server_archive" server/
-bash "$driver/../named-relay/setup-release.sh" python3 "$driver/bundled-agent.py" "$archive"
+bash "$driver/setup-release.sh" python3 "$driver/bundled-agent.py" "$archive"

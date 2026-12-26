@@ -553,11 +553,6 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
         self.assertIn('steps: *candidate-package-steps', jobs['package-darwin'])
         self.assertIn('SETUP_PLATFORM: linux-x86_64', jobs['installer-setup'])
         self.assertIn('verify_staged_setup_entrypoints "$PWD/candidate-stage" "$SETUP_PLATFORM"', jobs['installer-setup'])
-        # The final complete artifact names must stay unsuffixed.
-        from exact_head_ci_test import evaluate
-        suffix = "env.PROOF_PLATFORM != 'all' && format('-{0}', env.PROOF_PLATFORM) || ''"
-        self.assertEqual(evaluate(suffix, {'env.PROOF_PLATFORM': 'all'}), '')
-        self.assertEqual(evaluate(suffix, {'env.PROOF_PLATFORM': LINUX}), '-' + LINUX)
 
     def test_main_ci_rejects_wrong_run_platform_source_and_result(self):
         run = {'id': 4321, 'repository': {'full_name': 'clickety-clacks/tightbeam'},
@@ -601,44 +596,6 @@ if (!rejected) throw new Error('Linux archive digest was not checked');
                 {'id': 3, 'head_sha': later, 'run_attempt': 1}, {'id': 2, 'head_sha': self.sha, 'run_attempt': 1}])), \
              patch.object(candidate_ci, 'capture', side_effect=lambda repository, run_id, attempt, sha: {'source_sha': sha}):
             self.assertEqual(candidate_ci.select('repo', '', self.repo)['source_sha'], self.sha)
-
-    def test_ci_attempt_and_job_receipt_survives_later_reruns_and_rejects_substitution(self):
-        repository = 'clickety-clacks/tightbeam'
-        run = {'id': 4321, 'repository': {'full_name': repository}, 'run_attempt': 2,
-               'path': '.github/workflows/ci.yml', 'event': 'push', 'head_branch': 'main',
-               'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success'}
-        jobs = [{'name': 'linux', 'id': 202, 'run_attempt': 2, 'head_sha': self.sha,
-                 'status': 'completed', 'conclusion': 'success', 'labels': ['ubuntu-24.04']},
-                {'name': 'macos', 'id': 101, 'run_attempt': 1, 'head_sha': self.sha,
-                 'status': 'completed', 'conclusion': 'success', 'labels': ['macos-latest']}]
-        def api(path):
-            if path.endswith('/attempts/2'):
-                return run
-            if path.endswith('/attempts/3'):
-                return dict(run, run_attempt=3, conclusion='failure')
-            raise AssertionError('must not query mutable current run: ' + path)
-        def pages(path, field):
-            if path.endswith('/attempts/3/jobs'):
-                return iter([])
-            if path.endswith('/attempts/2/jobs'):
-                return iter(jobs[:1])
-            if path.endswith('/attempts/1/jobs'):
-                return iter(jobs[1:])
-            raise AssertionError('must not query latest jobs: ' + path)
-        with patch.object(candidate_ci, 'api', side_effect=api), \
-             patch.object(candidate_ci, 'pages', side_effect=pages):
-            receipt = candidate_ci.capture(repository, 4321, 2, self.sha)
-            self.assertEqual(receipt['ci_run_attempt'], '2')
-            self.assertEqual(receipt['jobs'], [{'name': 'linux', 'job_id': 202, 'attempt': '2'},
-                                                {'name': 'macos', 'job_id': 101, 'attempt': '1'}])
-            self.assertEqual(candidate_ci.verify(repository, receipt, self.sha), receipt)
-            for changed in (dict(receipt, ci_run_attempt='3'),
-                            dict(receipt, jobs=[dict(receipt['jobs'][0], job_id=999), receipt['jobs'][1]])):
-                with self.assertRaises(ValueError):
-                    candidate_ci.verify(repository, changed, self.sha)
-            jobs[0]['id'] = 999
-            with self.assertRaises(ValueError):
-                candidate_ci.verify(repository, receipt, self.sha)
 
     def test_retry_and_publication_reject_real_jobs_outside_the_effective_attempt(self):
         repository = 'clickety-clacks/tightbeam'

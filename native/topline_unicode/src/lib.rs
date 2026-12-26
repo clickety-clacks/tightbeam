@@ -2,28 +2,23 @@ use std::os::raw::{c_char, c_int};
 
 use rusqlite::ffi;
 use rusqlite::functions::{Context, FunctionFlags};
-use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Result};
 use unicode_normalization::UnicodeNormalization;
 
 fn canonical_title(context: &Context<'_>) -> Result<Option<String>> {
-    match context.get_raw(0) {
-        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
-            Ok(text) => Ok(Some(text.trim_matches(is_white_space).nfc().collect())),
-            Err(_) => Ok(None),
-        },
-        _ => Ok(None),
-    }
+    Ok(context
+        .get_raw(0)
+        .as_str()
+        .ok()
+        .map(|text| text.trim_matches(is_white_space).nfc().collect()))
 }
 
 fn unicode_scalar_length(context: &Context<'_>) -> Result<Option<i64>> {
-    match context.get_raw(0) {
-        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
-            Ok(text) => Ok(Some(text.chars().count() as i64)),
-            Err(_) => Ok(None),
-        },
-        _ => Ok(None),
-    }
+    Ok(context
+        .get_raw(0)
+        .as_str()
+        .ok()
+        .map(|text| text.chars().count() as i64))
 }
 
 fn is_white_space(value: char) -> bool {

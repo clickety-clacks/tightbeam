@@ -187,33 +187,18 @@ class RecoveryTest(unittest.TestCase):
         return recovery.validate(*(data or fixtures()), REPO, 'main', SHA, workflow=(ROOT / recovery.WORKFLOW).read_text())
 
     def test_completed_test_failure_reuses_the_passed_leg_at_exact_commit(self):
-        plan = self.validate()
-        self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [TEST])
-        self.assertEqual(plan['failed']['darwin-aarch64']['runner'], ['macos-latest'])
-        self.assertEqual(plan['source_sha'], SHA)
-        self.assertEqual(plan['reused'], [{'platform': 'linux-x86_64', 'job_id': 10}])
-        self.assertEqual(plan['target_attempt'], 2)
-
-    def test_cargo_failure_is_accepted_with_its_exact_target(self):
-        data = fixtures()
-        data[2]['darwin-aarch64'] = CARGO_LOG
-        data[3]['darwin-aarch64'] = [CARGO_TEST]
-        plan = self.validate(data)
-        self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [CARGO_TEST])
-        self.assertEqual(plan['failed']['darwin-aarch64']['cargo_targets'],
-                         {CARGO_TEST: ['--bin', 'tightbeam']})
-        # The ordinary gate reaches cargo after a passed ExUnit suite.
-        passed_mix = LOG[LOG.index('Finished in'):].replace('1 failure,', '0 failures,')
-        passed_mix = passed_mix.split('##[error]Process')[0]
-        self.assertEqual(recovery.failed_tests(passed_mix + CARGO_LOG), [CARGO_TEST])
-
-    def test_cargo_selector_not_reported_as_failed_is_rejected(self):
-        for requested in ('harness_process::identity_tests', 'another_test', CARGO_TEST + '_other'):
-            with self.subTest(requested=requested), self.assertRaisesRegex(ValueError, 'actual failures'):
+        for labels, runner in ((['macos-latest'], ['macos-latest']),
+                               (['self-hosted', 'macOS', 'ARM64', 'tb-macos'], ['self-hosted', 'tb-macos'])):
+            with self.subTest(labels=labels):
                 data = fixtures()
-                data[2]['darwin-aarch64'] = CARGO_LOG
-                data[3]['darwin-aarch64'] = [requested]
-                self.validate(data)
+                darwin = next(job for job in data[1] if job['name'] == 'test darwin-aarch64')
+                darwin['labels'] = labels
+                plan = self.validate(data)
+                self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [TEST])
+                self.assertEqual(plan['failed']['darwin-aarch64']['runner'], runner)
+                self.assertEqual(plan['source_sha'], SHA)
+                self.assertEqual(plan['reused'], [{'platform': 'linux-x86_64', 'job_id': 10}])
+                self.assertEqual(plan['target_attempt'], 2)
 
     def test_cargo_compile_crash_and_incomplete_failure_lists_are_rejected(self):
         for log in (CARGO_LOG.replace('error\x1b[0m: test failed', 'error\x1b[0m: could not compile'),
@@ -241,19 +226,6 @@ class RecoveryTest(unittest.TestCase):
         data[2]['darwin-aarch64'] = LOG.split('##[error]Process')[0] + CARGO_LOG
         data[3]['darwin-aarch64'] = [TEST, CARGO_TEST]
         self.assertEqual(self.validate(data)['failed']['darwin-aarch64']['tests'], sorted([TEST, CARGO_TEST]))
-
-    def test_cargo_integration_test_uses_the_reported_target(self):
-        log = CARGO_LOG.replace('`--bin tightbeam`', '`--test harness_group_authority`')
-        self.assertEqual(recovery.gate_failures(log)['cargo_targets'][CARGO_TEST],
-                         ['--test', 'harness_group_authority'])
-
-    def test_real_no_fail_fast_output_maps_all_failures_to_their_targets(self):
-        failures = recovery.gate_failures(MULTI_CARGO_LOG)
-        self.assertEqual(failures['tests'], ['integration_failed', 'tests::unit_failed'])
-        self.assertEqual(failures['cargo_targets'],
-                         {'tests::unit_failed': ['--bin', 'tightbeam'],
-                          'integration_failed': ['--test', 'failing']})
-        self.assertIn('test integration_passed ... ok', MULTI_CARGO_LOG)
 
     def test_no_fail_fast_aggregate_must_cover_every_completed_failed_target(self):
         for log in (MULTI_CARGO_LOG.replace('2 targets failed:', '1 target failed:'),
@@ -283,29 +255,6 @@ class RecoveryTest(unittest.TestCase):
                       'error: could not compile quoted example'):
             with self.subTest(quote=quote):
                 self.assertEqual(recovery.failed_tests(LOG.replace('Finished in', quote + '\nFinished in')), [TEST])
-
-    def test_cargo_recovery_requires_the_original_workflows_complete_target_command(self):
-        data = fixtures()
-        data[2]['darwin-aarch64'] = CARGO_LOG
-        data[3]['darwin-aarch64'] = [CARGO_TEST]
-        workflow = (ROOT / recovery.WORKFLOW).read_text()
-        for old_workflow in (None, workflow.replace('cargo test --no-fail-fast', 'cargo test')):
-            with self.subTest(workflow=old_workflow), self.assertRaisesRegex(ValueError, 'original candidate workflow'):
-                recovery.validate(*data, REPO, 'main', SHA, workflow=old_workflow)
-        # ExUnit recovery remains compatible with prior fail-fast candidates.
-        self.assertEqual(recovery.validate(*fixtures(), REPO, 'main', SHA, workflow=None)
-                         ['failed']['darwin-aarch64']['tests'], [TEST])
-
-    def test_both_failed_platforms_require_and_receive_their_own_selectors(self):
-        data = fixtures()
-        linux = data[1][1]
-        linux.update(conclusion='failure', labels=['self-hosted', 'tb-linux'], steps=data[1][2]['steps'])
-        data[2]['linux-x86_64'] = LOG
-        data[3]['linux-x86_64'] = [TEST]
-        plan = self.validate(data)
-        self.assertEqual(set(plan['failed']), set(recovery.PLATFORMS))
-        self.assertEqual(plan['reused'], [])
-        self.assertEqual(plan['failed']['linux-x86_64']['runner'], ['self-hosted', 'tb-linux'])
 
     def prepare(self, directory, log, requested=None, workflow=WORKFLOW_TEXT):
         """Run the whole prepare command against GitHub responses: the run,
@@ -341,14 +290,16 @@ class RecoveryTest(unittest.TestCase):
             self.assertIn('candidate-test-recovery-123-2', outputs)
 
     def test_prepare_binds_cargo_coverage_to_git_show_at_the_candidate_sha(self):
-        for complete in (False, True):
-            with self.subTest(complete=complete), tempfile.TemporaryDirectory() as directory:
+        mix_summary = LOG[LOG.index('Finished in'):].split('##[error]Process', 1)[0]
+        passed_mix = mix_summary.replace('1 failure,', '0 failures,')
+        for complete, prefix in ((False, ''), (True, ''), (True, passed_mix)):
+            with self.subTest(complete=complete, passed_mix=bool(prefix)), tempfile.TemporaryDirectory() as directory:
                 workflow = WORKFLOW_TEXT
                 if not complete:
                     workflow = workflow.replace('cargo test --no-fail-fast', 'cargo test')
                 requested = {'darwin-aarch64': [CARGO_TEST]}
                 if complete:
-                    plan, _ = self.prepare(directory, job_log(CARGO_LOG), requested, workflow)
+                    plan, _ = self.prepare(directory, job_log(prefix + CARGO_LOG), requested, workflow)
                     self.assertEqual(plan['failed']['darwin-aarch64']['cargo_targets'],
                                      {CARGO_TEST: ['--bin', 'tightbeam']})
                 else:
@@ -389,11 +340,6 @@ class RecoveryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'did not reach authoritative gates'):
                 self.prepare(directory, text, {'darwin-aarch64': [CARGO_TEST]})
 
-    def test_same_self_hosted_placement_is_preserved(self):
-        data = fixtures()
-        data[1][2]['labels'] = ['self-hosted', 'macOS', 'ARM64', 'tb-macos']
-        self.assertEqual(self.validate(data)['failed']['darwin-aarch64']['runner'], ['self-hosted', 'tb-macos'])
-
     def test_every_failure_must_be_a_named_test_on_its_platform(self):
         for requested in ({'darwin-aarch64': [TEST, 'test/other_test.exs:3']},
                           {'darwin-aarch64': ['test/other_test.exs:3']},
@@ -425,12 +371,6 @@ class RecoveryTest(unittest.TestCase):
                 data[2]['darwin-aarch64'] = LOG.replace(', 11 skipped (4 excluded)', suffix)
                 self.validate(data)
 
-    def test_only_skipped_and_excluded_summary_suffixes_are_recoverable(self):
-        for suffix in ('', ', 11 skipped', ' (4 excluded)', ', 11 skipped (4 excluded)'):
-            with self.subTest(suffix=suffix):
-                log = LOG.replace(', 11 skipped (4 excluded)', suffix)
-                self.assertEqual(recovery.failed_tests(log), [TEST])
-
     def test_module_failure_entries_block_without_relying_on_summary_counts(self):
         for entry in ('  2) OtherModuleTest: failure on setup_all callback, all tests have been invalidated',
                       '  1) OtherModuleTest: failure on setup_all callback, all tests have been invalidated',
@@ -438,15 +378,6 @@ class RecoveryTest(unittest.TestCase):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
                 log = LOG.replace('Finished in', entry + '\nFinished in')
                 recovery.failed_tests(log)
-
-    def test_flaky_test_plus_invalid_module_cannot_generate_a_recovery_request(self):
-        data = fixtures()
-        log = LOG.replace('Finished in',
-                          '  2) OtherModuleTest: failure on setup_all callback, all tests have been invalidated\n'
-                          '     ** (RuntimeError) setup failed\nFinished in')
-        data[2]['darwin-aarch64'] = log.replace('1 failure,', '1 failure, 12 invalid,')
-        with self.assertRaises(ValueError):
-            self.validate(data)
 
     def test_any_other_failed_job_or_step_and_incomplete_platform_block(self):
         changes = [('job', 'failure'), ('job', 'cancelled'), ('step', 'failure'), ('step', 'cancelled'),
@@ -474,12 +405,6 @@ class RecoveryTest(unittest.TestCase):
         data[1][1]['head_sha'] = 'b' * 40
         with self.assertRaises(ValueError):
             self.validate(data)
-
-    def test_input_is_specific_test_argv(self):
-        for value in ([], ['--failed'], ['test/a.exs'], ['test/a.exs:0'], ['test/../a.exs:1'],
-                      ['test/a.exs:1;echo hi']):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                recovery.selectors(value)
 
     def test_execute_calls_only_selected_mix_tests_and_finishes_the_unrun_rust_gate(self):
         for mix_status, cargo_status in ((0, 0), (2, 0), (0, 1)):

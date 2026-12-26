@@ -1977,6 +1977,8 @@ defmodule Tightbeam.ExecutionMap do
       FROM assignments
       """)
 
+    coordination = Tightbeam.SessionReparent.current_coordination_refs(db)
+
     Enum.map(rows, fn [id, item_id, reviews, holder, state, outcome, opened, closing] ->
       %{
         id: id,
@@ -1987,8 +1989,7 @@ defmodule Tightbeam.ExecutionMap do
         outcome: outcome,
         opened_at: opened,
         closing_attest_id: closing,
-        current_coordination_parent_ref:
-          Tightbeam.SessionReparent.current_coordination_ref(db, id)
+        current_coordination_parent_ref: Map.get(coordination, id)
       }
     end)
   end
