@@ -274,8 +274,10 @@ on 2026-07-25:
    PASS: `session.spawned` lands live — the new stream appears in the catalog
    WITHOUT reconnecting. Post in it; assistant replies. DB: sessions row,
    `origin` = the creator.
-5b. [auto: J2] Pair a second person's device under another name, and approve it as
-   the admin (⌥ `tb approve-device <deviceId> --as-user <admin>`). Each person
+5b. [auto: J2] Start pairing a second person's device under another name. As the admin,
+   approve the pending device, then retry pairing on the second device. The
+   [automated journey](../test/support/client_e2e/journeys.ex) sends the
+   `approve-device` gateway operation with the pending device's ID. Each person
    sets their display name in Chat. The second person creates a session; the
    admin posts in it, then the second person does, asking for different replies.
    PASS: the device is refused with `pair_pending` until it is approved, then
