@@ -19,7 +19,8 @@ defmodule Tightbeam.Harness.ClaudeCli do
     "0.102.0" => "dist/claude-cli.js",
     "0.115.1" => "dist/claude-cli.js",
     "0.118.1" => "dist/claude-cli.js",
-    "0.119.0" => "dist/claude-cli.js"
+    "0.119.0" => "dist/claude-cli.js",
+    "0.119.2" => "dist/claude-cli.js"
   }
   @timeout_ms 10_000
   @selection_env_names ["PATH", "CLAUDE_CODE_EXECUTABLE"]
