@@ -671,6 +671,14 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
              Enum.find(before, &(&1.name == :route_identifiers))
 
     assert :ok = DB.execute(db, "DROP TABLE subagent_markers_route_identifiers_v1")
+    # Earlier stamped migrations committed before the route rebuild failed.
+    # Reopen the owner as startup would, admitting that committed stamp.
+    stop_supervised!(DB)
+
+    %{base: base, payload: payload} =
+      GuardRuntimeFixture.prepare!(tmp, "release_upgrade_boot.exs")
+
+    db = open_fixture(base, payload, Path.join(base, "state.db"))
     assert :ok = Schema.ensure_all(db)
     assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
   end
@@ -960,7 +968,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert {"", 0} = System.cmd("sqlite3", ["-batch", "-bail", path, ".read \"#{fixture}\""])
 
     prepare_db.(path)
+    open_fixture(base, payload, path)
+  end
 
+  defp open_fixture(base, payload, path) do
     assert {stamp, 0} =
              System.cmd("sqlite3", ["-batch", "-bail", path, "SELECT shape FROM schema_stamp"])
 
