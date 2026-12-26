@@ -187,6 +187,22 @@ defmodule Tightbeam.Roles do
     Enum.map(rows, &to_role/1)
   end
 
+  @doc "List roles with their bound session's current parent for inspect and role-list."
+  def list_with_parents(db) do
+    {:ok, rows} =
+      DB.query(db, """
+      SELECT r.name, r.boundSessionKey, r.ownerUserId, #{Org.current_parent_sql("s")}
+      FROM roles AS r
+      LEFT JOIN sessions AS s ON s.sessionKey = r.boundSessionKey
+      ORDER BY r.name
+      """)
+
+    Enum.map(rows, fn [name, key, owner, parent] ->
+      to_role([name, key, owner])
+      |> Map.put(:bound_session_current_parent, parent)
+    end)
+  end
+
   @doc "Resolve a role to its active binding or its owner's Main session."
   @spec resolve(db(), String.t()) ::
           {:ok, String.t(), boolean()}
