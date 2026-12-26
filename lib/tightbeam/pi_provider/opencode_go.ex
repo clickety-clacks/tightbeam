@@ -50,7 +50,7 @@ defmodule Tightbeam.PiProvider.OpenCodeGo do
 
   @impl true
   def credential_live?(target, home, opts) do
-    with {:ok, node} <- absolute_executable(target, "node") do
+    with {:ok, node} <- Support.absolute_executable(target, "node") do
       request = %{
         command: [
           node,
@@ -63,7 +63,7 @@ defmodule Tightbeam.PiProvider.OpenCodeGo do
 
       Support.credential_live_result(target, request, opts)
     else
-      :error -> {:unknown, {:executable_not_found, "node"}}
+      {:error, name} -> {:unknown, {:executable_not_found, name}}
     end
   end
 
@@ -203,34 +203,17 @@ defmodule Tightbeam.PiProvider.OpenCodeGo do
   defp supported_efforts(_levels), do: []
 
   defp catalog_executables(state, nil) do
-    with {:ok, sh} <- absolute_executable(state, "sh"),
-         {:ok, curl} <- absolute_executable(state, "curl") do
+    with {:ok, sh} <- Support.absolute_executable(state, "sh"),
+         {:ok, curl} <- Support.absolute_executable(state, "curl") do
       {:ok, %{sh: sh, curl: curl}}
     else
-      :error -> {:error, "sh or curl"}
+      {:error, _name} -> {:error, "sh or curl"}
     end
   end
 
   defp catalog_executables(state, _destination) do
-    with {:ok, ssh} <- absolute_executable(state, "ssh") do
+    with {:ok, ssh} <- Support.absolute_executable(state, "ssh") do
       {:ok, %{ssh: ssh, sh: "/bin/sh", curl: "/usr/bin/curl"}}
-    else
-      :error -> {:error, "ssh"}
-    end
-  end
-
-  defp absolute_executable(container, name) do
-    find =
-      Map.get(container, :find_executable) ||
-        get_in(container, [:options, :find_executable]) ||
-        (&System.find_executable/1)
-
-    case find.(name) do
-      path when is_binary(path) ->
-        if Path.type(path) == :absolute, do: {:ok, path}, else: :error
-
-      _ ->
-        :error
     end
   end
 end

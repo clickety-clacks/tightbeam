@@ -46,7 +46,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
     parent = params[:parent_session_key]
     key = params[:idempotency_key]
 
-    if valid_key?(key) and valid_session?(source) and valid_session?(target) and
+    if Idempotency.valid_key?(key) and valid_session?(source) and valid_session?(target) and
          (is_nil(parent) or valid_session?(parent)) do
       transfer_in_txn(txn, owner, source, target, parent, key, call)
     else
@@ -482,9 +482,6 @@ defmodule Tightbeam.SessionCustodyTransfer do
       _ -> raise Refusal, code: "not_authorized"
     end
   end
-
-  defp valid_key?(key),
-    do: is_binary(key) and String.trim(key) != "" and String.length(key) <= 200
 
   defp valid_session?(key), do: is_binary(key) and String.trim(key) != ""
 

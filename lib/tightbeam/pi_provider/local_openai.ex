@@ -297,8 +297,8 @@ defmodule Tightbeam.PiProvider.LocalOpenAi do
   end
 
   defp catalog_executables(state, nil, _record) do
-    with {:ok, sh} <- absolute_executable(state, "sh"),
-         {:ok, curl} <- absolute_executable(state, "curl") do
+    with {:ok, sh} <- Support.absolute_executable(state, "sh"),
+         {:ok, curl} <- Support.absolute_executable(state, "curl") do
       {:ok, %{sh: sh, curl: curl}}
     end
   end
@@ -311,7 +311,7 @@ defmodule Tightbeam.PiProvider.LocalOpenAi do
           else: []
         )
 
-    with {:ok, ssh} <- absolute_executable(state, "ssh"),
+    with {:ok, ssh} <- Support.absolute_executable(state, "ssh"),
          :ok <- remote_executables(state, ssh, required) do
       {:ok, %{ssh: ssh, sh: "/bin/sh", curl: "/usr/bin/curl"}}
     end
@@ -328,21 +328,6 @@ defmodule Tightbeam.PiProvider.LocalOpenAi do
         _ -> {:halt, {:error, path}}
       end
     end)
-  end
-
-  defp absolute_executable(container, name) do
-    find =
-      Map.get(container, :find_executable) ||
-        get_in(container, [:options, :find_executable]) ||
-        (&System.find_executable/1)
-
-    case find.(name) do
-      path when is_binary(path) ->
-        if Path.type(path) == :absolute, do: {:ok, path}, else: {:error, name}
-
-      _ ->
-        {:error, name}
-    end
   end
 
   defp destination(%{host_config: %{ssh: ssh}}), do: ssh

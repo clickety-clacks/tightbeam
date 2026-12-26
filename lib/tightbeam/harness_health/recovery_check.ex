@@ -1,16 +1,9 @@
 defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   @moduledoc false
 
-  alias Tightbeam.{
-    DB,
-    ErrorDiagnostic,
-    EventLog,
-    Harness,
-    Org,
-    Wakes
-  }
-
+  alias Tightbeam.{DB, EventLog, Harness, Org, Wakes}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.Harness.RecoveryProbe
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
   alias Tightbeam.RowReactions.Snapshot
 
@@ -51,7 +44,6 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
     outcome errorExcerpt eventId org
   )
   @warnings_columns ~w(holdId reason eventId createdAt)
-  @error_limit 512
   @route_fields ~w(harness host sharedAccount model accountId accountVersion servingRevision)
   def ensure_schema(db) do
     case DB.transaction(db, fn txn ->
@@ -209,7 +201,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
            DB.owed_work()
 
            result =
-             Tightbeam.Harness.RecoveryProbe.run_route(
+             RecoveryProbe.run_route(
                base_dir,
                db,
                check.route,
@@ -222,13 +214,13 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         :ok
 
       {:error, reason} ->
-        record_result(db, check, {:inconclusive, diagnostic(reason)})
+        record_result(db, check, {:inconclusive, RecoveryProbe.diagnostic(reason)})
     end
   end
 
   defp record_result(db, check, {outcome, excerpt}) do
     now = System.system_time(:millisecond)
-    excerpt = sanitize_excerpt(excerpt)
+    excerpt = RecoveryProbe.sanitize_excerpt(excerpt)
 
     case DB.transaction(db, fn txn ->
            record_result_in_txn(
@@ -687,7 +679,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
             :succeeded
 
           [["uncheckable", excerpt]] ->
-            if Tightbeam.Harness.RecoveryProbe.model_not_offered?(excerpt),
+            if RecoveryProbe.model_not_offered?(excerpt),
               do: :model_not_offered,
               else: :blocking
 
@@ -729,17 +721,6 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
 
     "harness-health-recovery-check:" <> digest
   end
-
-  defp sanitize_excerpt(nil), do: nil
-
-  defp sanitize_excerpt(value) do
-    value
-    |> to_string()
-    |> ErrorDiagnostic.redact_text()
-    |> String.slice(0, @error_limit)
-  end
-
-  defp diagnostic(reason), do: reason |> inspect() |> sanitize_excerpt()
 
   defp validate_schema!(txn) do
     checks =

@@ -671,10 +671,10 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
           String.contains?(message, "model") and
               String.contains?(message, [
-               "model_not_found",
-               "not found",
-               "may not exist",
-               "do not have access"
+                "model_not_found",
+                "not found",
+                "may not exist",
+                "do not have access"
               ]) ->
             {:model_unavailable, result}
 
@@ -958,14 +958,14 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     end
   end
 
-  defp sanitize_excerpt(nil), do: nil
+  def sanitize_excerpt(nil), do: nil
 
-  defp sanitize_excerpt(value) do
+  def sanitize_excerpt(value) do
     value
     |> to_string()
     |> ErrorDiagnostic.redact_text()
     |> String.slice(0, @error_limit)
   end
 
-  defp diagnostic(reason), do: reason |> inspect() |> sanitize_excerpt()
+  def diagnostic(reason), do: reason |> inspect() |> sanitize_excerpt()
 end
