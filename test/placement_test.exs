@@ -226,7 +226,15 @@ defmodule Tightbeam.PlacementTest do
       {~s({"version":"1.5.22"}), 0}
     end
 
-    target = %{host_config: %{ssh: destination, cli_bin: "/target/bin"}, sh: run}
+    target = %{
+      host_config: %{
+        ssh: destination,
+        cli_bin: "/target/bin",
+        base_dir: "/target/tightbeam",
+        toolchain_dirs: ["/target/tools"]
+      },
+      sh: run
+    }
 
     assert :ok = Antigravity.native_ready(target)
     assert_receive {:probe, argv}
@@ -241,6 +249,25 @@ defmodule Tightbeam.PlacementTest do
     assert launch[:antigravity_cli].home == "/provisioned/native"
     assert Enum.take(launch[:cmd], length(ssh_prefix)) == ssh_prefix
     assert "'launch'" in launch[:cmd]
+
+    encoded_request =
+      launch[:cmd]
+      |> List.last()
+      |> String.trim_leading("'")
+      |> String.trim_trailing("'")
+      |> String.replace("'\\''", "'")
+
+    environment = JSON.decode!(encoded_request)["environment"]
+    assert environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "true"
+    assert environment["HOME"] == "/provisioned/native"
+    assert environment["XDG_CONFIG_HOME"] == "/provisioned/native/config"
+    assert environment["XDG_CACHE_HOME"] == "/provisioned/native/cache"
+    assert environment["XDG_STATE_HOME"] == "/provisioned/native/state"
+    assert environment["XDG_DATA_HOME"] == "/provisioned/native/data"
+    assert environment["PATH"] == "/target/bin:/target/tools:/usr/local/bin:/usr/bin:/bin"
+    assert environment["TIGHTBEAM_BASE_DIR"] == "/target/tightbeam"
+    assert environment["TIGHTBEAM_HOME"] == "/target/tightbeam"
+    assert environment["GH_CONFIG_DIR"] == "/target/tightbeam/auth/github/gh"
 
     prepared =
       launch

@@ -695,7 +695,9 @@ defmodule Tightbeam.CredentialKindsTest do
       sh = fn command ->
         if String.contains?(Enum.join(command, " "), "model/list"),
           do: {JSON.encode!(%{engine | "models" => models}), 0},
-          else: {~s({"data":[{"id":"gpt-5.6-sol"},{"id":"gpt-6-astra"}]}) <> "\n200", 0}
+          else:
+            {~s({"data":[{"id":"gpt-5.6-sol"},{"id":"gpt-6-astra"},{"object":"model"}]}) <>
+               "\n200", 0}
       end
 
       log =
@@ -710,6 +712,8 @@ defmodule Tightbeam.CredentialKindsTest do
 
       assert log =~ "Codex selected_engine catalog model"
       assert log =~ "gpt-6-astra"
+      assert log =~ "Codex platform catalog model"
+      assert log =~ "entry-index=3"
     end
 
     test "Astra native probe selects CODEX_PATH rather than an unrelated global binary", ctx do

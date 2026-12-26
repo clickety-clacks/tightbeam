@@ -149,5 +149,13 @@ defmodule Tightbeam.Harness.CapacityProbeTest do
     assert ReadPolicy.action(entry, :wait, observed_at + :timer.minutes(15)) == :held
     assert ReadPolicy.due_at(entry, observed_at) == observed_at + :timer.hours(1)
     assert ReadPolicy.action(entry, :wait, retry_at) == :wait
+
+    assert {:error, rate_limit} =
+             CapacityProbe.decode(
+               ~s({"error":{"code":"UPSTREAM_RATE_LIMITED","retryAfterSeconds":120}})
+             )
+
+    assert rate_limit == %{code: "UPSTREAM_RATE_LIMITED", retry_after_seconds: 120}
+    assert ReadPolicy.retry_at(rate_limit, observed_at) == observed_at + :timer.seconds(120)
   end
 end

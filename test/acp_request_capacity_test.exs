@@ -92,18 +92,26 @@ defmodule Tightbeam.Acp.RequestCapacityTest do
   test "capacity refusal cannot erase another request's unknown-effect evidence" do
     unresolved = %{method: "session/prompt", prompt_session_id: "other", orphaned: true}
     state = %Conn{port: nil, next_id: 12, pending: %{11 => unresolved}}
-    ref = make_ref()
 
-    assert {:reply, {:error, {:acp_request_not_dispatched, reason}}, ^state} =
-             Conn.handle_call(
-               {:request, "session/prompt", %{sessionId: "s"},
-                [max_request_bytes: 1, notify_dispatched: {self(), ref}]},
-               {self(), make_ref()},
-               state
-             )
+    for limit <- [1, "invalid"] do
+      ref = make_ref()
 
-    assert {:transport_capacity_exceeded, _, 1} = reason
-    assert_receive {:acp_request_not_dispatched, ^ref, ^reason}
-    assert state.pending[11] == unresolved
+      assert {:reply, {:error, {:acp_request_not_dispatched, reason}}, ^state} =
+               Conn.handle_call(
+                 {:request, "session/prompt", %{sessionId: "s"},
+                  [max_request_bytes: limit, notify_dispatched: {self(), ref}]},
+                 {self(), make_ref()},
+                 state
+               )
+
+      if limit == 1,
+        do: assert({:transport_capacity_exceeded, _, 1} = reason),
+        else: assert(reason == :invalid_transport_capacity)
+
+      assert_receive {:acp_request_not_dispatched, ^ref, ^reason}
+      refute_receive {:acp_request_dispatched, ^ref, _}
+      assert state.pending[11] == unresolved
+      assert state.next_id == 12
+    end
   end
 end

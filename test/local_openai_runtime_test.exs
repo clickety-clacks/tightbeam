@@ -193,6 +193,10 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
               {~s({"name":"spark","type":"local-openai","endpoint":"https://spark.example/v1"}) <>
                  "\n__TIGHTBEAM_API_KEY_PRESENT__\n", 0}
 
+            String.contains?(joined, "/bin/test") and
+                String.contains?(joined, "/private/toolchain/node") ->
+              {secret, 255}
+
             String.contains?(joined, "/bin/test") ->
               {"", 0}
 
@@ -206,18 +210,31 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
           end
         end
       },
-      host_config: %{ssh: "fixture@remote", base_dir: remote_base}
+      host_config: %{
+        ssh: "fixture@remote",
+        base_dir: remote_base,
+        toolchain_dirs: ["/private/toolchain"]
+      }
     }
 
-    assert {:ok, [entry]} = PiProvider.fetch_pi_catalog(state)
-    assert entry.family == "spark/qwen3.5-35b"
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [entry]} = PiProvider.fetch_pi_catalog(state)
+        assert entry.family == "spark/qwen3.5-35b"
 
-    materialized = PiProvider.build_pi_models_json(state)
-    assert get_in(JSON.decode!(materialized.bytes), ["providers", "spark", "models"]) != []
+        materialized = PiProvider.build_pi_models_json(state)
+        assert get_in(JSON.decode!(materialized.bytes), ["providers", "spark", "models"]) != []
 
-    assert materialized.remote_api_key_files == %{
-             "spark" => "/remote/tightbeam/auth/pi-local/providers/spark.json"
-           }
+        assert materialized.remote_api_key_files == %{
+                 "spark" => "/remote/tightbeam/auth/pi-local/providers/spark.json"
+               }
+      end)
+
+    assert log =~ "Remote Node executable probe failed (exit status 255)"
+    refute log =~ secret
+    refute log =~ "fixture@remote"
+    refute log =~ "/private/toolchain"
+    refute log =~ remote_base
 
     commands = collect_remote_commands([])
     assert commands != []
@@ -333,6 +350,14 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
 
     assert [%{"reasoning" => false}] = provider["models"]
     refute Map.has_key?(provider["compat"], "thinkingFormat")
+    assert provider["apiKey"] == "local"
+    assert provider["authHeader"] == false
+
+    {"lab", keyed} =
+      LocalOpenAi.pi_models_json_entry(%{record | api_key: "fixture-key"}, body)
+
+    assert keyed["apiKey"] == "fixture-key"
+    refute Map.has_key?(keyed, "authHeader")
 
     state = %{
       host_config: %{ssh: nil},

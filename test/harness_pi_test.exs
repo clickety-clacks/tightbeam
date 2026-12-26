@@ -149,7 +149,12 @@ defmodule Tightbeam.HarnessPiTest do
 
   test "projected extension injects served identity and blocks compiled rails before execution" do
     root = tmp_dir!("pi-extension")
-    identity = Path.join([root, ".pi", "skills", "tightbeam__served-identity", "SKILL.md"])
+    process_dir = Path.join(root, "process")
+    session_dir = Path.join(root, "session")
+    tool_dir = Path.join(root, "tool")
+    receipt = Path.join(root, "hook-scope")
+    Enum.each([process_dir, session_dir, tool_dir], &File.mkdir_p!/1)
+    identity = Path.join([process_dir, ".pi", "skills", "tightbeam__served-identity", "SKILL.md"])
     extension = Path.join(root, "tightbeam.mjs")
     runner = Path.join(root, "runner.mjs")
     sentinel = Path.join(root, "must-not-exist")
@@ -176,6 +181,12 @@ defmodule Tightbeam.HarnessPiTest do
               %{
                 "type" => "command",
                 "command" =>
+                  "(pwd; printf '%s\\n' \"$TIGHTBEAM_SESSION_WORKDIR\") > " <>
+                    Tightbeam.Harness.Support.shell_quote(receipt)
+              },
+              %{
+                "type" => "command",
+                "command" =>
                   "sh -c 'grep -q tightbeam-gate-probe - || exit 0; echo fixture-refusal >&2; exit 2'"
               }
             ]
@@ -192,16 +203,17 @@ defmodule Tightbeam.HarnessPiTest do
       import extension from #{JSON.encode!(extension)};
       const handlers = {};
       extension({ on(name, handler) { handlers[name] = handler; } });
+      await handlers.session_start({}, { cwd: #{JSON.encode!(session_dir)} });
       const identity = await handlers.before_agent_start({ systemPrompt: "BASE" });
       const gate = await handlers.tool_call({
         toolName: "bash",
-        input: { command: #{JSON.encode!("touch #{sentinel}; echo tightbeam-gate-probe")} }
-      });
+        input: { command: #{JSON.encode!("touch #{sentinel}; echo tightbeam-gate-probe")}, cwd: #{JSON.encode!(tool_dir)} }
+      }, { cwd: #{JSON.encode!(tool_dir)} });
       process.stdout.write(JSON.stringify({ identity, gate }));
       """
     )
 
-    {output, 0} = System.cmd("node", [runner], cd: root, stderr_to_stdout: true)
+    {output, 0} = System.cmd("node", [runner], cd: process_dir, stderr_to_stdout: true)
     decoded = JSON.decode!(output)
 
     assert decoded["identity"]["systemPrompt"] == "BASE\n\nSERVED IDENTITY FIXTURE"
@@ -212,6 +224,7 @@ defmodule Tightbeam.HarnessPiTest do
              "terminate" => true
            }
 
+    assert File.read!(receipt) |> String.split("\n", trim: true) == [session_dir, session_dir]
     refute File.exists?(sentinel)
   end
 
@@ -232,6 +245,29 @@ defmodule Tightbeam.HarnessPiTest do
 
     assert {:error, {:pi_catalog_provider_failed, :opencode_go, :malformed_catalog}} =
              Pi.fetch_catalog(state)
+
+    mixed = %{
+      "good" => %{
+        "id" => "good",
+        "name" => "Good model",
+        "provider" => "opencode-go",
+        "contextWindow" => 1000,
+        "maxTokens" => 100,
+        "thinkingLevelMap" => %{"medium" => "medium"}
+      },
+      "broken" => %{"id" => "broken", "name" => "Broken model"}
+    }
+
+    mixed_state = put_in(state, [:options, :sh], fn _ -> {JSON.encode!(mixed) <> "\n200", 0} end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [model]} = Pi.fetch_catalog(mixed_state)
+        assert model.family == "opencode-go/good"
+      end)
+
+    assert log =~ "Skipping malformed OpenCode Go catalog model"
+    assert log =~ "broken"
   end
 
   test "liveness uses the live-proven Pi request without putting the key in argv" do
