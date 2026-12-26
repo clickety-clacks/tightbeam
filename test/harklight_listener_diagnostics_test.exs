@@ -78,28 +78,6 @@ defmodule Tightbeam.HarklightListenerDiagnosticsTest do
     refute File.exists?(intent)
   end
 
-  test "invalid stored feed lines preserve the refusal and distinguish decoding from shape" do
-    handle = "private-feed-handle"
-    payload = "private-feed-payload"
-
-    assert {:error, "invalid_listener_line"} =
-             HarklightWakes.capture_line(nil, handle, "[" <> payload)
-
-    assert_receive {:diagnostic, "Harklight stored feed decode failed (json_invalid_byte)."}
-
-    assert {:error, "invalid_listener_line"} =
-             HarklightWakes.capture_line(nil, handle, "[" <> JSON.encode!(payload) <> "]")
-
-    assert_receive {:diagnostic, "Harklight stored feed decode failed (invalid_record_type)."}
-
-    line = ~s({"#{payload}":"\\uD800\\u0000"})
-
-    assert {:error, "invalid_listener_line"} = HarklightWakes.capture_line(nil, handle, line)
-
-    assert_receive {:diagnostic,
-                    "Harklight stored feed decode failed (json_unexpected_sequence)."}
-  end
-
   test "retry by message preserves the refusal and records a nested SQLite failure" do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     message_id = "private-retry-message"

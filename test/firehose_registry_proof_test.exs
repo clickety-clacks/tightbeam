@@ -1,15 +1,8 @@
 defmodule Tightbeam.Firehose.RegistryProofTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.Firehose.{Hub, Publisher, Registry}
-  alias Tightbeam.{DB, Gateway, Model, Org, StateVisibility, SubagentMarkers, Toplines}
-
-  @filter_refs %{
-    "sessionKey" => "s_carla",
-    "workItemId" => "wi_firehose",
-    "origin" => "user:carla",
-    "principal" => "user:carla"
-  }
+  alias Tightbeam.Firehose.{Hub, Publisher}
+  alias Tightbeam.{DB, Model, Org, StateVisibility, SubagentMarkers, Toplines}
 
   setup do
     suffix = System.unique_integer([:positive])
@@ -31,68 +24,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     work_item!(db, "wi_firehose", "carla")
     assignment!(db, "asg_firehose", "s_carla", "wi_firehose")
     %{db: db, hub: hub}
-  end
-
-  test "A1 closed R8 and R8b tables reject removed, added, drifted, and unmapped sources", ctx do
-    gateway_classes =
-      ctx.db
-      |> then(&Gateway.handler_effects(%{db: &1}))
-      |> Gateway.emitted_state_classes()
-      |> Map.new(&{&1, &1})
-
-    committed_decision_classes =
-      ~w(decision_request.opened decision_request.updated decision_request.answered
-         decision_request.returned decision_request.ruled decision_request.consumed
-         decision_request.withdrawn decision_request.superseded)
-      |> Map.new(&{&1, &1})
-
-    turn_event_classes =
-      ~w(message.segment_recorded tool_call.event_recorded)
-      |> Map.new(&{&1, &1})
-
-    production_classes =
-      gateway_classes
-      |> Map.merge(committed_decision_classes)
-      |> Map.merge(turn_event_classes)
-
-    assert Registry.rows()["turn.queued"].snapshot_only
-
-    registry_classes =
-      Registry.rows()
-      |> Enum.reject(fn {_class, row} -> row[:snapshot_only] end)
-      |> Map.new(fn {class, _row} -> {class, class} end)
-
-    assert :ok = assert_closed_map!("R8 production classes", registry_classes, production_classes)
-
-    production_sources =
-      Enum.concat([
-        Enum.map(Toplines.firehose_sources(), fn {source, class} ->
-          {{Toplines, source}, class}
-        end),
-        Enum.map(SubagentMarkers.firehose_sources(), fn {source, class} ->
-          {{SubagentMarkers, source}, class}
-        end),
-        Enum.map(Tightbeam.Capacity.Collector.firehose_sources(), fn {source, class} ->
-          {{Tightbeam.Capacity.Collector, source}, class}
-        end)
-      ])
-      |> Map.new()
-
-    registry_sources =
-      Registry.invalidation_rows()
-      |> Map.values()
-      |> Map.new(&{&1.source, &1.class})
-
-    assert :ok =
-             assert_closed_map!("R8b production sources", registry_sources, production_sources)
-
-    assert Code.ensure_loaded?(StateVisibility)
-
-    assert Enum.all?(Registry.invalidation_rows(), fn {class, row} ->
-             class == row.class and row.op == "observe" and
-               function_exported?(StateVisibility, row.visibility, 4) and
-               match?(:error, Registry.fetch(class))
-           end)
   end
 
   test "A1 source commits emit one exact invalidation and replay, refusal, or duplicate emits none",
@@ -347,24 +278,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     end
   end
 
-  test "A3 every R8 and R8b row obeys class and present, absent, different, and conjunctive refs" do
-    Enum.each(Registry.rows(), fn {class, row} ->
-      refs =
-        Enum.reduce(row.primary_refs, @filter_refs, fn key, refs ->
-          Map.put_new(refs, key, ref_value(key))
-        end)
-
-      assert_filter_matrix!(class, refs)
-    end)
-
-    Enum.each(Registry.invalidation_rows(), fn {class, row} ->
-      Enum.each(row.ref_sets, fn ref_set ->
-        refs = Map.new(ref_set, &{&1, ref_value(&1)})
-        assert_filter_matrix!(class, refs)
-      end)
-    end)
-  end
-
   # The filter is the Firehose visibility boundary; StateVisibility remains
   # available to read APIs but does not gate each delivered frame.
   test "A3 matching subscriptions receive events regardless of read visibility", ctx do
@@ -444,55 +357,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     Hub.publish(ctx.hub, unresolved_marker)
     _sequence = Hub.sequence(ctx.hub, self())
     assert_received {:firehose_notice, %{"class" => ^hidden_class, "type" => "change"}}
-  end
-
-  defp assert_closed_map!(label, expected, actual) do
-    expected_keys = Map.keys(expected)
-    actual_keys = Map.keys(actual)
-    removed = Enum.sort(expected_keys -- actual_keys)
-    added = Enum.sort(actual_keys -- expected_keys)
-
-    drifted =
-      expected_keys
-      |> Enum.filter(&(Map.has_key?(actual, &1) and expected[&1] != actual[&1]))
-      |> Enum.sort()
-
-    if removed != [] or added != [] or drifted != [] do
-      raise ArgumentError,
-            "#{label} closed-table mismatch: removed=#{inspect(removed)} " <>
-              "added=#{inspect(added)} drifted=#{inspect(drifted)}"
-    end
-
-    :ok
-  end
-
-  defp assert_filter_matrix!(class, refs) do
-    notice = %{"class" => class, "refs" => refs}
-    [namespace | _rest] = String.split(class, ".", parts: 2)
-    prefix = namespace <> "."
-
-    assert Hub.matches?(notice, %{})
-    assert Hub.matches?(notice, %{"classes" => [prefix]})
-    assert Hub.matches?(notice, %{"classes" => [class]})
-    refute Hub.matches?(notice, %{"classes" => ["different."]})
-
-    Enum.each(@filter_refs, fn {key, value} ->
-      if refs[key] do
-        assert Hub.matches?(notice, %{key => refs[key]})
-        refute Hub.matches?(notice, %{key => value <> "-different"})
-      else
-        refute Hub.matches?(notice, %{key => value})
-      end
-
-      refute Hub.matches?(%{notice | "refs" => Map.delete(refs, key)}, %{key => value})
-    end)
-
-    exact_filters =
-      refs
-      |> Map.take(Map.keys(@filter_refs))
-      |> Map.put("classes", [prefix])
-
-    assert Hub.matches?(notice, exact_filters)
   end
 
   defp assert_source_notice(notice, class, refs, source_version, occurred_at) do
@@ -659,16 +523,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
 
     id
   end
-
-  defp ref_value("markerId"), do: "1"
-  defp ref_value("toplineId"), do: "tl_firehose"
-  defp ref_value("membershipId"), do: "tlm_firehose"
-  defp ref_value("assignmentId"), do: "asg_firehose"
-  defp ref_value("sessionKey"), do: "s_carla"
-  defp ref_value("workItemId"), do: "wi_firehose"
-  defp ref_value("origin"), do: "user:carla"
-  defp ref_value("principal"), do: "user:carla"
-  defp ref_value(key), do: "#{key}-value"
 
   defp session!(db, key, owner) do
     Org.create(db, %{

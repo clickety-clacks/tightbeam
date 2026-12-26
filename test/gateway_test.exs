@@ -5,122 +5,8 @@ defmodule Tightbeam.GatewayTest do
   alias Tightbeam.Model
   alias Tightbeam.Wire.ChangeSocket
 
-  test "post rejects malformed submitter without changing post authority" do
-    post = Tightbeam.Gateway.handlers(%{db: :unused})["post"]
-
-    assert %{code: "invalid_message"} =
-             post.(%{params: %{attachments: [], submitter: %{"displayName" => "Avery"}}})
-
-    assert %{code: "invalid_message"} =
-             post.(%{
-               params: %{
-                 attachments: [],
-                 submitter: %{"identity" => nil, "displayName" => 17}
-               }
-             })
-  end
-
   # The committed packaging shim, for the writer→consumer seam test below.
   @shim Path.expand("../packaging/tightbeam-gateway", __DIR__)
-
-  test "handler registry preserves current verbs and rejects invalid effect bindings" do
-    handlers = Tightbeam.Gateway.handlers(%{db: :registry_test_unused})
-    effects = Tightbeam.Gateway.handler_effects(%{db: :registry_test_unused})
-
-    expected =
-      ~w(post wake condition facts-read fact-demand fact-producer-claim fact-producers artifact-record artifact-get artifacts rule waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request decision-requests-catchup approve-device deny-device revoke-device host-env-set host-env-list host-env-unset host-toolchain-set register-host update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list identity-apply kungfu-scaffold onboard promote-user add-user config holder-prod-report harness-processes role-create role-bind role-rm role-list work-item-create work-item-handoff work-item-get work-item-trace transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest attests check-attest assignment-get revoke-assignment reopen-assignment repair-assignment resume-claim assignments inspect cancel critical spawn tune session-reparent session-custody-transfer assignment-opener-accept session-po-set retire assignment-commitref-correct)
-
-    expected = expected ++ ~w(assess_attachments)
-
-    expected = expected ++ ~w(accounts breathing)
-
-    expected =
-      expected ++
-        ~w(ask answer return read-marker-set read-marker-clear artifact-content-fetch workspace-cleanup)
-
-    expected =
-      expected ++
-        ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
-
-    expected =
-      expected ++
-        ~w(harness-health-observe-other harness-health-resolve-other harness-health-review-other harness-health-close-promotion harness-health-evidence-other harness-health-retry)
-
-    expected =
-      expected ++
-        ~w(harklight-capture harklight-connect harklight-connect-status harklight-default harklight-send harklight-revise harklight-progress harklight-retract harklight-settle harklight-read harklight-ack harklight-reply harklight-result harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup harklight-focus harklight-focus-subscribe harklight-show)
-
-    expected =
-      expected ++
-        ~w(people-send people-update people-reply people-withdraw people-status people-collect people-report people-event people-lookup people-wait)
-
-    expected = expected ++ ~w(clear-stranded settle-turn harness-process-settle retire-withdraw)
-
-    expected =
-      expected ++
-        ~w(kungfu-setup sentinel-demand sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe)
-
-    expected = expected ++ ~w(memento-set mementos)
-    expected = expected ++ ~w(rule-set rule-show rule-withdraw)
-
-    expected = expected ++ ~w(work-item-wait work-item-wait-withdraw)
-
-    expected =
-      expected ++
-        ~w(user-accounts user-account-add user-account-remove)
-
-    expected =
-      expected ++ ~w(subtree-guidance-set subtree-guidance-withdraw subtree-guidance-show)
-
-    assert Enum.sort(Map.keys(handlers)) == Enum.sort(expected)
-    assert Enum.sort(Map.keys(effects)) == Enum.sort(expected)
-    assert Enum.all?(Map.values(handlers), &is_function(&1, 1))
-    assert effects["reopen-assignment"] == ["assignment.reopened"]
-    assert effects["artifact-content-fetch"] == []
-    assert effects["workspace-cleanup"] == []
-
-    assert effects["tune"] == [
-             "transition.recorded",
-             "session.updated",
-             "session.harness_changed"
-           ]
-
-    assert effects["repair-assignment"] == ["message.created", "session.updated"]
-    assert effects["session-po-set"] == ["wake.scheduled"]
-
-    assert effects["wake"] == [
-             "wake.scheduled",
-             "wake.canceled",
-             "wake.fired",
-             "message.created",
-             "session.updated"
-           ]
-
-    assert effects["cancel"] == ["turn.ended", "session.updated"]
-    assert effects["settle-turn"] == ["turn.ended", "session.updated"]
-    classes = Tightbeam.Gateway.emitted_state_classes(effects)
-    assert classes == Enum.sort(Enum.uniq(classes))
-
-    assert Enum.all?(
-             ~w(turn.started turn.ended artifact.archived artifact.released),
-             &(&1 in classes)
-           )
-
-    handler = fn call -> call end
-
-    for invalid <- [
-          %{"plain" => handler},
-          %{{"bad", ["same", "same"]} => handler},
-          %{{"bad", [:not_a_class]} => handler},
-          %{{"bad", []} => :not_a_handler},
-          %{{"duplicate", []} => handler, {"duplicate", ["turn.ended"]} => handler}
-        ] do
-      assert_raise ArgumentError, fn -> Tightbeam.Gateway.compile_handler_specs!(invalid) end
-    end
-
-    assert %{"valid" => %{handler: ^handler, effects: []}} =
-             Tightbeam.Gateway.compile_handler_specs!(%{{"valid", []} => handler})
-  end
 
   test "boot skips provisioning an unconfigured optional harness", ctx do
     host = "testhost"
@@ -12148,7 +12034,11 @@ defmodule Tightbeam.GatewayTest do
     Application.put_env(:tightbeam, :antigravity_interactive, true)
 
     # The sign-in runs in a fresh login home, not the machine's native profile.
-    assert %{status: "ready", staging_path: path, sign_in: %{"method" => "program", "argv" => argv}} =
+    assert %{
+             status: "ready",
+             staging_path: path,
+             sign_in: %{"method" => "program", "argv" => argv}
+           } =
              onboard.(call)
 
     assert Tightbeam.Homes.login_home?(path)

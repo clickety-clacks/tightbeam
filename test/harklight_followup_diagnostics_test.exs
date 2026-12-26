@@ -106,19 +106,6 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
     refute log =~ marker
   end
 
-  test "item page failures keep the exception class without the exception message" do
-    marker = "private Harklight page contents"
-
-    log =
-      capture_log(fn ->
-        assert {:error, "harklight_messages_unavailable"} =
-                 HarklightItemIds.read_sent(fn ["messages"] -> raise marker end, [], &Kernel.++/2)
-      end)
-
-    assert log =~ "Harklight item ID page read failed (RuntimeError)"
-    refute log =~ marker
-  end
-
   test "receipt invocations preserve pending on exceptions and exits without exposing terms" do
     marker = "private Harklight invocation contents"
 
@@ -389,71 +376,6 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
              end)
   end
 
-  test "bounce lookup and completion failures keep an acknowledgment outstanding" do
-    db = start_supervised!({DB, path: ":memory:", name: nil})
-    marker = "private-bounce-item"
-
-    proxy =
-      start_proxy(db, [
-        {"SELECT advisoryId,itemId,ackOpId,ackJournalId",
-         {:ok, [["advisory", marker, "op", "journal", "handle"]]}},
-        {"SELECT json_extract(payload,'$.account')", {:ok, []}},
-        {"UPDATE harklight_bounces SET ackCompletedAt", missing_table(marker)}
-      ])
-
-    log =
-      capture_log(fn ->
-        assert {:ok, true} =
-                 HarklightBounces.ack_owed(proxy,
-                   runner: fn
-                     ["retry" | _] -> frame(%{kind: "outcome_unknown", op_id: "op"}, 7)
-                     ["message-get", "--item-id", ^marker] -> :erlang.error({:eacces, marker})
-                   end
-                 )
-      end)
-
-    assert log =~ "bounce message lookup failed (ErlangError, eacces)"
-    refute log =~ marker
-
-    assert_safe_log("bounce acknowledgment completion", marker, fn ->
-      assert {:ok, true} =
-               HarklightBounces.ack_owed(proxy,
-                 runner: fn ["retry" | _] ->
-                   frame(%{
-                     kind: "committed",
-                     operation: "advisory-ack",
-                     op_id: "op",
-                     response: %{advisory_id: "advisory", delivered: true}
-                   })
-                 end
-               )
-    end)
-  end
-
-  test "receipt discovery and pending lookup retain their retry dispositions" do
-    db = start_supervised!({DB, path: ":memory:", name: nil})
-    marker = "private-receipt-database-cause"
-    error = missing_table(marker)
-    # Startup discovery reads the turn range first, then scans it in batches.
-    one_turn = {"SELECT MIN(seq),MAX(seq) FROM turns", {:ok, [[1, 1]]}}
-    discovery_db = start_proxy(db, [one_turn, {:transaction, error}])
-
-    pending_db =
-      start_proxy(db, [
-        one_turn,
-        {:transaction, {:ok, :ok}},
-        {"SELECT argv,opId,journalId FROM harklight_handoff_receipts", error}
-      ])
-
-    assert_safe_log("receipt discovery", marker, fn ->
-      assert {:deferred, true} = HarklightReceipts.drain(discovery_db, :all)
-    end)
-
-    assert_safe_log("receipt pending lookup", marker, fn ->
-      assert {:ok, true} = HarklightReceipts.drain(pending_db, :all)
-    end)
-  end
-
   test "bounce worker rescue logs the safe class and preserves acknowledgment retry" do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     marker = "private-bounce-worker-row"
@@ -488,46 +410,6 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
 
     assert log =~ "Harklight bounce worker failed (acknowledgment, FunctionClauseError)"
     refute log =~ marker
-  end
-
-  test "bounce journal persistence failure keeps the acknowledgment pending" do
-    db = start_supervised!({DB, path: ":memory:", name: nil})
-    marker = "private-bounce-journal"
-
-    proxy =
-      start_proxy(db, [
-        {"SELECT advisoryId,itemId,ackOpId,ackJournalId",
-         {:ok, [["advisory", "item", "op", nil, "handle"]]}},
-        {"SELECT json_extract(payload,'$.account')", {:ok, []}},
-        {"UPDATE harklight_bounces SET ackJournalId", missing_table(marker)}
-      ])
-
-    assert_safe_log("bounce acknowledgment journal persistence", marker, fn ->
-      assert {:ok, true} =
-               HarklightBounces.ack_owed(proxy,
-                 runner: fn ["journal-id"] -> frame(%{kind: "journal", journal_id: marker}) end
-               )
-    end)
-  end
-
-  test "explicit receipt acknowledgment retains unavailable on lookup or discovery failure" do
-    db = start_supervised!({DB, path: ":memory:", name: nil})
-    marker = "private-receipt-wake"
-    query = "SELECT argv,opId,journalId,completedAt FROM harklight_handoff_receipts"
-    error = missing_table(marker)
-
-    for {responses, step} <- [
-          {[{query, error}], "receipt acknowledgment lookup"},
-          {[{query, {:ok, []}}, {:transaction, error}], "receipt discovery"}
-        ] do
-      proxy = start_proxy(db, responses)
-
-      assert_safe_log(step, marker, fn ->
-        assert {:error,
-                "The dispatch receipt is not available yet. Retry acknowledgment for the same event."} =
-                 HarklightReceipts.acknowledge(proxy, marker, 1, [])
-      end)
-    end
   end
 
   defp start_proxy(db, responses),

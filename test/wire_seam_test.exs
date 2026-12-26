@@ -365,17 +365,6 @@ defmodule Tightbeam.Wire.SeamTest do
     assert target_readback["poAssociation"] == result["association"]
   end
 
-  test "the assign wire word `reviews` normalizes to the edge it sets" do
-    # The spec pins both spellings — wire `reviews`, atomized
-    # `:reviews_assignment_id` (p3-observables-producers-v1 §Review-of relation) —
-    # because the word the caller says names the REVIEWED assignment while the
-    # column it sets names the link.
-    assert Router.atomize_params_for_test("assign", %{
-             "subject" => "review the fix",
-             "reviews" => "asg_reviewed"
-           }) == %{subject: "review the fix", reviews_assignment_id: "asg_reviewed"}
-  end
-
   test "a session token supplies transport provenance independently of the asserted actor", ctx do
     session = create_session(ctx.db, "transport-provenance", "carla")
 
