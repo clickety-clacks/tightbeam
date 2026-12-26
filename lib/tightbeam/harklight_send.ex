@@ -314,16 +314,12 @@ defmodule Tightbeam.HarklightSend do
   defp execute_prepared(_db, _runner, _op_id, %{"kind" => "committed"} = result),
     do: {:ok, {:ok, result}}
 
-  defp execute_prepared(db, runner, op_id, prepared) do
+  defp execute_prepared(db, runner, op_id, _prepared) do
     HarklightFailures.guarded_attempt(db, op_id, :automatic, fn ->
-      send_prepared(runner, op_id, prepared)
+      invoke(runner, HarklightAgent.send_args({:execute, op_id}), "committed", op_id,
+        change: true
+      )
     end)
-  end
-
-  defp send_prepared(_runner, _op_id, %{"kind" => "committed"} = result), do: {:ok, result}
-
-  defp send_prepared(runner, op_id, _prepared) do
-    invoke(runner, HarklightAgent.send_args({:execute, op_id}), "committed", op_id, change: true)
   end
 
   defp send_payload(request, files, decision_request_id, unresolved, account) do
@@ -351,7 +347,7 @@ defmodule Tightbeam.HarklightSend do
                %{state: "registered"} = registration <-
                  bind(db, call, op_id, payload, result, request, item_id) do
             if on_recovered = opts[:on_recovered], do: on_recovered.(op_id)
-            HarklightLifecycle.process_terminals(db, opts)
+            HarklightLifecycle.process_terminals(db)
 
             registration
             |> Map.merge(identity)
@@ -362,7 +358,7 @@ defmodule Tightbeam.HarklightSend do
               message_id: item_id
             })
             |> put_assigned_thread(committed)
-            |> maybe_put_possible_contradictions(command, committed)
+            |> maybe_put_possible_contradictions(committed)
             |> put_message_type(request_type(request))
             |> progress_chat_notice(request)
             |> HarklightLifecycle.refresh_acknowledgments_result(db)
@@ -380,7 +376,7 @@ defmodule Tightbeam.HarklightSend do
 
         {:error, code, reason, outcome} when outcome in ["refused", "failed"] ->
           HarklightLifecycle.record_refused(db, op_id)
-          HarklightLifecycle.process_terminals(db, opts)
+          HarklightLifecycle.process_terminals(db)
           failure(command, code, reason, outcome, identity)
 
         {:internal_error, operation, request_id} ->
@@ -2087,7 +2083,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp confirmed_result(_, _, _), do: {:error, "harklight_result_mismatch"}
 
-  defp maybe_put_possible_contradictions(result, _command, committed) do
+  defp maybe_put_possible_contradictions(result, committed) do
     advisories = get_in(committed, ["response", "message", "advisories"]) || []
 
     case Enum.find(advisories, &(&1["advisory_type"] == "possible_contradictions")) do
@@ -2248,19 +2244,11 @@ defmodule Tightbeam.HarklightSend do
   defp invoke_response(output, status, expected, op_id, operations, journal_id, exact_refusal) do
     frames = result_frames(output)
 
-    if expected == "committed" do
-      HarklightFailures.write_error(frames, status, op_id, operations) ||
-        interpret_response(
-          frames,
-          output,
-          status,
-          expected,
-          op_id,
-          operations,
-          journal_id,
-          exact_refusal
-        )
-    else
+    write_error =
+      if expected == "committed",
+        do: HarklightFailures.write_error(frames, status, op_id, operations)
+
+    write_error ||
       interpret_response(
         frames,
         output,
@@ -2271,7 +2259,6 @@ defmodule Tightbeam.HarklightSend do
         journal_id,
         exact_refusal
       )
-    end
   end
 
   defp interpret_response(
