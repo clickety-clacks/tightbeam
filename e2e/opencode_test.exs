@@ -10,6 +10,7 @@ defmodule Tightbeam.E2E.OpenCodeTest do
   import Tightbeam.E2E.OpenCode
 
   alias Tightbeam.ClientE2E.SimClient
+  alias Tightbeam.E2E.ArchetypeSandbox
 
   @moduletag timeout: 20 * 60_000
   @moduletag stands_in: "the language model"
@@ -97,7 +98,10 @@ defmodule Tightbeam.E2E.OpenCodeTest do
            "status" => 401,
            "body" => %{
              "type" => "error",
-             "error" => %{"type" => "authentication_error", "message" => "invalid x-api-key"}
+             "error" => %{
+               "type" => "authentication_error",
+               "message" => "invalid key: e2e-anthropic-key"
+             }
            }
          }}
       ] do
@@ -105,12 +109,25 @@ defmodule Tightbeam.E2E.OpenCodeTest do
     @model model
     @refusal refusal
     @tag stands_in: "the provider's answers for #{name}"
-    test "#{name} ends the turn at once, and messages wait until it is over", context do
-      gw = boot!(context, providers: ["anthropic"])
+    test "#{name} ends the turn at once, and work resumes once it is over", context do
+      gw = boot!(context, providers: ["anthropic"], env: [ArchetypeSandbox.flag()])
       onboard_key!(gw, "anthropic", "e2e-anthropic-key")
+      # The person's Main, which is told of a sign-in the provider refuses.
+      {:ok, _main} = SimClient.seed_main("127.0.0.1", gw.port, gw.client.token)
+
+      # On the used-up plan every OpenCode agent so far is sandboxed, so the check
+      # that ends the hold runs where no other has.
+      sandboxed =
+        if @class == "rate-limit-dead" do
+          archetype!(gw, "locked", ~s([sandbox.network]\ndomains = ["registry.npmjs.org"]))
+          ["--archetype", "locked"]
+        else
+          []
+        end
 
       [one, two] =
-        for _ <- 1..2, do: spawn!(gw, ["--harness", "opencode", "--model", @model])
+        for _ <- 1..2,
+            do: spawn!(gw, ["--harness", "opencode", "--model", @model] ++ sandboxed)
 
       for session <- [one, two], do: answer!(gw, session, "Say OK")
       default!(gw, %{"refuse" => @refusal})
@@ -121,53 +138,69 @@ defmodule Tightbeam.E2E.OpenCodeTest do
         assert turn["endedAt"] - turn["startedAt"] < 60_000, "it waited: #{inspect(turn)}"
       end
 
-      assert [_, _] = seen = observations(gw)
+      assert [_, _] = seen = observations(gw, [one, two])
       assert Enum.uniq(seen) == [%{"failureClass" => @class, "harness" => "opencode"}]
 
-      if @class == "rate-limit-dead" do
+      [%{"error" => error}] = Enum.filter(turns(gw, one), &(&1["status"] == "failed"))
+
+      if @class == "auth-dead" do
+        # The provider repeated the key; what is kept of its answer does not.
+        assert error =~ "invalid key: [REDACTED]" and not (error =~ "e2e-anthropic-key"), error
+      else
         # Three days from now, as the provider said.
-        [%{"error" => error}] = Enum.filter(turns(gw, one), &(&1["status"] == "failed"))
         assert %{"data" => %{"resetAt" => reset_at}} = JSON.decode!(error)
         assert_in_delta reset_at, System.system_time(:millisecond) + 259_200_000, 600_000
       end
 
-      # Two agents met it, so the harness is on hold and a new message waits.
+      # Two agents met it, so the harness is on hold.
       assert await(fn -> holds(gw) != [] end), "no hold\n#{log(gw)}"
       assert [%{"id" => hold, "failureClass" => @class}] = holds(gw)
-      said = answers(gw, one)
 
       rules!(gw, [
-        %{"id" => "HELD", "when" => %{"text" => "HELD"}, "reply" => %{"text" => "Ran."}}
+        %{"id" => "LATER", "when" => %{"text" => "LATER"}, "reply" => %{"text" => "Ran."}}
       ])
 
-      wake!(gw, one, "HELD")
+      if @class == "rate-limit-dead" do
+        # A message waits, and a check while nothing has changed keeps the hold.
+        said = answers(gw, one)
+        wake!(gw, one, "LATER")
+        cli!(gw, ["harness-health-retry", hold])
 
-      # A check while nothing has changed keeps the hold.
-      cli!(gw, ["harness-health-retry", hold])
+        assert await(fn -> match?([%{"outcome" => "failed"}], checks(gw)) end),
+               "no recovery check\n#{log(gw)}"
 
-      assert await(fn -> match?([%{"outcome" => "failed"}], checks(gw)) end),
-             "no recovery check\n#{log(gw)}"
+        assert [%{"id" => ^hold}] = holds(gw)
+        assert answers(gw, one) == said
+        default!(gw, %{"text" => "OK"})
+        cli!(gw, ["harness-health-retry", hold])
+      else
+        # With a new key the next message is answered, which ends the hold.
+        default!(gw, %{"text" => "OK"})
+        onboard_key!(gw, "anthropic", "e2e-anthropic-key-two")
+        wake!(gw, one, "LATER")
+      end
 
-      assert [%{"id" => ^hold}] = holds(gw)
-      assert answers(gw, one) == said
-
-      default!(gw, %{"text" => "OK"})
-      cli!(gw, ["harness-health-retry", hold])
       assert await(fn -> holds(gw) == [] end), "the hold stayed: #{inspect(checks(gw))}"
       assert await(fn -> "Ran." in answers(gw, one) end), inspect(turns(gw, one))
     end
   end
 
-  defp observations(gw) do
+  defp observations(gw, sessions) do
     query(
       gw,
       "SELECT failureClass, harness FROM harness_health_observations " <>
-        "WHERE evidenceKind != 'normal-turn-success'"
+        "WHERE evidenceKind != 'normal-turn-success' " <>
+        "AND sessionKey IN (#{Enum.map_join(sessions, ",", &"'#{&1}'")})"
     )
   end
 
   defp holds(gw),
-    do: query(gw, "SELECT id, failureClass FROM harness_health_incidents WHERE state='open'")
+    do:
+      query(
+        gw,
+        "SELECT id, failureClass FROM harness_health_incidents " <>
+          "WHERE state='open' AND harness='opencode'"
+      )
 
   defp checks(gw),
     do: query(gw, "SELECT outcome, errorExcerpt FROM harness_health_recovery_checks")

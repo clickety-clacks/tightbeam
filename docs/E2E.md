@@ -232,8 +232,8 @@ the map.
   adapter names from npm for the run. An agent must stream text before its
   command runs, take a `tightbeam tune` mid-turn, and keep its conversation and
   open assignment through a tune and gateway restarts. A used-up plan and a
-  rejected key must each end the turn at once with their own failure, and hold
-  later messages until a recovery check passes. A rail must refuse a command
+  rejected key must each end the turn at once with their own failure, and work
+  must resume once it is over. A rail must refuse a command
   before it runs. The archetype sandbox must hold, here and on a satellite over
   ssh. Adding OpenCode to an installation with another harness must leave the
   default harness, and spawns and tunes that name only a model, as they were.

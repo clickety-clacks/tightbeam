@@ -17,14 +17,8 @@ defmodule Tightbeam.E2E.OpenCodeSandboxTest do
   test "an agent of a sandboxed archetype reaches only what it is granted", context do
     gw = boot!(context, env: [ArchetypeSandbox.flag()])
 
-    for {name, table} <- [
-          {"open", ""},
-          {"locked", ~s([sandbox.network]\ndomains = ["registry.npmjs.org"])}
-        ] do
-      file = Path.join(gw.tmp, "#{name}.toml")
-      File.write!(file, ArchetypeSandbox.manifest(name, table))
-      cli!(gw, ["identity", "edit", name, "--manifest", "--file", file])
-    end
+    archetype!(gw, "open", "")
+    archetype!(gw, "locked", ~s([sandbox.network]\ndomains = ["registry.npmjs.org"]))
 
     open = spawn_opencode!(gw, ["--archetype", "open"])
     locked = spawn_opencode!(gw, ["--archetype", "locked"])
@@ -135,11 +129,8 @@ defmodule Tightbeam.E2E.OpenCodeSatelliteTest do
     local = ["onboard", "local-openai", "--name", "fake", "--endpoint", endpoint]
     Satellite.cli!(satellite, gw.user, local)
 
-    for {name, table} <- [{"away", ""}, {"away-locked", "[sandbox]"}] do
-      file = Path.join(gw.tmp, "#{name}.toml")
-      File.write!(file, ArchetypeSandbox.manifest(name, table, ["satellite"]))
-      cli!(gw, ["identity", "edit", name, "--manifest", "--file", file])
-    end
+    archetype!(gw, "away", "", ["satellite"])
+    archetype!(gw, "away-locked", "[sandbox]", ["satellite"])
 
     sessions =
       for name <- ~w(away away-locked),

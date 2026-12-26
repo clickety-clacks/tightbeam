@@ -14,7 +14,7 @@ defmodule Tightbeam.E2E.OpenCode do
 
   alias Tightbeam.ClientE2E.{LegGateway, SimClient, Substrate}
   alias Tightbeam.E2E
-  alias Tightbeam.E2E.Sandbox
+  alias Tightbeam.E2E.{ArchetypeSandbox, Sandbox}
 
   @models %{
     "openai" => ["e2e-echo", "e2e-second"],
@@ -153,12 +153,12 @@ defmodule Tightbeam.E2E.OpenCode do
   end
 
   @doc "Signs a provider in with an API key, which the CLI reads from stdin."
-  def onboard_key!(gw, provider, key) do
+  def onboard_key!(gw, provider, key, args \\ ["--api-key"]) do
     {out, code} =
       System.cmd(
         "sh",
         ["-c", "printf %s \"$E2E_KEY\" | { unset E2E_KEY; exec \"$@\"; }", "sh"] ++
-          [Path.join(gw.package, "bin/tightbeam"), "onboard", provider, "--api-key"] ++
+          [Path.join(gw.package, "bin/tightbeam"), "onboard", provider | args] ++
           ["--as-user", gw.user],
         env: [{"E2E_KEY", key} | cli_env(gw)],
         cd: gw.dir,
@@ -224,6 +224,13 @@ defmodule Tightbeam.E2E.OpenCode do
   @doc "Spawns an agent on OpenCode with a model of the local provider."
   def spawn_opencode!(gw, args \\ []),
     do: spawn!(gw, ["--harness", "opencode", "--model", "fake/e2e-echo" | args])
+
+  @doc "Adds an archetype with this `[sandbox]` table. Needs `ArchetypeSandbox.flag/0`."
+  def archetype!(gw, name, table, hosts \\ []) do
+    file = Path.join(gw.tmp, "#{name}.toml")
+    File.write!(file, ArchetypeSandbox.manifest(name, table, hosts))
+    cli!(gw, ["identity", "edit", name, "--manifest", "--file", file])
+  end
 
   @doc "Sends the agent a message."
   def wake!(gw, session, text), do: cli!(gw, ["wake", "--session", session, "--prompt", text])

@@ -49,6 +49,60 @@ defmodule Tightbeam.E2E.OpenCodeExistingInstallTest do
     assert ["OK"] = answer!(gw, session, "Say OK")
   end
 
+  test "a local provider named like a cloud one stays apart from it", context do
+    gw = boot!(context, providers: ["anthropic"], local: false)
+    onboard_key!(gw, "anthropic", "e2e-anthropic-key")
+    endpoint = "http://127.0.0.1:#{gw.model_port}/v1"
+    cli!(gw, ["onboard", "local-openai", "--name", "anthropic", "--endpoint", endpoint])
+
+    rules!(
+      gw,
+      for(
+        id <- ~w(CLOUD LOCAL),
+        do: %{"id" => id, "when" => %{"text" => id}, "reply" => %{"text" => "Did #{id}."}}
+      )
+    )
+
+    session = spawn!(gw, ["--harness", "opencode", "--model", "anthropic/claude-haiku-5-5"])
+    assert ["Did CLOUD."] = answer!(gw, session, "CLOUD")
+    cli!(gw, ["tune", "--session", session, "--model", "anthropic@local/e2e-second"])
+    assert ["Did LOCAL."] = answer!(gw, session, "LOCAL")
+
+    assert [%{"api" => "anthropic", "model" => "claude-haiku-5-5"}] = requests(gw, "CLOUD")
+    assert [%{"api" => "chat", "model" => "e2e-second"}] = requests(gw, "LOCAL")
+  end
+
+  # A test never calls OpenCode Go, so this reads the key OpenCode was given.
+  test "opencode uses the OpenCode Go key of the account serving pi", context do
+    path = Enum.join([install!(), Tightbeam.E2E.PiCli.install!(), System.get_env("PATH")], ":")
+    gw = boot!(context, path: path, env: [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}])
+    onboard_key!(gw, "opencode-go", "e2e-go-key-one")
+    onboard_key!(gw, "opencode-go", "e2e-go-key-two", ["--account", "new", "--label", "Added"])
+    accounts = gw |> cli!(["accounts", "list", "--json"]) |> json!()
+    accounts = accounts["accounts"] || get_in(accounts, ["result", "accounts"])
+
+    pi =
+      for %{"harness" => "pi"} = account <- accounts,
+          into: %{},
+          do: {account["slot"], account["id"]}
+
+    {_slot, added} = Enum.find(pi, fn {slot, _id} -> String.starts_with?(slot, "acct_") end)
+
+    session = spawn_opencode!(gw)
+
+    for {account, key} <- [{pi["shared"], "e2e-go-key-one"}, {added, "e2e-go-key-two"}] do
+      cli!(gw, ["accounts", "use", account])
+      gw = restart!(gw)
+      assert ["OK"] = answer!(gw, session, "Say OK")
+      assert go_key(gw) == key
+    end
+  end
+
+  defp go_key(gw) do
+    file = Path.join(gw.base, "homes/#{Tightbeam.E2E.machine()}/opencode/data/opencode/auth.json")
+    file |> File.read!() |> JSON.decode!() |> get_in(["opencode-go", "key"])
+  end
+
   # Where a spawn and a tune that name only a model go, and one that names nothing.
   defp routes(gw, session, {first, second}) do
     spawned = spawn!(gw, ["--model", first])
