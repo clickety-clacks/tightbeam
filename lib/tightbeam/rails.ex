@@ -97,6 +97,11 @@ defmodule Tightbeam.Rails do
   # correct agent's evidence.
   @observation_pattern "tightbeam[^\"]*artifact-record"
   @checks ~w(github-auth spawn-probe)
+  @harness_registry Path.expand("../../priv/harness_registry.json", __DIR__)
+  @external_resource @harness_registry
+  @spawn_probe_harnesses for %{"spawn_probe_rails" => true, "wire_name" => name} <-
+                               @harness_registry |> File.read!() |> JSON.decode!(),
+                             do: name
 
   @typedoc "A validated gate statute."
   @type statute :: %{
@@ -569,11 +574,8 @@ defmodule Tightbeam.Rails do
       "echo \"[gate: #{statute.name}] archetype scope check failed (status $status).\" >&2; exit 2; fi; "
   end
 
-  defp enabled_for_harness?(%{check: "spawn-probe"}, harness)
-       when harness in [:codex, :pi, "codex", "pi"],
-       do: true
-
-  defp enabled_for_harness?(%{check: "spawn-probe"}, _harness), do: false
+  defp enabled_for_harness?(%{check: "spawn-probe"}, harness),
+    do: to_string(harness) in @spawn_probe_harnesses
 
   defp enabled_for_harness?(_statute, _harness), do: true
 

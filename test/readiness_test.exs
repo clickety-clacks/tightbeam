@@ -63,7 +63,26 @@ defmodule Tightbeam.ReadinessTest do
     }
   end
 
+  # A harness that runs a program from PATH is present when PATH has it.
   defp install_adapter!(base, module) do
+    if Harness.adapter_path(module, %{base_dir: base}),
+      do: install_program!(base, module.cli_binary()),
+      else: install_npm_adapter!(base, module)
+  end
+
+  defp install_program!(base, name) do
+    bin = Path.join(base, "program-bin")
+    path = Path.join(bin, name)
+    File.mkdir_p!(bin)
+    File.write!(path, "#!/bin/sh\n")
+    File.chmod!(path, 0o755)
+    original = System.get_env("PATH")
+    System.put_env("PATH", bin <> ":" <> original)
+    on_exit(fn -> System.put_env("PATH", original) end)
+    path
+  end
+
+  defp install_npm_adapter!(base, module) do
     path =
       Path.join([
         base,
@@ -743,7 +762,8 @@ defmodule Tightbeam.ReadinessTest do
     # its adapter would be reported permanently missing and the summary would
     # send operators to reinstall something already installed — so the
     # convention is pinned here rather than assumed.
-    for module <- Harness.all() do
+    # A harness that runs a program from PATH says where through `adapter_path/1`.
+    for module <- Harness.all(), is_nil(Harness.adapter_path(module, %{})) do
       # The harness behaviour exposes no adapter_bin, so the coupling is pinned
       # against the path Support ACTUALLY builds, as published in the harness's
       # own conformance vectors. Cursor launches and reports its dedicated

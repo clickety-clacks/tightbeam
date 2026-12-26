@@ -22,7 +22,6 @@ defmodule Tightbeam.CursorRegistrationTest do
     assert Harness.enabled_module(:cursor) == nil
     assert Harness.enabled_module("cursor") == nil
     assert Harness.enabled_module(Cursor) == nil
-    refute "opencode" in Enum.map(Harness.all(), & &1.wire_name())
 
     Application.put_env(:tightbeam, :enabled_dormant_harnesses, [:cursor])
     assert Cursor in Harness.all()

@@ -38,6 +38,16 @@ defmodule Tightbeam.Harness do
                        {String.to_atom(provider),
                         Map.fetch!(@registered_modules, String.to_atom(row["id"]))}
                      end)
+  # Harnesses that sign in with the API keys other harnesses hold.
+  @borrowers for row <- @registry_rows,
+                 row["borrows_sign_ins"] == true,
+                 do: Map.fetch!(@registered_modules, String.to_atom(row["id"]))
+  @optional_harnesses for row <- @registry_rows,
+                          row["optional"] == true,
+                          do: Map.fetch!(@registered_modules, String.to_atom(row["id"]))
+  @host_programs for row <- @registry_rows,
+                     row["adapter"] == "host-program",
+                     do: Map.fetch!(@registered_modules, String.to_atom(row["id"]))
   @bundle_checklist Enum.map_join(@bundle["obligations"], "\n", fn obligation ->
                       "- `#{obligation["id"]}` — #{obligation["title"]}: " <>
                         obligation["description"]
@@ -486,6 +496,14 @@ defmodule Tightbeam.Harness do
   @callback recovery_by_reset?(String.t() | nil) :: boolean()
   @optional_callbacks recovery_by_reset?: 1
 
+  @doc """
+  Run this harness's own recovery check: one small request to `model` with the sign-in in
+  `home`. A harness without it uses the shared check, or has none.
+  """
+  @callback recovery_check(map(), String.t(), String.t(), pos_integer()) ::
+              {:succeeded, nil} | {:failed | :inconclusive | :uncheckable, String.t()}
+  @optional_callbacks recovery_check: 4
+
   @callback records_tool_calls?() :: boolean()
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
@@ -565,6 +583,8 @@ defmodule Tightbeam.Harness do
   store, so its kind cannot be read there. Optional: read from the store.
   """
   @callback fixed_credential_kind() :: :subscription | :api_key
+  @doc "The program a harness that is not installed from npm runs, given the gateway config."
+  @callback adapter_path(map()) :: String.t()
   @doc """
   The credential provider that holds this harness's credentials for endpoints
   the operator names, when it has such endpoints. A credential named by
@@ -751,6 +771,7 @@ defmodule Tightbeam.Harness do
   end
 
   @optional_callbacks legacy_credential_names: 2,
+                      adapter_path: 1,
                       local_only?: 0,
                       rails_path: 1,
                       home_projected: 2,
@@ -929,13 +950,40 @@ defmodule Tightbeam.Harness do
   defp dormant_enabled?(module, enabled), do: module.id() in enabled
 
   @doc false
-  def npm_adapter?(module),
-    do: module not in [Tightbeam.Harness.Cursor, Tightbeam.Harness.Antigravity]
+  def npm_adapter?(module), do: module not in @host_programs
 
   @doc "Whether a harness may be absent from a host without indicating a setup problem."
   @spec optional?(module()) :: boolean()
-  def optional?(Tightbeam.Harness.Pi), do: true
-  def optional?(_module), do: false
+  def optional?(module), do: module in @optional_harnesses
+
+  @doc """
+  Whether a harness has no sign-in of its own and uses the API keys other
+  harnesses hold on the host. It never owns a provider's sign-in, and is never
+  chosen while a harness that owns one can be.
+  """
+  @spec borrows_sign_ins?(module()) :: boolean()
+  def borrows_sign_ins?(module), do: module in @borrowers
+
+  @doc "The known harnesses with sign-ins of their own, in registry order."
+  @spec sign_in_owners() :: [module()]
+  def sign_in_owners, do: Enum.reject(known(), &borrows_sign_ins?/1)
+
+  @doc """
+  Whether a harness is simply not installed: one that borrows its sign-ins needs
+  nothing on a host but its program, so without that there is nothing to report.
+  """
+  @spec not_installed?(module(), term()) :: boolean()
+  def not_installed?(module, {:error, reason}), do: not_installed?(module, reason)
+
+  def not_installed?(module, reason),
+    do: borrows_sign_ins?(module) and match?(:not_found, reason)
+
+  @doc "The program a harness that is not installed from npm runs, given the gateway config."
+  @spec adapter_path(module(), map()) :: String.t() | nil
+  def adapter_path(module, config) do
+    Code.ensure_loaded!(module)
+    if function_exported?(module, :adapter_path, 1), do: module.adapter_path(config)
+  end
 
   @doc false
   @spec optional_unconfigured?(module(), (atom() -> term())) :: boolean()
@@ -990,11 +1038,11 @@ defmodule Tightbeam.Harness do
 
   @doc """
   The adapter that signs in provider accounts for a credential provider: the
-  registered harness whose own credential provider it is.
+  registered harness that owns its sign-in.
   """
   @spec account_module(atom()) :: module() | nil
   def account_module(provider) when is_atom(provider) do
-    Enum.find(known(), &(&1.credential_provider() == provider))
+    Enum.find(sign_in_owners(), &(&1.credential_provider() == provider))
   end
 
   def account_module(_provider), do: nil

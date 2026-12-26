@@ -138,7 +138,7 @@ defmodule Tightbeam.E2E.Results do
     for leg <- config.legs,
         leg.status in [:not_run, :error],
         area <- leg_areas(leg, config.selection.areas),
-        area not in leg_free do
+        leg.source == "real" or area not in leg_free do
       %{
         id: "#{area}-#{leg.harness}-#{leg.source}",
         name: if(leg.source == "real", do: "real signed-in turn", else: area),
@@ -154,6 +154,9 @@ defmodule Tightbeam.E2E.Results do
       }
     end
   end
+
+  defp leg_areas(%{harness: "opencode-" <> _}, areas),
+    do: Enum.filter(areas, &(&1 == "opencode"))
 
   defp leg_areas(%{source: "real"}, areas), do: Enum.filter(areas, &(&1 == "core"))
   defp leg_areas(_leg, areas), do: areas

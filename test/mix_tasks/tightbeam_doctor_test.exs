@@ -36,6 +36,7 @@ defmodule Mix.Tasks.Tightbeam.DoctorTest do
          "codex" => [entry("codex-live", ["high"])],
          "cursor" => [entry("auto", [])],
          "pi" => [entry("opencode-go/gpt-5.6-luna", ["medium"])],
+         "opencode" => [entry("opencode-go/gpt-5.6-luna", ["medium"])],
          "fixture" => [entry("fixture-model", [])]
        }}
 
@@ -180,6 +181,7 @@ defmodule Mix.Tasks.Tightbeam.DoctorTest do
       :codex, _cli_bin -> {:error, :not_found}
       :cursor, _cli_bin -> {:error, :not_found}
       :pi, _cli_bin -> {:error, :not_found}
+      :opencode, _cli_bin -> {:error, :not_found}
       :fixture, _cli_bin -> {:error, :not_found}
     end
 
@@ -519,6 +521,7 @@ defmodule Mix.Tasks.Tightbeam.DoctorTest do
       :codex, _cli_bin -> {:error, {:exec_failed, "node: not found"}}
       :cursor, _cli_bin -> {:ok, %{bin: "/fake/cursor", version: "cursor 1.0"}}
       :pi, _cli_bin -> {:ok, %{bin: "/fake/pi", version: "pi 1.0"}}
+      :opencode, _cli_bin -> {:error, :not_found}
       :fixture, _cli_bin -> {:ok, %{bin: "/fake/fixture", version: "fixture 1.0"}}
     end
 

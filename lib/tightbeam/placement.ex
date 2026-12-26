@@ -1721,7 +1721,8 @@ defmodule Tightbeam.Placement do
         host_name: host,
         sh: sh,
         cli_bin: Map.get(config, :cli_bin, Path.join(config.base_dir, "bin")),
-        default_model: Map.get(config, :default_model)
+        default_model: Map.get(config, :default_model),
+        accounts: Map.take(config, [:provider_accounts_enabled, :db])
       },
       Map.get(config, :harness_target_overrides, %{})
     )
@@ -1742,7 +1743,9 @@ defmodule Tightbeam.Placement do
     |> then(&adapter_path(config, &1))
   end
 
-  defp adapter_path(config, %{ssh: ssh} = host_config) do
+  @doc "The PATH an adapter on this host receives. A satellite's can end in its own `$PATH`."
+  @spec adapter_path(map(), map()) :: String.t()
+  def adapter_path(config, %{ssh: ssh} = host_config) do
     case Map.fetch(host_config, :toolchain_dirs) do
       {:ok, dirs} ->
         cli_bin = if ssh, do: host_config[:cli_bin], else: local_cli_bin(config)

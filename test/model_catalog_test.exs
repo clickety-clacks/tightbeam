@@ -2586,6 +2586,8 @@ defmodule Tightbeam.ModelCatalogTest do
         end
 
         settled.(0)
+        # A harness that borrows this sign-in asked for its kind as well.
+        flush(:kind_requested)
 
         # The catalog goes stale while the credential server is unresponsive.
         Agent.update(answering?, fn _ -> false end)
@@ -2593,6 +2595,7 @@ defmodule Tightbeam.ModelCatalogTest do
         assert {^models, :stale} = ModelCatalog.get("satellite", "codex", catalog)
         assert_receive :kind_requested, 2_000
         settled.(ttl_ms)
+        flush(:kind_requested)
 
         reason = :sys.get_state(catalog).entries[key].reason
 
@@ -2617,6 +2620,9 @@ defmodule Tightbeam.ModelCatalogTest do
         assert {^models, :stale} = ModelCatalog.get("satellite", "codex", catalog)
         assert_receive :kind_requested, 2_000
         settled.(ttl_ms + retry_ms)
+        flush(:kind_requested)
+        assert {^models, :stale} = ModelCatalog.get("satellite", "codex", catalog)
+        settled.(ttl_ms + retry_ms)
         refute_received :kind_requested
 
         # A sign-in change refreshes at once, with the clock still at the failure.
@@ -2626,6 +2632,14 @@ defmodule Tightbeam.ModelCatalogTest do
         await_fresh(catalog, "codex", "satellite")
         assert {^models, :fresh} = ModelCatalog.get("satellite", "codex", catalog)
       end)
+    end
+  end
+
+  defp flush(message) do
+    receive do
+      ^message -> flush(message)
+    after
+      0 -> :ok
     end
   end
 
@@ -2868,15 +2882,23 @@ defmodule Tightbeam.ModelCatalogTest do
             assert_receive {:credential_probe, ^failure_status}, 2_000
             await(fn -> ModelCatalog.get(@host, "claude", catalog) == expected end)
 
+            settled = fn ->
+              await(fn ->
+                state = :sys.get_state(catalog)
+
+                not Enum.any?(state.entries, fn {_key, cache} -> cache.refreshing end) and
+                  state.background == nil and :queue.is_empty(state.pending)
+              end)
+            end
+
+            # A harness that borrows this sign-in asked for its status as well.
+            settled.()
+            flush({:credential_probe, failure_status})
+
             Agent.update(clock, fn _ -> retry_ms - 1 end)
             assert ModelCatalog.get(@host, "claude", catalog) == expected
             assert ModelCatalog.get(catalog)[{@host, "claude"}] == []
-
-            await(fn ->
-              state = :sys.get_state(catalog)
-              cache = state.entries[{@host, "claude"}]
-              not cache.refreshing and state.background == nil and :queue.is_empty(state.pending)
-            end)
+            settled.()
 
             refute_received {:credential_probe, _}
 

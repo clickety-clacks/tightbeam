@@ -44,7 +44,8 @@ Each harness leg gets its model replies from one of two sources:
   provider's real catalog and credential check. Antigravity has a real leg
   only (no scripted one): the pinned `agy` release, downloaded and checked
   like the gateway's own, with Antigravity turned on and its Google sign-in
-  in a private native home. The turn's traffic passes
+  in a private native home. OpenCode has two real legs, `opencode-anthropic`
+  and `opencode-openai`, each on an API key. The turn's traffic passes
   through a recorder, and the result reports drift between the real and
   scripted replies under `drift`; drift never fails the run.
 
@@ -226,6 +227,18 @@ the map.
   the same stand-in. `agy` keeps the turn that starts a command open until the
   command ends, so no background command outlives a turn to wake an old copy. None of these is
   covered for Cursor, which has no CLI or stand-in here.
+- **opencode**: an OpenCode agent on a local fake model, so it needs no
+  harness leg or credential. The tests install the OpenCode release the
+  adapter names from npm for the run. An agent must stream text before its
+  command runs, take a `tightbeam tune` mid-turn, and keep its conversation and
+  open assignment through a tune and gateway restarts. A used-up plan and a
+  rejected key must each end the turn at once with their own failure, and work
+  must resume once it is over. A rail must refuse a command
+  before it runs. The archetype sandbox must hold, here and on a satellite over
+  ssh. Adding OpenCode to an installation with another harness must leave the
+  default harness, and spawns and tunes that name only a model, as they were.
+  In `full`, a real agent on each of Anthropic and OpenAI runs a command and
+  recalls its output after a restart. OpenCode Go has no real leg.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
@@ -521,7 +534,12 @@ $TB_E2E_KEYS/codex/auth.json            Codex credential
 $TB_E2E_KEYS/codex/kind                 subscription or api_key
 $TB_E2E_KEYS/antigravity/antigravity-oauth-token
                                         Antigravity's Google sign-in
+$TB_E2E_KEYS/opencode/anthropic-api-key Anthropic API key for OpenCode
+$TB_E2E_KEYS/opencode/openai-api-key    OpenAI API key for OpenCode
 ```
+
+Each OpenCode file holds the bare key. Without one, that leg uses the `claude`
+or `codex` credential if its `kind` is `api_key`.
 
 The Antigravity file is the one the pinned `agy` writes at
 `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` when a test Google

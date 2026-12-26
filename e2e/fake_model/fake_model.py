@@ -92,8 +92,9 @@ the request. The first matching rule wins; otherwise "default" applies.
                with true, refuse a Messages or Responses request as an account
                that has used up its Claude or Codex plan is refused (429).
   reply.refuse
-               {"status", "body"}: refuse a Messages, Responses or Chat
-               Completions request with that status and JSON body.
+               {"status", "body", "headers"}: refuse a Messages, Responses or
+               Chat Completions request with that status, JSON body and any
+               headers.
   reply.fail   {"code", "message"}: start a Responses stream, send reply.text
                if given, then end it as failed with that error.
   reply.shell  answer with one shell tool call running that command, in the
@@ -101,6 +102,7 @@ the request. The first matching rule wins; otherwise "default" applies.
                exec_command function, code-mode exec, or shell function; Chat
                Completions bash function; Gemini run_command or
                run_shell_command function).
+  reply.say    with reply.shell, on Chat Completions: text said before the call.
   reply.background
                with reply.shell and true, have Claude run it as a background
                task. Codex leaves any long command running by itself.
@@ -408,6 +410,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _refuse(self, refusal):
+        return self._json(refusal["status"], refusal["body"], refusal.get("headers") or {})
+
     def _sse_open(self):
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
@@ -581,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
             rule, reply = "default", self.script["default"]
         if reply.get("refuse"):
             self._record("anthropic", req, rule, "refuse")
-            return self._json(reply["refuse"]["status"], reply["refuse"]["body"])
+            return self._refuse(reply["refuse"])
         if reply.get("usage_limit") or self._used_up():
             self._record("anthropic", req, rule, "usage_limit")
             resets = str(self._claude_reset_at())
@@ -662,7 +667,7 @@ class Handler(BaseHTTPRequestHandler):
                                               "message": "The usage limit has been reached"}})
         if reply.get("refuse"):
             self._record("responses", req, rule, "refuse")
-            return self._json(reply["refuse"]["status"], reply["refuse"]["body"])
+            return self._refuse(reply["refuse"])
         self._record("responses", req, rule, "fail" if reply.get("fail") else kind)
         if item is None:
             item = {"type": "message", "id": "msg_" + uuid.uuid4().hex[:24], "role": "assistant", "status": "completed",
@@ -705,7 +710,7 @@ class Handler(BaseHTTPRequestHandler):
             rule, reply = "default", self.script["default"]
         if reply.get("refuse"):
             self._record("chat", req, rule, "refuse")
-            return self._json(reply["refuse"]["status"], reply["refuse"]["body"])
+            return self._refuse(reply["refuse"])
         kind = "shell" if "shell" in reply else "text"
         self._record("chat", req, rule, kind)
         chat_id = "chatcmpl-" + uuid.uuid4().hex[:24]
@@ -713,7 +718,7 @@ class Handler(BaseHTTPRequestHandler):
         if kind == "shell":
             call = {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                     "function": {"name": "bash", "arguments": json.dumps({"command": reply["shell"]})}}
-            message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+            message, finish = {"role": "assistant", "content": reply.get("say"), "tool_calls": [call]}, "tool_calls"
         else:
             message, finish = {"role": "assistant", "content": reply.get("text", "")}, "stop"
         base = {"id": chat_id, "created": int(time.time()), "model": req.model}
@@ -726,6 +731,8 @@ class Handler(BaseHTTPRequestHandler):
         self._data(dict(chunk, choices=[{"index": 0, "delta": {"role": "assistant", "content": ""},
                                          "finish_reason": None}]))
         if kind == "shell":
+            if reply.get("say"):
+                self._data(dict(chunk, choices=[{"index": 0, "delta": {"content": reply["say"]}, "finish_reason": None}]))
             self._data(dict(chunk, choices=[{"index": 0, "delta": {"tool_calls": [dict(message["tool_calls"][0], index=0)]},
                                              "finish_reason": None}]))
         else:

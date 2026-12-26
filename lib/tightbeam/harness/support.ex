@@ -796,6 +796,9 @@ defmodule Tightbeam.Harness.Support do
     end
   end
 
+  # What the host prints for a harness that configures itself there.
+  defp launch_probe_shell(%{launch_answer: answer}), do: fn _command -> {answer <> "\n", 0} end
+
   defp launch_probe_shell(_profile), do: fn _command -> {"", 0} end
 
   defp codex_inventory_fixture do
@@ -866,6 +869,15 @@ defmodule Tightbeam.Harness.Support do
   end
 
   defp expected_standard_launch(profile, locality, kind, base, home, adapter) do
+    # Most harnesses launch a bare adapter; one that takes arguments supplies
+    # `launch_argv: fn base, home -> [argument] end`.
+    argv =
+      case Map.get(profile, :launch_argv) do
+        nil -> [adapter]
+        builder when locality == :local -> builder.(base, home)
+        builder -> base |> builder.(home) |> Enum.map(&shell_quote/1)
+      end
+
     if locality == :local do
       extra =
         Map.fetch!(profile.local_extra_env, kind) ++
@@ -881,7 +893,7 @@ defmodule Tightbeam.Harness.Support do
         end
 
       [
-        cmd: [adapter],
+        cmd: argv,
         env: home_entries ++ [{"COMMON", "1"} | extra]
       ]
     else
@@ -899,7 +911,7 @@ defmodule Tightbeam.Harness.Support do
       [
         cmd:
           [ssh | ssh_opts()] ++
-            ["vector@remote", "exec", env | remote_env] ++ [adapter],
+            ["vector@remote", "exec", env | remote_env] ++ argv,
         env: [{"TIGHTBEAM_LINEAGE", "tb-vector"}]
       ]
     end
@@ -919,6 +931,17 @@ defmodule Tightbeam.Harness.Support do
     }
   end
 
+  # A harness that runs a program from the host's PATH installs nothing.
+  defp ensure_adapter_vectors(_module, %{path_adapter: expected} = profile) do
+    for locality <- [:local, :remote], presence <- [:present, :absent] do
+      vector("#{locality}_#{presence}", Map.fetch!(expected, presence), %{
+        profile: profile,
+        locality: locality,
+        presence: presence
+      })
+    end
+  end
+
   defp ensure_adapter_vectors(module, profile) do
     for locality <- [:local, :remote],
         presence <- [:present, :absent] do
@@ -930,6 +953,18 @@ defmodule Tightbeam.Harness.Support do
         %{profile: profile, locality: locality, presence: presence}
       )
     end
+  end
+
+  defp observe_adapter(module, %{path_adapter: _}, locality, presence) do
+    Tightbeam.Harness.ensure_adapter(module, %{
+      base_dir: "/vector",
+      host_name: "vector",
+      host_config: %{
+        base_dir: "/vector",
+        ssh: if(locality == :local, do: nil, else: "vector@remote")
+      },
+      sh: fn _command -> {"", if(presence == :present, do: 0, else: 1)} end
+    })
   end
 
   defp observe_adapter(module, profile, locality, presence) do
@@ -1207,7 +1242,9 @@ defmodule Tightbeam.Harness.Support do
       File.mkdir_p!(home)
 
       if case_name in ["present", "rotated"] do
-        File.write!(Path.join(home, profile.credential_file), "credential-bytes")
+        path = Path.join(home, profile.credential_file)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, "credential-bytes")
       end
 
       target = %{host_config: %{ssh: nil, base_dir: base}, base_dir: base}
@@ -1633,8 +1670,7 @@ defmodule Tightbeam.Harness.Support do
     recheck =
       if module.rechecks_credential?(),
         do: :rechecks,
-        else:
-          module.recheck_credential(%{}, "/vector/base/homes/vector/home", :subscription, [])
+        else: module.recheck_credential(%{}, "/vector/base/homes/vector/home", :subscription, [])
 
     holds? =
       (is_nil(file) or (is_binary(file) and Path.type(file) == :relative)) and

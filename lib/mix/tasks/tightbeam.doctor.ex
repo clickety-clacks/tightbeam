@@ -102,7 +102,14 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
     github_gh_path =
       Keyword.get_lazy(inputs, :github_gh_path, fn -> System.find_executable("gh") end)
 
-    harnesses = Enum.map(Tightbeam.Harness.all(), & &1.wire_name())
+    probes =
+      for module <- Tightbeam.Harness.all(),
+          probe = binary_probe.(module.id(), cli_bin),
+          not Tightbeam.Harness.not_installed?(module, probe),
+          do: {module.wire_name(), probe}
+
+    harnesses = Enum.map(probes, &elem(&1, 0))
+    probes = Map.new(probes)
 
     credential_states =
       Map.new(harnesses, fn harness ->
@@ -120,10 +127,7 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
       Map.new(harnesses, fn harness ->
         {harness,
          [
-           harness_binary_check(
-             binary_probe.(Tightbeam.Harness.parse!(harness).id(), cli_bin),
-             harness
-           ),
+           harness_binary_check(Map.fetch!(probes, harness), harness),
            harness_auth_check(
              catalog,
              harness,
@@ -569,6 +573,7 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
       Tightbeam.Credentials.kind_at(base_dir, provider) != :none and
         Tightbeam.Harness.all()
         |> Enum.filter(&(&1.credential_provider() == provider))
+        |> Enum.reject(&Tightbeam.Harness.borrows_sign_ins?/1)
         |> Enum.any?(fn module ->
           home = Tightbeam.Credentials.resolved_home(%{}, target, module.id(), "shared")
           module.credential_ready?(target, home)

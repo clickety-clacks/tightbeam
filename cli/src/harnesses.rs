@@ -800,7 +800,7 @@ mod tests {
 
         match load_for_doctor(&root) {
             DoctorCatalog::Fallback { catalog, .. } => {
-                assert_eq!(catalog.names(), vec!["claude", "codex", "pi"]);
+                assert_eq!(catalog.names(), vec!["claude", "codex", "pi", "opencode"]);
             }
             _ => panic!("an absent gateway must use the shipped local registry"),
         }

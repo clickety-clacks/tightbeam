@@ -12,10 +12,18 @@ defmodule Tightbeam.E2E.Harnesses do
                                               Antigravity's Google sign-in, as the
                                               pinned agy saves it (no `kind`: it
                                               has only this one kind of sign-in)
+      $TB_E2E_KEYS/opencode/anthropic-api-key
+      $TB_E2E_KEYS/opencode/openai-api-key    The bare API keys OpenCode's legs use.
+                                              Without one, that leg uses the claude
+                                              or codex credential if it is an API key
 
   Antigravity has a real leg only: its CLI is the pinned agy release
   (`Tightbeam.E2E.Antigravity.install!/1`), not one on PATH, and it has no
   scripted leg (`scripted?/1`).
+
+  OpenCode has a real leg for each of two providers, named
+  `opencode-<provider>`. It is the release its adapter names, installed for the
+  run (`Tightbeam.E2E.OpenCode.install!/0`), and its scripted tests take no leg.
 
   Before a run with real legs (`full`), each harness with credentials makes
   one tiny real request through its own CLI. That request checks the outside dependency, not
@@ -30,17 +38,20 @@ defmodule Tightbeam.E2E.Harnesses do
 
   alias Tightbeam.ClientE2E.LegGateway
 
-  @tested ~w(claude codex antigravity)
+  @opencode ~w(opencode-anthropic opencode-openai)
+  @tested ~w(claude codex antigravity) ++ @opencode
 
   # Harnesses with a real leg and no scripted one.
-  @real_only ~w(antigravity)
+  @real_only ~w(antigravity) ++ @opencode
 
   # Cheapest model each harness can run a turn with. Override per host with
   # TB_E2E_MODEL_<HARNESS> / TB_E2E_EFFORT_<HARNESS>.
   @defaults %{
     "claude" => {"claude-haiku-5-5", "medium"},
     "codex" => {"gpt-5.6-luna", "medium"},
-    "antigravity" => {"gemini-helium", "medium"}
+    "antigravity" => {"gemini-helium", "medium"},
+    "opencode-anthropic" => {"anthropic/claude-haiku-5-5", "medium"},
+    "opencode-openai" => {"openai/gpt-5.6-luna", "medium"}
   }
 
   @credential_file %{
@@ -61,7 +72,7 @@ defmodule Tightbeam.E2E.Harnesses do
   @doc "The harnesses the e2e suite tests."
   def tested, do: @tested
 
-  @doc "Whether `name` has scripted legs. Antigravity has only a real leg."
+  @doc "Whether `name` has scripted legs. Antigravity and OpenCode have only real ones."
   def scripted?(name), do: name not in @real_only
 
   @doc "Credential file name in `$TB_E2E_KEYS/<harness>/`."
@@ -76,6 +87,7 @@ defmodule Tightbeam.E2E.Harnesses do
   Nil when that file is missing.
   """
   def kind(%{name: "antigravity"}), do: "subscription"
+  def kind(%{name: name}) when name in @opencode, do: "api_key"
 
   def kind(%{keys_dir: dir}) do
     case File.read(Path.join(dir, "kind")) do
@@ -128,9 +140,9 @@ defmodule Tightbeam.E2E.Harnesses do
         name: name,
         model: model,
         effort: effort,
-        cli_version: if(name == "antigravity", do: agy_version(), else: cli_version(name)),
+        cli_version: version(name),
         kind: nil,
-        keys_dir: keys && Path.join(keys, name)
+        keys_dir: keys && Path.join(keys, if(name in @opencode, do: "opencode", else: name))
       }
 
       Map.put(h, :available, with(:ok <- wanted(name, only), do: cli_present(h)))
@@ -141,7 +153,7 @@ defmodule Tightbeam.E2E.Harnesses do
   Whether `harness` can run a real leg: its test credential is present and one
   minimal request through its own CLI succeeds. Returns `{:ok, kind}`,
   `{:not_run, reason}` for a missing, rejected or out-of-quota credential, or
-  `{:error, reason}` when the pinned agy could not be installed.
+  `{:error, reason}` when the pinned release could not be installed.
   """
   def real_credential(harness, scratch) do
     with {:ok, kind} <- credentials(harness),
@@ -168,6 +180,15 @@ defmodule Tightbeam.E2E.Harnesses do
 
   defp credentials(%{keys_dir: nil}), do: {:not_run, "TB_E2E_KEYS is not set on this host"}
 
+  defp credentials(%{name: name} = h) when name in @opencode do
+    if api_key(h),
+      do: {:ok, "api_key"},
+      else:
+        {:not_run,
+         "no API key at $TB_E2E_KEYS/opencode/#{provider(name)}-api-key, and the " <>
+           "#{key_owner(name)} test credential is not one"}
+  end
+
   defp credentials(%{keys_dir: dir, name: name}) do
     file = Path.join(dir, credential_file(name))
 
@@ -186,6 +207,29 @@ defmodule Tightbeam.E2E.Harnesses do
           _ ->
             {:not_run, "$TB_E2E_KEYS/#{name}/kind must say subscription or api_key"}
         end
+    end
+  end
+
+  @doc "The provider of an OpenCode leg."
+  def provider("opencode-" <> provider), do: provider
+
+  defp key_owner("opencode-anthropic"), do: "claude"
+  defp key_owner("opencode-openai"), do: "codex"
+
+  @doc "The API key of an OpenCode leg, or nil."
+  def api_key(%{name: name, keys_dir: dir}) do
+    owner = Path.join(Path.dirname(dir), key_owner(name))
+
+    with {:error, _} <- File.read(Path.join(dir, "#{provider(name)}-api-key")),
+         "api_key" <- kind(%{name: key_owner(name), keys_dir: owner}),
+         {:ok, bytes} <- File.read(Path.join(owner, credential_file(key_owner(name)))) do
+      case JSON.decode(bytes) do
+        {:ok, %{"OPENAI_API_KEY" => key}} -> key
+        _ -> String.trim(bytes)
+      end
+    else
+      {:ok, key} -> String.trim(key)
+      _ -> nil
     end
   end
 
@@ -229,13 +273,17 @@ defmodule Tightbeam.E2E.Harnesses do
          "credential check through `#{harness.name}` did not answer within #{div(@probe_timeout_ms, 1000)}s"}
     end
   rescue
-    # The pinned agy could not be fetched or verified: not a credential
+    # The pinned release could not be fetched or verified: not a credential
     # problem, so the leg fails instead of being skipped.
     error in ExUnit.AssertionError ->
-      {:error, "the pinned agy could not be installed: #{error.message}"}
+      {:error, "its pinned release could not be installed: #{error.message}"}
   after
     work = Path.join(scratch, "probe-#{harness.name}")
-    write_back_credential(harness, Path.join([work, "config", credential_path(harness.name)]))
+
+    if harness.name not in @opencode,
+      do:
+        write_back_credential(harness, Path.join([work, "config", credential_path(harness.name)]))
+
     File.rm_rf(work)
   end
 
@@ -315,6 +363,16 @@ defmodule Tightbeam.E2E.Harnesses do
      ]}
   end
 
+  # OpenCode with only this key, which it reads from the environment.
+  defp probe_cli(%{name: name} = h, config, _scratch) when name in @opencode do
+    variable = String.upcase(provider(name)) <> "_API_KEY"
+
+    {Path.join(Tightbeam.E2E.OpenCode.install!(), "opencode"),
+     ["run", "--model", h.model, "Reply with the single word OK."],
+     [{"HOME", config}, {"OPENCODE_TEST_HOME", config}, {variable, api_key(h)}] ++
+       for(dir <- ~w(CONFIG DATA STATE CACHE), do: {"XDG_#{dir}_HOME", Path.join(config, dir)})}
+  end
+
   defp copy_credential!(h, config) do
     target = Path.join(config, credential_path(h.name))
     File.cp!(Path.join(h.keys_dir, credential_file(h.name)), target)
@@ -357,11 +415,18 @@ defmodule Tightbeam.E2E.Harnesses do
 
   defp model(name) do
     {model, effort} = Map.fetch!(@defaults, name)
-    upper = String.upcase(name)
+    upper = name |> String.upcase() |> String.replace("-", "_")
 
     {System.get_env("TB_E2E_MODEL_#{upper}") || model,
      System.get_env("TB_E2E_EFFORT_#{upper}") || effort}
   end
+
+  defp version("antigravity"), do: agy_version()
+
+  defp version(name) when name in @opencode,
+    do: "opencode #{Tightbeam.Harness.OpenCode.adapter_version()} (installed for the run)"
+
+  defp version(name), do: cli_version(name)
 
   defp agy_version do
     case Tightbeam.E2E.Antigravity.pinned() do

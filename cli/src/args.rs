@@ -1842,7 +1842,7 @@ COMMANDS:
       The key is validated against the provider before it is banked, and it
       never leaves this machine.
   onboard opencode-go (--api-key | --daemon-credential)
-      Bank an OpenCode Go API key for Pi. --api-key reads and validates the key
+      Bank an OpenCode Go API key for Pi and OpenCode. --api-key reads and validates the key
       from stdin. --daemon-credential asks the gateway daemon to read the fixed
       owner-private opencode-go-api-key file from its configured credentials
       directory; no key or staging path crosses the CLI wire. OpenCode Go has no

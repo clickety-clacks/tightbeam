@@ -85,6 +85,42 @@ defmodule Tightbeam.Credentials do
     verified_login_home(pointer, slot_home)
   end
 
+  @doc """
+  The slot whose API key a harness that borrows `provider`'s sign-in uses on
+  `host`. That is the account serving the owner when an added account can hold a
+  key, and otherwise the machine's default, unless that was turned off or removed.
+  """
+  @spec borrowed_slot(map(), String.t(), provider()) :: String.t() | nil
+  def borrowed_slot(config, host, provider) do
+    if Map.get(config, :provider_accounts_enabled, false) do
+      alias Tightbeam.{ProviderAccountRows, ProviderAccounts}
+
+      db = Map.get(config, :db, Tightbeam.DB)
+      harness = Harness.account_module(provider).wire_name()
+      serving = ProviderAccounts.serving(db, harness, host)
+      account = serving && ProviderAccountRows.get(db, serving["accountId"])
+
+      if account && harness in Harness.plan_key_harnesses() do
+        account["slot"]
+      else
+        case ProviderAccountRows.for_slot(db, host, harness, "shared") do
+          %{"enabled" => false} -> nil
+          %{"loginState" => "removed"} -> nil
+          _ -> "shared"
+        end
+      end
+    else
+      "shared"
+    end
+  end
+
+  @doc "The home that holds the API key `borrowed_slot/3` names."
+  @spec borrowed_home(map(), map(), provider()) :: String.t() | nil
+  def borrowed_home(config, target, provider) do
+    if slot = borrowed_slot(config, target.host_name, provider),
+      do: resolved_home(config, target, Harness.account_module(provider).id(), slot)
+  end
+
   defp verified_login_home(%{epoch: epoch, path: path}, slot_home)
        when is_binary(epoch) and is_binary(path) do
     if Path.basename(epoch) == epoch and epoch not in ["", ".", ".."] and
@@ -612,7 +648,7 @@ defmodule Tightbeam.Credentials do
   @doc "Classify only pinned terminal evidence. Unknown is always non-terminal."
   @spec terminal_evidence?(provider(), term()) :: boolean()
   def terminal_evidence?(provider, evidence) do
-    case Enum.find(Harness.known(), &(&1.credential_provider() == provider)) do
+    case Harness.account_module(provider) do
       nil -> false
       module -> module.classify_auth_event(evidence) == :terminal
     end
@@ -2303,10 +2339,11 @@ defmodule Tightbeam.Credentials do
   defp harnesses_for_provider(:local_openai), do: [Tightbeam.Harness.Pi]
 
   defp harnesses_for_provider(provider),
-    do: Enum.filter(Harness.known(), &(&1.credential_provider() == provider))
+    do: Enum.filter(Harness.sign_in_owners(), &(&1.credential_provider() == provider))
 
   defp default_park_targets(machine) do
     Harness.all()
+    |> Enum.reject(&Harness.borrows_sign_ins?/1)
     |> Enum.group_by(& &1.credential_provider(), &{&1.id(), "shared", machine})
   end
 
@@ -3160,7 +3197,10 @@ defmodule Tightbeam.Credentials do
   # The harness and credential file for a provider come from the registered
   # adapters' own declarations, so registering a harness needs no edit here.
   defp harness_id(provider) do
-    case Enum.find(Harness.known(), &(provider in Harness.runtime_credential_providers(&1))) do
+    case Enum.find(
+           Harness.sign_in_owners(),
+           &(provider in Harness.runtime_credential_providers(&1))
+         ) do
       nil -> raise ArgumentError, "no registered harness uses provider #{inspect(provider)}"
       module -> module.id()
     end

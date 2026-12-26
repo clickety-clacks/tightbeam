@@ -26,12 +26,18 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   @doc "Recheck open usage-limit holds after the harness credential changes."
   def credential_changed(db, provider, host) when is_atom(provider) and is_binary(host) do
-    harness = Tightbeam.Credentials.account_harness(provider)
+    owner = Tightbeam.Credentials.account_harness(provider)
+
+    borrowers =
+      for module <- Harness.known(),
+          Harness.borrows_sign_ins?(module),
+          provider in Harness.runtime_credential_providers(module),
+          do: module.wire_name()
 
     case DB.query(
            db,
-           "SELECT id FROM harness_health_incidents WHERE harness=?1 AND host=?2 AND failureClass='rate-limit-dead' AND state='open'",
-           [harness, host]
+           "SELECT id FROM harness_health_incidents WHERE harness IN (SELECT value FROM json_each(?1)) AND host=?2 AND failureClass='rate-limit-dead' AND state='open'",
+           [JSON.encode!([owner | borrowers]), host]
          ) do
       {:ok, rows} ->
         Enum.reduce_while(rows, :ok, fn [id], :ok ->
@@ -50,6 +56,46 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   def credential_changed(_db, _provider, _host), do: :ok
 
   def run_route(base_dir, db, route, timeout_ms) do
+    case supported_route?(route) and own_check(route["harness"]) do
+      module when is_atom(module) and module not in [false, nil] ->
+        run_own_check(module, base_dir, db, route, timeout_ms)
+
+      _ ->
+        run_shared_check(base_dir, db, route, timeout_ms)
+    end
+  rescue
+    error -> {:inconclusive, diagnostic(error)}
+  catch
+    kind, reason -> {:inconclusive, diagnostic({kind, reason})}
+  end
+
+  # The module of a harness that brings its own check.
+  defp own_check(harness) do
+    Enum.find(Harness.known(), fn module ->
+      module.wire_name() == harness and Code.ensure_loaded?(module) and
+        function_exported?(module, :recovery_check, 4)
+    end)
+  end
+
+  defp run_own_check(module, base_dir, db, route, timeout_ms) do
+    config = %{
+      base_dir: base_dir,
+      db: db,
+      sh: &Support.system_cmd_out/1,
+      provider_accounts_enabled: ProviderAccounts.enabled?()
+    }
+
+    case Placement.account_target(config, route["host"]) do
+      {:ok, target} ->
+        home = Credentials.resolved_home(config, target, module.id(), route["sharedAccount"])
+        module.recovery_check(target, home, route["model"], timeout_ms)
+
+      {:error, _reason} ->
+        {:uncheckable, "the constituent route cannot be resolved"}
+    end
+  end
+
+  defp run_shared_check(base_dir, db, route, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
 
     case route_context(base_dir, db, route) do
@@ -105,14 +151,11 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       {:uncheckable, reason} ->
         {:uncheckable, reason}
     end
-  rescue
-    error -> {:inconclusive, diagnostic(error)}
-  catch
-    kind, reason -> {:inconclusive, diagnostic({kind, reason})}
   end
 
   @doc "Whether this harness has a recovery check at all."
-  def supported_harness?(harness), do: harness in @supported_harnesses
+  def supported_harness?(harness),
+    do: harness in @supported_harnesses or own_check(harness) != nil
 
   defp recover_with_model(module, context, catalog, model, run) do
     case run.(model) do
@@ -163,7 +206,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   defp valid_route?(%{"harness" => harness, "host" => host, "model" => model}),
     do:
-      harness in @supported_harnesses and is_binary(host) and host != "" and is_binary(model) and
+      supported_harness?(harness) and is_binary(host) and host != "" and is_binary(model) and
         model != ""
 
   defp valid_route?(_route), do: false

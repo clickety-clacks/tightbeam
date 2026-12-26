@@ -120,6 +120,12 @@ defmodule Tightbeam.Readiness do
         harness_row(module, host, host_config, host == local, config, catalog)
       end
 
+    rows =
+      Enum.reject(rows, fn row ->
+        match?({:broken, _}, row.binary) and
+          Harness.not_installed?(Harness.parse!(row.harness), elem(row.binary, 1))
+      end)
+
     terminal_credentials =
       Map.get_lazy(config, :terminal_credential_views, fn ->
         TerminalCredentialFailure.views(Map.get(config, :db, Tightbeam.DB))
@@ -210,6 +216,10 @@ defmodule Tightbeam.Readiness do
   end
 
   defp adapter_path(module, config) do
+    Tightbeam.Harness.adapter_path(module, config) || npm_adapter_path(module, config)
+  end
+
+  defp npm_adapter_path(module, config) do
     Path.join([
       config.base_dir,
       "adapters",

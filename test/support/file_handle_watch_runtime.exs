@@ -56,7 +56,7 @@ for name <- ["claude", "codex", "fixture", "npm", "ssh"] do
   true = System.find_executable(name) == Path.join(bin, name)
 end
 
-for module <- Harness.all() do
+for module <- Harness.all(), Harness.npm_adapter?(module) do
   %{input: %{profile: profile}} =
     Enum.find(
       module.conformance_vectors()["ensure_adapter"],
