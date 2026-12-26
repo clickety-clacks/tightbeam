@@ -1800,7 +1800,8 @@ defmodule Tightbeam.Escalation do
                 txn,
                 before,
                 answered,
-                Map.get(call, :firehose_hub, Hub)
+                Map.get(call, :firehose_hub, Hub),
+                call
               )
 
             DB.record_row_commit(
@@ -1874,7 +1875,8 @@ defmodule Tightbeam.Escalation do
                 txn,
                 before,
                 returned,
-                Map.get(call, :firehose_hub, Hub)
+                Map.get(call, :firehose_hub, Hub),
+                call
               )
 
             DB.record_row_commit(
@@ -2651,9 +2653,9 @@ defmodule Tightbeam.Escalation do
   @doc false
   @spec publish_decision_transition_in_txn(Txn.t(), map() | nil, map()) :: map()
   @spec publish_decision_transition_in_txn(Txn.t(), map() | nil, map(), term()) :: map()
-  def publish_decision_transition_in_txn(%Txn{} = txn, before, after_row, hub \\ Hub) do
+  def publish_decision_transition_in_txn(%Txn{} = txn, before, after_row, hub \\ Hub, call \\ %{}) do
     after_row = request_in_txn(txn, after_row.id)
-    publish_lifecycle_transition_in_txn(txn, before, after_row, hub)
+    publish_lifecycle_transition_in_txn(txn, before, after_row, hub, call)
 
     if before && before.status == "open" && after_row.status != "open" do
       Wakes.clear_decision_request_notice_in_txn(txn, after_row.id)
@@ -2698,7 +2700,9 @@ defmodule Tightbeam.Escalation do
     end
   end
 
-  defp publish_lifecycle_transition_in_txn(txn, before, request, hub \\ Hub) do
+  defp publish_lifecycle_transition_in_txn(txn, before, request, hub \\ Hub, call \\ %{}) do
+    file_lifecycle_fact_in_txn(txn, before, request, call)
+
     if is_nil(before) or before.status != request.status or
          (request.kind == "effort" and before.row_version != request.row_version) do
       work_item_id = lifecycle_assignment_work_item(txn, request)
@@ -2731,6 +2735,65 @@ defmodule Tightbeam.Escalation do
 
     :ok
   end
+
+  @briefing_content_fields ~w(question concise_ask options deadline_at)a
+
+  defp file_lifecycle_fact_in_txn(txn, %{id: id, status: "open"} = before, %{id: id} = request, call) do
+    transition =
+      case request.status do
+        "open" ->
+          if Map.take(before, @briefing_content_fields) !=
+               Map.take(request, @briefing_content_fields) or
+               get_in(before, [:context, "note"]) != get_in(request, [:context, "note"]),
+             do: "updated"
+
+        status when status in ~w(answered ruled returned withdrawn superseded) ->
+          status
+
+        _ ->
+          nil
+      end
+
+    if transition do
+      resolver =
+        request.ruled_via_principal || principal_id(call[:principal]) || request.answered_by ||
+          request.ruled_by || request.withdrawn_by || request.returned_by || "process:tightbeam"
+
+      resolver_session =
+        request.ruled_via_session_key || call[:transport_session_key] ||
+          case resolver do
+            "session:" <> key -> key
+            _ -> nil
+          end
+
+      payload = %{
+        "requestId" => request.id,
+        "kind" => request.kind,
+        "transition" => transition,
+        "previousStatus" => before.status,
+        "status" => request.status,
+        "resolverPrincipal" => resolver,
+        "resolverSessionKey" => resolver_session,
+        "supersedingRequestId" => call[:superseding_request_id]
+      }
+
+      case ConditionFacts.file_in_txn(txn, %{
+             kind: "decision-request-lifecycle",
+             scope: request.id,
+             owner_user_id: request.owner_user_id,
+             origin: "process:tightbeam",
+             payload: payload
+           }) do
+        %{fact_id: _} ->
+          :ok
+
+        {:error, reason} ->
+          raise DB.Error, message: "decision request lifecycle fact refused: #{inspect(reason)}"
+      end
+    end
+  end
+
+  defp file_lifecycle_fact_in_txn(_txn, _before, _request, _call), do: :ok
 
   defp lifecycle_assignment_work_item(
          _txn,
@@ -3008,7 +3071,7 @@ defmodule Tightbeam.Escalation do
                 raiser_id,
                 action_key,
                 %{ask | work_item_id: work_item_id},
-                opts
+                Keyword.put(opts, :lifecycle_call, call)
               )
 
             :ok =
@@ -3149,7 +3212,14 @@ defmodule Tightbeam.Escalation do
         do: raise(DB.Error, message: "operator supersede lost its open-row CAS")
 
       Wakes.clear_decision_request_notice_in_txn(txn, ask.supersedes)
-      publish_lifecycle_transition_in_txn(txn, previous, request_in_txn(txn, ask.supersedes))
+
+      publish_lifecycle_transition_in_txn(
+        txn,
+        previous,
+        request_in_txn(txn, ask.supersedes),
+        Hub,
+        Map.put(opts[:lifecycle_call] || %{}, :superseding_request_id, request_id)
+      )
     end
 
     Txn.q(
@@ -3527,7 +3597,7 @@ defmodule Tightbeam.Escalation do
           case validate_terminal_request_in_txn(txn, ruled) do
             %{failures: []} ->
               observe_terminal_step(opts, :after_validate)
-              publish_lifecycle_transition_in_txn(txn, request, ruled)
+              publish_lifecycle_transition_in_txn(txn, request, ruled, Hub, call)
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
               publish_wait_source_in_txn(txn, ruled)
 
@@ -3736,7 +3806,7 @@ defmodule Tightbeam.Escalation do
 
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
               withdrawn = request_in_txn(txn, request.id)
-              publish_lifecycle_transition_in_txn(txn, request, withdrawn)
+              publish_lifecycle_transition_in_txn(txn, request, withdrawn, Hub, call)
               publish_wait_source_in_txn(txn, withdrawn)
               Publisher.maybe_accepted_in_txn(txn, call, withdrawn)
               withdrawn
@@ -4069,7 +4139,8 @@ defmodule Tightbeam.Escalation do
                 txn,
                 request,
                 ruled,
-                Map.get(opts[:firehose_call] || %{}, :firehose_hub, Hub)
+                Map.get(opts[:firehose_call] || %{}, :firehose_hub, Hub),
+                opts[:firehose_call] || %{}
               )
 
             {ruled, fact_id, decision_transition(request, "open", "ruled", origin, "rule")}
@@ -4154,7 +4225,7 @@ defmodule Tightbeam.Escalation do
 
                 if Txn.changes(txn) == 1 do
                   ruled = request_in_txn(txn, id)
-                  _ruled = publish_decision_transition_in_txn(txn, request, ruled)
+                  _ruled = publish_decision_transition_in_txn(txn, request, ruled, Hub, call)
 
                   %{fact_id: fact_id} =
                     ConditionFacts.file_in_txn(txn, %{
@@ -4245,7 +4316,8 @@ defmodule Tightbeam.Escalation do
                 txn,
                 request,
                 withdrawn,
-                Map.get(request.firehose_call || %{}, :firehose_hub, Hub)
+                Map.get(request.firehose_call || %{}, :firehose_hub, Hub),
+                request.firehose_call || %{}
               )
 
             {withdrawn, decision_transition(request, "open", "withdrawn", by, "withdraw")}

@@ -17,7 +17,7 @@ defmodule Tightbeam.ConditionFacts do
   alias Tightbeam.DB.Txn
 
   @reserved_kinds ~w(
-    quota-recovered escalation-ruled operator-ruling-late-routed decision-request-filed
+    quota-recovered escalation-ruled operator-ruling-late-routed decision-request-filed decision-request-lifecycle
     assignment-successor-created assignment-landed assignment-reviewed assignment-blocked
     user-alerted user-alert-cleared credential-present
     harness-auth-dead harness-auth-restored
@@ -339,6 +339,8 @@ defmodule Tightbeam.ConditionFacts do
         {:error, %{code: "invalid", message: "filing fact requires a committed request"}}
     end
   end
+
+  defp consequence_admission(_txn, %{kind: "decision-request-lifecycle"}), do: :ok
 
   defp consequence_admission(_txn, %{kind: _kind} = input) do
     if is_map(input[:sentinel_event]) do
@@ -716,23 +718,39 @@ defmodule Tightbeam.ConditionFacts do
     }
 
     bindings =
-      if fact.kind == "decision-request-filed",
-        do:
+      case fact.kind do
+        "decision-request-filed" ->
+          Map.merge(bindings, %{
+            decisionRequestId: fact.scope,
+            assignmentId: fact.payload["assignmentId"]
+          })
+
+        "decision-request-lifecycle" ->
+          Map.merge(bindings, %{
+            decisionRequestId: fact.scope,
+            decisionRequestTransition: fact.payload["transition"],
+            decisionRequestStatus: fact.payload["status"],
+            decisionRequestResolverPrincipal: fact.payload["resolverPrincipal"],
+            decisionRequestResolverSession: fact.payload["resolverSessionKey"]
+          })
+
+        _ ->
           bindings
-          |> Map.put(:decisionRequestId, fact.scope)
-          |> Map.put(:assignmentId, fact.payload["assignmentId"]),
-        else: bindings
+      end
+
+    principal =
+      case fact.kind do
+        "decision-request-filed" -> fact.payload["creatingPrincipal"]
+        "decision-request-lifecycle" -> fact.payload["resolverPrincipal"]
+        _ -> fact.origin
+      end
 
     %{
       verb: "condition",
       domain: "condition_fact",
       row_id: fact.fact_id,
       owner_user_id: owner_user_id,
-      principal:
-        if(fact.kind == "decision-request-filed",
-          do: fact.payload["creatingPrincipal"],
-          else: fact.origin
-        ),
+      principal: principal,
       cause: if(fact.kind == "decision-request-filed", do: fact.payload["cause"]),
       bindings: bindings,
       field: %{name: "id", old: nil, new: fact.fact_id}

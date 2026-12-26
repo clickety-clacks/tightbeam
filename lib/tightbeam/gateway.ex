@@ -1358,7 +1358,13 @@ defmodule Tightbeam.Gateway do
         end)
       end,
       {"harklight-read", []} => fn call ->
-        HarklightAgentActions.read(db, call)
+        case call.params do
+          %{message_id: _id} ->
+            HarklightSend.read_item(db, call, runner: Map.get(config, :harklight_send_runner))
+
+          _ ->
+            HarklightAgentActions.read(db, call)
+        end
       end,
       {"harklight-ack", []} => fn call ->
         HarklightAgentActions.acknowledge(db, call,
@@ -1459,10 +1465,24 @@ defmodule Tightbeam.Gateway do
               )
           end
 
-        case request do
-          nil -> %{code: "not_found", message: "decision request not found"}
-          %{code: _} = error -> error
-          request -> %{decision_request: request}
+        case {request, call.params[:harklight_briefings]} do
+          {nil, _} ->
+            %{code: "not_found", message: "decision request not found"}
+
+          {%{code: _} = error, _} ->
+            error
+
+          {request, true} ->
+            case Tightbeam.HarklightBriefings.associations(db, call, id) do
+              {:ok, associations} ->
+                %{decision_request: request, harklight_briefings: associations}
+
+              {:error, code, message} ->
+                %{code: code, message: message}
+            end
+
+          {request, _} ->
+            %{decision_request: request}
         end
       end,
       {"approve-device", ["device.approved"]} =>

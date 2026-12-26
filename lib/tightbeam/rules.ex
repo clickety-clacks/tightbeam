@@ -147,6 +147,10 @@ defmodule Tightbeam.Rules do
   @binding_tokens ~w(
     assignment_id
     decision_request_id
+    decision_request_transition
+    decision_request_status
+    decision_request_resolver_principal
+    decision_request_resolver_session
     work_item_id
     holder_key
     holder_role
@@ -1278,6 +1282,13 @@ defmodule Tightbeam.Rules do
     %{
       assignment_id: assignment && assignment.id,
       decision_request_id: Map.get(call.params, :decision_request_id),
+      decision_request_transition:
+        row_commit_value(db, call, "decision_request.lifecycle_transition"),
+      decision_request_status: row_commit_value(db, call, "decision_request.lifecycle_status"),
+      decision_request_resolver_principal:
+        row_commit_value(db, call, "decision_request.lifecycle_resolver_principal"),
+      decision_request_resolver_session:
+        row_commit_value(db, call, "decision_request.lifecycle_resolver_session"),
       work_item_id: work_item_id,
       holder_key: assignment && assignment.holder_key,
       holder_role: assignment && assignment[:holder_role],
@@ -4312,6 +4323,22 @@ defmodule Tightbeam.Rules do
       end
 
     {value, cache}
+  end
+
+  defp compute_fact("decision_request.lifecycle_transition", _db, call, cache) do
+    {get_in(call, [:predicate_bindings, "decisionRequestTransition"]), cache}
+  end
+
+  defp compute_fact("decision_request.lifecycle_status", _db, call, cache) do
+    {get_in(call, [:predicate_bindings, "decisionRequestStatus"]), cache}
+  end
+
+  defp compute_fact("decision_request.lifecycle_resolver_principal", _db, call, cache) do
+    {get_in(call, [:predicate_bindings, "decisionRequestResolverPrincipal"]), cache}
+  end
+
+  defp compute_fact("decision_request.lifecycle_resolver_session", _db, call, cache) do
+    {get_in(call, [:predicate_bindings, "decisionRequestResolverSession"]), cache}
   end
 
   defp compute_fact("condition_fact.kind", _db, call, cache) do

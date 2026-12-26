@@ -942,6 +942,54 @@ defmodule Tightbeam.HarklightSend do
   defp authorize_change(db, call, record, _handle),
     do: HarklightUserAccounts.authorize(db, call, record && record.account)
 
+  @doc "Read the current item on the account and session saved by the original send."
+  def read_item(db, call, opts \\ []) do
+    op_id = call.params[:message_id]
+
+    with :ok <- origin!(db, call),
+         {:ok, record} <- originating_send(db, call.session_key, op_id),
+         :ok <- HarklightUserAccounts.authorize(db, call, record.account),
+         {:ok, runner} <- runner(HarklightAccounts.put(opts, record.account)),
+         {:ok, item_id} <- change_item_id(db, runner, record),
+         {:ok, item} <- read_change_item(runner, HarklightAgent.message_get_args(item_id), true),
+         true <-
+           item["item_id"] == item_id and item["sender"] == record.sender_id and
+             item["session"] in [nil, record.handle] do
+      %{item: item, send_op_id: op_id}
+    else
+      false -> read_item_refusal(op_id, "harklight_result_mismatch")
+      {:error, {:refused, code}} -> read_item_refusal(op_id, code)
+      {:error, {:unmapped_item_id, id}} -> unmapped_item("read", id)
+      {:error, code} -> read_item_refusal(op_id, code)
+    end
+  end
+
+  defp originating_send(db, session_key, op_id) when is_binary(op_id) do
+    case HarklightLifecycle.lookup(db, op_id, :operation) do
+      %{session_key: ^session_key, state: "committed"} = record -> {:ok, record}
+      %{session_key: ^session_key, state: "pending"} -> {:error, "harklight_send_unresolved"}
+      _ -> {:error, "harklight_send_not_found"}
+    end
+  end
+
+  defp originating_send(_db, _session_key, _op_id), do: {:error, "harklight_send_not_found"}
+
+  defp read_item_refusal(op_id, code) do
+    reason =
+      case code do
+        "harklight_send_unresolved" ->
+          "Settle the original send before reading its item."
+
+        "harklight_send_not_found" ->
+          "Use the operation ID of a committed send from this session."
+
+        _ ->
+          early_reason(code)
+      end
+
+    failure("read", code, reason, "refused", %{op_id: op_id})
+  end
+
   # Asks the person's Harklight app to open an item, or its chat, on the
   # connection the item was sent on. An ID with no send record goes to the
   # default connection as given. Nothing is saved; Harklight decides the rest.

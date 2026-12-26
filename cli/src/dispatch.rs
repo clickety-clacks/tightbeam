@@ -926,12 +926,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vec![],
             vec![string_field("handle", handle)],
         )),
-        Command::HarklightRead { identity, handle } => Ok(request(
+        Command::HarklightRead {
             identity,
-            "harklight-read",
-            vec![],
-            vec![string_field("handle", handle)],
-        )),
+            handle,
+            send_op_id,
+        } => {
+            let params = match (handle, send_op_id) {
+                (Some(handle), None) => vec![string_field("handle", handle)],
+                (None, Some(op)) => vec![string_field("messageId", op)],
+                _ => unreachable!("parser requires exactly one Harklight read target"),
+            };
+            Ok(request(identity, "harklight-read", vec![], params))
+        }
         Command::HarklightAck {
             identity,
             handle,
@@ -1586,12 +1592,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         Command::DecisionRequest {
             identity,
             request_id,
-        } => Ok(request(
-            identity,
-            "decision-request",
-            vec![],
-            vec![string_field("request", request_id)],
-        )),
+            harklight_briefings,
+        } => {
+            let mut params = vec![string_field("request", request_id)];
+            if *harklight_briefings {
+                params.push("\"harklightBriefings\":true".to_owned());
+            }
+            Ok(request(identity, "decision-request", vec![], params))
+        }
         Command::AssignmentStopTurn {
             identity,
             assignment_id,

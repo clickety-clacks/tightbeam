@@ -342,7 +342,8 @@ pub enum Command {
     },
     HarklightRead {
         identity: Identity,
-        handle: String,
+        handle: Option<String>,
+        send_op_id: Option<String>,
     },
     HarklightAck {
         identity: Identity,
@@ -574,6 +575,7 @@ pub enum Command {
     DecisionRequest {
         identity: Identity,
         request_id: String,
+        harklight_briefings: bool,
     },
     AssignmentStopTurn {
         identity: Identity,
@@ -1293,8 +1295,8 @@ COMMANDS:
   harklight-focus-subscribe
       Receive a wake each time the user's Harklight focus changes, for 30 minutes.
       Run it again to restart the 30 minutes. Usually run at the user's request.
-  harklight-read --handle <handle>
-      Read Harklight entries delivered to this session.
+  harklight-read (--handle <handle> | --message <send-operation-id>)
+      Read delivered entries by handle, or the current item from this session's original send operation.
   harklight-ack --handle <handle> --event <id>
       With Agent 0.2, confirm handoff of a person chat or answer delivered to this session.
       Closed lifecycle notices can be read without acknowledgment.
@@ -1663,7 +1665,7 @@ COMMANDS:
       as one argument. A null nextCursor means the page exhausted the visible rows.
   decision-requests [--status open|ruled|consumed|withdrawn|superseded|returned|all]
       List decision requests visible to your principal, including conciseAsk and the full question.
-  decision-request --request <decisionRequestId>
+  decision-request --request <decisionRequestId> [--harklight-briefings]
       Read one decision request by complete id.
   assignment-stop-turn <assignmentId> --reason "<why>"
       Stop the current turn only when you opened that assignment.
@@ -2141,6 +2143,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "clear-spec-ref",
     "clear-choices",
     "clear-mementos",
+    "harklight-briefings",
     "clear-delivery-owner",
     "clear",
     "daemon-credential",
@@ -4202,17 +4205,28 @@ fn parse_flags(
             })
         }
         "harklight-read" => {
+            let usage = "usage: tightbeam harklight-read (--handle <handle> | --message <send-operation-id>)";
+            let handle = nonempty(flags, "handle");
+            let send_op_id = nonempty(flags, "message");
             if parsed.positional.len() != 1
+                || flags.contains_key("handle") == flags.contains_key("message")
+                || handle.is_none() && send_op_id.is_none()
+                || parsed.duplicates.contains("handle")
+                || parsed.duplicates.contains("message")
                 || flags.keys().any(|flag| {
-                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "handle")
+                    !matches!(
+                        flag.as_str(),
+                        "as" | "as-user" | "as-process" | "handle" | "message"
+                    )
                 })
             {
-                return Err("usage: tightbeam harklight-read --handle <handle>".to_owned());
+                return Err(usage.to_owned());
             }
 
             Ok(Command::HarklightRead {
                 identity: identity(flags)?,
-                handle: nonempty(flags, "handle").ok_or("--handle is required")?,
+                handle,
+                send_op_id,
             })
         }
         "harklight-ack" => {
@@ -4901,22 +4915,30 @@ fn parse_flags(
             })
         }
         "decision-request" => {
-            const ALLOWED: &[&str] = &["request", "as", "as-user", "as-process"];
+            const ALLOWED: &[&str] = &[
+                "request",
+                "harklight-briefings",
+                "as",
+                "as-user",
+                "as-process",
+            ];
             let request_id = nonempty(flags, "request");
             if parsed.positional.len() != 1
                 || !request_id
                     .as_deref()
                     .is_some_and(complete_decision_request_id)
                 || parsed.duplicates.contains("request")
+                || parsed.duplicates.contains("harklight-briefings")
                 || flags.keys().any(|flag| !ALLOWED.contains(&flag.as_str()))
             {
                 return Err(
-                    "usage: tightbeam decision-request --request <decisionRequestId>".to_owned(),
+                    "usage: tightbeam decision-request --request <decisionRequestId> [--harklight-briefings]".to_owned(),
                 );
             }
             Ok(Command::DecisionRequest {
                 identity: identity(flags)?,
                 request_id: request_id.expect("checked above"),
+                harklight_briefings: flags.contains_key("harklight-briefings"),
             })
         }
         "assignment-stop-turn" => {

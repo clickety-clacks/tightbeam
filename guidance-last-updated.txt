@@ -5,6 +5,7 @@
 2026-12-26
 # 2026-12-26: Decision requests distinguish the full question from the concise ask.
 # 2026-12-26: Checked CLI guidance after unit-test pruning; production behavior and command contracts are unchanged.
+# 2026-12-26: Documented decision-request lifecycle notices and original-item briefing synchronization.
 # 2026-12-25: Added `tightbeam upgrade` to the operator skill.
 # 2026-12-25: Described in the CLI skill and CLI help that harklight-capture, wake --as-process and gateway-version use TIGHTBEAM_BASE_DIR over a stray .tightbeam-session.
 # 2026-12-25: Rewrote the Tour Guide's welcome and the Tour Guide, Main and onboarding skill guidance for the general welcome, the software offer of Uncle Enzo, the kungfu explanation and Tuner links.

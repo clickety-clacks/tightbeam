@@ -246,6 +246,52 @@ defmodule Tightbeam.HarklightBriefings do
   defp listing_coverage(error), do: error
 
   @doc false
+  @doc "Read the saved briefing associations for an exact request owned by the caller."
+  def associations(db, call, request_id) do
+    with :ok <- authenticated_origin(db, call),
+         {:ok, owner} <- owner_user_id(db, call) do
+      {:ok, result} =
+        DB.transaction(db, fn txn ->
+          case Escalation.raw_by_id_in_txn(txn, request_id) do
+            %{owner_user_id: ^owner} ->
+              rows =
+                Txn.q(
+                  txn,
+                  """
+                  SELECT state, sessionKey, wakeId, sendOpId, handle, senderId, messageId
+                    FROM harklight_decision_briefings
+                   WHERE requestId=?1 AND ownerUserId=?2
+                   ORDER BY createdAt, sendOpId, wakeId
+                  """,
+                  [request_id, owner]
+                )
+
+              {:ok, Enum.map(rows, &association_from_row(txn, &1))}
+
+            _ ->
+              {:error, "decision_request_not_found", "decision request not found for this owner"}
+          end
+        end)
+
+      result
+    end
+  end
+
+  defp association_from_row(txn, [state, session, wake, op, handle, sender, message]) do
+    operation = if op, do: Tightbeam.HarklightLifecycle.lookup_in_txn(txn, op, :operation)
+
+    %{
+      state: state,
+      originating_session_key: session,
+      filing_wake_id: wake,
+      send_op_id: op,
+      handle: handle,
+      sender_id: sender,
+      message_id: message,
+      send_outcome: operation && operation.state
+    }
+  end
+
   def reserve_send(db, call, request_id) do
     with true <- Regex.match?(@request_id, request_id || ""),
          :ok <- authenticated_origin(db, call),

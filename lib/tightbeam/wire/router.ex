@@ -5331,7 +5331,7 @@ defmodule Tightbeam.Wire.Router do
     "harklight-retract" => ~w(message_id account handle in_reply_to)a,
     "harklight-settle" => ~w(message_id account op_id)a,
     "harklight-listener-restore" => ~w(handle)a,
-    "harklight-read" => ~w(handle)a,
+    "harklight-read" => ~w(handle message_id)a,
     "harklight-ack" => ~w(handle event_id)a,
     "harklight-reply" => ~w(handle request_id in_reply_to body op_id)a,
     "harklight-result" => ~w(handle request_id in_reply_to status op_id)a,
@@ -5391,7 +5391,7 @@ defmodule Tightbeam.Wire.Router do
     "config" => ~w(action key setting value harness)a,
     "holder-prod-report" => ~w(since until)a,
     "critical" => ~w(for_ms reason)a,
-    "decision-request" => ~w(request request_id)a,
+    "decision-request" => ~w(request request_id harklight_briefings)a,
     "decision-requests" => ~w(status)a,
     "dispatch" =>
       ~w(brief effect_kind holder_key idempotency_key mementos prompt session_key subject succeeds_assignment_id parent_assignment_id work_item_id workdir_root owner_user_id)a,
