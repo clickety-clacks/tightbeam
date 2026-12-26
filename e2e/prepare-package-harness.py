@@ -30,7 +30,7 @@ def source_files():
         "test/known_models_site_pull_test.py",
     )]
     for name in ("config", "lib", "native/topline_unicode/src", "priv", "e2e",
-                 "scripts", "packaging", "test/support", "test/fixtures", "docs", "identity"):
+                 "scripts", "packaging", "compat/harklight", "test/support", "test/fixtures", "docs", "identity"):
         for path in Path(name).rglob("*"):
             if path.is_symlink() or path.is_file():
                 if "__pycache__" not in path.parts and path.suffix not in (".so", ".dylib"):
