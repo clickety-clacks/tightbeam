@@ -751,7 +751,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   defp binary_args(args), do: List.flatten(args)
 
-  defp run_cli(binary, args, harness, host_config, path, home, capture_limit, opts \\ []) do
+  defp run_cli(binary, args, harness, host_config, path, home, capture_limit, opts) do
     timeout_ms = Keyword.get(opts, :timeout_ms, 30_000)
     schema = Keyword.get(opts, :schema)
     capture_stdout? = Keyword.get(opts, :capture_stdout, false)

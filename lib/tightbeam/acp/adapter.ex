@@ -3363,7 +3363,7 @@ defmodule Tightbeam.Acp.Adapter do
 
   # The request succeeded but its result did not show the value asked for.
   # Only the identifying fields of the reported option are kept.
-  defp readback_node(result, config_id, expected, phase, reason \\ nil) do
+  defp readback_node(result, config_id, expected, phase, reason) do
     reported =
       case result do
         %{"configOptions" => options} when is_list(options) ->

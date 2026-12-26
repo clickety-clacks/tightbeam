@@ -1403,13 +1403,7 @@ defmodule Tightbeam.HarnessProcess do
 
   defp live_process_state?(stat), do: String.first(stat) not in ["Z", "X", "x"]
 
-  defp reconcile_row(
-         db,
-         row,
-         terminal_state \\ "killed",
-         cleanup_scope \\ :process_tree,
-         reason \\ :process
-       )
+  defp reconcile_row(db, row, terminal_state, cleanup_scope \\ :process_tree, reason \\ :process)
 
   # A graceful park close keeps its own terminal state and its park
   # completion; settlement always records the launch as exited. Settle only
@@ -1498,7 +1492,7 @@ defmodule Tightbeam.HarnessProcess do
 
   defp unidentified(db, row, reason), do: kill_failed(db, row, reason)
 
-  defp kill(db, row, terminal_state \\ "killed", cleanup_scope \\ :process_tree) do
+  defp kill(db, row, terminal_state, cleanup_scope) do
     attempted_at = now()
 
     writer_launch? = Tightbeam.AccountWriter.managed_launch?(db, row.launch_id)

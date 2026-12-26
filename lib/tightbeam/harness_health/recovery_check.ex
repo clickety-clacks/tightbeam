@@ -5,7 +5,6 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   alias Tightbeam.DB.Txn
   alias Tightbeam.Harness.RecoveryProbe
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
-  alias Tightbeam.RowReactions.Snapshot
 
   @checks_ddl """
   CREATE TABLE IF NOT EXISTS harness_health_recovery_checks (
