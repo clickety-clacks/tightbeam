@@ -86,9 +86,10 @@ mod tests {
             }]
         }))
         .unwrap();
-        assert!(text
-            .lines()
-            .any(|line| line == "  --- page hasMoreBefore=false"));
+        assert!(
+            text.lines()
+                .any(|line| line == "  --- page hasMoreBefore=false")
+        );
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("--- page"))

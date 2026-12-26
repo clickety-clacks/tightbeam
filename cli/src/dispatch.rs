@@ -5555,10 +5555,16 @@ mod tests {
             ("--as-process", "asProcess"),
         ] {
             let parsed = crate::args::parse(
-                ["session-diagnose", "--session", "exact-target", flag, "caller"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
+                [
+                    "session-diagnose",
+                    "--session",
+                    "exact-target",
+                    flag,
+                    "caller",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             )
             .unwrap();
             let request = build_request(&parsed).unwrap();
