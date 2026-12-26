@@ -14,7 +14,8 @@ use crate::args::{Command, Identity};
 use crate::dispatch;
 
 const POLL: Duration = Duration::from_secs(60 * 60);
-/// A post fails while the gateway is still starting or has no Main to wake yet.
+/// A post fails while the gateway is still starting or installing its adapters, or
+/// has no Main to wake yet.
 const POST_RETRY: Duration = Duration::from_secs(10);
 
 struct Release {

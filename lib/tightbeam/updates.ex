@@ -60,14 +60,37 @@ defmodule Tightbeam.Updates do
   def sentinel?(qualified), do: Enum.any?(sentinels(), &(&1.qualified == qualified))
 
   @doc """
-  Refuse the event while no administrator has an active Main, so the sentinel posts
-  it again once there is someone to wake.
+  Refuse the event until `release/0`. The gateway holds it while it installs its
+  adapters at start: after an upgrade that changes one, Main cannot run a turn before
+  that, and the wake would be spent on a failed turn.
+  """
+  @spec hold() :: :ok
+  def hold, do: :persistent_term.put({__MODULE__, :held}, true)
+
+  @doc "Accept the event again; the sentinel posts a refused one until it is accepted."
+  @spec release() :: :ok
+  def release do
+    :persistent_term.erase({__MODULE__, :held})
+    :ok
+  end
+
+  @doc """
+  Refuse the event while it is held or no administrator has an active Main, so the
+  sentinel posts it again once there is someone to wake.
   """
   @spec admission(Txn.t(), map()) :: :ok | {:error, map()}
   def admission(%Txn{} = txn, %{kind: @event}) do
-    if mains(txn) == [],
-      do: {:error, %{code: "no_main", message: "no administrator has an active Main to wake"}},
-      else: :ok
+    cond do
+      :persistent_term.get({__MODULE__, :held}, false) ->
+        {:error,
+         %{code: "gateway_starting", message: "the gateway is still installing its adapters"}}
+
+      mains(txn) == [] ->
+        {:error, %{code: "no_main", message: "no administrator has an active Main to wake"}}
+
+      true ->
+        :ok
+    end
   end
 
   def admission(_txn, _input), do: :ok

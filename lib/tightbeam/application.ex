@@ -57,6 +57,9 @@ defmodule Tightbeam.Application do
 
   defp start_tree(config) do
     with {:ok, supervisor} <- Supervisor.start_link(children(config), root_opts()) do
+      # Before the runtime starts the update sentinel; released in report_readiness.
+      Tightbeam.Updates.hold()
+
       {runtime_children, bind_owner} =
         Tightbeam.Gateway.runtime_after_preflight(config, &capacity_children/1)
 
@@ -142,7 +145,12 @@ defmodule Tightbeam.Application do
       # must not block on the network. Failures log and never stop the gateway —
       # one that serves beats one that refuses to start, and readiness already
       # names a missing adapter.
-      Tightbeam.Gateway.install_local_adapters(config)
+      try do
+        Tightbeam.Gateway.install_local_adapters(config)
+      after
+        Tightbeam.Updates.release()
+      end
+
       Tightbeam.Readiness.await_settled()
 
       config
