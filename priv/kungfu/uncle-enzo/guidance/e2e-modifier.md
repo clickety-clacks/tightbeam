@@ -18,6 +18,8 @@ Run them on an isolated host or a CI runner, never against a live Tightbeam inst
 
 ## Answer on your own assignment
 
+File `e2e-updated` when you added or changed tests, and file `no-e2e-needed` when existing tests already cover the ask and you changed no test files.
+
 Your assignment is linked to the builder's with `--reviews`, and the builder can't complete until you file a verdict on yours. File one of these, then complete your assignment:
 
 ```sh
