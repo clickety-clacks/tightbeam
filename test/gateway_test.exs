@@ -17665,6 +17665,38 @@ defmodule Tightbeam.GatewayTest do
     content = String.duplicate("hello é\n", 10_000)
     submitter = %{"identity" => nil, "displayName" => "Avery"}
 
+    for {invalid, index} <-
+          Enum.with_index([
+            %{"displayName" => "Avery"},
+            %{"identity" => nil, "displayName" => 17}
+          ]) do
+      client_id = "c_rest_invalid_submitter_#{index}"
+
+      refused =
+        rest_post(ctx, "tbc_test", %{
+          verb: "post",
+          asUser: owner,
+          sessionKey: "k1",
+          params: %{
+            clientMessageId: client_id,
+            deviceId: "chat_submitter",
+            content: content,
+            attachments: [],
+            submitter: invalid
+          }
+        })
+
+      assert refused.status == 400
+      assert JSON.decode!(refused.resp_body)["error"]["code"] == "invalid_message"
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 "SELECT id FROM messages WHERE sessionKey=?1 AND deviceId=?2 AND clientMessageId=?3",
+                 ["k1", "chat_submitter", client_id]
+               )
+    end
+
     response =
       rest_post(ctx, "tbc_test", %{
         verb: "post",

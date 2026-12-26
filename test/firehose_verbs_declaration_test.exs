@@ -1,7 +1,19 @@
 defmodule Tightbeam.Firehose.VerbsDeclarationTest do
   use ExUnit.Case, async: true
 
-  alias Tightbeam.StateResourceContract
+  alias Tightbeam.{Gateway, StateResourceContract, StateResources}
+
+  test "every publishing verb is a dispatch verb whose declared effects include its class" do
+    effects = Gateway.handler_effects(%{db: nil})
+
+    Code.ensure_loaded!(StateResources)
+
+    for {verb, {class, serializer}} <- StateResourceContract.state_verbs() do
+      assert Map.has_key?(effects, verb), "#{verb} is not a dispatch verb"
+      assert class in effects[verb], "#{verb}: its handler does not declare #{class}"
+      assert function_exported?(StateResources, serializer, 1)
+    end
+  end
 
   @valid %{
     "version" => 1,

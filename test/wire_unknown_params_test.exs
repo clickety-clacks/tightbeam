@@ -44,5 +44,17 @@ defmodule Tightbeam.Wire.UnknownParamsTest do
     assert Enum.any?(lines, &(&1 =~ "verb=example-verb" and &1 =~ "count=10"))
     assert Enum.any?(lines, &(&1 =~ ~s(keys="otherKey") and &1 =~ "count=13"))
     assert Enum.any?(lines, &(&1 =~ "verb=other-verb" and &1 =~ "credential=device"))
+
+    keys = [String.duplicate("k", 100) | Enum.map(1..9, &"key#{&1}")]
+
+    bounded_log =
+      capture_log(fn ->
+        UnknownParams.record("long-key-verb", keys, "session", "cli/1.2.3")
+      end)
+
+    assert bounded_log =~ String.duplicate("k", 64)
+    refute bounded_log =~ String.duplicate("k", 65)
+    assert bounded_log =~ "key7"
+    refute bounded_log =~ "key8"
   end
 end

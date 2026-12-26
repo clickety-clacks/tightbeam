@@ -376,6 +376,30 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
              end)
   end
 
+  test "receipt discovery and pending lookup retain their retry dispositions" do
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    marker = "private-receipt-database-cause"
+    error = missing_table(marker)
+    # Startup discovery reads the turn range first, then scans it in batches.
+    one_turn = {"SELECT MIN(seq),MAX(seq) FROM turns", {:ok, [[1, 1]]}}
+    discovery_db = start_proxy(db, [one_turn, {:transaction, error}])
+
+    pending_db =
+      start_proxy(db, [
+        one_turn,
+        {:transaction, {:ok, :ok}},
+        {"SELECT argv,opId,journalId FROM harklight_handoff_receipts", error}
+      ])
+
+    assert_safe_log("receipt discovery", marker, fn ->
+      assert {:deferred, true} = HarklightReceipts.drain(discovery_db, :all)
+    end)
+
+    assert_safe_log("receipt pending lookup", marker, fn ->
+      assert {:ok, true} = HarklightReceipts.drain(pending_db, :all)
+    end)
+  end
+
   test "bounce worker rescue logs the safe class and preserves acknowledgment retry" do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     marker = "private-bounce-worker-row"

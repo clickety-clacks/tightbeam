@@ -1,8 +1,8 @@
 defmodule Tightbeam.Firehose.RegistryProofTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.Firehose.{Hub, Publisher}
-  alias Tightbeam.{DB, Model, Org, StateVisibility, SubagentMarkers, Toplines}
+  alias Tightbeam.Firehose.{Hub, Publisher, Registry}
+  alias Tightbeam.{DB, Gateway, Model, Org, StateVisibility, SubagentMarkers, Toplines}
 
   setup do
     suffix = System.unique_integer([:positive])
@@ -24,6 +24,67 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     work_item!(db, "wi_firehose", "carla")
     assignment!(db, "asg_firehose", "s_carla", "wi_firehose")
     %{db: db, hub: hub}
+  end
+
+  test "A1 closed R8 and R8b tables reject removed, added, drifted, and unmapped sources", ctx do
+    gateway_classes =
+      ctx.db
+      |> then(&Gateway.handler_effects(%{db: &1}))
+      |> Gateway.emitted_state_classes()
+      |> Map.new(&{&1, &1})
+
+    committed_decision_classes =
+      ~w(decision_request.opened decision_request.updated decision_request.answered
+         decision_request.returned decision_request.ruled decision_request.consumed
+         decision_request.withdrawn decision_request.superseded)
+      |> Map.new(&{&1, &1})
+
+    turn_event_classes =
+      ~w(message.segment_recorded tool_call.event_recorded)
+      |> Map.new(&{&1, &1})
+
+    production_classes =
+      gateway_classes
+      |> Map.merge(committed_decision_classes)
+      |> Map.merge(turn_event_classes)
+
+    assert Registry.rows()["turn.queued"].snapshot_only
+
+    registry_classes =
+      Registry.rows()
+      |> Enum.reject(fn {_class, row} -> row[:snapshot_only] end)
+      |> Map.new(fn {class, _row} -> {class, class} end)
+
+    assert registry_classes == production_classes
+
+    production_sources =
+      Enum.concat([
+        Enum.map(Toplines.firehose_sources(), fn {source, class} ->
+          {{Toplines, source}, class}
+        end),
+        Enum.map(SubagentMarkers.firehose_sources(), fn {source, class} ->
+          {{SubagentMarkers, source}, class}
+        end),
+        Enum.map(Tightbeam.Capacity.Collector.firehose_sources(), fn {source, class} ->
+          {{Tightbeam.Capacity.Collector, source}, class}
+        end)
+      ])
+      |> Map.new()
+
+    registry_sources =
+      Registry.invalidation_rows()
+      |> Map.values()
+      |> Map.new(&{&1.source, &1.class})
+
+    assert registry_sources == production_sources
+
+    assert Code.ensure_loaded?(StateVisibility)
+
+    assert Enum.all?(Registry.invalidation_rows(), fn {class, row} ->
+             class == row.class and row.op == "observe" and
+               function_exported?(StateVisibility, row.visibility, 4) and
+               match?(:error, Registry.fetch(class))
+           end)
   end
 
   test "A1 source commits emit one exact invalidation and replay, refusal, or duplicate emits none",

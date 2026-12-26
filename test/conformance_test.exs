@@ -2505,6 +2505,33 @@ defmodule Tightbeam.ConformanceTest do
     "C6/waiver-revoked-mid-fold" => "no runner contract for mid-fold waiver revocation (mech r8)"
   }
 
+  test "no wildcard-name clause substitutes a foreign fixture's contract" do
+    source = Path.expand("conformance_test.exs", __DIR__) |> File.read!()
+
+    body =
+      source
+      |> String.split("def run_pending_fixture(fixture, fixtures, blocker) do", parts: 2)
+      |> List.last()
+      |> String.split("\n  end\n", parts: 2)
+      |> List.first()
+
+    offenders =
+      body
+      |> String.split(~r/\n      (?=\{")/)
+      |> Enum.filter(fn clause ->
+        wildcard_name? = Regex.match?(~r/^\{"[A-Za-z0-9]+", [^,]+, _\}\s*->/, clause)
+        wildcard_name? and String.contains?(clause, "find.(")
+      end)
+      |> Enum.map(&(&1 |> String.split("->") |> List.first() |> String.trim()))
+
+    assert offenders == [],
+           "these clauses match any fixture name and then run a DIFFERENT fixture's " <>
+             "contract, so the matched fixture's own cases never execute: " <>
+             Enum.join(offenders, " | ") <>
+             ". Give the fixture its own contract, name it explicitly, or register it " <>
+             "in @unsupported_fixtures with a reason."
+  end
+
   # ExUnit's per-test default is 60s, a number chosen for the in-memory unit tests that
   # make up most of this suite. This test is the one site in the module that earns a
   # different one: it drives the release rail-exec through the containment layer for

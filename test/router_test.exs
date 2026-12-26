@@ -164,6 +164,14 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert Router.atomize_params_for_test("retire", %{"acknowledgeLoss" => true}) ==
              %{acknowledge_loss: true}
+
+    assert Router.atomize_params_for_test("onboard", %{"ownerUserId" => "carla"}) ==
+             %{owner_user_id: "carla"}
+
+    assert Router.atomize_params_for_test("harness-health-observe-other", %{
+             "acceptedAt" => 123,
+             "sessionKey" => "source"
+           }) == %{accepted_at: 123, session_key: "source"}
   end
 
   test "changes route refuses missing upgrade or unsupported protocol before authentication" do
@@ -1067,6 +1075,28 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert %{"result" => %{"since" => 1000, "until" => 2000, "prods" => []}} =
              JSON.decode!(response.resp_body)
+  end
+
+  @verbs_before_description_sha256 "c47204fe2ea5a5ba0d87c7997da6a22de912f3f52bbe41eff127a58ca27fba79"
+
+  test "every verb added after the description existed is described and strict" do
+    attributes = Router.__info__(:attributes)
+
+    allowed =
+      (persisted_list(attributes, :agent_verbs) ++ persisted_list(attributes, :read_marker_verbs))
+      |> Enum.uniq()
+
+    frozen = File.read!(Path.expand("fixtures/wire_verbs_before_description.json", __DIR__))
+
+    assert Base.encode16(:crypto.hash(:sha256, frozen), case: :lower) ==
+             @verbs_before_description_sha256,
+           "the verbs that predate the description are frozen; describe a new verb instead"
+
+    commands = CommandContract.commands()
+
+    for verb <- allowed -- JSON.decode!(frozen) do
+      assert %{strict: true} = Map.fetch!(commands, verb)
+    end
   end
 
   test "each described wire command matches the router, handler table and CLI fixture", ctx do
