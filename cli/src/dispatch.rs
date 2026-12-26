@@ -5554,13 +5554,12 @@ mod tests {
             ("--as", "as"),
             ("--as-process", "asProcess"),
         ] {
-            let parsed = command(&[
-                "session-diagnose",
-                "--session",
-                "exact-target",
-                flag,
-                "caller",
-            ])
+            let parsed = crate::args::parse(
+                ["session-diagnose", "--session", "exact-target", flag, "caller"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            )
             .unwrap();
             let request = build_request(&parsed).unwrap();
             assert_eq!(request.path, "/agent/session-diagnose");
