@@ -5474,6 +5474,105 @@ pub(crate) fn current_session_key_from(cwd: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn assignment_control_fields_survive_cli_translation() {
+        for (argv, verb, fields) in [
+            (
+                vec![
+                    "assign",
+                    "--subject",
+                    "continue",
+                    "--session",
+                    "holder",
+                    "--succeeds",
+                    "asg_previous",
+                ],
+                "assign",
+                serde_json::json!({"succeedsAssignmentId": "asg_previous"}),
+            ),
+            (
+                vec![
+                    "dispatch",
+                    "--subject",
+                    "continue",
+                    "--holder",
+                    "holder",
+                    "--brief",
+                    "continue work",
+                    "--succeeds",
+                    "asg_previous",
+                ],
+                "dispatch",
+                serde_json::json!({"succeedsAssignmentId": "asg_previous"}),
+            ),
+            (
+                vec![
+                    "assignment-opener-accept",
+                    "asg_fixture",
+                    "--to",
+                    "successor",
+                ],
+                "assignment-opener-accept",
+                serde_json::json!({"assignmentId": "asg_fixture", "toSessionKey": "successor"}),
+            ),
+            (
+                vec![
+                    "assignment-stop-turn",
+                    "asg_fixture",
+                    "--reason",
+                    "replace stale turn",
+                ],
+                "cancel",
+                serde_json::json!({"assignmentId": "asg_fixture", "reason": "replace stale turn"}),
+            ),
+            (
+                vec![
+                    "wake",
+                    "--session",
+                    "holder",
+                    "--assignment",
+                    "asg_fixture",
+                    "--replace-queued",
+                    "--prompt",
+                    "revised instruction",
+                ],
+                "wake",
+                serde_json::json!({"assignmentId": "asg_fixture", "replaceQueued": true}),
+            ),
+        ] {
+            let request: serde_json::Value = serde_json::from_str(&body(&argv)).unwrap();
+            assert_eq!(request["verb"], verb, "{argv:?}");
+            for (field, expected) in fields.as_object().unwrap() {
+                assert_eq!(&request["params"][field], expected, "{argv:?}: {field}");
+            }
+        }
+    }
+
+    #[test]
+    fn session_diagnose_preserves_exact_target_and_caller() {
+        for (flag, field) in [
+            ("--as-user", "asUser"),
+            ("--as", "as"),
+            ("--as-process", "asProcess"),
+        ] {
+            let parsed = command(&[
+                "session-diagnose",
+                "--session",
+                "exact-target",
+                flag,
+                "caller",
+            ])
+            .unwrap();
+            let request = build_request(&parsed).unwrap();
+            assert_eq!(request.path, "/agent/session-diagnose");
+            assert!(request.attempt_context.is_none());
+            assert!(request.receipt_base_override.is_none());
+            let payload: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+            assert_eq!(payload["sessionKey"], "exact-target");
+            assert_eq!(payload[field], "caller");
+        }
+    }
+
+    #[test]
     fn identity_current_projects_nearest_key_and_refuses_wrong_session_fallback() {
         let root = std::env::temp_dir().join(format!(
             "identity-current-{}-{}",

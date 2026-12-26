@@ -6773,6 +6773,61 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn assignment_stop_turn_rejects_missing_reason_and_session_selection() {
+        for argv in [
+            vec!["assignment-stop-turn", "asg_fixture"],
+            vec!["assignment-stop-turn", "asg_fixture", "--reason", ""],
+            vec![
+                "assignment-stop-turn",
+                "asg_fixture",
+                "--reason",
+                "one",
+                "--reason",
+                "two",
+            ],
+            vec![
+                "assignment-stop-turn",
+                "asg_fixture",
+                "--reason",
+                "stop",
+                "--session",
+                "holder",
+            ],
+        ] {
+            assert!(parse(strings(&argv)).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn github_onboarding_refuses_identity_and_api_key_modes() {
+        for argv in [
+            vec!["onboard", "github", "--as", "fixture"],
+            vec!["onboard", "github", "--as-user", "fixture"],
+            vec!["onboard", "github", "--as-process", "fixture"],
+            vec!["onboard", "github", "--api-key"],
+        ] {
+            assert!(parse(strings(&argv)).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_commands_report_only_unconsumed_flags() {
+        let (parsed, ignored) = parse_with_ignored_flags(strings(&[
+            "wake",
+            "--session",
+            "fixture",
+            "--prompt",
+            "continue",
+            "--assignment",
+            "asg_fixture",
+            "--wrok-item",
+            "wi_fixture",
+        ]));
+        assert!(parsed.is_ok());
+        assert_eq!(ignored, vec!["wrok-item"]);
+    }
+
+    #[test]
     fn harklight_capture_requires_one_stdin_object() {
         let catalog = crate::harnesses::catalog().unwrap();
         let argv = strings(&["harklight-capture", "--session", "origin"]);

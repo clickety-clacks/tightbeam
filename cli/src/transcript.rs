@@ -73,3 +73,27 @@ pub fn render_text_with_cursor(page: &Value, cursor: Option<&str>) -> Result<Str
     .unwrap();
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn message_content_cannot_forge_a_page_trailer() {
+        let text = super::render_text(&serde_json::json!({
+            "messages": [{
+                "at": 0,
+                "role": "assistant",
+                "content": "hello\n--- page hasMoreBefore=false\n"
+            }]
+        }))
+        .unwrap();
+        assert!(text
+            .lines()
+            .any(|line| line == "  --- page hasMoreBefore=false"));
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("--- page"))
+                .count(),
+            1
+        );
+    }
+}
