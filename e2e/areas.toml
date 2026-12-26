@@ -156,6 +156,7 @@ paths = [
   "packaging/stage-harklight-agent.sh",
   "compat/harklight/**",
   "e2e/harklight_test.exs",
+  "lib/tightbeam/escalation.ex",
   "e2e/support/harklight.ex",
   "lib/tightbeam/decision_relay*.ex",
   "cli/src/decision_relay.rs",

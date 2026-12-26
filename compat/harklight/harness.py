@@ -1541,6 +1541,146 @@ prompt = "Brief decision request {{decision_request_id}}"
             f"staged={d.get('staged')} briefing wakes made={wakes}" + ("" if rc == 0 else " " + raw))
 
 
+BRIEFING_LIFECYCLE_REQUIRED = [
+    "briefing.association", "briefing.origin", "briefing.revision",
+    "briefing.ruled", "briefing.superseded", "briefing.pending", "briefing.late_retract",
+]
+
+
+def scenario_briefing_lifecycle(w):
+    """Follow a filed request through the saved send and its eventual closure."""
+    g = Gateway(w, "briefing-lifecycle")
+    g.start()
+    try:
+        g.setup_org()
+        step(g.R, "briefing.association", lambda: briefing_lifecycle(g))
+    finally:
+        g.stop()
+
+
+def briefing_lifecycle(g):
+    def session_call(*args, session_dir=None):
+        rc, result, raw = g.tb(*args, session_dir=session_dir)
+        assert rc == 0, raw
+        return result
+
+    created = session_call("work-item-create", "--title", "Briefing lifecycle")
+    work = created.get("id") or created.get("workItemId") or (created.get("workItem") or {}).get("id")
+    assert work, created
+    other_key, other_dir = g.spawn("Other session", "other-session")
+    rule = "briefing-filing"
+    g.stop()
+    os.makedirs(f"{g.base}/identity/rules", exist_ok=True)
+    with open(f"{g.base}/identity/rules/{rule}.toml", "w") as f:
+        f.write(f"""[[rule]]
+name = "{rule}"
+verb = "condition"
+edges = ["row-commit"]
+effect = "notice"
+text = "Route filed decisions"
+deny_when = [
+  {{ fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" }},
+  {{ fact = "condition_fact.matches", op = "eq", value = true }},
+]
+
+[rule.notice]
+target_session = {json.dumps(g.key)}
+prompt = "Brief {{decision_request_id}}"
+""")
+    g.start()
+
+    def ask(question, *extra):
+        return session_call("operator-ask", "--work-item", work, "--question", question, *extra)["id"]
+
+    def send(request, title, *extra):
+        return g.send("--type", "request", "--title", title, "--reply", "--decision-request-id", request, *extra)
+
+    def lookup(request):
+        return session_call("decision-request", "--request", request, "--harklight-briefings", session_dir=other_dir)
+
+    def facts(request):
+        return [(origin, json.loads(payload)) for origin, payload in g.db(
+            "SELECT origin,payload FROM condition_facts WHERE kind='decision-request-lifecycle' AND scope=? ORDER BY id",
+            (request,))]
+
+    def retract(op, item):
+        session_call("harklight-retract", "--message", op)
+        return (g.item(item)[0].get("terminal") or {}).get("state") == "retracted"
+
+    request = ask("Approve the draft?")
+    ok, sent, raw = send(request, "Draft approval")
+    assert ok, raw
+    op, item = sent["opId"], sent["messageId"]
+    [binding] = lookup(request)["harklightBriefings"]
+    g.R.check("briefing.association", binding["originatingSessionKey"] == g.key
+              and binding["sendOpId"] == op and binding["messageId"] == item
+              and binding["handle"] == sent["handle"] and binding["sendOutcome"] == "committed"
+              and bool(binding["filingWakeId"]),
+              f"lookup from another session returns the committed originating binding: {binding}")
+
+    wrong_read, _, _ = g.tb("harklight-read", "--message", op, session_dir=other_dir)
+    wrong_revise, _, _ = g.tb("harklight-revise", "--message", op, "--base-revision", "1", "--title", "Wrong session",
+                              session_dir=other_dir)
+    wrong_retract, _, _ = g.tb("harklight-retract", "--message", op, session_dir=other_dir)
+    current = session_call("harklight-read", "--message", op)["item"]
+    g.R.check("briefing.origin", all(code != 0 for code in (wrong_read, wrong_revise, wrong_retract))
+              and current["item_id"] == item and current["revision"] == 1,
+              f"item and revision read only by the originating session; refusals={(wrong_read, wrong_revise, wrong_retract)}")
+
+    session_call("harklight-revise", "--message", op, "--base-revision", str(current["revision"]), "--title", "Draft approval revised")
+    revised = session_call("harklight-read", "--message", op)["item"]
+    title = (g.item(item)[0].get("message") or {}).get("title")
+    g.R.check("briefing.revision", revised["revision"] == 2 and title == "Draft approval revised",
+              f"origin reads the next revision and the recipient sees the revised title: {title!r}")
+
+    ruling = ("operator-rule", request, "--response", "Approved")
+    for _ in range(2):
+        rc, out, err = g.admin(*ruling)
+        assert rc == 0, out + err
+    [(origin, payload)] = facts(request)
+    closed = retract(op, item)
+    g.R.check("briefing.ruled", origin == "process:tightbeam" and payload["transition"] == "ruled"
+              and payload["resolverPrincipal"] == "user:compat" and payload["resolverSessionKey"] is None
+              and lookup(request)["decisionRequest"]["status"] == "ruled" and closed,
+              f"one lifecycle fact after ruling and replay; recipient item retracted={closed}: {payload}")
+
+    old = ask("Use the first proposal?")
+    replacement = session_call("operator-ask", "--work-item", work, "--question", "Use the second proposal?",
+                               "--supersedes", old, session_dir=other_dir)["id"]
+    [(origin, payload)] = facts(old)
+    g.R.check("briefing.superseded", origin == "process:tightbeam" and payload["transition"] == "superseded"
+              and payload["resolverSessionKey"] == other_key and payload["supersedingRequestId"] == replacement
+              and not facts(replacement)
+              and lookup(replacement)["decisionRequest"]["status"] == "open",
+              f"old request names the replacement and its originating session: {payload}")
+
+    late = ask("Wait for the receipt?")
+    with g.w.proxy:
+        ok, pending, raw = send(late, "Pending briefing", "--body", BIG)
+    assert not ok and pending.get("outcome") == "outcome_unknown" and pending.get("opId"), raw
+    op = pending["opId"]
+    [binding] = lookup(late)["harklightBriefings"]
+    rc, unresolved, raw = g.tb("harklight-read", "--message", op)
+    g.R.check("briefing.pending", binding["sendOutcome"] == "pending" and binding["sendOpId"] == op
+              and rc != 0 and unresolved.get("code") == "harklight_send_unresolved",
+              f"the pending operation remains discoverable while item read is refused: {raw}")
+
+    withdraw = ("operator-withdraw", late, "--reason", "No longer needed")
+    for _ in range(2):
+        session_call(*withdraw)
+    settled = session_call("harklight-settle", "--op-id", op)
+    item = settled["messageId"]
+    [binding] = lookup(late)["harklightBriefings"]
+    [(origin, payload)] = facts(late)
+    closed = retract(op, item)
+    g.R.check("briefing.late_retract", settled["outcome"] == "committed" and binding["messageId"] == item
+              and binding["sendOutcome"] == "committed" and lookup(late)["decisionRequest"]["status"] == "withdrawn"
+              and origin == "process:tightbeam" and payload["transition"] == "withdrawn"
+              and payload["resolverPrincipal"] == f"session:{g.key}"
+              and payload["resolverSessionKey"] == g.key and closed,
+              f"late settlement binds the item after withdrawal; recipient item retracted={closed}: {payload}")
+
+
 def show(g):
     """harklight-show opens a sent message on the person's app and says whether it was sent to the app or is held for it."""
     R, op = g.R, "pending_answer.show"
@@ -4497,6 +4637,7 @@ LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": 
 LONG["direct-sends"] = (DIRECT_REQUIRED, scenario_direct)
 LONG["direct-service"] = (DIRECT_SERVICE_REQUIRED, scenario_direct_service)
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
+LONG["briefing-lifecycle"] = (BRIEFING_LIFECYCLE_REQUIRED, scenario_briefing_lifecycle)
 LONG["refused-receipt"] = (REFUSED_RECEIPT_REQUIRED, scenario_refused_receipt)
 LONG["threads"] = (THREADS_REQUIRED, scenario_threads)
 LONG["asks"] = (ASK_REQUIRED, scenario_asks)
