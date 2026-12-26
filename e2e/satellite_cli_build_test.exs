@@ -18,7 +18,7 @@ defmodule Tightbeam.E2E.SatelliteCliBuildTest do
 
   alias Tightbeam.ClientE2E.{LegGateway, Substrate}
   alias Tightbeam.E2E
-  alias Tightbeam.E2E.{Harnesses, Sandbox, Satellite}
+  alias Tightbeam.E2E.{Harnesses, Package, Sandbox, Satellite}
   alias Tightbeam.Harness
 
   @moduletag timeout: 30 * 60_000
@@ -154,6 +154,169 @@ defmodule Tightbeam.E2E.SatelliteCliBuildTest do
     assert processes =~ Path.join(satellite.base, "adapters/node_modules")
   end
 
+  # The selector stages distribution archives using their detached release receipts.
+  unless E2E.config().package.release_evidence do
+    @tag skip: "the package selector needs a candidate or published release bundle"
+  end
+
+  @tag stands_in: "the language model and Anthropic's API-key check: e2e/fake_model"
+  test "a registered SSH satellite answers across a packaged gateway upgrade", context do
+    config = E2E.config()
+    new = config.package
+    dir = test_dir!()
+
+    old =
+      case config.previous do
+        {:ok, previous} ->
+          previous.package
+
+        _ ->
+          tag = Package.previous_release!(new)
+
+          Package.resolve!(
+            "tag:" <> tag,
+            Path.join(dir, "previous"),
+            Path.expand("..", __DIR__),
+            config.out_dir
+          )
+      end
+
+    root = Path.join(dir, "installation")
+    base = Path.join(dir, "base")
+    current = Path.join(root, "current/tightbeam")
+    stage!(root, old)
+    select!(root, base, old, nil)
+
+    satellite = Satellite.start!(Path.dirname(System.find_executable("claude")))
+    {wrap, provider_urls} = fake_model!(dir)
+    sandbox = boot!(context, dir, current, satellite, wrap: wrap, env: [provider_urls])
+    assert_running!(sandbox, old)
+
+    cli = fn args ->
+      run(
+        Path.join(base, "bin/tightbeam"),
+        sandbox,
+        satellite.bin <> ":" <> System.get_env("PATH"),
+        args
+      )
+    end
+
+    as_user = ["--as-user", @user]
+    cli!(cli, ["add-user", @user, "--admin"])
+
+    cli!(
+      cli,
+      [
+        "assimilate",
+        "satellite",
+        "--name",
+        "satellite",
+        "--base-dir",
+        satellite.base,
+        "--harness",
+        "claude"
+      ] ++ as_user
+    )
+
+    Satellite.cli!(
+      satellite,
+      @user,
+      ["onboard", "anthropic", "--api-key"],
+      "sk-ant-e2e-placeholder",
+      [provider_urls]
+    )
+
+    cli!(
+      cli,
+      [
+        "host-env-set",
+        "--host",
+        "satellite",
+        "--harness",
+        "claude",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"
+      ] ++ as_user
+    )
+
+    allow_satellite!(sandbox, cli)
+    agent = spawn_claude!(cli)
+    cli!(cli, ["wake", "--session", agent, "--prompt", "Say SATELLITE-CHECK"] ++ as_user)
+    answered!(sandbox, agent)
+    assert %{"host" => "satellite"} = Substrate.session(base, agent)
+
+    registration = fn ->
+      Substrate.query(
+        base,
+        "SELECT name, ssh, baseDir, cliBin FROM hosts WHERE name = 'satellite'"
+      )
+    end
+
+    assert [%{"ssh" => "satellite", "baseDir" => registered_base}] = host = registration.()
+    assert registered_base == satellite.base
+    stage!(root, new)
+    Satellite.cli!(satellite, @user, ["list"])
+    after_reply = "The satellite answered after the upgrade."
+    script = Path.join(dir, "model-script.json")
+
+    {:ok, upgraded} =
+      Sandbox.restart(sandbox, fn ->
+        select!(root, base, new, old)
+        File.write!(script, String.replace(File.read!(script), @reply, after_reply))
+      end)
+
+    assert_running!(upgraded, new)
+    assert registration.() == host
+    Satellite.cli!(satellite, @user, ["list"])
+    cli!(cli, ["update-clients"] ++ as_user)
+
+    assert File.read!(Path.join(satellite.base, "bin/.tightbeam-build")) ==
+             File.read!(Path.join(base, "bin/.tightbeam-build"))
+
+    cli!(cli, ["wake", "--session", agent, "--prompt", "Say SATELLITE-CHECK again"] ++ as_user)
+    answered!(upgraded, agent, after_reply)
+    assert %{"host" => "satellite"} = Substrate.session(base, agent)
+    IO.puts("SSH satellite retained its registration and answered on both gateway releases")
+  end
+
+  defp stage!(root, package) do
+    downloads = Path.dirname(package.tarball)
+
+    args = [
+      "stage",
+      "--root",
+      root,
+      "--package",
+      package.tarball,
+      "--checksums",
+      Path.join(downloads, "SHA256SUMS"),
+      "--provenance",
+      Path.join(downloads, "release-provenance.json")
+    ]
+
+    selector!(package, args)
+    IO.puts("staged #{package.tag} #{package.platform} sha256=#{package.sha256}")
+  end
+
+  defp select!(root, base, package, previous) do
+    id = "sha256-" <> package.sha256
+    receipt = selector!(package, ["select", "--root", root, "--build", id, "--base-dir", base])
+    assert receipt["selectedBuildId"] == id
+    assert receipt["previousBuildId"] == (previous && "sha256-" <> previous.sha256)
+    :ok
+  end
+
+  defp selector!(package, args) do
+    {out, status} = System.cmd(Path.join(package.dir, "bin/tightbeam-select"), args)
+    assert status == 0, "selector #{hd(args)} exited #{status}: #{out}"
+    JSON.decode!(out)
+  end
+
+  defp assert_running!(sandbox, package) do
+    {body, 0} = System.cmd("curl", ["-fsS", "http://127.0.0.1:#{sandbox.port}/version"])
+    sha = JSON.decode!(body)["sha"]
+    assert is_binary(sha) and byte_size(sha) >= 7 and String.starts_with?(package.commit, sha)
+  end
+
   defp test_dir! do
     dir =
       Path.join([E2E.config().run_root, "tests", "t#{System.unique_integer([:positive])}"])
@@ -240,12 +403,17 @@ defmodule Tightbeam.E2E.SatelliteCliBuildTest do
     JSON.decode!(out)["sessionKey"] || flunk("spawn returned no session: #{out}")
   end
 
-  defp answered!(sandbox, agent, deadline \\ System.monotonic_time(:millisecond) + @turn_wait_ms) do
+  defp answered!(
+         sandbox,
+         agent,
+         reply \\ @reply,
+         deadline \\ System.monotonic_time(:millisecond) + @turn_wait_ms
+       ) do
     messages = Substrate.messages(sandbox.base, agent)
     turns = Substrate.turns_for_session(sandbox.base, agent)
 
     cond do
-      Enum.any?(messages, &(&1["role"] == "assistant" and to_string(&1["content"]) =~ @reply)) ->
+      Enum.any?(messages, &(&1["role"] == "assistant" and to_string(&1["content"]) =~ reply)) ->
         :ok
 
       Enum.any?(turns, &(&1["status"] == "failed")) or
@@ -258,7 +426,7 @@ defmodule Tightbeam.E2E.SatelliteCliBuildTest do
 
       true ->
         Process.sleep(1_000)
-        answered!(sandbox, agent, deadline)
+        answered!(sandbox, agent, reply, deadline)
     end
   end
 
