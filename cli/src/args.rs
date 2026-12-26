@@ -1639,13 +1639,12 @@ COMMANDS:
   ask (--session <key> | --role <name> | --user <id>) --question <text> [--concise-ask <text>] [--about <assignment>]
   answer --request <dr_id> --answer <text>
   return --request <dr_id> --reason <text>
-  Supply --question with the full ask and all context needed to decide.
-  Supply --concise-ask with just the crisp ask, one or two sentences max.
-  The concise ask is optional and has no enforced length limit.
-  decision-requests includes conciseAsk alongside the full question.
   operator-ask --question <q> [--concise-ask <text>] [--project <product>] (--assignment <asgId> | --work-item <wiId>)
                [--note <t>] [--options a,b,c] [--deadline <dur>] [--supersedes <dr_id>]
       File an owner-scoped operator decision request linked to existing work.
+      For ask and operator-ask, put the full ask and all decision context in --question.
+      Supply --concise-ask with just the crisp ask, one or two sentences max.
+      The concise ask is optional and has no enforced length limit.
       --project optionally records the product name for display.
   operator-rule <dr_id> (--decision <label> | --response <text>)
                 [--rationale <text>]
@@ -1663,7 +1662,7 @@ COMMANDS:
       Page open coordinator holds for the selected owner. Pass nextCursor verbatim
       as one argument. A null nextCursor means the page exhausted the visible rows.
   decision-requests [--status open|ruled|consumed|withdrawn|superseded|returned|all]
-      List decision requests visible to your principal.
+      List decision requests visible to your principal, including conciseAsk and the full question.
   decision-request --request <decisionRequestId>
       Read one decision request by complete id.
   assignment-stop-turn <assignmentId> --reason "<why>"

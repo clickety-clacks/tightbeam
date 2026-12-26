@@ -3057,6 +3057,7 @@ defmodule Tightbeam.Escalation do
              [session_key]
            ) do
       ask = %{
+        concise_ask: "How should this unassigned agent turn be routed?",
         question:
           "An agent-started turn has no assignment or work-item owner. How should it be routed? " <>
             "Session: #{session_key}; stretch: #{stretch_id}.",
