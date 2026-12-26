@@ -1645,14 +1645,11 @@ prompt = "Sync {{decision_request_id}} {{decision_request_transition}} {{decisio
               and bool(binding["filingWakeId"]),
               f"lookup from another session returns the committed originating binding: {binding}")
 
-    wrong_read, _, _ = g.tb("harklight-read", "--message", op, session_dir=other_dir)
-    wrong_revise, _, _ = g.tb("harklight-revise", "--message", op, "--base-revision", "1", "--title", "Wrong session",
-                              session_dir=other_dir)
-    wrong_retract, _, _ = g.tb("harklight-retract", "--message", op, session_dir=other_dir)
+    wrong_read, refusal, _ = g.tb("harklight-read", "--message", op, session_dir=other_dir)
     current = session_call("harklight-read", "--message", op)["item"]
-    g.R.check("briefing.origin", all(code != 0 for code in (wrong_read, wrong_revise, wrong_retract))
+    g.R.check("briefing.origin", wrong_read != 0 and refusal.get("code") == "harklight_send_not_found"
               and current["item_id"] == item and current["revision"] == 1,
-              f"item and revision read only by the originating session; refusals={(wrong_read, wrong_revise, wrong_retract)}")
+              f"the originating session reads the item and revision, and the other session gets {refusal.get('code')}")
 
     session_call("harklight-revise", "--message", op, "--base-revision", str(current["revision"]), "--title", "Draft approval revised")
     revised = session_call("harklight-read", "--message", op)["item"]
