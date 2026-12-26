@@ -205,6 +205,18 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
                 String.contains?(joined, viable_node) ->
               {"", 0}
 
+            "/bin/test" in command ->
+              assert List.last(command) in [
+                       "/bin/sh",
+                       "/usr/bin/curl",
+                       "/usr/bin/plutil",
+                       "/usr/bin/sed",
+                       "/bin/chmod",
+                       "/bin/rm"
+                     ]
+
+              {"", 0}
+
             String.contains?(joined, "spark.example/v1/models") ->
               refute joined =~ secret
               assert joined =~ "/usr/bin/curl"
