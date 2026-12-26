@@ -494,17 +494,17 @@ current request status to decide what to do.
   and let that session reread the current state. Use the original send
   operation ID for account and item selection.
 - For an open request with updated content, read the current item with
-  `tightbeam harklight-read --message <send-operation-id>`, then use
+  `tightbeam harklight-read --message <send-operation-id>`. Use `item.revision`
+  from the response in
   `tightbeam harklight-revise --message <send-operation-id> --base-revision <revision> --title "<title>" --body "<body>"`.
   Add `--choices-json <array>` or `--clear-choices` when the choices change.
   On a revision conflict, reread the request and item before retrying.
-- For a closing transition, use
-  `tightbeam harklight-retract --message <send-operation-id>` for any linked
-  item still awaiting a decision. When a briefing session recorded a
-  Harklight answer in Tightbeam, use the resolver provenance and the current
-  Harklight item state to recognize the originating answer. A distinct linked
-  item can still need retraction. Lifecycle notices call for synchronization
-  of Harklight only. The separate Harklight reply handler owns recording
-  explicit answers in Tightbeam.
+- For a closing transition, read each linked item and check `item.terminal`.
+  Use `tightbeam harklight-retract --message <send-operation-id>` for each
+  item still awaiting a decision, including when the briefing consumer was
+  the resolver. Resolver provenance identifies who recorded the transition.
+  The item's terminal state determines whether retraction is still needed.
+  Lifecycle notices synchronize Harklight. The Harklight reply handler
+  remains responsible for recording explicit answers in Tightbeam.
 - For an uncertain revise or retract, retain the returned change operation ID
   and run `tightbeam harklight-settle --op-id <change-operation-id>`.
