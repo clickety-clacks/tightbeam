@@ -122,8 +122,8 @@ prop() {
   REPLY=$CAPTURED
   emit "OBSERVED $2 $1=$REPLY" || return 125
 }
-matches() { printf '%s\n' "$1" | /usr/bin/grep -Eq -- "$2"; }
-has() { printf '%s\n' "$1" | /usr/bin/grep -Fq -- "$2"; }
+matches() { /usr/bin/grep -Eq -- "$2" <<<"$1"; }
+has() { /usr/bin/grep -Fq -- "$2" <<<"$1"; }
 atomic_selector() {
   local expected=$1 replacement=$2 temporary=$ROOT/.current.$$
   [[ ! -e "$temporary" && ! -L "$temporary" ]] || return 1
