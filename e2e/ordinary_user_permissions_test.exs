@@ -27,8 +27,12 @@ defmodule Tightbeam.E2E.OrdinaryUserPermissionsTest do
     content = "Permission fixture message"
     {:ok, _, id} = SimClient.post(%{owner | cli_token: ctx.client.cli_token}, other_key, content)
 
+    path = "/api/sessions/#{URI.encode(other_key, &URI.char_unreserved?/1)}/messages"
+
     protected = fn ->
-      {:ok, history} = SimClient.history(owner, other_key)
+      assert {200, %{"resource" => "transcript messages", "items" => history}} =
+               SimClient.get(owner, path)
+
       message = Enum.find(history, &(&1["clientMessageId"] == id))
       assert message["content"] == content
       Map.take(message, ~w(id seq sessionKey role content sender deviceId clientMessageId))
@@ -36,8 +40,8 @@ defmodule Tightbeam.E2E.OrdinaryUserPermissionsTest do
 
     before = protected.()
 
-    assert {:error, {:history, {404, %{"error" => %{"code" => "not_found"}}}}} =
-             SimClient.history(reader, other_key)
+    assert {404, %{"resource" => "transcript messages", "error" => %{"code" => "not_found"}}} =
+             SimClient.get(reader, path)
 
     assert protected.() == before
   end
