@@ -56,6 +56,7 @@ chmod 600 "$boot/base/gateway.json"
 
 gateway_env=(env -i PATH="$PATH" HOME="$boot/home" TMPDIR="$boot/tmp" LC_ALL=C
   TIGHTBEAM_BASE_DIR="$boot/base" TIGHTBEAM_PORT="$port" TIGHTBEAM_LOCAL_HOST_NAME="$host"
+  TIGHTBEAM_UPDATE_FEED_URL=http://127.0.0.1:9/ # never the real release feed
   ${npm_config_cache:+npm_config_cache="$npm_config_cache"})
 "${gateway_env[@]}" "$pkg/bin/tightbeam-gateway" start > "$boot/gateway.log" 2>&1 &
 gw=$!

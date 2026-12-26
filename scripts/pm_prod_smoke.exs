@@ -40,6 +40,8 @@ end
 
 alias Tightbeam.{ConditionFacts, DB, Gateway, Model, Org}
 
+# Never the real release feed.
+Application.put_env(:tightbeam, :update_feed_url, nil)
 {:ok, _} = Application.ensure_all_started(:tightbeam)
 db = Tightbeam.DB
 IO.puts("42 boot: application started")

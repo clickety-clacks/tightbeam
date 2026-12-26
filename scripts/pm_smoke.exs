@@ -35,6 +35,8 @@ alias Tightbeam.{ConditionFacts, DB, Gateway, Model, Org}
 # THE REAL BOOT: the application's own start path, configured the way an
 # operator configures it (TIGHTBEAM_BASE_DIR / TIGHTBEAM_PORT exported by the
 # invoking shell). Nothing hand-assembled.
+# Never the real release feed.
+Application.put_env(:tightbeam, :update_feed_url, nil)
 {:ok, _} = Application.ensure_all_started(:tightbeam)
 db = Tightbeam.DB
 base = System.get_env("TIGHTBEAM_BASE_DIR") || raise("export TIGHTBEAM_BASE_DIR")
