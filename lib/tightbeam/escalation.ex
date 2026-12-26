@@ -147,6 +147,7 @@ defmodule Tightbeam.Escalation do
       work_item_id: nil,
       deadline_ms: nil,
       question: question,
+      concise_ask: "How should this capacity interruption be resolved?",
       options: Enum.map(choices, &%{"label" => &1}),
       note: nil,
       supersedes: nil
@@ -468,7 +469,7 @@ defmodule Tightbeam.Escalation do
   """
 
   @request_columns @pre_custody_request_columns <>
-                     ", currentRaiserSessionKey, currentExpecterSessionKey"
+                     ", currentRaiserSessionKey, currentExpecterSessionKey, conciseAsk"
 
   @decision_request_collection_columns %{
     "status" => "status",
@@ -956,8 +957,8 @@ defmodule Tightbeam.Escalation do
                 INSERT INTO decision_requests
                   (id, raiserId, raiserSessionKey, ownerUserId, assignmentId, raisedAt,
                    deadlineAt, statuteName, actionKey, question, options, context, status,
-                   rowSchemaRevision)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', 2)
+                   rowSchemaRevision, conciseAsk)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', 2, ?13)
                 ON CONFLICT DO NOTHING
                 """,
                 [
@@ -972,7 +973,8 @@ defmodule Tightbeam.Escalation do
                   action_key,
                   question,
                   options,
-                  context
+                  context,
+                  "Should this action be allowed under #{statute_name}?"
                 ]
               )
 
@@ -1453,7 +1455,8 @@ defmodule Tightbeam.Escalation do
 
     with {:ok, asker_session_key} <- asking_session(call),
          {:ok, asked} <- asked_principal(db, asked_session_key, asker_session_key),
-         {:ok, text} <- asked_question(question) do
+         {:ok, text} <- asked_question(question),
+         {:ok, concise_ask} <- normalized_optional(param(call, :concise_ask)) do
       file_agent_request(db, %{
         asker_session_key: asker_session_key,
         owner_user_id: owner_user_id!(db, call),
@@ -1462,6 +1465,7 @@ defmodule Tightbeam.Escalation do
         role_fallback: Map.get(call, :role_fallback, false) == true,
         firehose_call: call,
         question: text,
+        concise_ask: concise_ask,
         assignment_id: assignment_id(call)
       })
     else
@@ -1617,8 +1621,8 @@ defmodule Tightbeam.Escalation do
         INSERT INTO decision_requests
           (id, kind, raiserId, raiserSessionKey, ownerUserId, assignmentId,
            expecterSessionKey, expecterUserId, raisedAt, deadlineAt,
-           question, context, status, askedOfRole, rowSchemaRevision)
-        VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, 'open', ?11, 2)
+           question, context, status, askedOfRole, rowSchemaRevision, conciseAsk)
+        VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, 'open', ?11, 2, ?12)
         """,
         [
           request_id,
@@ -1631,7 +1635,8 @@ defmodule Tightbeam.Escalation do
           raised_at,
           resolved_input.question,
           context,
-          resolved_input.asked_of_role
+          resolved_input.asked_of_role,
+          Map.get(resolved_input, :concise_ask)
         ]
       )
 
@@ -3151,8 +3156,8 @@ defmodule Tightbeam.Escalation do
       """
       INSERT INTO decision_requests
         (id, kind, raiserId, raiserSessionKey, ownerUserId, assignmentId,
-         raisedAt, deadlineAt, actionKey, question, options, context, status, rowSchemaRevision)
-      VALUES (?1, 'operator', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', 2)
+         raisedAt, deadlineAt, actionKey, question, options, context, status, rowSchemaRevision, conciseAsk)
+      VALUES (?1, 'operator', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', 2, ?12)
       """,
       [
         request_id,
@@ -3165,7 +3170,8 @@ defmodule Tightbeam.Escalation do
         action_key,
         ask.question,
         JSON.encode!(ask.options),
-        JSON.encode!(operator_request_context(ask))
+        JSON.encode!(operator_request_context(ask)),
+        Map.get(ask, :concise_ask)
       ]
     )
 
@@ -3742,6 +3748,7 @@ defmodule Tightbeam.Escalation do
 
   defp normalize_operator_ask(call) do
     with {:ok, question} <- normalized_required(param(call, :question), "question is required"),
+         {:ok, concise_ask} <- normalized_optional(param(call, :concise_ask)),
          {:ok, note} <- normalized_optional(param(call, :note)),
          {:ok, options} <- normalize_operator_options(param(call, :options)),
          {:ok, assignment_id} <- normalized_optional(operator_assignment_id(call)),
@@ -3753,6 +3760,7 @@ defmodule Tightbeam.Escalation do
       {:ok,
        %{
          question: question,
+         concise_ask: concise_ask,
          note: note,
          options: options,
          assignment_id: assignment_id,
@@ -4336,8 +4344,15 @@ defmodule Tightbeam.Escalation do
     # is still active. Its request rows have no custody columns yet.
     columns =
       case Txn.q(txn, "SELECT shape FROM schema_stamp") do
-        [["session-identity-v1-0114"]] -> @pre_custody_request_columns <> ", NULL, NULL"
-        _ -> @request_columns
+        [["session-identity-v1-0114"]] ->
+          @pre_custody_request_columns <> ", NULL, NULL, NULL"
+
+        [["decision-request-concise-ask-v1"]] ->
+          @request_columns
+
+        _ ->
+          @pre_custody_request_columns <>
+            ", currentRaiserSessionKey, currentExpecterSessionKey, NULL"
       end
 
     [row] = Txn.q(txn, "SELECT #{columns} FROM decision_requests WHERE id = ?1", [id])
@@ -4396,7 +4411,8 @@ defmodule Tightbeam.Escalation do
          row_version,
          row_schema_revision,
          current_raiser_session_key,
-         current_expecter_session_key
+         current_expecter_session_key,
+         concise_ask
        ]) do
     %{
       id: id,
@@ -4417,6 +4433,7 @@ defmodule Tightbeam.Escalation do
       statute_name: statute_name,
       action_key: action_key,
       question: question,
+      concise_ask: concise_ask,
       options: decode_optional_safe(options),
       context: decode_json_safe(context),
       status: status,
@@ -4446,7 +4463,7 @@ defmodule Tightbeam.Escalation do
   end
 
   defp request_from_terminal_row(row) do
-    request_from_row(row ++ [nil, nil, nil, nil, nil, nil, nil, 1, 1, nil, nil])
+    request_from_row(row ++ [nil, nil, nil, nil, nil, nil, nil, 1, 1, nil, nil, nil])
   end
 
   defp list_projection(%{kind: "operator"} = request) do
@@ -4624,6 +4641,7 @@ defmodule Tightbeam.Escalation do
           :kind,
           :status,
           :question,
+          :concise_ask,
           :options,
           :raiser_id,
           :raiser_session_key,
@@ -4654,6 +4672,7 @@ defmodule Tightbeam.Escalation do
           :kind,
           :status,
           :question,
+          :concise_ask,
           :options,
           :context,
           :raised_at,
