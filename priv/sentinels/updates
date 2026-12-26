@@ -1,0 +1,4 @@
+#!/bin/sh
+# Watches for new Tightbeam releases. The packaged CLI does the work, so this needs
+# nothing an installation might lack.
+exec tightbeam watch-updates

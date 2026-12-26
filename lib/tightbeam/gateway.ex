@@ -1544,7 +1544,7 @@ defmodule Tightbeam.Gateway do
           host: host,
           sentinels:
             config.base_dir
-            |> Identity.learned_sentinels()
+            |> Sentinels.declared()
             |> Map.fetch!(:sentinels)
             |> Enum.map(fn sentinel ->
               row = Map.get(states, sentinel.qualified, %{})

@@ -41,6 +41,7 @@ mod sign_in_terminal;
 mod skills;
 mod transcript;
 mod transport_receipt;
+mod update_watch;
 mod users;
 
 fn main() {
@@ -291,6 +292,17 @@ fn main() {
             None => eprintln!("usage: tightbeam contain-stage <profile>"),
         }
         std::process::exit(0);
+    }
+
+    // The tightbeam/updates sentinel's program, started by the gateway.
+    if args.first().is_some_and(|arg| arg == "watch-updates") {
+        match update_watch::run() {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
     }
 
     // The shipped external-agent skills are local files compiled into this binary;

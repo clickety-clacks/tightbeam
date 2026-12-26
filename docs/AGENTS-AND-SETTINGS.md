@@ -29,6 +29,12 @@ The folder has the layout of a [shipped bundle](../priv/kungfu/uncle-enzo): `man
 
 Learning a bundle again changes nothing. To update, run `tightbeam identity relearn`, which fetches each GitHub bundle again at its recorded ref: a branch, or no ref, brings its newest commit, while a tag or commit stays put. To move a bundle to another ref, name it: `tightbeam identity relearn owner/repo@v1.3`. If a recorded repository cannot be fetched, relearn keeps that bundle as it was and says why in `kungfuSources`. `tightbeam unlearn <name>` removes the bundle. To learn any bundle again after unlearning it, run `tightbeam identity relearn` first.
 
+### New Tightbeam releases
+
+Every installation runs one built-in sentinel, `tightbeam/updates`. Once an hour it compares the latest published release with the running version. When there is a newer one, it wakes the Main of each administrator, once per release, with both versions, the release's link and how to upgrade. Release candidates and withdrawn releases do not count. It never installs or restarts anything, and a check that fails, for example offline, waits for the next hour.
+
+`tightbeam sentinel list` shows it. `tightbeam sentinel disable tightbeam/updates` stops it, also across restarts and upgrades, and `tightbeam sentinel enable tightbeam/updates` starts it again. Its log is `<base-dir>/sentinels/tightbeam/updates/sentinel.log`.
+
 ## Models and gateway settings
 
 Configure model, effort, and context window as separate fields. The model and any chosen effort or context tier must be available for the selected harness. Provider credentials are managed by Tightbeam. See [Onboarding](ONBOARDING.md) for adding a provider credential after installation.
@@ -42,6 +48,7 @@ Configure model, effort, and context window as separate fields. The model and an
 | `TIGHTBEAM_DEFAULT_MODEL` | The default model for new sessions. Use a model available in the default harness. |
 | `TIGHTBEAM_DEFAULT_EFFORT` | The default reasoning effort for models with effort tiers. |
 | `TIGHTBEAM_DEFAULT_CONTEXT` | The default context-window variant where the model offers a choice. |
+| `TIGHTBEAM_UPDATE_FEED_URL` | Where the built-in `tightbeam/updates` sentinel reads the latest release, in the format of GitHub's latest-release API. Defaults to Tightbeam's own releases. |
 | `TIGHTBEAM_HARKLIGHT_ACCOUNTS` | Named Harklight connections for `tightbeam harklight-send --account <name>`, as a JSON object of name to the Harklight Agent environment for that connection, for example `{"hosted":{"HARKLIGHT_IDENTITY_DIR":"/path","HARKLIGHT_CA_FILE":"/path/ca.pem","HARKLIGHT_DEVICE_PORT":"18443","HARKLIGHT_AGENT_STATE_DIR":"/path/state"}}`. Each setting applies over the gateway's own environment; `null` removes an inherited variable. Give each connection its own identity and state directories; see [Connecting Harklight](#connecting-harklight). When neither the gateway nor the account configures `HARKLIGHT_IDENTITY_DIR`, Agent calls and `tightbeam harklight-agent` use `<base-dir>/harklight/identity` and `<base-dir>/harklight/state`, never the Agent's default directories. |
 | `TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT` | The name of an existing entry in `TIGHTBEAM_HARKLIGHT_ACCOUNTS`. It selects the account for new Harklight conversations and bare item IDs when no account is named. Unset, they use the gateway's own connection. Existing conversation handles and original operations keep their saved connection. |
 | `TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT` | The name of the `TIGHTBEAM_HARKLIGHT_ACCOUNTS` connection the [decision-request relay](#decision-requests-while-every-agent-is-stopped) uses. Unset, the relay uses the gateway's own connection. |

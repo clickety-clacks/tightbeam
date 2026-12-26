@@ -25,6 +25,8 @@ config :tightbeam, :local_host_name, "testhost"
 config :tightbeam, :fixture_harness, true
 config :tightbeam, :test_suite_tmp, suite_tmp
 config :tightbeam, :port, 0
+# No test gateway watches for releases.
+config :tightbeam, :update_feed_url, nil
 
 config :tightbeam, :test_recognition_kinds, %{
   "test-script" => Tightbeam.RecognitionScriptKind,

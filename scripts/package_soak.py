@@ -416,7 +416,9 @@ class Run:
     def start(self, restart=False):
         s = self.spec
         env = {"PATH": s["runtime_path"], "HOME": str(self.home), "LANG": "C.UTF-8",
-               "TIGHTBEAM_BASE_DIR": str(self.base), "TIGHTBEAM_PORT": str(self.connection["port"])}
+               "TIGHTBEAM_BASE_DIR": str(self.base), "TIGHTBEAM_PORT": str(self.connection["port"]),
+               # Never the real release feed.
+               "TIGHTBEAM_UPDATE_FEED_URL": "http://127.0.0.1:9/"}
         if self.input.get("logical_host"):
             env["TIGHTBEAM_LOCAL_HOST_NAME"] = self.input["logical_host"]
         if not restart and s.get("transition"):

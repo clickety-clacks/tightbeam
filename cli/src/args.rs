@@ -1729,8 +1729,9 @@ COMMANDS:
       it declares runs on this gateway's host. Changes nothing.
 
   sentinel list
-      List learned sentinels on this gateway's host: state, required setting
-      names, missing names and the running command's SHA-256.
+      List the sentinels on this gateway's host, the built-in tightbeam/updates
+      and the learned ones: state, required setting names, missing names and the
+      running command's SHA-256.
   sentinel events
       List the event names, descriptions and declared detail descriptions as JSON.
   sentinel post --event <event> --key <key> --detail <name=value>...
@@ -1803,8 +1804,10 @@ COMMANDS:
   sentinel enable <sentinel>
   sentinel disable <sentinel>
       Start or stop a sentinel on this gateway's host and keep it so across
-      restarts. Name it <bundle>/<name>, or by bare name when only one bundle
-      declares it. Enable refuses while a required setting is missing.
+      restarts and upgrades. tightbeam/updates, which wakes administrators' Mains
+      when a new Tightbeam release is published, runs unless disabled. Name it
+      <bundle>/<name>, or by bare name when only one bundle declares it. Enable
+      refuses while a required setting is missing.
   identity status [<archetype>]
       Report the live revision, session revisions, staleness, and conflicts. A
       session's identityRevision is the revision its Tightbeam skill files were
@@ -1974,7 +1977,7 @@ COMMANDS:
 
   doctor [--json] [--base-dir p] [--as <role> | --as-user <userId> | --as-process <name>]
       Check the local Tightbeam installation and report its health, with each
-      learned sentinel's state and what remains to set it up. Sentinel status
+      sentinel's state and what remains to set it up. Sentinel status
       comes from the gateway under the given identity (this session's by
       default); setting values are never shown.
 

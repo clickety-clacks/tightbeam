@@ -509,6 +509,8 @@ def smoke(archive, lsof):
                "HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
                "LC_ALL": "C", "npm_config_offline": "true", "TIGHTBEAM_DEFAULT_HARNESS": "claude",
                "TIGHTBEAM_BASE_DIR": str(root / "base"), "TIGHTBEAM_PORT": str(port),
+               # Never the real release feed.
+               "TIGHTBEAM_UPDATE_FEED_URL": f"http://{LOOPBACK}:9/",
                "ERL_FLAGS": "+S 4:4 +SDcpu 2 +SDio 2",
                "TIGHTBEAM_LOCAL_HOST_NAME": "packaged-smoke", "TB_PACKAGED_SMOKE_ROOT": str(root),
                # Bounds the CLI's .tightbeam-session walk to this smoke's own directory.

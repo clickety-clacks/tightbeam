@@ -14,6 +14,10 @@ where yours came from. `tightbeam upgrade --dry-run` prints the plan and
 changes nothing. (`npx` may ask before it downloads the installer; `npx --yes`
 skips that.)
 
+When a new release is published, a built-in sentinel wakes each administrator's
+Main with its version and link. It installs nothing. See
+[New Tightbeam releases](AGENTS-AND-SETTINGS.md#new-tightbeam-releases).
+
 The upgrade takes everything it needs from the installation and asks no
 questions. In full mode, `sudo` may ask for your password. It:
 

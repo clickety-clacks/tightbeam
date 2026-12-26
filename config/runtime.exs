@@ -76,6 +76,10 @@ if config_env() != :test do
     config :tightbeam, :work_item_triage_deadline_ms, String.to_integer(value)
   end
 
+  if value = System.get_env("TIGHTBEAM_UPDATE_FEED_URL") do
+    config :tightbeam, :update_feed_url, value
+  end
+
   if value = System.get_env("TIGHTBEAM_ADVERTISED_URL") do
     config :tightbeam, :advertised_url, value
   end
