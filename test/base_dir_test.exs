@@ -38,6 +38,8 @@ defmodule Tightbeam.BaseDirTest do
       end
     end)
 
+    default = Path.join(System.user_home!(), ".tightbeam")
+
     for base <- [nil, "", "/fixture/base"],
         home <- [nil, "", "/fixture/home"],
         release <- [nil, "/fixture/release"],
@@ -54,10 +56,10 @@ defmodule Tightbeam.BaseDirTest do
         do: Application.put_env(:tightbeam, :base_dir, selected),
         else: Application.delete_env(:tightbeam, :base_dir)
 
-      assert BaseDir.configured() == (base || configured || BaseDir.default())
+      assert BaseDir.configured() == (base || configured || default)
 
       for explicit <- [nil, "", "/fixture/explicit"] do
-        assert BaseDir.resolve(explicit) == (explicit || base || home || BaseDir.default())
+        assert BaseDir.resolve(explicit) == (explicit || base || home || default)
       end
 
       if base do

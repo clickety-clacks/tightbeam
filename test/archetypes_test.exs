@@ -443,6 +443,18 @@ defmodule Tightbeam.ArchetypesTest do
     end
   end
 
+  test "legacy owner child prod manifest key is accepted and ignored" do
+    archetype =
+      Archetypes.parse_manifest!(
+        "name = \"legacy\"\nowner_open_child_prod = true\nidle_cleanup = false\n",
+        "legacy.toml"
+      )
+
+    assert archetype.name == "legacy"
+    refute Map.has_key?(archetype, :owner_open_child_prod)
+    refute Map.has_key?(archetype, :idle_cleanup)
+  end
+
   # Stored selections hold FIELDS. A preference written as `"claude-fable-5[1m]"`
   # is refused by name rather than split here — splitting is the guess that read
   # a vendor context window as one of our reasoning levels and lost the model.

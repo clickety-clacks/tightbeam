@@ -246,6 +246,19 @@ defmodule Tightbeam.RowReactionsReminderTest do
                |> Enum.find(&(&1.slot == "notify-2"))
     end
 
+    test "scope, roles and archetypes pass through unchanged" do
+      reminder =
+        Toml.decode!(@plain)["reminder"]
+        |> hd()
+        |> Map.put("scope", %{"subtree_of" => "role:team:alpha"})
+        |> Map.put("roles", ["review:*"])
+
+      reaction = Reminder.to_reaction!(reminder)
+      assert reaction["scope"] == %{"subtree_of" => "role:team:alpha"}
+      assert reaction["roles"] == ["review:*"]
+      assert reaction["archetypes"] == ["*"]
+    end
+
     test "the assignment example uses completion notes and late artifacts as answers", ctx do
       put_file(ctx, "code.toml", @code_check)
       assert [%{name: "e2e-check"}] = load(ctx)
