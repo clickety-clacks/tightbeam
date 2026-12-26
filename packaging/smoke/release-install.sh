@@ -37,9 +37,9 @@ account=$(id -un)
 group=$(id -gn)
 sudo install -d -o "$account" -g "$group" "$base"
 sudo install -d /var/log/tightbeam /var/backups/tightbeam
-mkdir -p "$base"/{identity,homes,adapters,state/users/fixture} "$scratch/bin"
+mkdir -p "$base"/{identity,homes,adapters,state/users/fixture} "$scratch/tools"
 echo 'Installer fixture' > "$base/state/users/fixture/user.md"
-install -m 0755 "$src/packaging/smoke/fixture-claude.js" "$scratch/bin/claude"
+install -m 0755 "$src/packaging/smoke/fixture-claude.js" "$scratch/tools/claude"
 sudo tee /etc/systemd/system/tightbeam.service >/dev/null <<UNIT
 [Unit]
 StartLimitIntervalSec=10s
@@ -48,8 +48,9 @@ StartLimitBurst=5
 User=$account
 Group=$group
 WorkingDirectory=$base
-Environment=PATH=$scratch/bin:$(dirname "$node"):/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$scratch/tools:$(dirname "$node"):/usr/local/bin:/usr/bin:/bin
 Environment=TIGHTBEAM_BASE_DIR=$base
+Environment=TB_PACKAGED_SMOKE_ROOT=$scratch
 Environment=TIGHTBEAM_DEFAULT_HARNESS=claude
 Environment=TIGHTBEAM_LOCAL_HOST_NAME=install-fixture
 ExecStart=$root/current/tightbeam/bin/tightbeam-gateway start
