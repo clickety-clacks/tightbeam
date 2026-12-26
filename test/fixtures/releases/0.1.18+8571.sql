@@ -40,6 +40,7 @@ CREATE TABLE turns (
   thinkingLevel TEXT,
   modelContext  TEXT,
   harness    TEXT,
+  provider   TEXT,
   replyAttention INTEGER NOT NULL DEFAULT 0,
   status     TEXT NOT NULL DEFAULT 'queued'
              CHECK (status IN ('queued','running','delivered','canceled',
@@ -174,7 +175,7 @@ CREATE TABLE admin_projection_versions (
 );
 INSERT INTO admin_projection_versions VALUES('config','first-run-tour',1,1735689600000,NULL,NULL);
 INSERT INTO admin_projection_versions VALUES('identity','served',1,1735689600000,'5027707d820f00cc922ddd9be74a8428c79cf4cd68a7c975aca7738fac97f595','{"conflicts":[],"liveRevision":"238b3542da048be310431a4283cc140dd410d333","name":"served","sessionRevisions":{},"staleness":[],"state":"ready"}');
-INSERT INTO admin_projection_versions VALUES('kungfu','sentinels',1,1735689600000,'1ae587b89bd67ecc73f423e7d90f2b27ad31f156dbcb48c45f34609c4cbb4005','{"documents":[],"installedRevision":null,"name":"sentinels","phrases":[],"purpose":"Share generic event subscription tools, a read-only Matrix event watcher and a Discord bot watcher that can post replies.","rootArchetype":"default","status":"available"}');
+INSERT INTO admin_projection_versions VALUES('kungfu','sentinels',1,1735689600000,'9154143f1eb6d11eb13d8a326d9b69260d4dbca3127dcb8169baf53a6308fb56','{"documents":[],"installedRevision":null,"name":"sentinels","phrases":[],"purpose":"Share generic event subscription tools, a read-only Matrix event watcher, a Discord bot watcher that can post replies, and a read-only Linear webhook watcher.","rootArchetype":"default","status":"available"}');
 INSERT INTO admin_projection_versions VALUES('kungfu','uncle-enzo',1,1735689600000,'616361252b118498dd19d835169704ad24166788a00af882d2a48ef8652c6e78','{"documents":[{"content":"# Uncle Enzo capabilities\n\nExec holds the operator''s intent and deliverators own assigned outcomes. For work that uses GitHub, deliverators and generics can use the elected GitHub skills directly. The deliverator retains feature ownership and can give a generic a bounded independent review. They provide change, observation, integration and release procedures. Repository policy supplies the branches, review rules and release method.\n","path":"capabilities.md","sha256":"b456f4160ac4fe9a4a3ba23ffecdd37e343e13fe86cf1012ab92b0d8e815ba05"}],"installedRevision":null,"name":"uncle-enzo","phrases":["I want each feature to have one owner who sees it through.","I want my agents to coordinate with each other directly.","I want one agent to talk to, and I don''t want it buried in status traffic.","My coordinators spend more time messaging each other than shipping."],"purpose":"Run your organization with executives who hold your intent and talk to you, and deliverators who own getting each feature or concern delivered.","rootArchetype":"uncle-enzo.exec","status":"available"}');
 INSERT INTO admin_projection_versions VALUES('users','fixture',1,1735689600000,NULL,NULL);
 CREATE TABLE identity_publication_markers (
@@ -1363,6 +1364,11 @@ CREATE TABLE harklight_agent_captures (
   envelope TEXT NOT NULL,
   PRIMARY KEY(connectionId,eventId)
 );
+CREATE TABLE harklight_direct_conversations (
+  handle TEXT PRIMARY KEY REFERENCES harklight_wake_handles(handle),
+  connectionId TEXT NOT NULL,
+  account TEXT
+);
 CREATE TABLE harklight_wake_entries (
   handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
   eventId TEXT NOT NULL,
@@ -1478,6 +1484,18 @@ CREATE TABLE IF NOT EXISTS "harklight_follow_message_ends" (
   endedBySessionKey TEXT,
   endKind TEXT NOT NULL CHECK(endKind IN ('retracted','superseded','terminal')),
   PRIMARY KEY(handle,senderId,messageId)
+);
+CREATE TABLE harklight_user_accounts (
+  ownerUserId TEXT NOT NULL REFERENCES users(userId),
+  name TEXT NOT NULL,
+  connectionRef TEXT NOT NULL UNIQUE,
+  server TEXT NOT NULL,
+  connected INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (ownerUserId, name)
+);
+CREATE TABLE harklight_user_defaults (
+  ownerUserId TEXT PRIMARY KEY REFERENCES users(userId),
+  connectionRef TEXT NOT NULL
 );
 CREATE TABLE harklight_handoff_receipts (
   wakeId TEXT PRIMARY KEY REFERENCES wakes(wakeId),
@@ -2884,6 +2902,19 @@ CREATE TABLE cron_wake_jobs (
   schedule TEXT NOT NULL,
   nextDueAt INTEGER NOT NULL
 );
+CREATE TABLE session_account_pins (
+  sessionKey TEXT PRIMARY KEY NOT NULL,
+  accountId TEXT NOT NULL,
+  pinnedAt INTEGER NOT NULL,
+  pinnedBy TEXT
+);
+CREATE TABLE user_related_accounts (
+  userId TEXT NOT NULL REFERENCES users(userId),
+  service TEXT NOT NULL,
+  account TEXT NOT NULL,
+  isDefault INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (userId, service, account)
+);
 DELETE FROM sqlite_sequence;
 INSERT INTO sqlite_sequence VALUES('subagent_markers',0);
 INSERT INTO sqlite_sequence VALUES('messages',2);
@@ -3276,6 +3307,8 @@ CREATE INDEX runtime_changes_pending
 CREATE INDEX health_redelivery_pending ON health_redelivery_attempts(sourceHarness,sourceHost,sourceTurnSeq) WHERE redeliveryTurnSeq IS NULL AND cycleReleaseTurnSeq IS NULL;
 CREATE UNIQUE INDEX health_redelivery_cycle_release_turn ON health_redelivery_attempts(cycleReleaseTurnSeq) WHERE cycleReleaseTurnSeq IS NOT NULL;
 CREATE INDEX health_redelivery_cycle_release_pending ON health_redelivery_attempts(cycleReleaseCorrelation,sourceHarness,sourceHost) WHERE cycleReleaseCorrelation IS NOT NULL AND cycleReleaseTurnSeq IS NULL;
+CREATE INDEX harklight_send_operations_bound_handle
+  ON harklight_send_operations(handle,createdAt) WHERE state='bound';
 CREATE INDEX harklight_pending_supersedes_target
   ON harklight_pending_supersedes(senderId,messageId,opId);
 CREATE UNIQUE INDEX harklight_wake_follows_open
@@ -3989,6 +4022,9 @@ CREATE INDEX assignments_record_event_opener_order ON assignments(openedBySessio
 CREATE INDEX messages_record_event_ids ON messages(recordEventIds, sessionKey, seq, id) WHERE recordEventIds IS NOT NULL;
 CREATE INDEX messages_record_event_reply ON messages(replyToMessageId, sessionKey, seq, id) WHERE replyToMessageId IS NOT NULL;
 CREATE INDEX wakes_record_event_ids ON wakes(recordEventIds, wakeId) WHERE recordEventIds IS NOT NULL;
+CREATE INDEX messages_missing_human_sender ON messages(seq)
+  WHERE role='user' AND messageType IS NULL AND sender IS NULL
+;
 CREATE INDEX holder_prod_open_assignments
   ON assignments(state) WHERE state='open';
 CREATE INDEX holder_prod_settled_block
