@@ -186,7 +186,7 @@ class ExactHeadCI(unittest.TestCase):
     def test_merge_group_never_packages_or_publishes(self):
         queue_ref = 'refs/heads/gh-readonly-queue/0.1.9/pr-12-' + 'a' * 40
         push = re.search(r'^  push:\n(?:    .*\n)+', self.text, re.M).group()
-        for key, pattern in (('branches', '0.1.*'), ('tags', 'v*.*.*')):
+        for key, pattern in (('branches', 'main'), ('branches', '0.1.*'), ('tags', 'v*.*.*')):
             entries = re.search(rf'^    {key}: \[([^\]]*)\]$', push, re.M).group(1)
             self.assertIn(pattern, [entry.strip().strip("'\"") for entry in entries.split(',')])
         release = self.jobs['release']
