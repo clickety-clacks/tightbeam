@@ -172,6 +172,7 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
     owner = self()
     remote_base = "/remote/tightbeam"
     secret = "TB_REMOTE_SECRET_MUST_NOT_APPEAR"
+    viable_node = "/usr/bin/node"
 
     state = %{
       base_dir: remote_base,
@@ -190,6 +191,9 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
               {"spark.json\n", 0}
 
             String.contains?(joined, "__TIGHTBEAM_API_KEY_PRESENT__") ->
+              assert joined =~ viable_node
+              refute joined =~ "/private/toolchain/node"
+
               {~s({"name":"spark","type":"local-openai","endpoint":"https://spark.example/v1"}) <>
                  "\n__TIGHTBEAM_API_KEY_PRESENT__\n", 0}
 
@@ -197,7 +201,8 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
                 String.contains?(joined, "/private/toolchain/node") ->
               {secret, 255}
 
-            String.contains?(joined, "/bin/test") ->
+            String.contains?(joined, "/bin/test -x") and
+                String.contains?(joined, viable_node) ->
               {"", 0}
 
             String.contains?(joined, "spark.example/v1/models") ->
@@ -240,6 +245,24 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
     assert commands != []
     assert Enum.all?(commands, &(inspect(&1) =~ "/usr/bin/ssh"))
     refute Enum.any?(commands, &(inspect(&1) =~ secret))
+
+    probe_index =
+      Enum.find_index(commands, fn command ->
+        joined = Enum.join(command, " ")
+        String.contains?(joined, "/bin/test -x") and String.contains?(joined, viable_node)
+      end)
+
+    redactor_index =
+      Enum.find_index(commands, fn command ->
+        joined = Enum.join(command, " ")
+
+        String.contains?(joined, "__TIGHTBEAM_API_KEY_PRESENT__") and
+          String.contains?(joined, viable_node)
+      end)
+
+    assert is_integer(probe_index)
+    assert is_integer(redactor_index)
+    assert probe_index < redactor_index
   end
 
   test "remote provider read refuses when the redaction parser is unavailable" do
