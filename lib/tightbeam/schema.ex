@@ -7940,9 +7940,9 @@ defmodule Tightbeam.Schema do
         this Tightbeam database was written by a different build.
 
           stamped: #{found}
-          this build: #{@holder_role_shape}
+          this build: #{@concise_ask_shape}
         This build upgrades databases written by Tightbeam 0.1.16 or newer, whose
-        stamps run from #{@artifact_process_attribution_shape} to #{@holder_role_shape}.
+        stamps run from #{@artifact_process_attribution_shape} to #{@concise_ask_shape}.
         A database written by an older release upgrades through a 0.1.16 or newer
         release first.
         No migration is defined for the stamped shape above. Keep the database
@@ -7957,7 +7957,7 @@ defmodule Tightbeam.Schema do
         this Tightbeam database carries MORE THAN ONE shape stamp.
 
           stamped: #{rows |> List.flatten() |> Enum.join(", ")}
-          this build: #{@holder_role_shape}
+          this build: #{@concise_ask_shape}
         Nothing in Tightbeam writes a second stamp, so this database was
         assembled by something else. Move it aside and let it be recreated.
         """
