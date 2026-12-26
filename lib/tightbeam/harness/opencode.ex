@@ -389,7 +389,7 @@ defmodule Tightbeam.Harness.OpenCode do
 
   @impl true
   def recovery_check(target, home, model, timeout_ms) do
-    case Launcher.check(target, home, model, timeout_ms) do
+    case Launcher.check(target, home, model, plugin_source(%{}), timeout_ms) do
       {:ok, %{"outcome" => "succeeded"}} -> {:succeeded, nil}
       {:ok, %{"outcome" => "failed", "error" => error}} -> {:failed, error}
       {:ok, %{"outcome" => "inconclusive", "error" => error}} -> {:inconclusive, error}

@@ -50,9 +50,14 @@ defmodule Tightbeam.Harness.OpenCode.Launcher do
   def catalog(target, home), do: run(target, home, "catalog")
 
   @doc "Ask `model` for one word, in a home of the check's own."
-  def check(target, home, model, timeout_ms) do
+  def check(target, home, model, plugin, timeout_ms) do
     # Stop OpenCode there before giving up on the answer here.
-    options = %{model: model, timeoutMs: max(timeout_ms - 5_000, 1_000)}
+    options = %{
+      model: model,
+      plugin: Base.encode64(plugin),
+      timeoutMs: max(timeout_ms - 5_000, 1_000)
+    }
+
     run(target, home, "check", options, timeout_ms)
   end
 

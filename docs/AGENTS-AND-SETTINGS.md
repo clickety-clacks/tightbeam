@@ -413,8 +413,10 @@ already has:
 - **Your own OpenCode setup is left alone.** Tightbeam runs OpenCode with a private
   configuration, history and cache in its base directory.
 - **Limits and rejected keys.** A used-up plan or a rejected key on one provider
-  holds OpenCode on that host, whichever provider an agent uses. The recovery
-  check asks the held model again and lifts the hold when it answers.
+  holds OpenCode on that host, whichever provider an agent uses. For a used-up
+  plan, the recovery check asks the held model again and lifts the hold when it
+  answers. A rejected key has to be added again; the next turn that works then
+  lifts the hold.
 
 ## Antigravity terminal commands
 

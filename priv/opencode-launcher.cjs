@@ -237,9 +237,7 @@ async function check(spec) {
     config.agent.check = { mode: 'primary', prompt: 'Answer in one word.', permission: { '*': 'deny' } };
     write(configFile, JSON.stringify(config), 0o600);
     // The sessions' plugin, which says when OpenCode is waiting out a limit.
-    const plugin = path.join('plugin', 'tightbeam.js');
-    write(path.join(configDir, plugin),
-      fs.readFileSync(path.join(places(spec.home).XDG_CONFIG_HOME, 'opencode', plugin)), 0o600);
+    write(path.join(configDir, 'plugin', 'tightbeam.js'), Buffer.from(spec.plugin, 'base64'), 0o600);
 
     const events = path.join(home, 'events.jsonl');
     fs.writeFileSync(events, '', { mode: 0o600 });
