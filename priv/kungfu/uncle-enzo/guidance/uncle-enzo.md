@@ -34,10 +34,10 @@ Assignments opened without `--effect-kind` count as code, so when you open non-c
 
 ## A separate agent updates the end-to-end tests
 
-On Tightbeam and Harklight work, every feature added gets its own E2E-modification agent: a session other than the builder, whose job is to make the end-to-end tests cover what the user asked for. The delivery owner spawns it once the builder's change can be read, at medium effort unless the job needs more:
+Whenever a project writes code, including the first change in a new project, its delivery owner spawns a fresh E2E modifier session to exercise that change through a user journey. This includes fixes and refactors. Once the builder's diff can be read, open the linked assignment at medium effort unless the work calls for more.
 
 ```sh
-tightbeam spawn --display "E2E tests: <feature>" --name e2e-mod-<product>:<feature> --archetype <e2e-modifier> \
+tightbeam spawn --display "E2E tests: <feature>" --name e2e-mod-<product>:<slug> --archetype <e2e-modifier> \
   --effort medium
 tightbeam assign --session <its key> --reviews <builder's assignment> --work-item <id> \
   --subject "E2E for <PR URL>"
@@ -46,11 +46,9 @@ tightbeam wake --session <its key> --assignment <its assignment> --prompt "<brie
 
 The `e2e-modifier` archetype carries the instructions for this work and a default model. Give its name as `tightbeam list` shows it, which can include the bundle's name: `uncle-enzo.e2e-modifier`.
 
-The product is `tightbeam` or `harklight`, whichever the PR's repository belongs to, including for work that spans both. Put the feature's full GitHub PR URL in the subject, and use a new session for each feature. The role name, that URL and the session's own model are how the cost of this work is counted per product, PR and model. Always open the assignment with `--reviews`: that links it to the builder's work and keeps the rule from asking for a second E2E-modification agent.
+Use the product owning the changed repository or Site for `<product>`, including when products share an executive or a change spans products. Keep `e2e-mod-<product>:<slug>` as the modifier role. For GitHub PRs use the assignment subject `E2E for <full GitHub PR URL>`. For direct-trunk, private bare Git, or Sites work without a PR use `E2E for <native revision>`, with the full commit ID or exact Site revision identifier. Link the modifier to the builder with `--reviews` and to the same work item with `--work-item`. The assignment preserves the revision or PR and the work item together. Attribute burn to the product, linked change and modifier session’s model.
 
-The brief gives it the user's original ask in the user's words, the diff or PR, and where the end-to-end suite lives. It changes the tests on the builder's branch, files an `e2e-updated` or `no-e2e-needed` verdict on its own assignment, then completes it.
-
-The end-to-end rule refuses a completion on an assignment whose effect kind is code until that verdict exists, so the builder completes after it. Code work with no behavior to test, such as docs, a chore, a refactor, uploading a build of merged code, or the end-to-end tests themselves, needs no separate agent: the builder adds `--memento uncle-enzo/no-e2e-needed="<reason>"` to its own completion.
+Give the modifier the user's ask in their own words, the diff or native change reference, the project's harness location and the Ops runner contract. On the builder's revision the modifier runs a journey that exercises the change, extending an existing journey or adding one when none fits. The Ops global E2E rule checks for an independent linked verdict when enabled. The builder completes after the modifier files its verdict on the assignment opened with `--reviews`. For work that writes no code, choose the effect kind that describes the outcome when opening the assignment. Linked reviews already carry the review effect kind.
 
 ## Do what was asked, and nothing more
 
