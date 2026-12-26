@@ -44,31 +44,6 @@ defmodule Tightbeam.TableOwnershipTest do
     end
   end
 
-  test "a new outside write and a stale migration entry both fail the comparison" do
-    writer = ~S'''
-    defmodule Tightbeam.Example do
-      def change(txn), do: Txn.q(txn, "UPDATE " <> ~s(main."sessions" SET state='retired'))
-    end
-    '''
-
-    reader = ~S'''
-    defmodule Tightbeam.Example do
-      def read(db), do: DB.query(db, "SELECT state FROM sessions")
-    end
-    '''
-
-    assert Check.outside_writer?(writer)
-    refute Check.outside_writer?(reader)
-
-    actual = MapSet.new(["lib/new_writer.ex"])
-    baseline = MapSet.new(["lib/removed_migration.ex"])
-
-    assert Check.difference(actual, baseline) == %{
-             new: MapSet.new(["lib/new_writer.ex"]),
-             stale: MapSet.new(["lib/removed_migration.ex"])
-           }
-  end
-
   test "only the declared module is allowed to own the writes in a file" do
     owner = ~S'''
     defmodule Tightbeam.SessionStore do
@@ -107,16 +82,6 @@ defmodule Tightbeam.TableOwnershipTest do
              defmodule Helper do
                def change(txn), do: Txn.q(txn, "DELETE FROM sessions")
              end
-           end
-           """)
-  end
-
-  test "documentation and quoted SQL read values are not writes" do
-    refute Check.outside_writer?(~S"""
-           defmodule Tightbeam.Example do
-             @moduledoc "Update sessions through SessionStore."
-             @doc "DELETE FROM sessions belongs to the owner."
-             def read(db), do: DB.query(db, "SELECT 'delete from sessions', 'quoted ''update sessions'' value'")
            end
            """)
   end

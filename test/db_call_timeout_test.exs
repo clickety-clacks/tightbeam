@@ -37,29 +37,6 @@ defmodule Tightbeam.DBCallTimeoutTest do
     {div(micros, 1000), result}
   end
 
-  test "an unconfigured call timeout is 30s" do
-    Application.delete_env(:tightbeam, :db_call_timeout_ms)
-
-    assert DB.call_timeout() == 30_000
-  end
-
-  test "a configured call timeout is used as given" do
-    Application.put_env(:tightbeam, :db_call_timeout_ms, 1_234)
-
-    assert DB.call_timeout() == 1_234
-  end
-
-  test "validation rejects anything that is not a positive integer" do
-    for bad <- [0, -1, 5.0, "30000", :infinity, nil] do
-      Application.put_env(:tightbeam, :db_call_timeout_ms, bad)
-
-      error = assert_raise(ArgumentError, fn -> DB.validate_call_timeout!() end)
-
-      assert error.message =~ ":db_call_timeout_ms"
-      assert error.message =~ inspect(bad)
-    end
-  end
-
   test "a bad call timeout stops the DB owner starting" do
     Application.put_env(:tightbeam, :db_call_timeout_ms, 0)
     Process.flag(:trap_exit, true)

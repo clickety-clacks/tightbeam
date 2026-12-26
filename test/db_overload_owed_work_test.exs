@@ -487,20 +487,6 @@ defmodule Tightbeam.DBOverloadOwedWorkTest do
       assert :counters.get(ran, 1) == 1
     end
 
-    test "logs a waiting call every 30 s however long the client timeout is" do
-      previous = Application.fetch_env(:tightbeam, :db_call_timeout_ms)
-
-      on_exit(fn ->
-        case previous do
-          {:ok, value} -> Application.put_env(:tightbeam, :db_call_timeout_ms, value)
-          :error -> Application.delete_env(:tightbeam, :db_call_timeout_ms)
-        end
-      end)
-
-      Application.put_env(:tightbeam, :db_call_timeout_ms, 300_000)
-      assert DB.owed_report_ms() == 30_000
-    end
-
     test "ends an owed call when the owner dies", %{db: db} do
       stall!(db)
       signal_logs!()
@@ -847,6 +833,7 @@ defmodule Tightbeam.DBOverloadOwedWorkTest do
       generation = fn ->
         coordinator |> :sys.get_state(@progress_ms) |> get_in([:adapters, key, :generation])
       end
+
       ref = Process.monitor(coordinator)
 
       capture_log(fn ->

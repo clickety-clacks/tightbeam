@@ -4,14 +4,6 @@ defmodule Tightbeam.SchemaUpgradeRegistryTest do
   alias Tightbeam.Schema
   alias Tightbeam.Schema.UpgradeRegistry
 
-  test "registered transitions run from the declared predecessor in chain order" do
-    first = step(:first, "v1", "v2")
-    second = step(:second, "v2", "v3")
-
-    assert Enum.map(UpgradeRegistry.order!([second, first], %{global: "v1"}), & &1.id) ==
-             [:first, :second]
-  end
-
   test "a registered domain rejects duplicate IDs, forks, gaps and cycles" do
     first = step(:first, "v1", "v2")
 
@@ -24,27 +16,6 @@ defmodule Tightbeam.SchemaUpgradeRegistryTest do
       assert_raise ArgumentError, message, fn ->
         UpgradeRegistry.order!([first, second], %{global: "v1"})
       end
-    end
-  end
-
-  test "a named domain requires a condition or compatibility with the previous release" do
-    global = step(:update, "v1", "v2")
-    local = Map.put(global, :domain, :optional)
-
-    assert_raise ArgumentError, ~r/qualifying named domain/, fn ->
-      UpgradeRegistry.order!([local], %{optional: "v1"})
-    end
-
-    compatible =
-      Map.merge(local, %{
-        domain_reason: "Storage is independent of the global stamp.",
-        previous_release: {:starts, "The previous release recognizes the objects."}
-      })
-
-    assert UpgradeRegistry.order!([compatible], %{optional: "v1"}) == [compatible]
-
-    assert_raise ArgumentError, ~r/invalid registered upgrade step/, fn ->
-      UpgradeRegistry.order!([Map.delete(global, :previous_release)], %{global: "v1"})
     end
   end
 

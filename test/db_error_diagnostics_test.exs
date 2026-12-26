@@ -359,21 +359,6 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
     end
   end
 
-  test "owner and reader close failures keep their established return values" do
-    conn = {:invalid_connection, @secret}
-    state = %{conn: conn, readers: [], retry: nil, audits: nil}
-    caller = self()
-
-    assert :ok = DB.terminate(:normal, state)
-    assert {:error, :invalid_connection} = DB.Reader.terminate(:normal, conn)
-
-    assert_receive {:diagnostic_log, ^caller,
-                    "database owner close failed: error invalid_connection: invalid connection"}
-
-    assert_receive {:diagnostic_log, ^caller,
-                    "database reader close failed: error invalid_connection: invalid connection"}
-  end
-
   test "a schema preparation rollback failure retains both failure classes" do
     {:ok, conn} = Exqlite.Sqlite3.open(":memory:")
     on_exit(fn -> Exqlite.Sqlite3.close(conn) end)

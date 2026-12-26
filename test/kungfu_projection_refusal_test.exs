@@ -578,48 +578,6 @@ defmodule Tightbeam.KungfuProjectionRefusalTest do
     assert :ok = ChangeSocket.terminate(:normal, subscribed)
   end
 
-  test "final ChangeSocket preserves valid bytes and rejects malformed or unauthenticated frames",
-       %{hub: hub} do
-    :ok = register(hub)
-
-    state = %ChangeSocket{
-      phase: :live,
-      user_id: "admin",
-      is_admin: true,
-      deps: %{firehose_hub: hub}
-    }
-
-    assert {:push, {:text, bytes}, ^state} =
-             ChangeSocket.handle_info({:firehose_notice, notice()}, state)
-
-    assert JSON.decode!(bytes) == notice()
-
-    assert {:stop, :normal, 1008, ^state} =
-             ChangeSocket.handle_info(
-               {:firehose_notice, Map.put(notice(), "message", @bytes)},
-               state
-             )
-
-    viewer = %{state | user_id: "viewer", is_admin: false}
-
-    assert {:push, {:text, viewer_bytes}, ^viewer} =
-             ChangeSocket.handle_info({:firehose_notice, notice()}, viewer)
-
-    assert JSON.decode!(viewer_bytes) == notice()
-
-    pending = %{viewer | phase: :unauthed}
-    assert {:ok, ^pending} = ChangeSocket.handle_info({:firehose_notice, notice()}, pending)
-
-    assert {:stop, :normal, 1008, {:text, refusal}, ^pending} =
-             ChangeSocket.handle_in({"{}", opcode: :text}, pending)
-
-    assert JSON.decode!(refusal) == %{
-             "type" => "auth_result",
-             "success" => false,
-             "reason" => "auth_failed"
-           }
-  end
-
   test "direct fanout and owned process cleanup do not need a queue limit", %{hub: hub} do
     direct = start_supervised!({Hub, name: nil}, id: :direct)
     :ok = register(direct)

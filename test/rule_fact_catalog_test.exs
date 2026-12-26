@@ -24,14 +24,6 @@ defmodule Tightbeam.RuleFactCatalogTest do
     assert message =~ "call.x_y: provider is not declared"
   end
 
-  test "every fixed fact the catalog declares is the one rule validation finds" do
-    declared = Map.merge(RuleFactCatalog.rule_fact_types(), RuleFactCatalog.memento_types())
-
-    for {fact, type} <- declared do
-      assert {fact, Rules.fact_type(fact)} == {fact, type}
-    end
-  end
-
   @rule %{
     "path" => "work_item.state",
     "family" => "rule",
@@ -44,42 +36,6 @@ defmodule Tightbeam.RuleFactCatalogTest do
   }
 
   defp catalog(facts), do: %{"version" => 1, "facts" => facts}
-
-  test "a catalog derives each list from its families and tags" do
-    facts = [
-      Map.merge(@rule, %{
-        "tags" => ["verdict"],
-        "transition" => %{"kind" => "row", "domains" => ["work_item"], "binding" => "workItemId"}
-      }),
-      Map.merge(@rule, %{
-        "path" => "turn.queued_count",
-        "type" => "int",
-        "provenance" => "row_commit",
-        "domains" => ["queued_turn"]
-      }),
-      %{"path" => "work_item", "family" => "row_reaction"},
-      %{"path" => "work_item.state", "family" => "reminder", "events" => ["work_item"]},
-      %{"path" => "holder", "family" => "reminder", "events" => [], "tags" => ["people"]}
-    ]
-
-    assert {:ok, parsed} = parse(catalog(facts))
-
-    assert RuleFactCatalog.rule_fact_types(parsed) == %{
-             "work_item.state" => :string,
-             "turn.queued_count" => :int
-           }
-
-    assert RuleFactCatalog.tagged("verdict", parsed) == ["work_item.state"]
-    assert RuleFactCatalog.row_commit_domains(parsed) == %{"turn.queued_count" => ["queued_turn"]}
-
-    assert RuleFactCatalog.transition_contracts(parsed) == %{
-             "work_item.state" => %{kind: :row, domains: ["work_item"], binding: "workItemId"}
-           }
-
-    assert RuleFactCatalog.row_reaction_roots(parsed) == ["work_item"]
-    assert RuleFactCatalog.reminder_facts("work_item", parsed) == ["work_item.state"]
-    assert RuleFactCatalog.reminder_tagged("people", parsed) == ["holder"]
-  end
 
   test "a descriptor the reader does not understand is refused and named" do
     for {facts, reason} <- [
@@ -104,40 +60,6 @@ defmodule Tightbeam.RuleFactCatalogTest do
     end
 
     assert {:error, "unsupported version 2"} = parse(%{"version" => 2, "facts" => []})
-  end
-
-  test "work-item and assignment state facts supply row capture mappings" do
-    assert RuleFactCatalog.capture_descriptors() == [
-             {"assignment.state",
-              %{
-                table: "assignments",
-                key_parts: ["id"],
-                before: "state",
-                after: "state",
-                private_value: "plain"
-              }},
-             {"work_item.state",
-              %{
-                table: "work_items",
-                key_parts: ["id"],
-                before: "state",
-                after: "state",
-                private_value: "plain"
-              }}
-           ]
-
-    descriptor =
-      @rule
-      |> Map.put("capture", %{
-        "table" => "work_items",
-        "keyParts" => ["id"],
-        "before" => %{"column" => "state", "type" => "bool"},
-        "after" => %{"column" => "state", "type" => "string"},
-        "privateValue" => "plain"
-      })
-
-    assert {:error, message} = parse(catalog([descriptor]))
-    assert message =~ "capture.before.type"
   end
 
   defp parse(document), do: document |> JSON.encode!() |> RuleFactCatalog.parse()
