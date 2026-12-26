@@ -1189,17 +1189,17 @@ defmodule Tightbeam.Escalation do
       with {:ok, answer} <- normalize_operator_answer(call),
            {result, fact_id} <- operator_rule_in_txn(txn, call, request_id, answer, []),
            false <- Map.has_key?(result, :code) do
-        unless coordinator_request?(request) do
-          transition =
+        transition =
+          unless coordinator_request?(request) do
             changed_decision_transition(
               request,
               request_in_txn(txn, request_id),
               call.origin,
               "operator-rule"
             )
+          end
 
-          Wakes.row_commit_in_txn(txn, List.wrap(transition))
-        end
+        Wakes.row_commit_in_txn(txn, List.wrap(transition))
 
         wake_id =
           case Txn.q(
