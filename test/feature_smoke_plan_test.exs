@@ -36,6 +36,14 @@ defmodule Tightbeam.FeatureSmokePlanTest do
   end
 
   describe "leg filter" do
+    test "unset runs every registered leg, which is the unchanged default" do
+      assert names(FeatureSmokePlan.legs(Harness.all(), env(%{}))) ==
+               Enum.map(Harness.all(), & &1.wire_name())
+
+      assert FeatureSmokePlan.selection(Harness.all(), env(%{})) ==
+               %{run: Enum.map(Harness.all(), & &1.wire_name()), filtered: []}
+    end
+
     test "naming one leg runs exactly that leg and holds the rest back" do
       [first | rest] = Enum.map(Harness.all(), & &1.wire_name())
       getenv = env(%{"TIGHTBEAM_SMOKE_LEGS" => first})

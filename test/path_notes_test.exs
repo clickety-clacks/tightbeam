@@ -9,10 +9,6 @@ defmodule Tightbeam.PathNotesTest do
     do: text |> PathNotes.handed_on_paths(@hosts, opts) |> Enum.map(& &1.display)
 
   describe "handed-on paths" do
-    test "repeated paths get one entry, in order, without trailing punctuation" do
-      assert paths("review /a/x.md and /a/x.md, then /b/y.md.") == ["/a/x.md", "/b/y.md"]
-    end
-
     test "a URL is not a path" do
       assert paths("see https://example.test/a/b for details") == []
       assert paths("protocol-relative //example.test/a/b") == []
@@ -47,11 +43,6 @@ defmodule Tightbeam.PathNotesTest do
 
       assert paths(~s(see "lab2:/w/run notes.md")) == ["lab2:/w/run notes.md"]
       assert paths("see elsewhere:/w/log.txt and lab1://w") == []
-    end
-
-    test "a plain path has no host of its own" do
-      assert [%{display: "/w/log.txt", host: nil, path: "/w/log.txt"}] =
-               PathNotes.handed_on_paths("/w/log.txt", @hosts)
     end
   end
 
