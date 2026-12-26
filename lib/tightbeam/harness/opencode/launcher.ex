@@ -46,7 +46,7 @@ defmodule Tightbeam.Harness.OpenCode.Launcher do
   @doc "Write OpenCode's configuration and sign-ins into `home`."
   def compose(target, home), do: run(target, home, "compose")
 
-  @doc "Write them, and list the models OpenCode offers with them."
+  @doc "List the models OpenCode offers with them, from a home inside `home`."
   def catalog(target, home), do: run(target, home, "catalog")
 
   @doc "Ask `model` for one word, in a home of the check's own."

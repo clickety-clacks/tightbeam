@@ -380,7 +380,7 @@ defmodule Tightbeam.Harness.OpenCode do
   @impl true
   def fetch_catalog(state), do: Catalog.fetch(state)
 
-  # OpenCode answers a tune while a turn runs; the next model request uses it.
+  # OpenCode answers a tune while a turn runs; the next turn uses it.
   @impl true
   def running_model_tuning_supported?, do: true
 

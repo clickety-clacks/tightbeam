@@ -193,12 +193,15 @@ function catalogModels(output) {
   return models;
 }
 
+// It has a home of its own: two OpenCode programs that start in a new home at
+// once both create its database, and one of them fails.
 async function catalog(spec) {
-  const composed = await compose(spec);
+  const home = path.join(spec.home, 'catalog');
+  const composed = await compose({ ...spec, home });
   let models = [];
   if (composed.providers.length > 0) {
     const run = spawnSync('opencode', ['models', '--verbose', '--pure'], {
-      cwd: spec.home, env: childEnv(spec.home), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+      cwd: home, env: childEnv(home), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     if (run.error) throw run.error;
