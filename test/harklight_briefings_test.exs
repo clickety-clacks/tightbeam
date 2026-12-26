@@ -963,6 +963,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
     File.write!(Path.join(ctx.base_dir, "identity/rules/#{rule}.toml"), """
     [[rule]]
     name = "#{rule}"
+    archetypes = ["*"]
     verb = "condition"
     edges = ["row-commit"]
     effect = "notice"

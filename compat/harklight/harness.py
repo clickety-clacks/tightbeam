@@ -1576,6 +1576,7 @@ def briefing_lifecycle(g):
         with open(f"{g.base}/identity/rules/{name}.toml", "w") as f:
             f.write(f"""[[rule]]
 name = "{name}"
+archetypes = ["*"]
 verb = "condition"
 edges = ["row-commit"]
 effect = "notice"
@@ -1592,6 +1593,7 @@ prompt = "File {name} {{decision_request_id}}"
     with open(f"{g.base}/identity/rules/briefing-sync.toml", "w") as f:
         f.write(f"""[[rule]]
 name = "briefing-sync"
+archetypes = ["*"]
 verb = "condition"
 edges = ["row-commit"]
 effect = "notice"
