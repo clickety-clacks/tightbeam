@@ -64,7 +64,10 @@ defmodule Tightbeam.E2E.OrdinaryUserPermissionsTest do
   defp check_approval(ctx, reader, owner) do
     pending = [device_id: "fixture-additional-device", claimed_name: owner.user_id]
     assert {:error, "pair_pending"} = SimClient.pair(ctx.host, ctx.port, pending)
-    assert_admin_refusal(ctx, reader, ["approve-device", pending[:device_id]])
+
+    assert {403, %{"error" => %{"code" => "forbidden", "message" => "admin required"}}} =
+             approve_device(ctx, reader, pending[:device_id])
+
     assert {:error, "pair_pending"} = SimClient.pair(ctx.host, ctx.port, pending)
 
     # The reader's own approved device still works.
@@ -76,13 +79,21 @@ defmodule Tightbeam.E2E.OrdinaryUserPermissionsTest do
     device = user <> "-device"
     opts = [device_id: device, claimed_name: user]
     assert {:error, "pair_pending"} = SimClient.pair(ctx.host, ctx.port, opts)
-    ok!(ctx, ctx.client, ["approve-device", device])
+    assert {200, _} = approve_device(ctx, ctx.client, device)
     {:ok, %{token: token, user_id: ^user}} = SimClient.pair(ctx.host, ctx.port, opts)
     {:ok, client} = SimClient.connect(ctx.host, ctx.port, token, device_id: device)
     on_exit(fn -> SimClient.disconnect(client) end)
     assert client.user_id == user
     refute client.is_admin
     client
+  end
+
+  defp approve_device(ctx, actor, device_id) do
+    SimClient.post_json_as(actor, ctx.client.cli_token, "/agent/dispatch", %{
+      "verb" => "approve-device",
+      "asUser" => actor.user_id,
+      "params" => %{"deviceId" => device_id}
+    })
   end
 
   defp assert_admin_refusal(ctx, actor, args) do
