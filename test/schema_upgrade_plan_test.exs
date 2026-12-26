@@ -675,9 +675,8 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     # Reopen the owner as startup would, admitting that committed stamp.
     stop_supervised!(DB)
 
-    %{base: base, payload: payload} =
-      GuardRuntimeFixture.prepare!(tmp, "release_upgrade_boot.exs")
-
+    base = Path.join(tmp, "base")
+    payload = Path.join(tmp, "tightbeam")
     db = open_fixture(base, payload, Path.join(base, "state.db"))
     assert :ok = Schema.ensure_all(db)
     assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
