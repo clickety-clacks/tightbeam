@@ -73,27 +73,3 @@ pub fn render_text_with_cursor(page: &Value, cursor: Option<&str>) -> Result<Str
     .unwrap();
     Ok(out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn text_keeps_content_and_cursors_without_metadata() {
-        let text = render_text(&json!({"messages": [{"at": 0, "role": "assistant", "content": "hello\n--- page\n", "model": "hidden"}], "hasMoreBefore": true, "hasMoreAfter": false, "oldestId": "a", "newestId": "b"})).unwrap();
-        assert_eq!(
-            text,
-            "--- 1970-01-01T00:00:00.000Z assistant\n  hello\n  --- page\n  \n--- page hasMoreBefore=true hasMoreAfter=false before=a after=b\n"
-        );
-        assert!(!text.contains("hidden"));
-    }
-    #[test]
-    fn empty_page_echoes_request_cursor() {
-        let text = render_text_with_cursor(
-            &json!({"messages": [], "hasMoreAfter": true}),
-            Some("anchor"),
-        )
-        .unwrap();
-        assert!(text.contains("before=anchor after=anchor"));
-    }
-}

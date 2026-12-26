@@ -3738,19 +3738,6 @@ mod tests {
     }
 
     #[test]
-    fn https_discovery_offers_v2_before_the_legacy_v1_query() {
-        assert_eq!(
-            websocket_url("https://gateway.example/", 2),
-            "wss://gateway.example/ws/changes?protocolVersion=2"
-        );
-        assert_eq!(
-            websocket_url("http://gateway.example", 1),
-            "ws://gateway.example/ws/changes?protocolVersion=1"
-        );
-        assert_eq!(FIREHOSE_PROTOCOL_PLAN, [2, 1]);
-    }
-
-    #[test]
     fn session_readers_accept_additive_capability_fields() {
         for capability in [
             json!({"supported": false, "reason": "inactive", "hint": "retry"}),

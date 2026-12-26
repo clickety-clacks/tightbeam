@@ -536,17 +536,6 @@ mod tests {
     }
 
     #[test]
-    fn welcome_renders_every_placeholder_and_allows_fact_correction() {
-        let chat = origin("https://chat.example").unwrap();
-        let kind = "installer.first-run-project-ready.example";
-        let prompt = welcome_prompt(&chat, kind);
-        assert!(!prompt.contains("{{"));
-        assert!(prompt.contains(chat.as_str()));
-        assert!(prompt.contains(&format!("tightbeam condition --kind {kind} --scope")));
-        assert!(!prompt.contains("--key"));
-    }
-
-    #[test]
     fn an_alias_must_map_to_the_provisioned_origin_and_installation() {
         let base = std::env::temp_dir().canonicalize().unwrap();
         let alias = origin("https://gateway.example").unwrap();

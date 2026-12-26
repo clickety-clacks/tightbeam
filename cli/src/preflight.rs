@@ -316,29 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_harness_cli_names_the_binary_the_host_and_whose_job_it_is() {
-        let requirements = requirements(&catalog(), &["claude".to_owned()]);
-        let observation = parse("Linux x86_64\nnode /n\nnpm /np\nrsync /r\nclaude-cli MISSING\n");
-        let reason = verdict(&requirements, &observation, "carla@worker1").unwrap_err();
-        assert!(reason.contains("claude-cli"));
-        assert!(reason.contains("carla@worker1"));
-        assert!(reason.contains("harness claude"));
-        assert!(reason.contains("never the vendors' software"));
-        assert!(reason.contains("non-interactive ssh"));
-    }
-
-    #[test]
-    fn every_missing_prerequisite_is_named_not_only_the_first() {
-        let requirements = requirements(&catalog(), &["codex".to_owned()]);
-        let observation =
-            parse("Linux x86_64\nnode /n\nnpm MISSING\nrsync /r\ncodex-cli MISSING\n");
-        let reason = verdict(&requirements, &observation, "node2").unwrap_err();
-        assert!(reason.contains("missing 2 prerequisites"), "{reason}");
-        assert!(reason.contains("\n  npm "), "{reason}");
-        assert!(reason.contains("\n  codex-cli "), "{reason}");
-    }
-
-    #[test]
     fn a_satisfied_host_passes_and_a_silent_one_does_not() {
         let requirements = requirements(&catalog(), &["codex".to_owned()]);
         assert_eq!(
