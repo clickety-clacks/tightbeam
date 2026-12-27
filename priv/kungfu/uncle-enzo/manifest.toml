@@ -17,6 +17,15 @@ command = "sentinels/github-watch"
 requires = ["GH_CONFIG_DIR"]
 
 [[sentinels.events]]
+name = "pr.repair-changed"
+description = "A watched PR head, review objection or status, failed attempt, or confirmed conflict changed."
+details = [
+  { name = "scope", description = "Canonical GitHub PR URL." },
+  { name = "revision", description = "Full current PR head commit OID." },
+  { name = "observation", description = "JSON with changed head, review/thread IDs and edit versions, failed attempts, conflict state and evidence links." },
+]
+
+[[sentinels.events]]
 name = "pr.observed-checks-terminal"
 description = "A nonempty snapshot of all visible checks for the observed pull request head is terminal."
 details = [

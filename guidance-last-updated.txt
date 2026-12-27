@@ -4,6 +4,7 @@
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-27
 # 2026-12-27: Documented labeled GitHub issue intake and delivery in Uncle Enzo.
+# 2026-12-27: Documented Enzo PR repair observations, owner watches, repair routing and exact-head review.
 # 2026-12-26: Described the built-in tightbeam/updates sentinel in the operator skill and CLI help.
 # 2026-12-26: Decision requests distinguish the full question from the concise ask.
 # 2026-12-26: Checked CLI guidance after unit-test pruning; production behavior and command contracts are unchanged.
