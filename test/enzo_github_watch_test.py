@@ -391,6 +391,28 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--gh-fixture":
         with open(os.environ["ENZO_FIXTURE_READS"], "a", encoding="utf-8") as reads:
             print(sys.argv[2], file=reads)
+        if "ENZO_FIXTURE_COMMENT_STORE" in os.environ:
+            store = Path(os.environ["ENZO_FIXTURE_COMMENT_STORE"])
+            comments = json.loads(store.read_text()) if store.exists() else []
+            args = sys.argv[3:]
+            method = args[args.index("--method") + 1] if "--method" in args else "GET"
+            if method == "GET":
+                print(json.dumps(comments))
+                sys.exit(0)
+            body = args[args.index("--field") + 1].split("=", 1)[1]
+            if method == "POST":
+                comments.append({"id": 700, "body": body,
+                                 "html_url": "https://github.com/example/widget/issues/42#issuecomment-700"})
+            elif method == "PATCH":
+                comments[0]["body"] = body
+            else:
+                raise AssertionError(method)
+            store.write_text(json.dumps(comments))
+            if method == "POST":
+                print("simulated response loss after accepted comment", file=sys.stderr)
+                sys.exit(1)
+            print(json.dumps(comments[0]))
+            sys.exit(0)
         pattern = os.environ["ENZO_FIXTURE_PATTERN"]
         fixture = IssueFixture() if pattern.startswith("issues") else Fixture([], pattern)
         if pattern in {"issues-edited", "issues-reopened"}:
