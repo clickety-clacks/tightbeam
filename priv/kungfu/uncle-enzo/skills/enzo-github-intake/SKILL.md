@@ -18,10 +18,10 @@ On a new executive, a missed turn, or watcher downtime, reconcile directly with 
 
 ## Create, read and hand off
 
-1. Read the current issue from GitHub. Use its numeric REST issue ID and canonical HTTPS issue URL, with the same owning user through transfers. Run the same keyed create for a selection, recovery, or follow-up.
+1. Read the current issue from GitHub. Use its numeric REST issue ID and canonical HTTPS issue URL, with the same owning user through transfers. Run the keyed create as that user's executive session for each selection, recovery, or follow-up. The gateway takes the owning user from the calling session.
 
    ```sh
-   tightbeam work-item-create --owner "$owning_user" \
+   tightbeam work-item-create \
      --key "enzo:github.com:issue:$issue_id" --title "$repo#$number $title" \
      --memento "uncle-enzo/github-issue=$issue_link"
    ```
@@ -32,10 +32,10 @@ On a new executive, a missed turn, or watcher downtime, reconcile directly with 
 
 3. For a changed request or question, read `deliveryOwnerSessionKey` immediately before sending. Use `tightbeam wake --session <owner> --key <key> --prompt <text>` without an assignment argument. The key includes the work item ID, change identity and recipient. Include the work ID, what changed and source links. If several comment revisions arrived, include each new or edited question. The recipient rechecks ownership and forwards outstanding changes to the current owner with a keyed wake if it has moved. While work is open, the owner records material changes as progress on the coordination assignment and carries accepted corrections into the work and brief. Use the ordinary decision path for unresolved product choices.
 
-4. After the handoff or update is queued, set `uncle-enzo/github-issue-routed` on `work_item:<id>` using `memento-set`. Save the digest of the exact title, body, state and sorted comment IDs and revisions sent, and the last processed reopen event ID. Keep the revision list as evidence if needed to distinguish multiple changed questions. Exclude the owner’s marked link comment. Skip an unchanged snapshot. Read current GitHub state and the stored snapshot on each wake so a stale event cannot roll back a newer brief. On retry, keep the same change identity and recipient for any already queued update to that recipient. Read the assignment result to establish what was done with the update.
+4. After the handoff or update is queued, set `uncle-enzo/github-issue-routed` on `work_item:<id>` using `memento-set`. Save the digest of the exact title, body, state and sorted comment IDs and revisions sent, and the latest reopen event ID handled by that routing. On initial handoff, read the timeline and baseline the latest reopen already reflected in the brief. Retain comment IDs and revisions as evidence when needed to distinguish later questions. Exclude the owner’s marked link comment. Skip an unchanged snapshot. Read current GitHub state and the stored snapshot on each wake so a stale event cannot roll back a newer brief. On retry, keep the same change identity and recipient for any already queued update to that recipient. Read the assignment result to establish what was done with the update.
 
 ## Handle reopening and closure
 
-Compare the reopen event ID to the stored ID and check that the issue is currently open. If the work is open, route the update. If the work closed as completed and GitHub has genuinely reopened the issue since the last routing, run `work-item-reopen <id>` and hand off on that same item. Previous assignments stay closed. A restart between reopening and handoff must finish the handoff rather than create a second item. Repeated labels, stale reopens, and ordinary comments leave completed work closed. Send questions to the current owner even on closed work. If that owner has retired, route the question to its successor. Bring shelved, canceled, superseded or failed work to the executive for disposition on the same record. A GitHub close alone establishes no release.
+Compare the reopen event ID to the stored ID and check that the issue is currently open. If the work is open, route the update. If the work closed as completed and the repository timeline establishes that GitHub reopened the issue after that completion, run `work-item-reopen <id>` and hand off on that same item. Previous assignments stay closed. A restart between reopening and handoff must finish the handoff rather than create a second item. Repeated labels, stale reopens, and ordinary comments leave completed work closed. Send questions to the current owner even on closed work. If that owner has retired, route the question to its successor. Bring shelved, canceled, superseded or failed work to the executive for disposition on the same record. A GitHub close alone establishes no release.
 
 The deliverator tracks PR, merge and publication evidence on the linked work and follows the elected repository policy for issue comments. See `enzo-github-change`, `enzo-github-integrate` and `enzo-github-release`.
