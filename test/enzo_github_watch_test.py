@@ -164,6 +164,40 @@ class IssueFixture(Fixture):
             return self.comments
         raise AssertionError(endpoint)
 
+class RepairFixture(Fixture):
+    """A PR journey with formal review only: no inline threads or open browser."""
+    def rest(self, endpoint):
+        if endpoint.split("?")[0].endswith("/pulls/89"):
+            return {"head": {"sha": HEAD2 if self.pattern in {"repair-new", "repair-green"} else HEAD},
+                    "base": {"ref": "release/2.x", "sha": MERGE}, "state": "open"}
+        if "/check-runs?" in endpoint:
+            green = self.pattern == "repair-green"
+            return {"check_runs": [
+                {"id": 20 if green else 10, "name": "ci", "app": {"id": 42},
+                 "status": "completed", "conclusion": "success" if green else "failure"},
+                {"id": 11, "name": "advisory", "status": "completed" if green else "queued",
+                 "conclusion": "success" if green else None}]}
+        return super().rest(endpoint)
+
+    def graphql(self, query, **variables):
+        head = HEAD2 if self.pattern in {"repair-new", "repair-green"} else HEAD
+        if "latestOpinionatedReviews" in query:
+            field = "latestOpinionatedReviews"
+            nodes = [{"id": "review-1", "state": "CHANGES_REQUESTED", "commit": {"oid": HEAD},
+                      "submittedAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+                      "url": PULL + "89#pullrequestreview-1"}]
+            if self.pattern == "repair-green":
+                nodes = [{**nodes[0], "id": "review-2", "state": "APPROVED", "commit": {"oid": head}}]
+        elif "reviewThreads" in query:
+            field, nodes = "reviewThreads", []
+        else:
+            return {"repository": {"pullRequest": {
+                "headRefOid": head, "baseRefOid": MERGE, "baseRefName": "release/2.x",
+                "state": "OPEN", "mergeable": "CONFLICTING" if self.pattern == "repair-conflict" else "MERGEABLE",
+                "reviewDecision": "APPROVED" if self.pattern == "repair-green" else "CHANGES_REQUESTED"}}}
+        return {"repository": {"pullRequest": {field: {
+            "nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}
+
 
 def demand(kind, scope):
     return {"kind": PREFIX + kind, "filter": {"scope": [scope]}}
@@ -254,6 +288,199 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(payloads[0]["commentRevisions"], {})
         self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
         self.assertEqual(len(fixture.posts), 3)
+
+    def test_formal_review_failure_conflict_and_retry_survive_restart(self):
+        fixture = RepairFixture([demand("pr.repair-changed", PULL + "89"),
+                                 demand("pr.observed-checks-terminal", PULL + "89")], "repair-start")
+        def poll():
+            self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        poll()
+        first = fixture.posts[0]
+        changes = json.loads(first["observation"])["changes"]
+        self.assertEqual(changes["review"]["threads"], [])
+        self.assertEqual(changes["review"]["reviews"][0]["state"], "CHANGES_REQUESTED")
+        self.assertEqual(len(changes["failures"]), 1)
+        poll()
+        self.assertEqual(fixture.posts, [first])
+        fixture.pattern = "repair-conflict"
+        poll()
+        self.assertEqual(json.loads(fixture.posts[-1]["observation"])["changes"]["conflict"]["state"], "CONFLICTING")
+        fixture.pattern = "repair-new"
+        poll()
+        changes = json.loads(fixture.posts[-1]["observation"])["changes"]
+        self.assertEqual(changes["head"], {"previous": HEAD, "current": HEAD2})
+        self.assertEqual(changes["conflict"]["state"], "MERGEABLE")
+        fixture.pattern = "repair-green"
+        poll()
+        self.assertEqual(fixture.posts[-1]["event"], PREFIX + "pr.observed-checks-terminal")
+        review = json.loads(fixture.posts[-2]["observation"])["changes"]["review"]
+        approvals = [row for row in review["reviews"] if row["state"] == "APPROVED" and not row.get("removed")]
+        self.assertEqual([row["commit"]["oid"] for row in approvals], [HEAD2])
+        self.assertEqual(review["decision"], "APPROVED")
+
+    def test_repair_lost_ack_replays_same_occurrence_after_restart(self):
+        fixture = RepairFixture([demand("pr.repair-changed", PULL + "89")], "repair-start")
+        fixture.fail_post = True
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        first = fixture.posts[0]
+        fixture.fail_post = False
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(fixture.posts, [first, first])
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(fixture.posts, [first, first])
+
+    def test_thread_comments_inline_then_paginated_and_resolved(self):
+        class Threads(RepairFixture):
+            def graphql(self, query, **variables):
+                self.reads.append((query, variables))
+                comment = lambda number: {"id": str(number), "updatedAt": "2026-01-01T00:00:00Z",
+                                          "url": PULL + "89#discussion-" + str(number),
+                                          "pullRequestReview": {"id": "review-1", "commit": {"oid": HEAD}}}
+                if "node(id:" in query:
+                    self_outer.assertEqual(variables["cursor"], "page-2")
+                    return {"node": {"comments": {"nodes": [comment(2)],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None}}}}
+                result = super().graphql(query, **variables)
+                if "reviewThreads" in query:
+                    result["repository"]["pullRequest"]["reviewThreads"]["nodes"] = [{
+                        "id": "thread-1", "isResolved": self.pattern == "repair-green", "isOutdated": False,
+                        "comments": {"nodes": [comment(1)],
+                                     "pageInfo": {"hasNextPage": True, "endCursor": "page-2"}}}]
+                return result
+        self_outer = self
+        fixture = Threads([demand("pr.repair-changed", PULL + "89")], "repair-start")
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        changes = json.loads(fixture.posts[-1]["observation"])["changes"]
+        self.assertEqual([row["id"] for row in changes["review"]["threads"][0]["comments"]], ["1", "2"])
+        queries = [row[0] for row in fixture.reads if isinstance(row, tuple)]
+        self.assertEqual(sum("node(id:" in query for query in queries), 1)
+        self.assertTrue(all("body" not in query for query in queries))
+        fixture.pattern = "repair-green"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        review = json.loads(fixture.posts[-1]["observation"])["changes"]["review"]
+        self.assertTrue(review["threads"][0]["isResolved"])
+
+    def test_repair_post_outage_does_not_hold_up_checks_or_closure(self):
+        class Outage(RepairFixture):
+            def tightbeam_json(self, args):
+                if args[:2] == ["sentinel", "post"] and args[3] == PREFIX + "pr.repair-changed":
+                    super().tightbeam_json(args)
+                    raise OSError("repair post unavailable")
+                return super().tightbeam_json(args)
+
+            def rest(self, endpoint):
+                if "/issues/89/timeline" in endpoint and self.pattern != "repair-closed":
+                    return []
+                if self.pattern == "repair-closed" and endpoint.split("?")[0].endswith("/pulls/89"):
+                    return {"head": {"sha": HEAD2}, "base": {"ref": "release/2.x", "sha": MERGE},
+                            "state": "closed"}
+                return super().rest(endpoint)
+
+        scope = PULL + "89"
+        fixture = Outage([demand(kind, scope) for kind in
+                          ["pr.repair-changed", "pr.observed-checks-terminal", "pr.settled"]], "repair-green")
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertIn(PREFIX + "pr.observed-checks-terminal", [post["event"] for post in fixture.posts])
+        first = fixture.posts[0]
+        fixture.pattern = "repair-closed"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(fixture.posts[2], first)
+        self.assertEqual(fixture.posts[-1]["event"], PREFIX + "pr.settled")
+        self.assertEqual(json.loads(fixture.posts[-1]["observation"])["state"], "closed-unmerged")
+
+    def test_base_movement_does_not_repeat_conflict_or_claim_clearance(self):
+        class Moving(RepairFixture):
+            base_revision = MERGE
+            move_during_read = False
+
+            def graphql(self, query, **variables):
+                result = super().graphql(query, **variables)
+                metadata = result["repository"]["pullRequest"]
+                if "baseRefOid" in metadata:
+                    metadata["baseRefOid"] = self.base_revision
+                return result
+
+            def rest(self, endpoint):
+                result = super().rest(endpoint)
+                if endpoint.split("?")[0].endswith("/pulls/89"):
+                    result["base"]["sha"] = QUEUE if self.move_during_read else self.base_revision
+                return result
+
+        fixture = Moving([demand("pr.repair-changed", PULL + "89")], "repair-conflict")
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        fixture.base_revision = QUEUE
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(len(fixture.posts), 1)
+        fixture.base_revision = MERGE
+        fixture.move_during_read = True
+        fixture.pattern = "repair-start"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(len(fixture.posts), 1)
+        fixture.move_during_read = False
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(json.loads(fixture.posts[-1]["observation"])["changes"]["conflict"]["state"], "MERGEABLE")
+
+    def test_graphql_sends_numeric_number_but_literal_string_cursors(self):
+        runner = self.watch.Runner(None)
+        with unittest.mock.patch.object(runner, "_gh", return_value='{"data":{}}') as gh:
+            runner.graphql("query", number=89, cursor="001", owner="example")
+        self.assertEqual(gh.call_args.args[0], ["api", "graphql", "-f", "query=query",
+                                               "-F", "number=89", "-f", "cursor=001", "-f", "owner=example"])
+
+    def test_review_deltas_omit_unchanged_findings_and_preserve_removal_ids(self):
+        class Delta(RepairFixture):
+            def graphql(self, query, **variables):
+                result = super().graphql(query, **variables)
+                pull = result["repository"]["pullRequest"]
+                if "latestOpinionatedReviews" in pull:
+                    rows = pull["latestOpinionatedReviews"]["nodes"]
+                    if self.pattern != "repair-remove":
+                        rows.append({**rows[0], "id": "unrelated-review"})
+                if "reviewThreads" in pull:
+                    comment = lambda number: {"id": str(number), "updatedAt": self.pattern if number == 1 else "unchanged",
+                                              "url": PULL + "89#discussion-" + str(number),
+                                              "pullRequestReview": {"id": "review-1", "commit": {"oid": HEAD}}}
+                    comments = [comment(1), comment(2)]
+                    if self.pattern == "repair-remove":
+                        comments = comments[:1]
+                    threads = [{"id": "thread-1", "isResolved": self.pattern == "repair-remove",
+                                "isOutdated": self.pattern == "repair-remove",
+                                "comments": {"nodes": comments,
+                                             "pageInfo": {"hasNextPage": False, "endCursor": None}}}]
+                    if self.pattern != "repair-remove":
+                        threads.append({"id": "unrelated-thread", "isResolved": False, "isOutdated": False,
+                                        "comments": {"nodes": [], "pageInfo": {
+                                            "hasNextPage": False, "endCursor": None}}})
+                    pull["reviewThreads"]["nodes"] = threads
+                return result
+
+        fixture = Delta([demand("pr.repair-changed", PULL + "89")], "repair-start")
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        fixture.pattern = "repair-edit"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        delta = json.loads(fixture.posts[-1]["observation"])["changes"]["review"]
+        self.assertEqual(set(delta), {"threads"})
+        self.assertEqual([thread["id"] for thread in delta["threads"]], ["thread-1"])
+        self.assertEqual([comment["id"] for comment in delta["threads"][0]["comments"]], ["1"])
+        saved = json.loads(next(self.cursor.glob("repair-*.json")).read_text())["snapshot"]["review"]
+        self.assertEqual(len(saved["reviews"]), 2)
+        self.assertEqual(len(saved["threads"]), 2)
+        self.assertEqual(len(saved["threads"][0]["comments"]), 2)
+        fixture.pattern = "repair-remove"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        delta = json.loads(fixture.posts[-1]["observation"])["changes"]["review"]
+        self.assertEqual([(row["id"], row["removed"]) for row in delta["reviews"]], [("unrelated-review", True)])
+        thread, removed_thread = delta["threads"]
+        self.assertTrue(thread["isResolved"])
+        self.assertTrue(thread["isOutdated"])
+        self.assertEqual(thread["comments"][1]["id"], "2")
+        self.assertTrue(thread["comments"][1]["removed"])
+        self.assertEqual(removed_thread["id"], "unrelated-thread")
+        self.assertTrue(removed_thread["removed"])
+        self.assertNotIn("comments", removed_thread)
+        count = len(fixture.posts)
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(len(fixture.posts), count)
 
     def test_trunk_merge_replays_identically_after_restart(self):
         fixture = Fixture([demand("pr.merged", PULL + "17"), demand("pr.settled", PULL + "17")], "trunk")
@@ -414,13 +641,18 @@ if __name__ == "__main__":
             print(json.dumps(comments[0]))
             sys.exit(0)
         pattern = os.environ["ENZO_FIXTURE_PATTERN"]
-        fixture = IssueFixture() if pattern.startswith("issues") else Fixture([], pattern)
+        fixture = (IssueFixture() if pattern.startswith("issues") else
+                   RepairFixture([], pattern) if pattern.startswith("repair-") else Fixture([], pattern))
         if pattern in {"issues-edited", "issues-reopened"}:
             fixture.issue["body"] = "Edited original request"
             fixture.issue["updated_at"] = "2099-01-01T00:00:00Z"
         if pattern == "issues-reopened":
             fixture.events = [{"id": 90, "event": "reopened", "issue": fixture.issue}]
             fixture.timeline = [{"id": 90, "event": "reopened", "created_at": "2099-01-01T00:00:00Z"}]
+        if sys.argv[2] == "graphql":
+            query = next(arg[6:] for arg in sys.argv[3:] if arg.startswith("query="))
+            print(json.dumps({"data": fixture.graphql(query)}))
+            sys.exit(0)
         value = fixture.rest(sys.argv[2])
         if "--include" in sys.argv:
             etag = '"' + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() + '"'
