@@ -1,5 +1,5 @@
 name = "exec"
-skills = []
+skills = ["enzo-github-intake"]
 
 [defaults]
 harness = "claude"

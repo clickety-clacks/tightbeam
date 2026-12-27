@@ -1,5 +1,7 @@
 """Offline synthetic endpoints for the shipped observer and its acceptance test."""
 
+import copy
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -78,7 +80,7 @@ class Fixture:
             return {"head": {"sha": HEAD}, "base": {"ref": ref}, "state": "closed",
                     "merge_commit_sha": BACKPORT_MERGE}
         if path.endswith("/issues/92/timeline"):
-            return [{"event": "merged", "id": 92, "created_at": "2026-01-03T00:00:00Z",
+            return [{"event": "merged", "id": 92, "created_at": "2099-01-03T00:00:00Z",
                      "commit_id": BACKPORT_MERGE}]
         if "/rules/branches/" in path:
             return [{"type": "required_status_checks", "parameters": {"required_status_checks": [
@@ -106,6 +108,63 @@ class Fixture:
         raise AssertionError(endpoint)
 
 
+
+class IssueFixture(Fixture):
+    """Synthetic GitHub only; observer persistence and reconciliation are real."""
+    def __init__(self):
+        super().__init__([{"kind": PREFIX + "issue.changed",
+                           "filter": {"repo": ["github.com/example/widget"], "label": ["ready"]}}], "issues")
+        self.issue = {"id": 4200, "number": 42, "html_url": PULL.replace("/pull/", "/issues/") + "42",
+                      "title": "Preserve my request", "body": "Original constraints",
+                      "state": "open", "updated_at": "2026-01-01T00:00:00Z"}
+        self.events = []
+        self.timeline = []
+        self.comments = []
+        self.selected = True
+        self.commands = []
+        self.conditionals = []
+        self.extra_issues = []
+        self.unavailable = set()
+
+    def tightbeam_json(self, args):
+        self.commands.append(args)
+        if args[0] == "execution-map":
+            return {"items": []}
+        if args[:2] == ["sentinel", "post"]:
+            self.posts.append(list(args))
+            if self.fail_post:
+                raise OSError("lost acknowledgement")
+            return {}
+        return super().tightbeam_json(args)
+
+    def rest_conditional(self, endpoint, etag=None):
+        self.conditionals.append((endpoint, etag))
+        value = self.rest(endpoint)
+        next_etag = '"' + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() + '"'
+        return (None if etag == next_etag else copy.deepcopy(value)), next_etag
+
+    def rest(self, endpoint):
+        self.reads.append(endpoint)
+        path = endpoint.split("?")[0]
+        if any(path.endswith("/issues/" + str(number)) for number in self.unavailable):
+            raise self.read_error("unavailable issue")
+        if path.endswith("/issues/events"):
+            return self.events
+        if path.endswith("/issues"):
+            pr = dict(self.issue, id=4300, number=43, pull_request={})
+            return ([self.issue, pr] if self.selected else []) + self.extra_issues
+        if path.endswith("/issues/42"):
+            return self.issue
+        for issue in self.extra_issues:
+            if path.endswith("/issues/" + str(issue["number"])):
+                return issue
+        if path.endswith("/timeline"):
+            return self.timeline
+        if path.endswith("/comments"):
+            return self.comments
+        raise AssertionError(endpoint)
+
+
 def demand(kind, scope):
     return {"kind": PREFIX + kind, "filter": {"scope": [scope]}}
 
@@ -116,6 +175,85 @@ class WatchTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.cursor = Path(self.tmp.name)
         self.watch = load(PROGRAM)
+
+    def test_issue_restart_replays_exact_pending_then_tracks_offline_selection(self):
+        fixture = IssueFixture()
+        fixture.fail_post = True
+        self.assertFalse(self.watch.Observer(fixture, self.cursor).poll())
+        pending = fixture.posts[0]
+        fixture.fail_post = False
+        fixture.issue["body"] = "Changed during outage"
+        fixture.issue["updated_at"] = "2026-01-02T00:00:00Z"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(pending, fixture.posts[1])
+        payloads = lambda: [json.loads(row[-1].split("=", 1)[1]) for row in fixture.posts]
+        self.assertEqual([row["change"] for row in payloads()], ["selected", "selected", "edited"])
+        self.assertTrue(all(row["issueId"] == 4200 for row in payloads()))
+        before = len(fixture.posts)
+        fixture.selected = False
+        fixture.events = [{"id": 50, "event": "labeled", "label": {"name": "ready"}, "issue": fixture.issue, "created_at": "2000-01-01T00:00:00Z"},
+                          {"id": 51, "event": "unlabeled", "label": {"name": "ready"}, "issue": fixture.issue}]
+        fixture.timeline = [{"id": 50, "event": "labeled", "label": {"name": "ready"},
+                             "created_at": "2099-01-03T00:00:00Z"}]
+        fixture.comments = [{"id": 70, "body": "Question", "html_url": fixture.issue["html_url"] + "#issuecomment-70",
+                             "updated_at": "2099-01-03T00:00:00Z"},
+                            {"id": 71, "body": "<!-- uncle-enzo:github-issue:4200 --> PR link", "updated_at": "2099-01-03T00:00:00Z"}]
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual([row["change"] for row in payloads()[before:]], ["labeled", "comment"])
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(len(fixture.posts), before + 2)
+        self.assertTrue(any(etag for _, etag in fixture.conditionals))
+        self.assertTrue(any("/comments?since=" in endpoint for endpoint, _ in fixture.conditionals))
+        fixture.comments[0]["body"] = "Edited question"
+        fixture.comments[0]["updated_at"] = "2099-01-04T00:00:00Z"
+        fixture.timeline.append({"id": 80, "event": "reopened", "created_at": "2099-01-04T00:00:00Z"})
+        fixture.events.insert(0, {"id": 80, "event": "reopened", "issue": fixture.issue})
+        # The issue timestamp did not change, but the edited comment must arrive.
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual([row["change"] for row in payloads()[-2:]], ["reopened", "comment"])
+
+    def test_fresh_selection_snapshots_old_history_and_isolates_unavailable_issue(self):
+        fixture = IssueFixture()
+        fixture.read_error = self.watch.ReadError
+        fixture.events = [{"id": 90, "event": "reopened", "issue": fixture.issue}]
+        fixture.timeline = [{"id": 90, "event": "reopened", "created_at": "2000-01-01T00:00:00Z"}]
+        fixture.comments = [{"id": 70, "body": "Old question", "updated_at": "2000-01-01T00:00:00Z",
+                             "html_url": fixture.issue["html_url"] + "#issuecomment-70"}]
+        fixture.extra_issues = [dict(fixture.issue, id=4400, number=44,
+                                    html_url=fixture.issue["html_url"].replace("/42", "/44"))]
+        fixture.unavailable = {44}
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        payloads = [json.loads(row[-1].split("=", 1)[1]) for row in fixture.posts]
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["change"], "selected")
+        self.assertEqual(payloads[0]["lastReopenId"], 90)
+        self.assertEqual(set(payloads[0]["commentRevisions"]), {"70"})
+        fixture.unavailable.clear()
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(len(fixture.posts), 2)
+        self.assertEqual(json.loads(fixture.posts[-1][-1].split("=", 1)[1])["issueId"], 4400)
+
+    def test_label_added_then_removed_offline_still_selects_and_delivers_later_history(self):
+        fixture = IssueFixture()
+        fixture.selected = False
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(fixture.posts, [])
+        fixture.events = [
+            {"id": 53, "event": "reopened", "issue": fixture.issue},
+            {"id": 52, "event": "unlabeled", "label": {"name": "ready"}, "issue": fixture.issue},
+            {"id": 51, "event": "labeled", "label": {"name": "ready"}, "issue": fixture.issue,
+             "created_at": "2000-01-01T00:00:00Z"},
+        ]
+        fixture.timeline = [{"id": 53, "event": "reopened", "created_at": "2099-01-01T00:00:00Z"}]
+        fixture.comments = [{"id": 80, "body": "Offline question", "updated_at": "2099-01-01T00:00:00Z",
+                             "html_url": fixture.issue["html_url"] + "#issuecomment-80"}]
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        payloads = [json.loads(row[-1].split("=", 1)[1]) for row in fixture.posts]
+        self.assertEqual([row["change"] for row in payloads], ["selected", "reopened", "comment"])
+        self.assertIsNone(payloads[0]["lastReopenId"])
+        self.assertEqual(payloads[0]["commentRevisions"], {})
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(len(fixture.posts), 3)
 
     def test_trunk_merge_replays_identically_after_restart(self):
         fixture = Fixture([demand("pr.merged", PULL + "17"), demand("pr.settled", PULL + "17")], "trunk")
@@ -250,9 +388,47 @@ class WatchTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--gh-fixture":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--gh-fixture":
         with open(os.environ["ENZO_FIXTURE_READS"], "a", encoding="utf-8") as reads:
             print(sys.argv[2], file=reads)
-        print(json.dumps(Fixture([], os.environ["ENZO_FIXTURE_PATTERN"]).rest(sys.argv[2])))
+        if "ENZO_FIXTURE_COMMENT_STORE" in os.environ:
+            store = Path(os.environ["ENZO_FIXTURE_COMMENT_STORE"])
+            comments = json.loads(store.read_text()) if store.exists() else []
+            args = sys.argv[3:]
+            method = args[args.index("--method") + 1] if "--method" in args else "GET"
+            if method == "GET":
+                print(json.dumps(comments))
+                sys.exit(0)
+            body = args[args.index("--field") + 1].split("=", 1)[1]
+            if method == "POST":
+                comments.append({"id": 700, "body": body,
+                                 "html_url": "https://github.com/example/widget/issues/42#issuecomment-700"})
+            elif method == "PATCH":
+                comments[0]["body"] = body
+            else:
+                raise AssertionError(method)
+            store.write_text(json.dumps(comments))
+            if method == "POST":
+                print("simulated response loss after accepted comment", file=sys.stderr)
+                sys.exit(1)
+            print(json.dumps(comments[0]))
+            sys.exit(0)
+        pattern = os.environ["ENZO_FIXTURE_PATTERN"]
+        fixture = IssueFixture() if pattern.startswith("issues") else Fixture([], pattern)
+        if pattern in {"issues-edited", "issues-reopened"}:
+            fixture.issue["body"] = "Edited original request"
+            fixture.issue["updated_at"] = "2099-01-01T00:00:00Z"
+        if pattern == "issues-reopened":
+            fixture.events = [{"id": 90, "event": "reopened", "issue": fixture.issue}]
+            fixture.timeline = [{"id": 90, "event": "reopened", "created_at": "2099-01-01T00:00:00Z"}]
+        value = fixture.rest(sys.argv[2])
+        if "--include" in sys.argv:
+            etag = '"' + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() + '"'
+            if "If-None-Match: " + etag in sys.argv:
+                print("HTTP/2.0 304 Not Modified\nETag: " + etag + "\n")
+                print("gh: HTTP 304", file=sys.stderr)
+                sys.exit(1)
+            print("HTTP/2 200 OK\nETag: " + etag + "\n")
+        print(json.dumps(value))
     else:
         unittest.main()
