@@ -111,7 +111,7 @@ class Runner:
         args = ["api", "graphql", "-f", "query=" + query]
         for name, value in variables.items():
             if value is not None:
-                args += ["-F", f"{name}={value}"]
+                args += ["-F" if type(value) in (int, bool) else "-f", f"{name}={value}"]
         try:
             result = json.loads(self._gh(args))
         except json.JSONDecodeError as error:
@@ -644,13 +644,16 @@ class Observer:
             })
         return complete
 
-    def review_pages(self, query, variables, path):
+    def review_pages(self, query, variables, path, initial=None):
         cursor = None
         while True:
             self.claim()
-            data = self.runner.graphql(query, **variables, cursor=cursor)
-            for key in path:
-                data = data[key]
+            if initial is not None:
+                data, initial = initial, None
+            else:
+                data = self.runner.graphql(query, **variables, cursor=cursor)
+                for key in path:
+                    data = data[key]
             if not isinstance(data["nodes"], list) or any(row is None for row in data["nodes"]):
                 raise ReadError("incomplete review page")
             yield from data["nodes"]
@@ -683,18 +686,19 @@ class Observer:
         }""" + page + "}}}}"
         reviews = list(self.review_pages(query, variables,
                        ["repository", "pullRequest", "latestOpinionatedReviews"]))
-        query = prefix + "{" + root + "reviewThreads(first:100,after:$cursor){nodes{" + """
-            id isResolved isOutdated
-        }""" + page + "}}}}"
+        comment_fields = "id updatedAt url pullRequestReview{id commit{oid}}"
+        query = prefix + "{" + root + "reviewThreads(first:100,after:$cursor){nodes{" + (
+            "id isResolved isOutdated comments(first:100){nodes{" + comment_fields + "}" + page + "}"
+        ) + "}" + page + "}}}}"
         threads = list(self.review_pages(query, variables, ["repository", "pullRequest", "reviewThreads"]))
-        comments_query = """query($id:ID!,$cursor:String){node(id:$id){... on PullRequestReviewThread{
-            comments(first:100,after:$cursor){nodes{
-                id updatedAt url body pullRequestReview{id commit{oid}}
-            }pageInfo{hasNextPage endCursor}}
-        }}}"""
+        comments_query = (
+            "query($id:ID!,$cursor:String){node(id:$id){... on PullRequestReviewThread{"
+            "comments(first:100,after:$cursor){nodes{" + comment_fields + "}" + page + "}}}}"
+        )
         for thread in threads:
             thread["comments"] = sorted(self.review_pages(comments_query, {"id": thread["id"]},
-                                                       ["node", "comments"]), key=lambda row: row["id"])
+                                                       ["node", "comments"], initial=thread.pop("comments")),
+                                        key=lambda row: row["id"])
         if read_metadata() != before:
             raise ReadError("review metadata moved during read")
         return before, {"decision": before["reviewDecision"],
@@ -745,9 +749,11 @@ class Observer:
                 conflict = {"state": metadata["mergeable"], "head": head, "base": base,
                             "baseRevision": metadata["baseRefOid"]}
                 snapshot["conflict"] = conflict
-                if conflict != previous.get("conflict") and (
-                        metadata["mergeable"] == "CONFLICTING" or
-                        previous.get("conflict", {}).get("state") == "CONFLICTING"):
+                old_conflict = previous.get("conflict", {})
+                state_changed = old_conflict.get("state") != conflict["state"]
+                head_changed = old_conflict.get("head") != head
+                if ((state_changed or head_changed) and conflict["state"] == "CONFLICTING") or (
+                        state_changed and old_conflict.get("state") == "CONFLICTING"):
                     changes["conflict"] = conflict
         if not changes:
             self.save_checkpoint(self.repair_path(scope), compact({**saved, "snapshot": snapshot}))
@@ -761,7 +767,13 @@ class Observer:
     def pull(self, scope, repository, number, kinds):
         endpoint = f"repos/{repository}/pulls/{number}"
         repair_demand = "pr.repair-changed" in kinds
-        saved = self.replay_repair(scope) if repair_demand else None
+        saved = None
+        if repair_demand:
+            try:
+                saved = self.replay_repair(scope)
+            except (ReadError, KeyError, TypeError, ValueError, OSError, AttributeError) as error:
+                # Keep the exact pending occurrence for retry without holding up other events.
+                print(f"github-watch: repair replay pending for {scope}: {error}", file=sys.stderr)
         before = self.read(endpoint)
         head, base, state = self.pull_identity(before)
         review = None
@@ -803,12 +815,16 @@ class Observer:
         if self.pull_identity(after) != (head, base, state):
             raise ReadError("pull request moved during read")
 
-        if repair_demand and state == "open":
-            if review is not None and before["base"]["sha"] != after["base"]["sha"]:
-                raise ReadError("pull request destination moved during read")
-            if review is not None and review[0]["baseRefOid"] != after["base"]["sha"]:
-                raise ReadError("pull request destination moved during review read")
-            self.repair(scope, head, base, checks, review, saved)
+        if repair_demand and state == "open" and saved is not None:
+            if review is not None and (before["base"]["sha"] != after["base"]["sha"] or
+                                       review[0]["baseRefOid"] != after["base"]["sha"]):
+                # Only conflict/review evidence depends on the destination snapshot.
+                print(f"github-watch: destination moved during review read for {scope}", file=sys.stderr)
+                review = None
+            try:
+                self.repair(scope, head, base, checks, review, saved)
+            except (ReadError, KeyError, TypeError, ValueError, OSError, AttributeError) as error:
+                print(f"github-watch: repair observation pending for {scope}: {error}", file=sys.stderr)
 
         if visible_demand and checks and all(self.terminal(row) for row in checks):
             attempts = [[row["source"], row["id"], row["conclusion"]] for row in checks]
