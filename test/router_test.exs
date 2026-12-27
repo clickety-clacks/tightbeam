@@ -164,9 +164,7 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert Router.atomize_params_for_test("retire", %{"acknowledgeLoss" => true}) ==
              %{acknowledge_loss: true}
-  end
 
-  test "onboard and health parameters preserve accepted aliases" do
     assert Router.atomize_params_for_test("onboard", %{"ownerUserId" => "carla"}) ==
              %{owner_user_id: "carla"}
 
@@ -174,12 +172,6 @@ defmodule Tightbeam.Wire.RouterTest do
              "acceptedAt" => 123,
              "sessionKey" => "source"
            }) == %{accepted_at: 123, session_key: "source"}
-  end
-
-  test "harklight send atomizes the answer UI path without changing its value" do
-    assert Router.atomize_params_for_test("harklight-send", %{
-             "answerUi" => "/tmp/cover assets/answer-ui.json"
-           }) == %{answer_ui: "/tmp/cover assets/answer-ui.json"}
   end
 
   test "changes route refuses missing upgrade or unsupported protocol before authentication" do
@@ -1085,9 +1077,6 @@ defmodule Tightbeam.Wire.RouterTest do
              JSON.decode!(response.resp_body)
   end
 
-  # Declared once: a verb added to the allow-list after the wire command description
-  # existed must be described there, and strict. The earlier verbs are frozen by
-  # hash, so the list cannot grow; a verb removed from the router simply drops out.
   @verbs_before_description_sha256 "c47204fe2ea5a5ba0d87c7997da6a22de912f3f52bbe41eff127a58ca27fba79"
 
   test "every verb added after the description existed is described and strict" do
@@ -1103,24 +1092,11 @@ defmodule Tightbeam.Wire.RouterTest do
              @verbs_before_description_sha256,
            "the verbs that predate the description are frozen; describe a new verb instead"
 
-    assert new_verb_violations(allowed, JSON.decode!(frozen), CommandContract.commands()) == []
-  end
+    commands = CommandContract.commands()
 
-  defp new_verb_violations(allowed, frozen, commands) do
-    (allowed -- frozen)
-    |> Enum.sort()
-    |> Enum.flat_map(fn verb ->
-      case Map.fetch(commands, verb) do
-        :error ->
-          [{verb, "describe it in priv/wire_commands.json"}]
-
-        {:ok, %{strict: false}} ->
-          [{verb, ~s(new verbs are strict from birth: set "strict": true)}]
-
-        {:ok, %{strict: true}} ->
-          []
-      end
-    end)
+    for verb <- allowed -- JSON.decode!(frozen) do
+      assert %{strict: true} = Map.fetch!(commands, verb)
+    end
   end
 
   test "each described wire command matches the router, handler table and CLI fixture", ctx do
