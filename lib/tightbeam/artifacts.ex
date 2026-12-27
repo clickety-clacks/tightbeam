@@ -367,6 +367,17 @@ defmodule Tightbeam.Artifacts do
     end
   end
 
+  # The kinds column's CHECK constraint already refuses any other kind; this
+  # gives that same refusal as a message naming the valid kinds instead of
+  # the SQL constraint text.
+  @record_kinds ~w(spec report doc data other)
+
+  defp valid_record_shape(%{kind: kind}) when kind not in @record_kinds,
+    do: %{
+      code: "invalid_artifact_kind",
+      message: "artifact kind must be one of #{Enum.join(@record_kinds, ", ")}"
+    }
+
   defp valid_record_shape(%{title: title, origin_path: path})
        when is_binary(title) and title != "" and is_binary(path) and path != "",
        do: :ok

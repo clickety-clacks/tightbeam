@@ -584,6 +584,15 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vec![],
             vec![string_field("artifactId", artifact_id)],
         )),
+        Command::ArtifactGet {
+            identity,
+            artifact_id,
+        } => Ok(request(
+            identity,
+            "artifact-get",
+            vec![],
+            vec![string_field("artifactId", artifact_id)],
+        )),
         Command::WorkspaceCleanup {
             identity,
             action,
@@ -5253,6 +5262,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::ArtifactContentCapacity { identity, .. }
         | Command::WorkspaceCleanup { identity, .. }
         | Command::Artifacts { identity, .. }
+        | Command::ArtifactGet { identity, .. }
         | Command::HarklightSend { identity, .. }
         | Command::HarklightBriefingsCatchup { identity, .. }
         | Command::HarklightProgress { identity, .. }

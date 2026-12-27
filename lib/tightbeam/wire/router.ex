@@ -386,6 +386,7 @@ defmodule Tightbeam.Wire.Router do
             with {:ok, verb} <- required_string(body["verb"]),
                  :ok <- allowed_agent_verb(verb, auth),
                  {:ok, origin, principal} <- agent_identity(body, auth, conn),
+                 {:ok, body} <- expand_short_ids(verb, body, conn),
                  {:ok, session_key, target_meta} <- typed_target(verb, body, conn),
                  :ok <- visible_cancel_target(verb, session_key, principal, conn),
                  :ok <- unknown_params(verb, body["params"], auth, conn) do
@@ -4779,7 +4780,11 @@ defmodule Tightbeam.Wire.Router do
           # the router's existing eager target semantics.
           {:ok, body["sessionKey"], %{role: nil, fallback: false}}
         else
-          case Org.get(db(conn), body["sessionKey"]) do
+          case resolve_session_key(db(conn), body["sessionKey"]) do
+            {:ambiguous, matches} ->
+              {:error, 404, "not_found",
+               "unknown sessionKey: #{body["sessionKey"]} (matches #{Enum.join(matches, ", ")})"}
+
             nil ->
               {:error, 404, "not_found", "unknown sessionKey: #{body["sessionKey"]}"}
 
@@ -4888,6 +4893,50 @@ defmodule Tightbeam.Wire.Router do
 
       _ ->
         {:error, 404, "not_found", nil}
+    end
+  end
+
+  # A session key given as its bare s_ id, or with the agent: prefix doubled,
+  # resolves to the one session it names. An exact key always wins.
+  defp resolve_session_key(db, key) do
+    case Org.get(db, key) do
+      nil ->
+        candidates =
+          cond do
+            String.starts_with?(key, "agent:agent:") ->
+              {:exact, String.replace_prefix(key, "agent:", "")}
+
+            Regex.match?(~r/\As_[0-9a-f]+\z/, key) ->
+              {:suffix, " " <> key}
+
+            true ->
+              nil
+          end
+
+        case candidates do
+          nil ->
+            nil
+
+          {:exact, fixed} ->
+            Org.get(db, fixed)
+
+          {:suffix, suffix} ->
+            {:ok, rows} =
+              DB.query(
+                db,
+                "SELECT sessionKey FROM sessions WHERE substr(sessionKey, -?2) = ?1 ORDER BY sessionKey",
+                [suffix, String.length(suffix)]
+              )
+
+            case rows do
+              [[full]] -> Org.get(db, full)
+              [] -> nil
+              many -> {:ambiguous, Enum.map(many, &hd/1)}
+            end
+        end
+
+      session ->
+        session
     end
   end
 
@@ -5584,6 +5633,78 @@ defmodule Tightbeam.Wire.Router do
   end
 
   defp unknown_params(_verb, _params, _auth, _conn), do: :ok
+
+  # A short assignment or work item id is the first eight hex digits of the
+  # id, as the CLI prints it (asg_073dc84f for asg_073dc84f-d7d2-...). Only a
+  # parameter the verb declares as an assignment or work item reference is
+  # expanded; notes, prompts, titles, paths, mementos and every other id stay
+  # exactly as given. A short id that names exactly one row is replaced by the
+  # full id. One that names no row is left as given, so the verb refuses it as
+  # today. One that names several rows is refused with the ids that matched.
+  @short_id ~r/\A(asg|wi)_[0-9a-f]{8}\z/
+  @short_id_tables %{"asg" => "assignments", "wi" => "work_items"}
+
+  defp expand_short_ids(verb, %{"params" => params} = body, conn) when is_map(params) do
+    declared = Map.get(@param_keys, verb, %{})
+
+    Enum.reduce_while(params, {:ok, params}, fn {key, value}, {:ok, acc} ->
+      case expand_short_id(short_id_reference(key, declared), value, conn) do
+        {:ok, ^value} -> {:cont, {:ok, acc}}
+        {:ok, full} -> {:cont, {:ok, Map.put(acc, key, full)}}
+        {:error, _, _, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, params} -> {:ok, Map.put(body, "params", params)}
+      error -> error
+    end
+  end
+
+  defp expand_short_ids(_verb, body, _conn), do: {:ok, body}
+
+  # The id prefix a declared reference parameter takes, or nil.
+  defp short_id_reference(key, declared) when is_binary(key) do
+    name = Macro.underscore(key)
+
+    cond do
+      not Map.has_key?(declared, name) -> nil
+      name in ["assignment", "reviews"] or String.ends_with?(name, "assignment_id") -> "asg"
+      name == "work_item" or String.ends_with?(name, "work_item_id") -> "wi"
+      true -> nil
+    end
+  end
+
+  defp short_id_reference(_key, _declared), do: nil
+
+  defp expand_short_id(prefix, value, conn) when is_binary(prefix) and is_binary(value) do
+    case Regex.run(@short_id, value) do
+      [_, ^prefix] ->
+        table = Map.fetch!(@short_id_tables, prefix)
+
+        {:ok, rows} =
+          DB.query(db(conn), "SELECT id FROM #{table} WHERE substr(id, 1, ?2) = ?1 ORDER BY id", [
+            value <> "-",
+            String.length(value) + 1
+          ])
+
+        case rows do
+          [[full]] ->
+            {:ok, full}
+
+          [] ->
+            {:ok, value}
+
+          many ->
+            matches = Enum.map_join(many, ", ", &hd/1)
+            {:error, 404, "not_found", "unknown id: #{value} (matches #{matches})"}
+        end
+
+      _ ->
+        {:ok, value}
+    end
+  end
+
+  defp expand_short_id(_prefix, value, _conn), do: {:ok, value}
 
   defp credential_kind({:session, _session}), do: "session"
   defp credential_kind({:device, _device}), do: "device"
