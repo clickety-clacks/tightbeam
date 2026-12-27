@@ -65,7 +65,7 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
   end
 
   @turn_fields ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount rowVersion)
-  @decision_fields ~w(id kind raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId lineageRung effortGeneration deadlineWakeId raisedAt deadlineAt statuteName question options context status decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt rowVersion)
+  @decision_fields ~w(id kind raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId lineageRung effortGeneration deadlineWakeId raisedAt deadlineAt statuteName question conciseAsk options context status decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt rowVersion)
 
   @tag rest_r7_closure: true
   test "real statute, agent, and effort rows use the ruled lineage projection", %{db: db} do
@@ -410,7 +410,7 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
 
     assert :ok = Schema.ensure_all(db)
 
-    assert {:ok, [["holder-role-provenance-v1-0118"]]} =
+    assert {:ok, [["decision-request-concise-ask-v1"]]} =
              DB.query(db, "SELECT shape FROM schema_stamp")
 
     assert {:ok, [[1], [1], [1]]} =
@@ -496,7 +496,7 @@ defmodule Tightbeam.DecisionStoredVersion019Test do
     :ok = DB.execute(db, "DROP TRIGGER reject_decision_revision_stamp")
     assert :ok = Schema.ensure_all(db)
 
-    assert {:ok, [["holder-role-provenance-v1-0118"]]} =
+    assert {:ok, [["decision-request-concise-ask-v1"]]} =
              DB.query(db, "SELECT shape FROM schema_stamp")
 
     assert {:ok, [[1], [1]]} =

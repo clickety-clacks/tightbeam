@@ -307,8 +307,10 @@ Exit 0 means the wake is saved. When the gateway refuses or cannot be reached, t
 on stderr is one JSON object: `error.code` is `session_retired` when nobody is left to
 receive the message. Pipe a prompt too long for one argument in with `--prompt-stdin`.
 
-Use `tightbeam operator-ask --question "..." --note "..." --assignment <assignment-id>`
+Use `tightbeam operator-ask --question "..." --concise-ask "..." --note "..." --assignment <assignment-id>`
 when work needs an owner decision:
+Supply --concise-ask with just the crisp ask itself, one or two sentences max.
+Put the full ask in --question with all necessary context to make the decision;
 the question contains everything needed to understand the choice; the note holds
 supporting technical detail and references. For example, substitute the actual
 assignment and supporting references in this illustrative product choice:
@@ -316,13 +318,16 @@ assignment and supporting references in this illustrative product choice:
 ```sh
 tightbeam operator-ask \
   --assignment '<assignment-id>' \
+  --concise-ask 'Should Garden Planner add email alerts for ten dollars per month or keep alerts in the app at no extra cost?' \
   --question 'Garden Planner helps households schedule garden work. Weather alerts are ready, but sending them by email would cost ten dollars per month. Should we add email alerts at that cost, or keep alerts inside the app at no extra cost? I recommend keeping them in the app until users ask for email. Email would reach people while the app is closed; in-app alerts appear when they open it. While you decide, the existing garden schedule remains available and email delivery stays off.' \
   --note 'Email delivery would use an external delivery service; in-app alerts use the existing notification store. Supporting evaluation: <evaluation-report>. Cost estimate: <cost-estimate>.'
 ```
 
 The CLI derives the owner from this session and returns a `dr_...`
 identifier for the durable decision request. Use `tightbeam decision-requests` to read its
-answer. Do not bury a decision need in an attest or poll a human.
+answer, including conciseAsk alongside question. The same --question and
+--concise-ask guidance applies to tightbeam ask. conciseAsk is optional and nullable,
+with no enforced length limit. Do not bury a decision need in an attest or poll a human.
 
 ## Wait on the real boundary
 

@@ -862,8 +862,8 @@ def sends(g):
 def progress_update(g, item, pct):
     rc, d, raw = g.tb("harklight-progress", "--message", item, "--percent", str(pct), "--stage", "Verification", "--note", "n")
     p = (g.item(item)[0].get("message") or {}).get("progress") or {}
-    g.R.check("progress.update", rc == 0 and d.get("outcome") == "committed" and p.get("percent") == pct,
-              f"rc={rc} outcome={d.get('outcome')} server percent={p.get('percent')}" + ("" if rc == 0 else " " + raw))
+    g.R.check("progress.update", rc == 0 and d.get("outcome") == "committed" and p.get("percent") == pct and p.get("note") == "n",
+              f"rc={rc} outcome={d.get('outcome')} server percent={p.get('percent')} note={p.get('note')}" + ("" if rc == 0 else " " + raw))
 
 
 def send_extras(g):

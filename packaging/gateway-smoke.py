@@ -609,6 +609,14 @@ def smoke(archive, lsof):
             packaged_listener_control(gateway, root, env, origin, port, lsof, log, expected)
 
 
+def archive_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as archive:
+        for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     if len(sys.argv) != 2:
         raise SmokeError("usage: gateway-smoke.py <archive>")
@@ -616,12 +624,10 @@ def main():
     if sys.platform != "linux" and not lsof:
         raise SmokeError("passive package smoke needs lsof")
     started = time.monotonic()
-    with open(sys.argv[1], "rb") as archive:
-        digest = hashlib.file_digest(archive, "sha256").hexdigest()
+    digest = archive_sha256(sys.argv[1])
     smoke(sys.argv[1], lsof)
-    with open(sys.argv[1], "rb") as archive:
-        if hashlib.file_digest(archive, "sha256").hexdigest() != digest:
-            raise SmokeError("archive changed during package smoke")
+    if archive_sha256(sys.argv[1]) != digest:
+        raise SmokeError("archive changed during package smoke")
     print(f"package smoke: OK sha256={digest} elapsed_s={time.monotonic() - started:.2f} "
           "archive inventory/control, packaged start/CLI/Chat/durable restart/stop, update sentinel, packaged listener control")
 

@@ -316,10 +316,11 @@ paths = [
 ]
 
 [area.work-item-trace]
-# A work item's history through the packaged CLI
-# (e2e/work_item_trace_test.exs).
+# A work item's history through the packaged CLI, including the decision
+# requests filed on it and their concise asks (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/job_trace.ex",
+  "lib/tightbeam/escalation.ex",
   "e2e/work_item_trace_test.exs",
 ]
 
@@ -409,4 +410,14 @@ paths = [
   "lib/tightbeam/state_resources.ex",
   "lib/tightbeam/gateway.ex",
   "lib/tightbeam/devices.ex",
+]
+
+[area.toplines-unicode]
+paths = [
+  "native/topline_unicode/**",
+  "mix.exs",
+  "packaging/linux-package-bookworm.sh",
+  "lib/tightbeam/toplines.ex",
+  "lib/tightbeam/toplines/schema.ex",
+  "e2e/toplines_unicode_test.exs",
 ]

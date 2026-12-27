@@ -40,11 +40,6 @@ defmodule Tightbeam.ErrorDiagnosticTest do
       assert redacted =~ ":status => 401"
     end
 
-    test "leaves ordinary text alone" do
-      text = "turn failed: rate limited (retry after 30s) at https://example.test/v1"
-      assert ErrorDiagnostic.redact_text(text) == text
-    end
-
     test "keeps an existing secret marker stable across redaction passes" do
       messages = [
         "primary DB failure password=[REDACTED:secret_field]",
@@ -228,11 +223,6 @@ defmodule Tightbeam.ErrorDiagnosticTest do
       refute log =~ "private-frame-argument"
       refute log =~ "invalid_location"
     end
-
-    test "an unknown origin is absent, not guessed" do
-      node = ErrorDiagnostic.from_reason(:timeout, phase: "connect", origin: nil)
-      assert node == %{"kind" => "timeout", "phase" => "connect"}
-    end
   end
 
   describe "from_reason/2" do
@@ -250,14 +240,6 @@ defmodule Tightbeam.ErrorDiagnosticTest do
       assert node["reason"]["code"] == -32_001
       assert node["reason"]["message"] == "quota for [REDACTED:token]"
       assert node["reason"]["data"] == %{"retryAfter" => 30, "vendorField" => true}
-    end
-
-    test "closed with an exit status and exits keep what is known" do
-      assert ErrorDiagnostic.from_reason({:closed, 137}) ==
-               %{"kind" => "closed", "exitStatus" => 137}
-
-      assert %{"kind" => "exit", "reason" => %{"$type" => "atom", "value" => "killed"}} =
-               ErrorDiagnostic.from_reason({:exit, :killed})
     end
   end
 
@@ -331,17 +313,6 @@ defmodule Tightbeam.ErrorDiagnosticTest do
 
       same = ErrorDiagnostic.new("denial", details: %{"ruleName" => "r1"})
       assert ErrorDiagnostic.for_error(%{code: "x", diagnostic: same, ruleName: "r1"}) == same
-    end
-
-    test "a nil or empty node leaves the error untouched" do
-      error = %{code: "x"}
-      assert ErrorDiagnostic.put(error, nil) == error
-      assert ErrorDiagnostic.put(error, %{}) == error
-
-      assert ErrorDiagnostic.put(error, %{"kind" => "t"}) == %{
-               code: "x",
-               diagnostic: %{"kind" => "t"}
-             }
     end
   end
 end

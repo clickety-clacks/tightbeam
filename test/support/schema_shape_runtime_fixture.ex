@@ -2,7 +2,7 @@ defmodule Tightbeam.SchemaShapeRuntimeFixture do
   @moduledoc false
   import ExUnit.Assertions
   alias Tightbeam.{DB, NoticeBatcher, Schema}
-  @shape "holder-role-provenance-v1-0118"
+  @shape "decision-request-concise-ask-v1"
   @dated_holder_continuation_clause """
   AND w.prompt IS NOT NULL AND (
     w.waitMode IN ('dependency','after-turn') OR
@@ -10,6 +10,14 @@ defmodule Tightbeam.SchemaShapeRuntimeFixture do
      AND w.creatorSessionKey=a.holderKey AND w.dueAt>w.createdAt)
   )
   """
+
+  def downgrade_concise_ask!(db) do
+    {:ok, columns} = DB.query(db, "PRAGMA table_info(decision_requests)")
+
+    if Enum.any?(columns, &(Enum.at(&1, 1) == "conciseAsk")) do
+      assert :ok = DB.execute(db, "ALTER TABLE decision_requests DROP COLUMN conciseAsk")
+    end
+  end
 
   defp table?(db, name) do
     {:ok, rows} =
@@ -151,6 +159,8 @@ defmodule Tightbeam.SchemaShapeRuntimeFixture do
   # A synthetic predecessor must remove the current custody additions before
   # assigning an older stamp. Historical rows and origin fields are retained.
   def downgrade_attest_lifecycle!(db) do
+    downgrade_concise_ask!(db)
+
     assert {:ok, :ok} =
              DB.migration_transaction(db, :test_attest_lifecycle_predecessor, [], [], fn txn ->
                [[sql]] = DB.Txn.q(txn, "SELECT sql FROM sqlite_master WHERE name='attests'")
@@ -248,6 +258,7 @@ defmodule Tightbeam.SchemaShapeRuntimeFixture do
   end
 
   def downgrade_notice_source_storage!(db) do
+    downgrade_concise_ask!(db)
     downgrade_ephemeral!(db)
     downgrade_supervision_recorded_state!(db)
 

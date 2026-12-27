@@ -4,6 +4,7 @@
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-26
 # 2026-12-26: Described the built-in tightbeam/updates sentinel in the operator skill and CLI help.
+# 2026-12-26: Decision requests distinguish the full question from the concise ask.
 # 2026-12-26: Checked CLI guidance after unit-test pruning; production behavior and command contracts are unchanged.
 # 2026-12-25: Added `tightbeam upgrade` to the operator skill.
 # 2026-12-25: Described in the CLI skill and CLI help that harklight-capture, wake --as-process and gateway-version use TIGHTBEAM_BASE_DIR over a stray .tightbeam-session.

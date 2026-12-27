@@ -20,7 +20,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
   def proof!("current-stamped-readonly", db, base) do
     assert {:opened, incident} = open(db, "current-stamped-readonly")
 
-    assert {:ok, [["holder-role-provenance-v1-0118"]]} =
+    assert {:ok, [["decision-request-concise-ask-v1"]]} =
              DB.query(db, "SELECT shape FROM schema_stamp")
 
     assert [view] = TerminalCredentialFailure.views(db)
@@ -75,7 +75,7 @@ defmodule Tightbeam.TerminalCredentialCoreFixture do
     assert view.canonical_statement == expected
     assert view.redirect_destinations == ["alternate"]
 
-    assert {:ok, [["holder-role-provenance-v1-0118"]]} =
+    assert {:ok, [["decision-request-concise-ask-v1"]]} =
              DB.query(db, "SELECT shape FROM schema_stamp")
 
     assert [readonly] = TerminalCredentialFailure.readonly_views(base)

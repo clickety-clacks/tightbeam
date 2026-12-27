@@ -88,4 +88,5 @@ TEMP_ARTIFACT="$ARTIFACT.tmp.$$"
 trap 'rm -f "$TEMP_ARTIFACT"' EXIT HUP INT TERM
 (cd _build/npm && tar $TAR_METADATA_FLAGS -czf "$(basename "$TEMP_ARTIFACT")" tightbeam)
 sh packaging/finalize-artifact.sh "$TEMP_ARTIFACT" "$ARTIFACT" "$VERSION"
+python3 e2e/prepare-package-harness.py "$ARTIFACT"
 echo "artifact: $ARTIFACT"

@@ -31,8 +31,10 @@ defmodule Tightbeam.E2E.CoreTest do
   # sandbox's harness sign-in and open work. Its packaged stop ends it, and the
   # package under test starts on the same base and port. The reconnected client
   # reads the same messages without pairing again, the harness is still ready,
-  # the work is still open with the same holder, and Main answers a further
-  # turn. J7 covers a restart of the same package.
+  # the work is still open with the same holder, a decision request filed
+  # before the upgrade reads back with no concise ask, one filed after it keeps
+  # its concise ask, and Main answers a further turn. J7 covers a restart of
+  # the same package.
   test "restart", context do
     previous =
       case E2E.config().previous do
@@ -76,6 +78,20 @@ defmodule Tightbeam.E2E.CoreTest do
         ["assign", "--session", ctx.main_key, "--subject", "Keep this open"] ++
           ["--work-item", item["id"]] ++ owner
       )
+
+    # An operator decision request filed on the previous release, which has
+    # no concise ask.
+    main_dir = session_dir(ctx, ctx.main_key)
+    old_question = "Filed before the upgrade: keep this work open?"
+
+    old_request =
+      cli!(
+        ctx,
+        main_dir,
+        ["operator-ask", "--question", old_question, "--assignment", assignment["id"]]
+      )
+
+    old_request_id = request_id(old_request)
 
     {ctx, before} =
       Journeys.turn_completes(
@@ -136,6 +152,35 @@ defmodule Tightbeam.E2E.CoreTest do
              Enum.filter(work["assignments"], &(&1["id"] == assignment["id"]))
 
     assert holder == ctx.main_key
+
+    # The request filed before the upgrade reads back unchanged, with no
+    # concise ask; one filed after it keeps the concise ask it was given.
+    assert %{"id" => ^old_request_id, "question" => ^old_question, "conciseAsk" => nil} =
+             cli!(ctx, ["decision-request", "--request", old_request_id] ++ owner)[
+               "decisionRequest"
+             ]
+
+    new_question =
+      "Filed after the upgrade: the work carried across intact. Close it now, " <>
+        "or keep it open for the next turn?"
+
+    new_ask = "Close the carried work now?"
+
+    new_request_id =
+      cli!(
+        ctx,
+        main_dir,
+        ["operator-ask", "--question", new_question, "--concise-ask", new_ask] ++
+          ["--assignment", assignment["id"]]
+      )
+      |> request_id()
+
+    listed =
+      cli!(ctx, ["decision-requests", "--status", "open"] ++ owner)["decisionRequests"]
+      |> Map.new(&{&1["id"], &1})
+
+    assert %{"question" => ^old_question, "conciseAsk" => nil} = listed[old_request_id]
+    assert %{"question" => ^new_question, "conciseAsk" => ^new_ask} = listed[new_request_id]
 
     {ctx, after_row} =
       Journeys.turn_completes(
@@ -213,11 +258,38 @@ defmodule Tightbeam.E2E.CoreTest do
     end
   end
 
+  defp request_id(filed) do
+    filed["requestId"] || filed["id"] || get_in(filed, ["decisionRequest", "id"]) ||
+      flunk("no decision request id in #{inspect(filed)}")
+  end
+
+  # A session's workdir: the CLI finds the session's credential there.
+  defp session_dir(ctx, session) do
+    [%{"cliToken" => token}] =
+      Tightbeam.ClientE2E.Substrate.query(
+        ctx.base_dir,
+        "SELECT cliToken FROM sessions WHERE sessionKey='#{session}'"
+      )
+
+    name = :crypto.hash(:sha256, session) |> Base.encode16(case: :lower) |> binary_part(0, 12)
+    dir = Path.join([ctx.sandbox.dir, "agents", name])
+    File.mkdir_p!(dir)
+
+    File.write!(
+      Path.join(dir, ".tightbeam-session"),
+      JSON.encode!(%{url: "http://127.0.0.1:#{ctx.port}", token: token, sessionKey: session})
+    )
+
+    dir
+  end
+
   # The packaged CLI in the sandbox base, as the operator runs it.
-  defp cli!(ctx, args) do
+  defp cli!(ctx, args), do: cli!(ctx, ctx.sandbox.dir, args)
+
+  defp cli!(ctx, dir, args) do
     {out, code} =
       System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
-        cd: ctx.sandbox.dir,
+        cd: dir,
         env: [
           {"HOME", ctx.sandbox.home},
           {"TMPDIR", ctx.sandbox.tmp},

@@ -258,7 +258,7 @@ defmodule Tightbeam.Dispatch do
               edge: if(Map.get(call, :edge, :verb) == :turn_end, do: "turn-end", else: "verb"),
               reason: "rule_denied",
               script_exit_class: nil,
-              ref: gated_ref(call),
+              ref: Rules.gated_ref(call),
               producer: nil,
               identity_manifest_sha: Rules.active_identity_manifest_sha(),
               message: "ruling authorization was no longer available"
@@ -900,13 +900,6 @@ defmodule Tightbeam.Dispatch do
       _other ->
         ErrorDiagnostic.exception(exception, stacktrace, operation: verb, origin: "handler")
     end
-  end
-
-  defp gated_ref(call) do
-    params = Map.fetch!(call, :params)
-
-    params[:assignment_id] || params["assignment_id"] || params[:reviews_assignment_id] ||
-      params["reviews_assignment_id"] || params[:work_item_id] || params["work_item_id"]
   end
 
   defp notice_routed?(%{outcome: outcome, producer_id: producer_id})

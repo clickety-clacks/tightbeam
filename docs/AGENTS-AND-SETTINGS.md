@@ -444,3 +444,10 @@ to choose a destination.
 To install by hand, copy the entire skill directory from the release you run.
 Keep the directory name and `SKILL.md` filename unchanged. Start a fresh agent session
 to discover the installed skills.
+
+Decision requests accept an optional, nullable `conciseAsk` with no length limit.
+For `tightbeam operator-ask` and `tightbeam ask`, put the full ask in
+`--question` with all necessary context to make the decision. Supply
+`--concise-ask` with just the crisp ask itself, one or two sentences max.
+`decision-requests`, REST and Firehose read payloads include `conciseAsk`
+alongside `question`. Filing calls use the `concise_ask` parameter.

@@ -103,7 +103,6 @@ defmodule Tightbeam.ArtifactArchive do
     case Support.bounded_run(fn argv -> runner.(argv, collect) end, command, 30_000) do
       {:ok, {%Digest{} = digest, 0}} -> {:ok, Digest.result(digest, home)}
       {:ok, {_, status}} -> {:error, {:remote_archive_read_failed, status}}
-      {:ok, {:error, reason}} -> {:error, reason}
       {:error, reason} -> {:error, reason}
     end
   end

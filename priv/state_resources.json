@@ -490,6 +490,7 @@
         "deadlineAt",
         "statuteName",
         "question",
+        "conciseAsk",
         "options",
         "context",
         "status",
@@ -520,6 +521,7 @@
           "deadlineWakeId",
           "statuteName",
           "question",
+        "conciseAsk",
           "status",
           "decision",
           "rationale",
@@ -546,6 +548,7 @@
         ],
         "booleans": [],
         "nullable": [
+          "conciseAsk",
           "raiserId",
           "raiserSessionKey",
           "ownerUserId",
