@@ -398,3 +398,13 @@ paths = [
   "lib/tightbeam/gateway.ex",
   "lib/tightbeam/devices.ex",
 ]
+
+[area.toplines-unicode]
+paths = [
+  "native/topline_unicode/**",
+  "mix.exs",
+  "packaging/linux-package-bookworm.sh",
+  "lib/tightbeam/toplines.ex",
+  "lib/tightbeam/toplines/schema.ex",
+  "e2e/toplines_unicode_test.exs",
+]
