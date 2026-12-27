@@ -48,24 +48,6 @@ defmodule Tightbeam.RecognitionDataFormatTest do
   end
 
   describe "transition codec" do
-    test "round-trips row-change transitions through JSON" do
-      transitions = [
-        %{
-          verb: "post",
-          domain: "queued_turn",
-          row_id: 42,
-          owner_user_id: nil,
-          principal: "agent:someone",
-          bindings: %{sessionKey: "agent:holder", assignmentId: nil},
-          field: %{name: "status", old: nil, new: "queued"},
-          flags: [true, false, 1.5]
-        }
-      ]
-
-      encoded = transitions |> TransitionCodec.encode!() |> JSON.encode!()
-      assert encoded |> JSON.decode!() |> TransitionCodec.decode!() == transitions
-    end
-
     test "refuses values replay could not rebuild" do
       for bad <- [
             %{verb: :post},

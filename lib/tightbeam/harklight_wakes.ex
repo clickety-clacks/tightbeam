@@ -850,12 +850,15 @@ defmodule Tightbeam.HarklightWakes do
       vendor_id = if pointer, do: pointer.harness_session_id, else: nil
 
       case DB.transaction(db, fn txn ->
+             pending = [session_key, host, payload, nil, nil, nil, nil, "pending"]
+             bound = [session_key, host, payload, result, handle, sender_id, message_id, "bound"]
+
              case Txn.q(
                     txn,
                     "SELECT sessionKey,host,payload,result,handle,senderId,messageId,state FROM harklight_send_operations WHERE opId=?1",
                     [op_id]
                   ) do
-               [[^session_key, ^host, ^payload, nil, nil, nil, nil, "pending"]] ->
+               [row] when row in [pending, bound] ->
                  with :ok <-
                         Tightbeam.HarklightBriefings.validate_send_binding_in_txn(
                           txn,
@@ -866,107 +869,45 @@ defmodule Tightbeam.HarklightWakes do
                           sender_id,
                           message_id
                         ) do
-                   Txn.q(
-                     txn,
-                     "UPDATE harklight_send_operations SET result=?2,handle=?3,senderId=?4,messageId=?5,state='bound',updatedAt=?6 WHERE opId=?1",
-                     [op_id, result, handle, sender_id, message_id, now]
-                   )
-
-                   case register_in_txn(
-                          txn,
-                          handle,
-                          session_key,
-                          host,
-                          sender_id,
-                          message_id,
-                          vendor_id,
-                          now
-                        ) do
-                     {:ok, registration} ->
-                       with :ok <-
-                              Tightbeam.HarklightBriefings.bind_send_in_txn(
-                                txn,
-                                op_id,
-                                session_key,
-                                payload,
-                                handle,
-                                sender_id,
-                                message_id
-                              ) do
-                         effects =
-                           HarklightLifecycle.send_committed_in_txn(
-                             txn,
-                             session_key,
-                             op_id,
-                             payload,
-                             result
-                           )
-
-                         {:ok, Map.merge(registration, effects)}
-                       end
-
-                     error ->
-                       error
+                   if row == pending do
+                     Txn.q(
+                       txn,
+                       "UPDATE harklight_send_operations SET result=?2,handle=?3,senderId=?4,messageId=?5,state='bound',updatedAt=?6 WHERE opId=?1",
+                       [op_id, result, handle, sender_id, message_id, now]
+                     )
                    end
-                 end
 
-               [
-                 [
-                   ^session_key,
-                   ^host,
-                   ^payload,
-                   ^result,
-                   ^handle,
-                   ^sender_id,
-                   ^message_id,
-                   "bound"
-                 ]
-               ] ->
-                 with :ok <-
-                        Tightbeam.HarklightBriefings.validate_send_binding_in_txn(
-                          txn,
-                          op_id,
-                          session_key,
-                          payload,
-                          handle,
-                          sender_id,
-                          message_id
-                        ) do
-                   case register_in_txn(
-                          txn,
-                          handle,
-                          session_key,
-                          host,
-                          sender_id,
-                          message_id,
-                          vendor_id,
-                          now
-                        ) do
-                     {:ok, registration} ->
-                       with :ok <-
-                              Tightbeam.HarklightBriefings.bind_send_in_txn(
-                                txn,
-                                op_id,
-                                session_key,
-                                payload,
-                                handle,
-                                sender_id,
-                                message_id
-                              ) do
-                         effects =
-                           HarklightLifecycle.send_committed_in_txn(
-                             txn,
-                             session_key,
-                             op_id,
-                             payload,
-                             result
-                           )
+                   with {:ok, registration} <-
+                          register_in_txn(
+                            txn,
+                            handle,
+                            session_key,
+                            host,
+                            sender_id,
+                            message_id,
+                            vendor_id,
+                            now
+                          ),
+                        :ok <-
+                          Tightbeam.HarklightBriefings.bind_send_in_txn(
+                            txn,
+                            op_id,
+                            session_key,
+                            payload,
+                            handle,
+                            sender_id,
+                            message_id
+                          ) do
+                     effects =
+                       HarklightLifecycle.send_committed_in_txn(
+                         txn,
+                         session_key,
+                         op_id,
+                         payload,
+                         result
+                       )
 
-                         {:ok, Map.merge(registration, effects)}
-                       end
-
-                     error ->
-                       error
+                     {:ok, Map.merge(registration, effects)}
                    end
                  end
 
@@ -1258,7 +1199,7 @@ defmodule Tightbeam.HarklightWakes do
     with {:ok, selector} <- retry_selector(params),
          {:ok, targets} <- retry_targets(db, selector, params),
          {:ok, targets} <- authorize_retry_targets(db, call, targets, selector),
-         {:ok, targets} <- retry_target_messages(db, targets, selector) do
+         {:ok, targets} <- retry_target_messages(db, targets) do
       results =
         Enum.map(targets, fn target ->
           request =
@@ -1440,7 +1381,7 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp retry_target_messages(db, targets, _selector) do
+  defp retry_target_messages(db, targets) do
     Enum.reduce_while(targets, {:ok, []}, fn target, {:ok, gathered} ->
       case retry_messages(db, target.handle, target.origin_session) do
         {:ok, messages} ->

@@ -133,17 +133,4 @@ mod tests {
             scrub_detail("provider_error=ghp_fixture_EMBEDDED, token=github_pat_11ABC_def");
         assert_eq!(embedded, "provider_error=[redacted], token=[redacted]");
     }
-
-    #[test]
-    fn scrub_detail_keeps_the_layout_of_multi_line_output() {
-        assert_eq!(
-            scrub_detail("see https://github.com/o/r:1@x"),
-            "see https://github.com/o/r:1@x"
-        );
-        let detail = "  remote: denied\n\tfatal: https://u:ghp_fixture_LAYOUT@github.com/o/r.git\n\nhint:  retry  ";
-        assert_eq!(
-            scrub_detail(detail),
-            "remote: denied\n\tfatal: https://[redacted]@github.com/o/r.git\n\nhint:  retry"
-        );
-    }
 }

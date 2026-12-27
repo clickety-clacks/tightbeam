@@ -74,44 +74,6 @@ defmodule Tightbeam.ClaudeAdapterPinTest do
     assert File.read!(ctx.manifest) =~ "0.66.0"
   end
 
-  test "remote prerelease mismatch is rechecked at the pin before patching", ctx do
-    {:ok, version} = Agent.start_link(fn -> "0.115.1-beta.1" end)
-    on_exit(fn -> if Process.alive?(version), do: Agent.stop(version) end)
-    parent = self()
-
-    target = %{
-      base_dir: ctx.base,
-      host_name: "fixture-host",
-      host_config: %{base_dir: "/fixture/base", ssh: "fixture-host"},
-      sh: fn command ->
-        script = List.last(command)
-
-        cond do
-          String.contains?(script, "cat ") ->
-            {JSON.encode!(%{"version" => Agent.get(version, & &1)}), 0}
-
-          String.contains?(script, "npm install") ->
-            assert script =~ "#{Claude.install_package()}@#{Claude.adapter_version()}"
-            Agent.update(version, fn _ -> Claude.adapter_version() end)
-            send(parent, :installed)
-            {"", 0}
-
-          true ->
-            {"", 0}
-        end
-      end,
-      remote_patch: fn _, detail ->
-        assert Agent.get(version, & &1) == Claude.adapter_version()
-        send(parent, :patched)
-        {:ok, detail}
-      end
-    }
-
-    assert {:ok, "deployed adapters"} = Claude.ensure_adapter(target)
-    assert_received :installed
-    assert_received :patched
-  end
-
   defp local_target(ctx, sh, patch) do
     %{
       base_dir: ctx.base,

@@ -11,7 +11,7 @@ defmodule Tightbeam.Updates do
   repeats a wake. It only notifies.
   """
 
-  alias Tightbeam.{BuildStamp, CliCompatibility, Org, Wakes}
+  alias Tightbeam.{BuildStamp, Wakes}
   alias Tightbeam.DB.Txn
 
   @bundle "tightbeam"
@@ -114,11 +114,14 @@ defmodule Tightbeam.Updates do
 
   # Administrators are the users who can upgrade the gateway.
   defp mains(txn) do
-    for [user_id] <-
-          Txn.q(txn, "SELECT userId FROM users WHERE isAdmin = 1 ORDER BY createdAt, userId"),
-        main = Org.personal_session_key(user_id),
-        Txn.q(txn, "SELECT 1 FROM sessions WHERE sessionKey = ?1 AND state = 'active'", [main]) !=
-          [],
+    for [main] <-
+          Txn.q(
+            txn,
+            "SELECT s.sessionKey FROM sessions s JOIN users u ON u.userId = s.ownerUserId " <>
+              "WHERE u.isAdmin = 1 AND s.state = 'active' " <>
+              "AND s.sessionKey = 'agent:main:clawline:' || u.userId || ':main' " <>
+              "ORDER BY u.createdAt, u.userId"
+          ),
         do: main
   end
 
@@ -139,5 +142,5 @@ defmodule Tightbeam.Updates do
 
   # A build made without git history has no number; the sentinel then reports that it
   # cannot compare versions.
-  defp running_version, do: "#{CliCompatibility.required_version()}+#{BuildStamp.build()}"
+  defp running_version, do: "#{Application.spec(:tightbeam, :vsn)}+#{BuildStamp.build()}"
 end

@@ -23,7 +23,7 @@ defmodule Tightbeam.HarklightSendRecovery do
 
     # Replay held terminals at boot even if the pending-send scan was refused.
     # A send that binds on a later retry also replays terminals in finish_send.
-    case run(fn -> HarklightLifecycle.process_terminals(state.db, state.opts) end) do
+    case run(fn -> HarklightLifecycle.process_terminals(state.db) end) do
       :ok ->
         :ok
 

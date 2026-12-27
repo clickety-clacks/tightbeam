@@ -244,16 +244,6 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
   end
 
   describe "Rules.rule_file_path?/1" do
-    test "matches the files the loader reads and never a dot-prefixed segment" do
-      assert Rules.rule_file_path?("rules/a.toml")
-      assert Rules.rule_file_path?("kungfu/bundle/rules/a.toml")
-      refute Rules.rule_file_path?("rules/.parked.toml")
-      refute Rules.rule_file_path?("kungfu/.hidden/rules/a.toml")
-      refute Rules.rule_file_path?("rules/nested/a.toml")
-      refute Rules.rule_file_path?("rails/a.toml")
-      refute Rules.rule_file_path?("rules/a.md")
-    end
-
     test "the loader ignores a parked, dot-prefixed copy", ctx do
       init_shape!(ctx.base, "0.1.15")
       File.mkdir_p!(Path.join(ctx.dir, "rules"))

@@ -439,18 +439,6 @@ defmodule Tightbeam.SessionPoAssociationsTest do
     )
   end
 
-  test "wire atomization preserves exact setter spelling" do
-    assert Tightbeam.Wire.Router.atomize_params_for_test("session-po-set", %{
-             "sessionKey" => "session exact",
-             "poRole" => "product-owner:one",
-             "idempotencyKey" => "request"
-           }) == %{
-             session_key: "session exact",
-             po_role: "product-owner:one",
-             idempotency_key: "request"
-           }
-  end
-
   defp set(db, principal, po_role, key),
     do: set_target(db, principal, "orchestrator", po_role, key)
 

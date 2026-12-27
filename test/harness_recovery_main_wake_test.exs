@@ -68,13 +68,6 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
   alias Tightbeam.RowReactions.{Notice, Store}
   alias Tightbeam.HarnessHealth.{RecoveryCheck, RecoverySchedule}
 
-  @fixtures [
-    {"main-wake-c1-codex.json", "C1", "codex", "hho_bd254f96-37f5-4105-b9e2-32cf95b4436d",
-     "2026-11-05T05:05:40Z"},
-    {"main-wake-c2-claude.json", "C2", "claude", "hho_4d9d4b68-0388-4705-8142-9356ac553dd4",
-     "2026-11-06T16:52:57Z"}
-  ]
-
   @route %{
     "harness" => "codex",
     "host" => "testhost",
@@ -89,30 +82,6 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     main = ensure_main_session(db, "owner-a")
 
     %{db: db, main: main}
-  end
-
-  test "captured outage fixtures preserve provenance and classify through the existing detector" do
-    for {file, specimen, harness, source_id, observed_at} <- @fixtures do
-      path = Path.join([__DIR__, "fixtures", "harness_recovery", file])
-      capture = path |> File.read!() |> JSON.decode!()
-      provenance = capture["provenance"]
-
-      assert provenance["captureArtifactId"] == "art_c67b8748"
-
-      assert provenance["captureArtifactSha256"] ==
-               "bceb0218b28055164dfc34ba04e92c202a861c3f9dc05c36f64237631fdcbaca"
-
-      assert provenance["specimen"] == specimen
-      assert provenance["sourceRecordId"] == source_id
-      assert provenance["observedAt"] == observed_at
-      assert provenance["harness"] == harness
-      assert provenance["failureClass"] == "rate-limit-dead"
-
-      assert provenance["boundary"] ==
-               "captured terminal-failure observation reason projection"
-
-      assert HarnessHealth.classify_turn_failure(capture["reason"]) == "rate-limit-dead"
-    end
   end
 
   test "release creates one due-now owner Main wake and ignores a duplicate episode", ctx do

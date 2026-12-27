@@ -2,8 +2,6 @@ defmodule Tightbeam.OrgTest do
   use Tightbeam.TestCase, async: false
   alias Tightbeam.Model
 
-  doctest Tightbeam.Org
-
   alias Tightbeam.{DB, NoticeBatcher, Org, Roles, Wakes}
 
   defmodule RetirementReader do

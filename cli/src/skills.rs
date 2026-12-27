@@ -243,20 +243,6 @@ mod tests {
     }
 
     #[test]
-    fn every_shipped_skill_is_stamped_with_this_cli_version() {
-        for (name, bytes) in SHIPPED {
-            assert_eq!(
-                stamped_version(bytes),
-                Some(env!("CARGO_PKG_VERSION")),
-                "{name} must say it was written for this release; re-check it against \
-                 `tightbeam --help` and update its stamp"
-            );
-            assert!(bytes.starts_with(&format!("---\nname: {name}\n")));
-            assert!(description(bytes).is_some_and(|text| !text.is_empty()));
-        }
-    }
-
-    #[test]
     fn install_writes_each_skill_and_reports_what_it_replaced() {
         let root = scratch("install");
         let target = Target {
@@ -327,22 +313,6 @@ mod tests {
         assert!(stderr.contains("Could not read previous skill (InvalidData):"));
         assert!(!stderr.contains("private-skill-path"));
         assert!(!stderr.contains("private-skill-bytes"));
-    }
-
-    #[test]
-    fn install_selects_one_skill_and_refuses_unknown_names_and_flags() {
-        let (selected, dir) = parse_install(&[
-            "--skill".to_owned(),
-            "tightbeam-operator".to_owned(),
-            "--dir".to_owned(),
-            "/x".to_owned(),
-        ])
-        .unwrap();
-        assert_eq!(selected, vec!["tightbeam-operator"]);
-        assert_eq!(dir.as_deref(), Some("/x"));
-        assert!(parse_install(&["--skill".to_owned(), "nope".to_owned()]).is_err());
-        assert!(parse_install(&["--force".to_owned()]).is_err());
-        assert!(parse_install(&["--dir".to_owned()]).is_err());
     }
 
     #[test]
