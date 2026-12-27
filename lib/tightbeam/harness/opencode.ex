@@ -387,6 +387,13 @@ defmodule Tightbeam.Harness.OpenCode do
   @impl true
   def records_tool_calls?, do: true
 
+  # `opencode acp` 1.19.6 advertises no steering. A second session/prompt joins
+  # the running loop but answers only when the whole loop is idle, and starts a
+  # new turn if it arrives after the loop ended, so no acceptance is knowable.
+  @impl true
+  def live_steering(_initialize),
+    do: {:unsupported, "OpenCode 1.19.6 ACP has no steering request with an acceptance reply"}
+
   @impl true
   def recovery_check(target, home, model, timeout_ms) do
     case Launcher.check(target, home, model, plugin_source(%{}), timeout_ms) do

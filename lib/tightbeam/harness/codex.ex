@@ -71,6 +71,11 @@ defmodule Tightbeam.Harness.Codex do
   @impl true
   def running_model_tuning_supported?, do: true
 
+  # codex-acp 2.18.0 registers `_session/steering` and forwards it to codex
+  # app-server `turn/steer` with the running turn as `expectedTurnId`.
+  @impl true
+  def live_steering(initialize), do: Tightbeam.Harness.SessionSteering.negotiate(initialize)
+
   @impl true
   def capacity_reporting?, do: true
 

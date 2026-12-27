@@ -375,6 +375,11 @@ defmodule Tightbeam.Harness.Pi do
   @impl true
   def default_model, do: @probe_model
 
+  # pi-acp 0.0.36 registers `_session/steering` and forwards it to pi's `steer`
+  # RPC, delivered after the running turn's current tool calls.
+  @impl true
+  def live_steering(initialize), do: Tightbeam.Harness.SessionSteering.negotiate(initialize)
+
   @impl true
   def install_package, do: @adapter_package
 

@@ -299,6 +299,11 @@ defmodule Tightbeam.StateResources do
           AND json_extract(source.sourceClientIdentity,'$.deviceId')=+m.deviceId
           AND json_extract(source.sourceClientIdentity,'$.clientMessageId')=+m.clientMessageId
           AND source.deliveredTurnSeq IS NOT NULL
+        UNION
+        -- A message steered into a running turn belongs to the turn it joined.
+        SELECT steered.turnSeq
+        FROM steered_messages AS steered
+        WHERE m.role='user' AND steered.messageId = m.id
       )
      AND NOT EXISTS (
        SELECT 1 FROM turn_repair_attempts AS r WHERE r.attemptSeq = t.seq

@@ -35,6 +35,14 @@ defmodule Tightbeam.Harness.Antigravity do
   def credential_env_vars, do: []
   @impl true
   def default_model, do: Tightbeam.Model.new("auto")
+  # Antigravity's ACP page says a prompt sent mid-turn steers that turn. agy is
+  # closed source and documents no acceptance reply or idle guard for it, so the
+  # gateway cannot tell an injection from a new turn.
+  @impl true
+  def live_steering(_initialize),
+    do:
+      {:unsupported,
+       "Antigravity ACP documents no steering acceptance reply, so steering is unverified"}
   @impl true
   def install_package, do: "agy"
   @impl true

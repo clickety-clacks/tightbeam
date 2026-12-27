@@ -47,8 +47,9 @@ defmodule Tightbeam.Wire.Router do
     (owner or admin; picker surface).
   - POST /api/session-control  — body {sessionKey, action}; actions map to
     verbs (cancel_current_run → cancel, set_* → tune, including set_account
-    with {account} to pin a provider account or "none" to unpin); unknown
-    action → 400.
+    with {account} to pin a provider account or "none" to unpin;
+    steer_current_run with {turnSeq, text, deviceId, clientMessageId} → steer);
+    unknown action → 400.
   - POST /upload, GET /download/:id — owner-scoped Assets; admins may download
     any asset.
 
@@ -5093,6 +5094,16 @@ defmodule Tightbeam.Wire.Router do
          idempotency_key: body["idempotencyKey"]
        }}
 
+  defp control_call(%{"action" => "steer_current_run"} = body),
+    do:
+      {:ok, "steer",
+       %{
+         turn_seq: body["turnSeq"],
+         text: body["text"],
+         device_id: body["deviceId"],
+         client_message_id: body["clientMessageId"]
+       }}
+
   defp control_call(%{"action" => action}) when action in ~w(adopt unadopt),
     do: {:ok, "tune", %{setting: "adopt", adopted: action == "adopt"}}
 
@@ -5219,6 +5230,7 @@ defmodule Tightbeam.Wire.Router do
         # (cancel's harness notification). A successful tune carries none.
         |> put_optional("diagnostic", result[:diagnostic])
         |> put_optional("turnSeq", result[:turn_seq])
+        |> put_optional("messageId", result[:message_id])
         |> put_optional("replayed", result[:replayed])
         |> then(&json(conn, 200, &1))
     end

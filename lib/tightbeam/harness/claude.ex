@@ -32,6 +32,12 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def running_model_tuning_supported?, do: true
 
+  # claude-agent-acp 0.120.1 registers `_session/steering` and advertises it on
+  # initialize; a steer enters Claude Code's streaming input at the next tool
+  # boundary of the running turn.
+  @impl true
+  def live_steering(initialize), do: Tightbeam.Harness.SessionSteering.negotiate(initialize)
+
   @claude_renewal_diagnostics [
     "Claude renewal: invalid writer descriptor",
     "Claude renewal: invalid writer descriptor encoding",
