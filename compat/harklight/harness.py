@@ -2453,9 +2453,6 @@ DIRECT_REQUIRED = ["direct.chat", "direct.answer", "direct.transport", "direct.u
                    "direct.retired_before", "direct.retired_after", "direct.retired_lineage", "direct.retired_office",
                    "direct.retired_main", "direct.retired_main_child", "direct.service_restart", "direct.gateway_down", "direct.lost_send", "direct.no_listener",
                    "direct.tightbeam_send"]
-# The first Agent release that delivers a new conversation by a keyed plain wake (`tightbeam wake --key`) when
-# the gateway advertises wake-successor-v1; earlier Agents hand every event to `tightbeam harklight-capture`.
-KEYED_AGENT = (0, 2, 51)
 
 
 def agent_version(w, binary):
@@ -2516,6 +2513,8 @@ class DirectAgent:
         """Puts `binary` where the installed harklight-agent is, as an upgrade replaces it."""
         self.binary = os.path.realpath(binary)
         self.version = agent_version(self.g.w, self.binary)
+        self.transport = None
+        self.discovering = None
         tmp = f"{self.bin_dir}/harklight-agent.new"
         os.symlink(self.binary, tmp)
         os.replace(tmp, f"{self.bin_dir}/harklight-agent")
@@ -2542,7 +2541,8 @@ class DirectAgent:
 
     def keyed(self):
         """Whether a conversation this Agent starts now is delivered by a keyed plain wake."""
-        return self.version >= KEYED_AGENT and self.gateway_keyed
+        assert self.transport is not None, "delivery capability has not been observed"
+        return self.transport == "keyed"
 
     def run(self, account, *args, key=None):
         env = dict(self.env, TIGHTBEAM_HARKLIGHT_SESSION=key) if key else self.env
@@ -2555,7 +2555,20 @@ class DirectAgent:
         d = parse(out) or next(iter(json_lines(out + err)), {})
         if d.get("item_id"):
             self.items.append((d["session_handle"], d["item_id"]))
-            self.transports.setdefault(d["session_handle"], "keyed" if self.keyed() else "capture")
+            h = d["session_handle"]
+            if self.transport is None:
+                # Calibrate once per installed binary on a live sender, before retirement or upgrade.
+                # Only this first Chat may establish the expectation; every later event must match it.
+                self.discovering = h
+                try:
+                    ev = direct_chat(self.g, "direct.transport", self, h, d["item_id"], key=key)
+                    assert ev is not None, "no calibration Chat delivered"
+                    self.transport = self.transports[h]
+                    assert self.transport != "keyed" or self.gateway_keyed, "keyed wake without gateway support"
+                finally:
+                    self.discovering = None
+            else:
+                self.transports.setdefault(h, self.transport)
         return rc, d
 
     def told(self, event, verb, **values):
@@ -2660,7 +2673,9 @@ def delivered_as(g, op, direct, ev, recipient, case_op=None):
     single, wakes = one_wake(g, ev, recipient)
     g.R.check(case_op or op, single, f"event {ev['event_id']}: wakes for it, by recipient={[(s == recipient, w) for s, w in wakes]}")
     h = ev["session_handle"]
-    expected = direct.transports.get(h)
+    if h == direct.discovering and h not in direct.transports:
+        direct.transports[h] = ev["transport"]
+    expected = direct.transports[h]
     keyed = keyed_wakes(g, h)
     captured = [e for (e,) in g.db("SELECT eventId FROM harklight_wake_entries WHERE handle=?", (h,))]
     direct_row = bool(g.db("SELECT 1 FROM harklight_direct_conversations WHERE handle=?", (h,)))
@@ -2766,8 +2781,8 @@ def direct_workdir(g, key):
 
 def scenario_direct(w):
     """Sessions send with their own harklight-agent and Tightbeam never sees the send. The Agent's reply service
-    delivers each answer and Chat, by a keyed plain wake (Agent 0.2.51 and newer) or by `tightbeam
-    harklight-capture` (earlier Agents and conversations they started), and the session is woken."""
+    delivers each answer and Chat, by a keyed plain wake or by `tightbeam
+    harklight-capture`, as observed once for each installed binary, and the session is woken."""
     assert w.baseline, "direct-sends needs --baseline-agent-binary: the other Agent of the support window"
     older, newer = sorted({os.path.realpath(w.agent), os.path.realpath(w.baseline)}, key=lambda b: agent_version(w, b))
     for i, (name, flags) in enumerate((("direct-listeners", []), ("direct-shared-feed", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"]))):
@@ -2822,7 +2837,7 @@ def direct_retry(g, up, h, ev):
     R = g.R
     if not needs(R, ["direct.retry"], "a delivered Chat on the newer Agent", ev):
         return
-    if not up.keyed():
+    if up.transports[h] != "keyed":
         R.skip("direct.retry", f"not attempted: Agent {'.'.join(map(str, up.version))} does not deliver by keyed wake")
         return
     wakes = [w for w in keyed_wakes(g, h) if w[0][1:] == [ev["event_id"]]]
