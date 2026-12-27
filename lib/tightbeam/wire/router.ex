@@ -5768,7 +5768,8 @@ defmodule Tightbeam.Wire.Router do
   defp expand_short_id(_prefix, value, _principal, _conn), do: {:ok, value}
 
   # The read principal the existing assignment and work item grants use.
-  defp short_id_viewer({:process, name}, _conn), do: %{kind: "process", id: name, is_admin: true}
+  # A process reads as an admin user, as StateResources.detail_principal projects it.
+  defp short_id_viewer({:process, name}, _conn), do: %{kind: "user", id: name, is_admin: true}
   defp short_id_viewer({kind, _} = principal, conn) when kind in [:user, :session],
     do: state_principal_view(principal, conn)
 
