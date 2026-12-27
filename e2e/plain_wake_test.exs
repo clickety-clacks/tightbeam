@@ -369,8 +369,10 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     # Read the ordinary message and the delivered completion batch through
     # Chat's history endpoint. A schema restart must retain their event IDs.
     {:ok, history} = SimClient.history(ctx.client, lead)
+
     notice_message =
       Enum.find(history, &String.contains?(&1["content"], "terminal-child-owner-notification"))
+
     assert notice_message
     assert notice_message["recordEventIds"] != []
 
@@ -381,22 +383,26 @@ defmodule Tightbeam.E2E.PlainWakeTest do
 
     before = Map.new(history, &{&1["id"], &1["recordEventIds"]})
     client = SimClient.disconnect(ctx.client)
+
     {:ok, sandbox} =
       Sandbox.restart(ctx.sandbox, fn ->
         db = Path.join(ctx.base_dir, "state.db")
         {"", 0} = System.cmd("sqlite3", [db, "DROP INDEX wake_cancellations_replacement_wake"])
         :ok
       end)
+
     {:ok, client} = SimClient.reconnect(client)
     {:ok, history} = SimClient.history(client, lead)
     after_restart = Map.new(history, &{&1["id"], &1["recordEventIds"]})
     assert Map.take(after_restart, Map.keys(before)) == before
+
     assert [%{"name" => "wake_cancellations_replacement_wake"}] =
              Substrate.query(
                sandbox.base,
                "SELECT name FROM sqlite_master WHERE type='index' " <>
                  "AND name='wake_cancellations_replacement_wake'"
              )
+
     assert_rows(ctx, rows)
   end
 
