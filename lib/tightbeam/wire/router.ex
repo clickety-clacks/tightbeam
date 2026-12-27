@@ -5657,18 +5657,28 @@ defmodule Tightbeam.Wire.Router do
   # expanded: a single reference, the execution-map `under` anchor and
   # `assignments` list, and the id inside a memento `record` selector. Notes,
   # prompts, titles, paths, memento values and every other id stay exactly as
-  # given. Only rows the caller can already see count, so a hidden row is the
-  # same as no row. A short id that names exactly one visible row is replaced by
-  # the full id. One that names none is left as given, so the verb refuses it
-  # as today. One that names several is refused with the visible ids.
+  # given. A short id resolves wherever the full id would: for a verb whose
+  # read is scoped to what the caller can see (the execution map), only visible
+  # rows count, so a hidden row is the same as no row; every other verb accepts
+  # any row by full id, so every row counts. A short id that names exactly one
+  # such row is replaced by the full id. One that names none is left as given,
+  # so the verb refuses it as today. One that names several is refused with
+  # the ids that matched.
   @short_id ~r/\A(asg|wi)_[0-9a-f]{8}\z/
   @short_id_tables %{"asg" => "assignments", "wi" => "work_items"}
   @short_id_record_prefixes %{"assignment" => "asg", "work_item" => "wi"}
+  @short_id_visibility_scoped_verbs ~w(execution-map-select)
 
   defp expand_short_ids(verb, %{"params" => params} = body, principal, conn)
        when is_map(params) do
     declared = Map.get(@param_keys, verb, %{})
-    expand = &expand_short_id(&1, &2, principal, conn)
+
+    viewer =
+      if verb in @short_id_visibility_scoped_verbs,
+        do: short_id_viewer(principal, conn),
+        else: :any
+
+    expand = &expand_short_id(&1, &2, viewer, conn)
 
     Enum.reduce_while(params, {:ok, params}, fn {key, value}, {:ok, acc} ->
       case expand_short_id_param(short_id_reference(key, declared), value, expand) do
@@ -5735,7 +5745,7 @@ defmodule Tightbeam.Wire.Router do
 
   defp expand_short_id_param(prefix, value, expand), do: expand.(prefix, value)
 
-  defp expand_short_id(prefix, value, principal, conn)
+  defp expand_short_id(prefix, value, viewer, conn)
        when is_binary(prefix) and is_binary(value) do
     case Regex.run(@short_id, value) do
       [_, ^prefix] ->
@@ -5746,8 +5756,6 @@ defmodule Tightbeam.Wire.Router do
             value <> "-",
             String.length(value) + 1
           ])
-
-        viewer = short_id_viewer(principal, conn)
 
         case Enum.filter(Enum.map(rows, &hd/1), &short_id_visible?(prefix, &1, viewer, conn)) do
           [full] ->
@@ -5765,7 +5773,7 @@ defmodule Tightbeam.Wire.Router do
     end
   end
 
-  defp expand_short_id(_prefix, value, _principal, _conn), do: {:ok, value}
+  defp expand_short_id(_prefix, value, _viewer, _conn), do: {:ok, value}
 
   # The read principal the existing assignment and work item grants use.
   # A process reads as an admin user, as StateResources.detail_principal projects it.
@@ -5776,6 +5784,7 @@ defmodule Tightbeam.Wire.Router do
   # Any other caller keeps today's behavior: nothing it names is expanded.
   defp short_id_viewer(_principal, _conn), do: nil
 
+  defp short_id_visible?(_prefix, _id, :any, _conn), do: true
   defp short_id_visible?(_prefix, _id, nil, _conn), do: false
 
   defp short_id_visible?("asg", id, viewer, conn),
