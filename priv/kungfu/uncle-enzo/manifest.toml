@@ -130,3 +130,11 @@ many = true
 [[mementos]]
 name = "no-e2e-needed"
 records = ["attest"]
+
+[[mementos]]
+name = "github-issue"
+records = ["work_item"]
+
+[[mementos]]
+name = "github-issue-routed"
+records = ["work_item"]
