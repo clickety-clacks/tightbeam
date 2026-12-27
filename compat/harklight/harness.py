@@ -2466,8 +2466,9 @@ class DirectAgent:
     is set: then setup installs and starts the reply service in the machine's real systemd user manager,
     or on macOS in launchd as a LaunchAgent of the user's desktop session."""
 
-    def __init__(self, g, binary=None, name="home", service=False):
+    def __init__(self, g, binary=None, name="home", service=False, discover_transport=False):
         self.g, self.name, self.systemd = g, name, service
+        self.discover_transport = discover_transport
         # launchd loads LaunchAgents at login only from the user's own home, so on macOS the service runs
         # with the user's real home, as a person's setup does; the installed Agent stays in scratch.
         self.launchd = launchd = service and sys.platform == "darwin"
@@ -2556,6 +2557,8 @@ class DirectAgent:
         if d.get("item_id"):
             self.items.append((d["session_handle"], d["item_id"]))
             h = d["session_handle"]
+            if not self.discover_transport:
+                return rc, d
             if self.transport is None:
                 # Calibrate once per installed binary on a live sender, before retirement or upgrade.
                 # Only this first Chat may establish the expectation; every later event must match it.
@@ -2798,10 +2801,10 @@ def scenario_direct(w):
                 g, "/api/setup/device", {"deviceId": str(uuid.uuid4()), "claimedName": "compat"})["token"])
             g.setup_org()
             main = token and step(g.R, "direct.retired_main", lambda: direct_main(g, token))
-            direct = DirectAgent(g)
+            direct = DirectAgent(g, discover_transport=True)
             agents.append(direct)
             direct_cases(g, direct)
-            upgraded = DirectAgent(g, older, "upgraded")
+            upgraded = DirectAgent(g, older, "upgraded", discover_transport=True)
             agents.append(upgraded)
             # The retirement cases run on the older Agent's delivery in the first gateway and the newer's in the second.
             direct_upgrade(g, upgraded, newer, main, retire_after=i == 1)
