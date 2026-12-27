@@ -6,7 +6,8 @@ defmodule Tightbeam.E2E.PlainWakeTest do
   # against the packaged gateway.
   use Tightbeam.E2E.Case, area: "wakes", harnesses: ["claude"]
 
-  alias Tightbeam.ClientE2E.Substrate
+  alias Tightbeam.ClientE2E.{SimClient, Substrate}
+  alias Tightbeam.E2E.Sandbox
   alias Tightbeam.E2E.Scripted
 
   setup context do
@@ -364,6 +365,38 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     attest!(ctx, agent, work, "completion")
     assert await_turn(ctx, lead, notice)["content"] =~ ~s(outcome="completed")
     assert_arrived_once(ctx, lead, notice)
+
+    # Read the ordinary message and the delivered completion batch through
+    # Chat's history endpoint. A schema restart must retain their event IDs.
+    {:ok, history} = SimClient.history(ctx.client, lead)
+    notice_message =
+      Enum.find(history, &String.contains?(&1["content"], "terminal-child-owner-notification"))
+    assert notice_message
+    assert notice_message["recordEventIds"] != []
+
+    for message <- history do
+      ids = message["recordEventIds"]
+      assert ids == Enum.sort(Enum.uniq(ids))
+    end
+
+    before = Map.new(history, &{&1["id"], &1["recordEventIds"]})
+    client = SimClient.disconnect(ctx.client)
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn ->
+        db = Path.join(ctx.base_dir, "state.db")
+        {"", 0} = System.cmd("sqlite3", [db, "DROP INDEX wake_cancellations_replacement_wake"])
+        :ok
+      end)
+    {:ok, client} = SimClient.reconnect(client)
+    {:ok, history} = SimClient.history(client, lead)
+    after_restart = Map.new(history, &{&1["id"], &1["recordEventIds"]})
+    assert Map.take(after_restart, Map.keys(before)) == before
+    assert [%{"name" => "wake_cancellations_replacement_wake"}] =
+             Substrate.query(
+               sandbox.base,
+               "SELECT name FROM sqlite_master WHERE type='index' " <>
+                 "AND name='wake_cancellations_replacement_wake'"
+             )
     assert_rows(ctx, rows)
   end
 
