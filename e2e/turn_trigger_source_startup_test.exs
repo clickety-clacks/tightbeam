@@ -190,18 +190,21 @@ defmodule Tightbeam.E2E.TurnTriggerSourceStartupTest do
     refute new_sql =~ ~r/CHECK\s*\([^)]*\btriggerSource\b/is
   end
 
-  # Settled synthetic history: `history` rows spread over the neutral values
-  # and NULL, plus `extra` rows of each given value on user turns.
+  # Settled, already published synthetic history: `history` rows spread over
+  # the neutral values and NULL, plus `extra` rows of each given value on user
+  # turns.
   defp insert_history!(conn, extra, history \\ @history_rows) do
     :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE")
 
     :ok =
       Sqlite3.execute(conn, """
       WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<#{history})
-      INSERT INTO turns (sessionKey, messageId, origin, prompt, status, createdAt, endedAt, triggerSource)
+      INSERT INTO turns
+        (sessionKey, messageId, origin, prompt, status, createdAt, endedAt, publishedAt,
+         triggerSource)
       SELECT 'e2e-synthetic-history', 'e2e-history-' || i,
              CASE WHEN i % 6 IN (0, 4) THEN 'user:e2e-fixture' ELSE 'agent:e2e-fixture' END,
-             'e2e history ' || i, 'delivered', 1, 2,
+             'e2e history ' || i, 'delivered', 1, 2, 2,
              CASE i % 6 WHEN 0 THEN 'human' WHEN 1 THEN 'agent' WHEN 2 THEN 'process'
                         WHEN 3 THEN 'other' WHEN 4 THEN 'batch' ELSE NULL END
       FROM n
@@ -211,8 +214,10 @@ defmodule Tightbeam.E2E.TurnTriggerSourceStartupTest do
       q(
         conn,
         """
-        INSERT INTO turns (sessionKey, messageId, origin, prompt, status, createdAt, endedAt, triggerSource)
-        VALUES ('e2e-synthetic-history', ?1, 'user:e2e-fixture', ?2, 'delivered', 1, 2, ?3)
+        INSERT INTO turns
+          (sessionKey, messageId, origin, prompt, status, createdAt, endedAt, publishedAt,
+           triggerSource)
+        VALUES ('e2e-synthetic-history', ?1, 'user:e2e-fixture', ?2, 'delivered', 1, 2, 2, ?3)
         """,
         ["e2e-legacy-#{value}-#{i}", "e2e legacy #{value} #{i}", value]
       )
