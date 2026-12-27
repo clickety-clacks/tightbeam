@@ -314,7 +314,8 @@ class WatchTest(unittest.TestCase):
         poll()
         self.assertEqual(fixture.posts[-1]["event"], PREFIX + "pr.observed-checks-terminal")
         review = json.loads(fixture.posts[-2]["observation"])["changes"]["review"]
-        self.assertEqual(review["reviews"][0]["commit"]["oid"], HEAD2)
+        approvals = [row for row in review["reviews"] if row["state"] == "APPROVED" and not row.get("removed")]
+        self.assertEqual([row["commit"]["oid"] for row in approvals], [HEAD2])
         self.assertEqual(review["decision"], "APPROVED")
 
     def test_repair_lost_ack_replays_same_occurrence_after_restart(self):
