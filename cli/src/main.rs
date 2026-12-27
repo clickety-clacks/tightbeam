@@ -67,268 +67,111 @@ fn main() {
         return;
     }
 
-    if args.first().is_some_and(|arg| arg == "deploy") {
-        if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
-            println!("{}", deploy::HELP);
-            return;
-        }
-        if let Err(error) = deploy::run(&args[1..]) {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    if args.first().is_some_and(|arg| arg == "harklight-agent") {
-        eprintln!("{}", harklight_agent::run(&args[1..]));
-        std::process::exit(1);
-    }
-
-    if args.first().is_some_and(|arg| arg == "harklight-child") {
-        match harklight_child::run(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
+    if let Some((command, tail)) = args.split_first() {
+        match command.as_str() {
+            "deploy" => {
+                if matches!(tail, [arg] if arg == "--help" || arg == "-h") {
+                    println!("{}", deploy::HELP);
+                    return;
+                }
+                if let Err(error) = deploy::run(tail) {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "harklight-agent" => {
+                eprintln!("{}", harklight_agent::run(tail));
                 std::process::exit(1);
             }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "decision-relay") {
-        match decision_relay::run_relay(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("decision-request relay stopped: {error}");
-                std::process::exit(1);
+            "harklight-child" => exit_with_result(harklight_child::run(tail)),
+            "decision-relay" => exit_with_result(
+                decision_relay::run_relay(tail)
+                    .map_err(|error| format!("decision-request relay stopped: {error}")),
+            ),
+            "cursor-exec" => exit_with_result(cursor_execution_identity::run(tail)),
+            "rail-exec" => exit_with_result(contain::rail_exec(tail)),
+            "rail-action" => match rail_action::run(tail) {
+                Ok(status) => std::process::exit(status),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                }
+            },
+            "rail-scope-check" => match session_rail_scope::run(tail) {
+                Ok(true) => std::process::exit(0),
+                Ok(false) => std::process::exit(1),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                }
+            },
+            "sandbox-exec" => exit_with_result(sandbox::run(tail)),
+            "harness-exec" => exit_with_result(harness_process::session_exec(tail)),
+            "harness-writer-revoke" => {
+                exit_with_result(harness_process::revoke_writer(tail).map(|()| 0))
             }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "cursor-exec") {
-        match cursor_execution_identity::run(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
+            "command-exec" => exit_with_result(command_execution::run(tail)),
+            "account-promote" => {
+                if let Err(error) = account_identity::promote(tail) {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return;
             }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "rail-exec") {
-        match contain::rail_exec(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
+            "account-identity" => {
+                if let Err(error) = account_identity::inspect(tail) {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return;
             }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "rail-action") {
-        match rail_action::run(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(2);
+            "catalog-probe" => exit_with_result(catalog_probe::probe(tail)),
+            "capacity-probe" => exit_with_result(capacity_probe::probe(tail)),
+            "cursor-rails-publish" => exit_with_result(cursor_rails::publish(tail).map(|()| 0)),
+            // The launcher's boot identity, verbatim — the Elixir reconciler compares a
+            // recorded launch's boot identity against the CURRENT boot to prove a
+            // reboot orphan (a pid cannot survive the kernel), and the only safe source
+            // for that comparison is the SAME implementation that recorded it: a
+            // reimplementation that drifted by one field would read live processes as
+            // orphans and resolve their fences.
+            "boot-identity" => exit_with_result(harness_process::print_boot_identity().map(|()| 0)),
+            "harness-check" => exit_with_result(harness_process::check_group(tail)),
+            "harness-group" => exit_with_result(harness_process::group(tail)),
+            // A permanent, host-agnostic diagnostic: what does THIS kernel let the containment
+            // seam do? Prints the OS release and, on linux, the Landlock ABI and a per-right grant
+            // trace for a directory and a device node. Exists because three fleet hosts at one
+            // kernel version are not the platform gate, and a grant that EINVALs on a runner needs
+            // its cause printed, not guessed. Always exits 0 — it reports, it does not enforce.
+            "contain-probe" => {
+                print!("{}", contain::contain_probe());
+                std::process::exit(0);
             }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "rail-scope-check") {
-        match session_rail_scope::run(&args[1..]) {
-            Ok(true) => std::process::exit(0),
-            Ok(false) => std::process::exit(1),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(2);
+            // Stage an exact profile and report per-root — the diagnostic the mix suite calls when
+            // a rail-exec refusal must be reproduced against the very profile string it was handed.
+            "contain-stage" => {
+                match tail.first() {
+                    Some(profile) => print!("{}", contain::contain_stage(profile)),
+                    None => eprintln!("usage: tightbeam contain-stage <profile>"),
+                }
+                std::process::exit(0);
             }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "sandbox-exec") {
-        match sandbox::run(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
+            // The shipped external-agent skills are local files compiled into this binary;
+            // listing or installing them never reaches a gateway. `skill --help` falls
+            // through to the ordinary per-command help below.
+            "skill" if !tail.iter().any(|arg| arg == "--help" || arg == "-h") => {
+                exit_with_result(skills::run(tail).map(|()| 0))
             }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "harness-exec") {
-        match harness_process::session_exec(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
+            "version" | "--version" => {
+                println!("{}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
             }
-        }
-    }
-
-    if args
-        .first()
-        .is_some_and(|arg| arg == "harness-writer-revoke")
-    {
-        match harness_process::revoke_writer(&args[1..]) {
-            Ok(()) => std::process::exit(0),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
+            // Both run the same script, which takes `upgrade` as its first argument.
+            "setup" | "upgrade" if !tail.iter().any(|arg| arg == "--help" || arg == "-h") => {
+                let script_args = if command == "setup" { tail } else { &args };
+                exit_with_result(setup::run(script_args));
             }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "command-exec") {
-        match command_execution::run(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "account-promote") {
-        if let Err(error) = account_identity::promote(&args[1..]) {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    if args.first().is_some_and(|arg| arg == "account-identity") {
-        if let Err(error) = account_identity::inspect(&args[1..]) {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    if args.first().is_some_and(|arg| arg == "catalog-probe") {
-        match catalog_probe::probe(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "capacity-probe") {
-        match capacity_probe::probe(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    if args
-        .first()
-        .is_some_and(|arg| arg == "cursor-rails-publish")
-    {
-        match cursor_rails::publish(&args[1..]) {
-            Ok(()) => std::process::exit(0),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    // The launcher's boot identity, verbatim — the Elixir reconciler compares a
-    // recorded launch's boot identity against the CURRENT boot to prove a
-    // reboot orphan (a pid cannot survive the kernel), and the only safe source
-    // for that comparison is the SAME implementation that recorded it: a
-    // reimplementation that drifted by one field would read live processes as
-    // orphans and resolve their fences.
-    if args.first().is_some_and(|arg| arg == "boot-identity") {
-        match harness_process::print_boot_identity() {
-            Ok(()) => std::process::exit(0),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "harness-check") {
-        match harness_process::check_group(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    if args.first().is_some_and(|arg| arg == "harness-group") {
-        match harness_process::group(&args[1..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    // A permanent, host-agnostic diagnostic: what does THIS kernel let the containment
-    // seam do? Prints the OS release and, on linux, the Landlock ABI and a per-right grant
-    // trace for a directory and a device node. Exists because three fleet hosts at one
-    // kernel version are not the platform gate, and a grant that EINVALs on a runner needs
-    // its cause printed, not guessed. Always exits 0 — it reports, it does not enforce.
-    if args.first().is_some_and(|arg| arg == "contain-probe") {
-        print!("{}", contain::contain_probe());
-        std::process::exit(0);
-    }
-
-    // Stage an exact profile and report per-root — the diagnostic the mix suite calls when
-    // a rail-exec refusal must be reproduced against the very profile string it was handed.
-    if args.first().is_some_and(|arg| arg == "contain-stage") {
-        match args.get(1) {
-            Some(profile) => print!("{}", contain::contain_stage(profile)),
-            None => eprintln!("usage: tightbeam contain-stage <profile>"),
-        }
-        std::process::exit(0);
-    }
-
-    // The shipped external-agent skills are local files compiled into this binary;
-    // listing or installing them never reaches a gateway. `skill --help` falls
-    // through to the ordinary per-command help below.
-    if args.first().is_some_and(|arg| arg == "skill")
-        && !args.iter().any(|arg| arg == "--help" || arg == "-h")
-    {
-        match skills::run(&args[1..]) {
-            Ok(()) => std::process::exit(0),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    if args
-        .first()
-        .is_some_and(|arg| arg == "version" || arg == "--version")
-    {
-        println!("{}", env!("CARGO_PKG_VERSION"));
-        std::process::exit(0);
-    }
-
-    // Both run the same script, which takes `upgrade` as its first argument.
-    if args
-        .first()
-        .is_some_and(|arg| arg == "setup" || arg == "upgrade")
-        && !args.iter().any(|arg| arg == "--help" || arg == "-h")
-    {
-        let skipped = usize::from(args[0] == "setup");
-        match setup::run(&args[skipped..]) {
-            Ok(status) => std::process::exit(status),
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
+            _ => {}
         }
     }
 
@@ -375,6 +218,16 @@ fn main() {
                 std::process::exit(session_connect::exit_status(&error).unwrap_or(1));
             }
         }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn exit_with_result(result: Result<i32, String>) -> ! {
+    match result {
+        Ok(status) => std::process::exit(status),
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(1);
