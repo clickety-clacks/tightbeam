@@ -164,6 +164,40 @@ class IssueFixture(Fixture):
             return self.comments
         raise AssertionError(endpoint)
 
+class RepairFixture(Fixture):
+    """A PR journey with formal review only: no inline threads or open browser."""
+    def rest(self, endpoint):
+        if endpoint.split("?")[0].endswith("/pulls/89"):
+            return {"head": {"sha": HEAD2 if self.pattern in {"repair-new", "repair-green"} else HEAD},
+                    "base": {"ref": "release/2.x", "sha": MERGE}, "state": "open"}
+        if "/check-runs?" in endpoint:
+            green = self.pattern == "repair-green"
+            return {"check_runs": [
+                {"id": 20 if green else 10, "name": "ci", "app": {"id": 42},
+                 "status": "completed", "conclusion": "success" if green else "failure"},
+                {"id": 11, "name": "advisory", "status": "completed" if green else "queued",
+                 "conclusion": "success" if green else None}]}
+        return super().rest(endpoint)
+
+    def graphql(self, query, **variables):
+        head = HEAD2 if self.pattern in {"repair-new", "repair-green"} else HEAD
+        if "latestOpinionatedReviews" in query:
+            field = "latestOpinionatedReviews"
+            nodes = [{"id": "review-1", "state": "CHANGES_REQUESTED", "commit": {"oid": HEAD},
+                      "submittedAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+                      "url": PULL + "89#pullrequestreview-1"}]
+            if self.pattern == "repair-green":
+                nodes = [{**nodes[0], "id": "review-2", "state": "APPROVED", "commit": {"oid": head}}]
+        elif "reviewThreads" in query:
+            field, nodes = "reviewThreads", []
+        else:
+            return {"repository": {"pullRequest": {
+                "headRefOid": head, "baseRefOid": MERGE, "baseRefName": "release/2.x",
+                "state": "OPEN", "mergeable": "CONFLICTING" if self.pattern == "repair-conflict" else "MERGEABLE",
+                "reviewDecision": "APPROVED" if self.pattern == "repair-green" else "CHANGES_REQUESTED"}}}
+        return {"repository": {"pullRequest": {field: {
+            "nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}
+
 
 def demand(kind, scope):
     return {"kind": PREFIX + kind, "filter": {"scope": [scope]}}
@@ -254,6 +288,45 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(payloads[0]["commentRevisions"], {})
         self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
         self.assertEqual(len(fixture.posts), 3)
+
+    def test_formal_review_failure_conflict_and_retry_survive_restart(self):
+        fixture = RepairFixture([demand("pr.repair-changed", PULL + "89"),
+                                 demand("pr.observed-checks-terminal", PULL + "89")], "repair-start")
+        def poll():
+            self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        poll()
+        first = fixture.posts[0]
+        changes = json.loads(first["observation"])["changes"]
+        self.assertEqual(changes["review"]["threads"], [])
+        self.assertEqual(changes["review"]["reviews"][0]["state"], "CHANGES_REQUESTED")
+        self.assertEqual(len(changes["failures"]), 1)
+        poll()
+        self.assertEqual(fixture.posts, [first])
+        fixture.pattern = "repair-conflict"
+        poll()
+        self.assertEqual(json.loads(fixture.posts[-1]["observation"])["changes"]["conflict"]["state"], "CONFLICTING")
+        fixture.pattern = "repair-new"
+        poll()
+        changes = json.loads(fixture.posts[-1]["observation"])["changes"]
+        self.assertEqual(changes["head"], {"previous": HEAD, "current": HEAD2})
+        self.assertEqual(changes["conflict"]["state"], "MERGEABLE")
+        fixture.pattern = "repair-green"
+        poll()
+        self.assertEqual(fixture.posts[-1]["event"], PREFIX + "pr.observed-checks-terminal")
+        review = json.loads(fixture.posts[-2]["observation"])["changes"]["review"]
+        self.assertEqual(review["reviews"][0]["commit"]["oid"], HEAD2)
+        self.assertEqual(review["decision"], "APPROVED")
+
+    def test_repair_lost_ack_replays_same_occurrence_after_restart(self):
+        fixture = RepairFixture([demand("pr.repair-changed", PULL + "89")], "repair-start")
+        fixture.fail_post = True
+        self.assertFalse(self.watch.Observer(fixture, self.cursor).poll())
+        first = fixture.posts[0]
+        fixture.fail_post = False
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(fixture.posts, [first, first])
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(fixture.posts, [first, first])
 
     def test_trunk_merge_replays_identically_after_restart(self):
         fixture = Fixture([demand("pr.merged", PULL + "17"), demand("pr.settled", PULL + "17")], "trunk")
@@ -414,13 +487,18 @@ if __name__ == "__main__":
             print(json.dumps(comments[0]))
             sys.exit(0)
         pattern = os.environ["ENZO_FIXTURE_PATTERN"]
-        fixture = IssueFixture() if pattern.startswith("issues") else Fixture([], pattern)
+        fixture = (IssueFixture() if pattern.startswith("issues") else
+                   RepairFixture([], pattern) if pattern.startswith("repair-") else Fixture([], pattern))
         if pattern in {"issues-edited", "issues-reopened"}:
             fixture.issue["body"] = "Edited original request"
             fixture.issue["updated_at"] = "2099-01-01T00:00:00Z"
         if pattern == "issues-reopened":
             fixture.events = [{"id": 90, "event": "reopened", "issue": fixture.issue}]
             fixture.timeline = [{"id": 90, "event": "reopened", "created_at": "2099-01-01T00:00:00Z"}]
+        if sys.argv[2] == "graphql":
+            query = next(arg[6:] for arg in sys.argv[3:] if arg.startswith("query="))
+            print(json.dumps({"data": fixture.graphql(query)}))
+            sys.exit(0)
         value = fixture.rest(sys.argv[2])
         if "--include" in sys.argv:
             etag = '"' + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() + '"'

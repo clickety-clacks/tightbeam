@@ -132,6 +132,40 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     %{db: db, root: root, base: base, env: env, url: url, session_dir: session_dir}
   end
 
+  test "closed-window repair wakes persist across restarts through current-head settlement", ctx do
+    scope = @pull <> "89"
+
+    for event <- ["pr.repair-changed", "pr.observed-checks-terminal"] do
+      cli!(ctx, [
+        "sentinel",
+        "subscribe",
+        "--event",
+        @prefix <> event,
+        "--where",
+        "scope=" <> scope,
+        "--mode",
+        "standing"
+      ])
+    end
+
+    run!(ctx, "repair-start")
+    assert [{^scope, @head, "repair-changed"}] = observations(ctx, "pr.repair-changed")
+    assert observations(ctx, "pr.observed-checks-terminal") == []
+    run!(ctx, "repair-start")
+    assert length(observations(ctx, "pr.repair-changed")) == 1
+    run!(ctx, "repair-conflict")
+    assert length(observations(ctx, "pr.repair-changed")) == 2
+    run!(ctx, "repair-new")
+    assert {scope, @head2, "repair-changed"} in observations(ctx, "pr.repair-changed")
+    run!(ctx, "repair-green")
+    assert [{^scope, @head2, "observed-checks-terminal"}] =
+             observations(ctx, "pr.observed-checks-terminal")
+    assert length(observations(ctx, "pr.repair-changed")) == 4
+    run!(ctx, "repair-green")
+    assert {:ok, [[5]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM sentinel_subscription_wake_matches")
+  end
+
   test "Enzo-only trunk queue separates head-check evidence and landing on a linked row", ctx do
     elect_evidence_rule!(ctx, :trunk)
     item = work!(ctx, "Trunk change")
