@@ -366,20 +366,38 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     assert await_turn(ctx, lead, notice)["content"] =~ ~s(outcome="completed")
     assert_arrived_once(ctx, lead, notice)
 
-    # Stage overlapping record references on the real delivered batch and its
-    # canceled members, while the packaged gateway is stopped. Terminal notices
-    # without linked work-item records legitimately have no event references.
+    # Exercise history imported from the cancellation-based batch format on a
+    # real delivered carrier. Current batches keep membership in their own table.
     carriers = "SELECT wakeId FROM turns WHERE sessionKey='#{lead}' AND wakeId IS NOT NULL"
-    members = "SELECT wakeId FROM wake_cancellations WHERE replacementWakeId IN (#{carriers})"
-    assert Substrate.query(ctx.base_dir, members) != []
+
+    assert Substrate.query(
+             ctx.base_dir,
+             "SELECT batchId FROM notice_batches WHERE deliveryWakeId IN (#{carriers})"
+           ) != []
+
     client = SimClient.disconnect(ctx.client)
 
     {:ok, sandbox} =
       Sandbox.restart(ctx.sandbox, fn ->
-        sql =
-          "UPDATE messages SET recordEventIds='[\"z\",\"a\"]' WHERE sessionKey='#{lead}'; " <>
-            "UPDATE wakes SET recordEventIds='[\"b\",\"a\"]' WHERE wakeId IN (#{carriers}); " <>
-            "UPDATE wakes SET recordEventIds='[\"c\",\"b\"]' WHERE wakeId IN (#{members});"
+        sql = """
+        PRAGMA foreign_keys=ON;
+        BEGIN;
+        UPDATE messages SET recordEventIds='["z","a"]' WHERE sessionKey='#{lead}';
+        UPDATE wakes SET recordEventIds='["b","a"]' WHERE wakeId IN (#{carriers});
+        INSERT INTO wakes(wakeId,sessionKey,origin,prompt,dueAt,createdAt,recordEventIds)
+        SELECT 'e2e-history-member-' || wakeId, sessionKey, 'process:e2e', 'legacy member',
+               1, 1, '["c","b"]' FROM wakes WHERE wakeId IN (#{carriers});
+        INSERT INTO wake_cancellations(wakeId,canceledAt,requesterKind,requesterId,
+          reasonKind,causalSourceKind,causalSourceId,outcomeKind,replacementWakeId,
+          workImpactKind,actionNeeded)
+        SELECT 'e2e-history-member-' || wakeId, 1, 'process', 'e2e', 'superseded',
+               'wake', wakeId, 'replacement', wakeId, 'no_linked_work', 0
+        FROM wakes WHERE wakeId IN (#{carriers});
+        UPDATE wakes SET state='canceled',canceledAt=1
+        WHERE wakeId IN (SELECT 'e2e-history-member-' || wakeId FROM wakes
+                        WHERE wakeId IN (#{carriers}));
+        COMMIT;
+        """
 
         {"", 0} = System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql])
         :ok
