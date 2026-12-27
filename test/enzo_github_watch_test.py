@@ -426,6 +426,61 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(gh.call_args.args[0], ["api", "graphql", "-f", "query=query",
                                                "-F", "number=89", "-f", "cursor=001", "-f", "owner=example"])
 
+    def test_review_deltas_omit_unchanged_findings_and_preserve_removal_ids(self):
+        class Delta(RepairFixture):
+            def graphql(self, query, **variables):
+                result = super().graphql(query, **variables)
+                pull = result["repository"]["pullRequest"]
+                if "latestOpinionatedReviews" in pull:
+                    rows = pull["latestOpinionatedReviews"]["nodes"]
+                    if self.pattern != "repair-remove":
+                        rows.append({**rows[0], "id": "unrelated-review"})
+                if "reviewThreads" in pull:
+                    comment = lambda number: {"id": str(number), "updatedAt": self.pattern if number == 1 else "unchanged",
+                                              "url": PULL + "89#discussion-" + str(number),
+                                              "pullRequestReview": {"id": "review-1", "commit": {"oid": HEAD}}}
+                    comments = [comment(1), comment(2)]
+                    if self.pattern == "repair-remove":
+                        comments = comments[:1]
+                    threads = [{"id": "thread-1", "isResolved": self.pattern == "repair-remove",
+                                "isOutdated": self.pattern == "repair-remove",
+                                "comments": {"nodes": comments,
+                                             "pageInfo": {"hasNextPage": False, "endCursor": None}}}]
+                    if self.pattern != "repair-remove":
+                        threads.append({"id": "unrelated-thread", "isResolved": False, "isOutdated": False,
+                                        "comments": {"nodes": [], "pageInfo": {
+                                            "hasNextPage": False, "endCursor": None}}})
+                    pull["reviewThreads"]["nodes"] = threads
+                return result
+
+        fixture = Delta([demand("pr.repair-changed", PULL + "89")], "repair-start")
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        fixture.pattern = "repair-edit"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        delta = json.loads(fixture.posts[-1]["observation"])["changes"]["review"]
+        self.assertEqual(set(delta), {"threads"})
+        self.assertEqual([thread["id"] for thread in delta["threads"]], ["thread-1"])
+        self.assertEqual([comment["id"] for comment in delta["threads"][0]["comments"]], ["1"])
+        saved = json.loads(next(self.cursor.glob("repair-*.json")).read_text())["snapshot"]["review"]
+        self.assertEqual(len(saved["reviews"]), 2)
+        self.assertEqual(len(saved["threads"]), 2)
+        self.assertEqual(len(saved["threads"][0]["comments"]), 2)
+        fixture.pattern = "repair-remove"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        delta = json.loads(fixture.posts[-1]["observation"])["changes"]["review"]
+        self.assertEqual([(row["id"], row["removed"]) for row in delta["reviews"]], [("unrelated-review", True)])
+        thread, removed_thread = delta["threads"]
+        self.assertTrue(thread["isResolved"])
+        self.assertTrue(thread["isOutdated"])
+        self.assertEqual(thread["comments"][1]["id"], "2")
+        self.assertTrue(thread["comments"][1]["removed"])
+        self.assertEqual(removed_thread["id"], "unrelated-thread")
+        self.assertTrue(removed_thread["removed"])
+        self.assertNotIn("comments", removed_thread)
+        count = len(fixture.posts)
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(len(fixture.posts), count)
+
     def test_trunk_merge_replays_identically_after_restart(self):
         fixture = Fixture([demand("pr.merged", PULL + "17"), demand("pr.settled", PULL + "17")], "trunk")
         observer = self.watch.Observer(fixture, self.cursor)
