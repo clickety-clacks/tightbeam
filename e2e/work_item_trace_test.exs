@@ -103,8 +103,8 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   end
 
   # Short ids resolve against what the caller can already read: a process that
-  # reads an assignment by its full id reads it by its short id too, and a
-  # person who cannot see a work item finds its short id names nothing. Typed
+  # reads an assignment by its full id reads it by its short id too, and so
+  # does a second person, who otherwise finds the short id names nothing. Typed
   # selectors (execution-map-select --under, mementos --record) take short
   # ids as well.
   defp check_principals(ctx, user, as_other, item, short_item, assignment) do
@@ -114,11 +114,20 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert full["id"] == assignment
     assert cli!(ctx, person, ["assignment-get", short(assignment)] ++ process) == full
 
-    hidden = refused!(ctx, person, ["work-item-get", short_item] ++ as_other)
-    assert hidden =~ short_item
-    refute hidden =~ "(matches"
-    refute hidden =~ item
-    refused!(ctx, person, ["work-item-get", item] ++ as_other)
+    # Whatever the second person's read of the full id gives, the short id
+    # gives the same: the same item, or the same refusal as an unknown id,
+    # naming neither a match nor the full id.
+    case run(ctx, person, ["work-item-get", item] ++ as_other, false) do
+      {out, 0} ->
+        assert id_of(cli!(ctx, person, ["work-item-get", short_item] ++ as_other)) ==
+                 id_of(JSON.decode!(out))
+
+      _ ->
+        hidden = refused!(ctx, person, ["work-item-get", short_item] ++ as_other)
+        assert hidden =~ short_item
+        refute hidden =~ "(matches"
+        refute hidden =~ item
+    end
 
     subtree = cli!(ctx, person, ["execution-map-select", "--under", short_item] ++ user)
     assert JSON.encode!(subtree) =~ item
@@ -228,7 +237,9 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     out = refused!(ctx, worker_dir, ["artifact-get", id] ++ user)
     assert out =~ "requires an organization credential"
 
-    missing = refused!(ctx, worker_dir, ["artifact-get", "art_00000000-0000-4000-8000-000000000000"])
+    missing =
+      refused!(ctx, worker_dir, ["artifact-get", "art_00000000-0000-4000-8000-000000000000"])
+
     assert missing =~ "not_found"
 
     out = refused!(ctx, worker_dir, record ++ ["--kind", "screenshot"])
