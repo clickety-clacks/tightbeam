@@ -12,6 +12,7 @@ defmodule AntigravityFirstSignInRuntime do
 
   alias Tightbeam.{Credentials, DB, Devices, Gateway, Homes, Placement}
   alias Tightbeam.{ProviderAccounts, Rules, Schema}
+  alias Tightbeam.Harness.Antigravity
   alias Tightbeam.Harness.Antigravity.Target
   alias Tightbeam.Wire.Router
 
@@ -79,6 +80,7 @@ defmodule AntigravityFirstSignInRuntime do
             route <- [:added_account, :machine_default],
             before <- [:nothing, :failed_attempt] do
           signs_in!(db, port, machine, machine_base, route, before)
+          if route == :machine_default, do: lists_models!(config, machine, machine_base)
         end
       after
         Supervisor.stop(listener)
@@ -155,6 +157,23 @@ defmodule AntigravityFirstSignInRuntime do
         do: assert(mode(directory) == 0o700, "#{directory} is #{inspect(mode(directory))}")
   end
 
+  # The machine's own model-list check names no account. It must read the login
+  # home the sign-in above wrote to: the native profile holds no token.
+  defp lists_models!(config, machine, base) do
+    refute File.exists?(Path.join([base, "antigravity", "home", @token]))
+    ssh = if machine == "satellite", do: "satellite.invalid"
+
+    probe = %{
+      base_dir: base,
+      host_name: machine,
+      host_config: %{base_dir: base, ssh: ssh, cli_bin: config.cli_bin},
+      options: %{account_writer_config: config}
+    }
+
+    assert {:ok, [%{family: "gemini-4-neon", efforts: ["low", "high"]}]} =
+             Antigravity.fetch_catalog(probe)
+  end
+
   defp mode(path), do: File.stat!(path).mode &&& 0o777
 
   defp cli!(port, machine, base, args) do
@@ -178,17 +197,47 @@ defmodule AntigravityFirstSignInRuntime do
   end
 
   # The archive Google would serve, holding a stand-in `agy` whose `--login`
-  # leaves a token where the real one does.
+  # leaves a token where the real one does. Otherwise it answers ACP as agy
+  # 1.5.22 does: no session without the token, and with it the model options
+  # (cut down here to one model).
   defp release!(base) do
     dir = Path.join(base, "release")
     File.mkdir_p!(dir)
     agy = Path.join(dir, "antigravity")
 
     File.write!(agy, ~S"""
-    #!/bin/sh
-    set -eu
-    test "$*" = "--login --disable-telemetry"
-    printf '%s' synthetic-antigravity-token > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+    #!/usr/bin/python3 -I
+    import json, os, sys
+    token = os.path.join(os.environ["HOME"], ".gemini/antigravity-cli/antigravity-oauth-token")
+    if sys.argv[1:] == ["--login", "--disable-telemetry"]:
+        with open(token, "w") as stream:
+            stream.write("synthetic-antigravity-token")
+        sys.exit()
+    assert sys.argv[1:] == ["--disable-telemetry"], sys.argv
+    session = {
+        "sessionId": "synthetic-session",
+        "models": {"availableModels": [
+            {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+            {"modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)"}]},
+        "configOptions": [
+            {"id": "model", "type": "select", "currentValue": "gemini-4-neon",
+             "options": [{"value": "gemini-4-neon", "name": "Gemini Neon"}]},
+            {"id": "thought_level", "type": "select", "currentValue": "high",
+             "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]}]}
+    for line in sys.stdin:
+        message = json.loads(line)
+        if "id" not in message:
+            continue
+        reply = {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+        if message["method"] == "initialize":
+            reply["result"] = {"protocolVersion": 1, "agentCapabilities": {
+                "sessionCapabilities": {"close": {}}}}
+        elif message["method"] == "session/new" and os.path.exists(token):
+            reply["result"] = session
+        elif message["method"] == "session/new":
+            del reply["result"]
+            reply["error"] = {"code": -32000, "message": "Authentication required"}
+        print(json.dumps(reply), flush=True)
     """)
 
     File.chmod!(agy, 0o755)
