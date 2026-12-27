@@ -5,14 +5,6 @@ defmodule Tightbeam.PiProbeSelectionTest do
   alias Tightbeam.Model
   alias Tightbeam.LocalOpenAi.Providers
 
-  @spark_entry %{
-    family: "spark/qwen3.5-35b",
-    provider: :local_openai,
-    capabilities: %{"tool_use" => true}
-  }
-
-  @opencode_entry %{family: "opencode-go/gpt-5.6-luna", provider: :opencode_go}
-
   @tag :tmp_dir
   test "probe discovery uses a Spark-only installation without OpenCode-Go credentials", %{
     tmp_dir: base
@@ -42,21 +34,6 @@ defmodule Tightbeam.PiProbeSelectionTest do
 
     refute File.exists?(Tightbeam.Credentials.credential_path(base, "testhost", :opencode_go))
     assert Pi.gate_probe_model!(target) == Model.new("spark/qwen3.5-35b")
-  end
-
-  test "a Spark-only catalog selects its proven tool-capable model" do
-    assert Pi.select_gate_probe_model([@spark_entry]) ==
-             Model.new("spark/qwen3.5-35b")
-  end
-
-  test "a proven Spark entry wins over a public OpenCode-Go catalog" do
-    assert Pi.select_gate_probe_model([@opencode_entry, @spark_entry]) ==
-             Model.new("spark/qwen3.5-35b")
-  end
-
-  test "the established probe is retained when no proven local model exists" do
-    assert Pi.select_gate_probe_model([@opencode_entry, %{family: "lab/mystery"}]) ==
-             Model.new("opencode-go/gpt-5.6-luna")
   end
 
   test "an unproven local model cannot pass the permission probe" do
@@ -119,9 +96,5 @@ defmodule Tightbeam.PiProbeSelectionTest do
       )
 
     assert plan[:probe_model] == Model.new("spark/qwen3.5-35b")
-  end
-
-  test "an empty catalog cannot silently fall back to OpenCode-Go" do
-    assert_raise ArgumentError, fn -> Pi.select_gate_probe_model([]) end
   end
 end

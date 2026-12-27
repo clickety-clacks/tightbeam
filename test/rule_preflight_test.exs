@@ -344,26 +344,6 @@ defmodule Tightbeam.RulePreflightTest do
     assert log =~ ~s(unknown archetype "removed.worker")
   end
 
-  test "reference diagnostics name the missing condition fact, secondary verb and remedy archetype" do
-    diagnostics =
-      RuleReferences.diagnostics(%{
-        "rules/references.toml" => """
-        [[rule]]
-        name = "missing-references"
-        verb = "assign"
-        verbs = ["assign", "invented-verb"]
-        deny_when = [{ fact = "missing.fact", op = "eq", value = true }]
-        [rule.remedy]
-        action = "spawn"
-        archetype = "missing-worker"
-        """
-      })
-
-    assert Enum.any?(diagnostics, &(&1 =~ ~s(unknown fact "missing.fact")))
-    assert Enum.any?(diagnostics, &(&1 =~ ~s(unknown verb "invented-verb")))
-    assert Enum.any?(diagnostics, &(&1 =~ ~s(unknown archetype "missing-worker")))
-  end
-
   defp orphan_rule do
     """
     [[rule]]

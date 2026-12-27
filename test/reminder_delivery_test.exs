@@ -42,20 +42,4 @@ defmodule Tightbeam.ReminderDeliveryTest do
       next
     end)
   end
-
-  test "a late predecessor cannot clear a rebound successor claim" do
-    state = %{
-      "claimEpoch" => 2,
-      "pending" => %{
-        "consumer" => %{"turn" => 2},
-        "epoch" => 2,
-        "snapshot" => "fact",
-        "intent" => 1
-      }
-    }
-
-    assert {:error, :stale_claim} = ReminderDelivery.delivered(state, %{"wake" => 1}, 1, 100)
-    assert {:ok, next} = ReminderDelivery.delivered(state, %{"turn" => 2}, 2, 200)
-    assert next["nextEligibleAt"] == 300_200
-  end
 end

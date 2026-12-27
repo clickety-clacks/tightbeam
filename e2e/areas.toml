@@ -390,3 +390,12 @@ paths = [
   "cli/src/cursor_*.rs",
   "priv/harness_registry.json",
 ]
+
+[area.ordinary-user-permissions]
+paths = [
+  "e2e/ordinary_user_permissions_test.exs",
+  "lib/tightbeam/wire/router.ex",
+  "lib/tightbeam/state_resources.ex",
+  "lib/tightbeam/gateway.ex",
+  "lib/tightbeam/devices.ex",
+]

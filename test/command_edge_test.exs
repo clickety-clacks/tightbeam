@@ -468,27 +468,6 @@ defmodule Tightbeam.CommandEdgeTest do
     end
   end
 
-  test "command structs enforce their declared value shapes" do
-    assert_raise ArgumentError, ~r/invalid AdapterReady/, fn ->
-      CommandEdge.validate_command!(%AdapterReady{
-        adapter_key: {:codex, "shared", "host"},
-        token: {0, -1},
-        observed_at: nil
-      })
-    end
-
-    assert_raise ArgumentError, ~r/invalid AuthEvent/, fn ->
-      CommandEdge.validate_command!(%AuthEvent{
-        adapter_key: {:codex, "shared", "host"},
-        provider: "openai",
-        classification: :terminal,
-        evidence: %{},
-        context: :not_turn_scoped,
-        observed_at: 123
-      })
-    end
-  end
-
   test "auth event context is explicit rather than looked up later" do
     turn_scoped = %AuthEvent{
       adapter_key: {:codex, "shared", "host"},

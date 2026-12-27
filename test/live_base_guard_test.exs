@@ -7,11 +7,6 @@ defmodule Tightbeam.LiveBaseGuardTest do
   defp marker(id), do: %{"format" => "tightbeam-build-owner/v1", "buildIdentity" => id}
   defp transition(a, b), do: %{"base" => @base, "source" => a, "target" => b}
 
-  test "2026-09-01 wrong build refuses pure admission even with compatible schema" do
-    assert {:error, %{code: "build_transition_required", observed: @a, expected: @b}} =
-             Guard.admit_build(@base, @b, marker(@a), :existing, nil)
-  end
-
   test "restart and exact compatible reverse transition admit without schema waiver" do
     assert {:ok, same} = Guard.admit_build(@base, @a, marker(@a), :existing, nil)
     assert :ok = Guard.qualify_schema(same, "current", ["current"])

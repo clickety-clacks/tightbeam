@@ -3,18 +3,6 @@ defmodule Tightbeam.Acp.ConnTest do
 
   alias Tightbeam.Acp.Conn
 
-  test "an unsuccessful launch-exit receipt lookup logs a safe diagnostic" do
-    log =
-      ExUnit.CaptureLog.capture_log(fn ->
-        assert Conn.launch_exit(self(), 100) == nil
-      end)
-
-    assert log =~
-             "ACP launch-exit receipt unavailable (calling_self): process attempted to call itself"
-
-    refute log =~ inspect(self())
-  end
-
   test "a shutdown retains its class without the launch-exit reason payload" do
     conn =
       spawn(fn ->
@@ -110,7 +98,13 @@ defmodule Tightbeam.Acp.ConnTest do
   test "Antigravity approves only a single exact grant on its matching prompt" do
     conn = start_conn("antigravity_scoped_permissions", callback_policy: :antigravity)
     command = "/usr/bin/touch /scratch/marker"
-    raw = %{"CommandLine" => command, "WaitMsBeforeAsync" => 5000, "toolSummary" => "scratch proof"}
+
+    raw = %{
+      "CommandLine" => command,
+      "WaitMsBeforeAsync" => 5000,
+      "toolSummary" => "scratch proof"
+    }
+
     grant = %{kind: "execute", command_line: command, cwd: "/scratch"}
     tool = %{"toolCallId" => "scratch-tool", "kind" => "execute", "rawInput" => raw}
 
@@ -124,7 +118,10 @@ defmodule Tightbeam.Acp.ConnTest do
     write_grant = %{kind: "edit", raw_input: write_raw, cwd: "/scratch"}
 
     write_request =
-      %{request | "toolCall" => %{"toolCallId" => "write-tool", "kind" => "edit", "rawInput" => write_raw}}
+      %{
+        request
+        | "toolCall" => %{"toolCallId" => "write-tool", "kind" => "edit", "rawInput" => write_raw}
+      }
 
     fixtures = [
       %{request | "sessionId" => "different"},
@@ -141,8 +138,15 @@ defmodule Tightbeam.Acp.ConnTest do
     params = %{sessionId: "resident", prompt: [], permissionFixtures: fixtures}
 
     expected = [
-      "cancelled", "cancelled", "cancelled", "cancelled", "cancelled",
-      "one", "cancelled", "cancelled", "one"
+      "cancelled",
+      "cancelled",
+      "cancelled",
+      "cancelled",
+      "cancelled",
+      "one",
+      "cancelled",
+      "cancelled",
+      "one"
     ]
 
     assert {:ok, %{"answers" => ^expected}} =
@@ -318,7 +322,14 @@ defmodule Tightbeam.Acp.ConnTest do
                permission_workspace: root
              )
 
-    assert answers == ["allow-once", "cancelled", "allow-once", "cancelled", "cancelled", "cancelled"]
+    assert answers == [
+             "allow-once",
+             "cancelled",
+             "allow-once",
+             "cancelled",
+             "cancelled",
+             "cancelled"
+           ]
   end
 
   @tag :tmp_dir

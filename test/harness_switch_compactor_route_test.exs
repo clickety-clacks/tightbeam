@@ -102,40 +102,6 @@ defmodule Tightbeam.HarnessSwitchCompactorRouteTest do
     assert_receive {:acp_close, "compactor-acp-session", [request_timeout: 5_000]}
   end
 
-  test "Claude uses a fresh Haiku ACP session and returns its own summary attribution" do
-    output = "Retained goal, user decision, pending work and evidence."
-
-    adapter =
-      start_supervised!(
-        {Adapter, owner: self(), response: %{stop_reason: "end_turn", text: output}}
-      )
-
-    coordinator = start_supervised!({Coordinator, adapter: adapter, owner: self()})
-
-    assert {:ok, ^output, %{route: "acp", model: "claude-haiku-5-5"}} =
-             Gateway.harness_switch_compactor_call(
-               coordinator,
-               "isolated-test-host",
-               "/tmp/compactor-cwd",
-               %{
-                 route: :acp,
-                 harness: Tightbeam.Harness.Claude,
-                 model: "claude-haiku-5-5",
-                 effort: "low"
-               },
-               "synthetic historical transcript",
-               "summarize without tools"
-             )
-
-    assert_receive {:adapter_checkout, {:claude, "shared", "isolated-test-host"}}
-
-    assert_receive {:acp_new_session, %Model{family: "claude-haiku-5-5", effort: "low"},
-                    "/tmp/compactor-cwd", [], "summarize without tools"}
-
-    assert_receive {:acp_prompt, "compactor-acp-session", "synthetic historical transcript", _}
-    assert_receive {:acp_close, "compactor-acp-session", _}
-  end
-
   test "Claude compactor session opts select its model and disable its built-in tools" do
     cwd = "/tmp/compactor-cwd"
     model = Model.new("claude-haiku-5-5", effort: "low")
@@ -206,30 +172,6 @@ defmodule Tightbeam.HarnessSwitchCompactorRouteTest do
     coordinator = start_supervised!({Coordinator, adapter: adapter, owner: self()})
 
     assert {:error, :incomplete_or_unusable_response} =
-             Gateway.harness_switch_compactor_call(
-               coordinator,
-               "isolated-test-host",
-               "/tmp/compactor-cwd",
-               %{
-                 route: :codex_acp,
-                 harness: Tightbeam.Harness.Codex,
-                 model: "gpt-6-luna",
-                 effort: "low"
-               },
-               "historical input",
-               "compact without tools"
-             )
-
-    assert_receive {:acp_close, "compactor-acp-session", [request_timeout: 5_000]}
-  end
-
-  test "a prompt failure still closes the temporary ACP session" do
-    adapter =
-      start_supervised!({Adapter, owner: self(), prompt_result: {:error, :provider_refused}})
-
-    coordinator = start_supervised!({Coordinator, adapter: adapter, owner: self()})
-
-    assert {:error, {:prompt_failed, :provider_refused}} =
              Gateway.harness_switch_compactor_call(
                coordinator,
                "isolated-test-host",

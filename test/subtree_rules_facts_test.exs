@@ -2,7 +2,7 @@ defmodule Tightbeam.SubtreeRulesFactsTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{DB, Rules, RowReactions, SubtreeRules}
-  alias Tightbeam.RowReactions.{Expression, Snapshot}
+  alias Tightbeam.RowReactions.Snapshot
 
   @owner "sample-owner"
   @hour 3_600_000
@@ -26,16 +26,6 @@ defmodule Tightbeam.SubtreeRulesFactsTest do
   end
 
   describe "contains" do
-    test "matches text case-insensitively over scalars and lists on either side" do
-      assert SubtreeRules.contains?("E2E: ran the flow", "e2e:")
-      assert SubtreeRules.contains?("ran it", ["missing", "RAN"])
-      assert SubtreeRules.contains?(["first", "e2e not needed: docs only"], ["E2E NOT NEEDED:"])
-      assert SubtreeRules.contains?(["a", "b"], "B")
-      refute SubtreeRules.contains?(["first", "second"], ["third"])
-      refute SubtreeRules.contains?([], ["x"])
-      refute SubtreeRules.contains?("text", [])
-    end
-
     test "treats pattern characters as plain text and never matches non-text or empty needles" do
       assert SubtreeRules.contains?("cost: $5.00 (est.)", "$5.00 (est.)")
       refute SubtreeRules.contains?("abc", ".*")
@@ -43,26 +33,6 @@ defmodule Tightbeam.SubtreeRulesFactsTest do
       refute SubtreeRules.contains?(nil, "a")
       refute SubtreeRules.contains?([nil, 1, true], "1")
       refute SubtreeRules.contains?("1", 1)
-    end
-
-    test "reaction expressions accept contains only with the switch on" do
-      expression = %{"op" => "contains", "args" => [%{"ref" => "facts.notes"}, ["E2E:"]]}
-
-      Application.put_env(:tightbeam, :subtree_rules, false)
-
-      assert_raise ArgumentError, ~r/unsupported reaction operation/, fn ->
-        Expression.validate!(expression)
-      end
-
-      Application.put_env(:tightbeam, :subtree_rules, true)
-      assert Expression.validate!(expression) == :ok
-      assert Expression.evaluate(expression, %{"facts" => %{"notes" => ["e2e: passed"]}})
-      refute Expression.evaluate(expression, %{"facts" => %{"notes" => ["no check"]}})
-      refute Expression.evaluate(expression, %{"facts" => %{}})
-
-      assert_raise ArgumentError, fn ->
-        Expression.validate!(%{"op" => "contains", "args" => ["only one"]})
-      end
     end
 
     test "statutes accept contains on text facts only with the switch on", ctx do

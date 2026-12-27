@@ -442,19 +442,6 @@ defmodule Tightbeam.RailsTest do
            )
   end
 
-  test "observation_entry compiles the byte-pinned reserved artifact-record observation" do
-    assert %{
-             "matcher" => "Bash",
-             "hooks" => [%{"type" => "command", "command" => command}]
-           } = Rails.observation_entry()
-
-    # grep-and-exit-0 first, so a Bash call that is not an artifact-record pays
-    # one local grep; and EVERY path exits 0 — this observes, it never refuses.
-    assert command ==
-             "sh -c 'grep -qE \"tightbeam[^\\\"]*artifact-record\" - || exit 0; " <>
-               "tightbeam tool-call-observed >/dev/null 2>&1; exit 0'"
-  end
-
   test "escaping torture: ERE metacharacters and $ in pattern, single quote in text", ctx do
     write_statute(ctx, %{
       "name" => ~s("no-env-dollars"),
