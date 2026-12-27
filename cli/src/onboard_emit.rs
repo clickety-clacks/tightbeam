@@ -41,6 +41,17 @@ impl Deliverable {
             Deliverable::RawTail { .. } => "raw_tail",
         }
     }
+
+    fn add_fields(&self, body: &mut serde_json::Value) {
+        match self {
+            Self::DeviceCode { url, code } => {
+                body["url"] = json!(url);
+                body["code"] = json!(code);
+            }
+            Self::SignInUrl { url } => body["url"] = json!(url),
+            Self::RawTail { tail } => body["rawTail"] = json!(tail),
+        }
+    }
 }
 
 /// The single machine-readable line an onboard ceremony prints to stdout for a relay to
@@ -62,24 +73,12 @@ pub(crate) fn structured_line(
         "machine": machine,
         "kind": deliverable.kind(),
     });
-    let object = body.as_object_mut().expect("json object");
-    match deliverable {
-        Deliverable::DeviceCode { url, code } => {
-            object.insert("url".to_owned(), json!(url));
-            object.insert("code".to_owned(), json!(code));
-        }
-        Deliverable::SignInUrl { url } => {
-            object.insert("url".to_owned(), json!(url));
-        }
-        Deliverable::RawTail { tail } => {
-            object.insert("rawTail".to_owned(), json!(tail));
-        }
-    }
+    deliverable.add_fields(&mut body);
     if let Some(wake_id) = wake_id {
-        object.insert("operatorWake".to_owned(), json!(wake_id));
+        body["operatorWake"] = json!(wake_id);
     }
     if let Some(delivery_file) = delivery_file {
-        object.insert("deliveryFile".to_owned(), json!(delivery_file));
+        body["deliveryFile"] = json!(delivery_file);
     }
     json!({ "onboardingDelivery": body }).to_string()
 }
@@ -137,23 +136,11 @@ pub(crate) fn delivery_file_json(
         "kind": deliverable.kind(),
         "mintedAtMs": minted_at_ms,
     });
-    let object = body.as_object_mut().expect("json object");
-    match deliverable {
-        Deliverable::DeviceCode { url, code } => {
-            object.insert("url".to_owned(), json!(url));
-            object.insert("code".to_owned(), json!(code));
-        }
-        Deliverable::SignInUrl { url } => {
-            object.insert("url".to_owned(), json!(url));
-        }
-        Deliverable::RawTail { tail } => {
-            object.insert("rawTail".to_owned(), json!(tail));
-        }
-    }
+    deliverable.add_fields(&mut body);
     if let Some(expires_at_ms) = expires_at_ms {
-        object.insert("expiresAtMs".to_owned(), json!(expires_at_ms));
+        body["expiresAtMs"] = json!(expires_at_ms);
     }
-    object.insert("notification".to_owned(), notification_json(notified));
+    body["notification"] = notification_json(notified);
     serde_json::to_string_pretty(&json!({ "onboardingDelivery": body })).expect("json serializes")
 }
 

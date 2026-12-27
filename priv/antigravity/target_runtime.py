@@ -206,14 +206,14 @@ def verify_settings(path):
     if "toolPermission" not in current:
         raise ValueError(f'{path} is missing required setting "toolPermission" (expected "strict")')
     tool_permission = current["toolPermission"]
-    if type(tool_permission) is not str or tool_permission != "strict":
+    if tool_permission != "strict":
         raise ValueError(
             f'{path} setting "toolPermission" must be "strict", got {json.dumps(tool_permission)}'
         )
 
     if "agentMode" in current:
         agent_mode = current["agentMode"]
-        if type(agent_mode) is not str or agent_mode != "":
+        if agent_mode != "":
             raise ValueError(
                 f'{path} setting "agentMode" must be "", got {json.dumps(agent_mode)}'
             )
@@ -221,7 +221,7 @@ def verify_settings(path):
     for key in ("allowNonWorkspaceAccess", "enableTerminalSandbox"):
         if key in current:
             value = current[key]
-            if type(value) is not bool or value is not False:
+            if value is not False:
                 raise ValueError(
                     f'{path} setting "{key}" must be false, got {json.dumps(value)}'
                 )

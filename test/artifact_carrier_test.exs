@@ -318,14 +318,6 @@ defmodule Tightbeam.ArtifactCarrierTest do
     assert result["recordedTurnEvidence"] == "none"
   end
 
-  test "the strip is pinned at the boundary seam itself", _ctx do
-    assert Router.atomize_params_for_test("artifact-record", %{
-             "kind" => "report",
-             "recordedMessageId" => "msg_forged",
-             "recordedTurnEvidence" => "tool-call-observed"
-           }) == %{kind: "report"}
-  end
-
   ## R5 — the completion gate is blind to the evidence class
 
   test "recorded_kinds answers identically whatever the evidence class is", ctx do

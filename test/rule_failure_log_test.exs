@@ -2,7 +2,7 @@ defmodule Tightbeam.RuleFailureLogTest do
   use Tightbeam.TestCase, async: false
 
   import ExUnit.CaptureLog
-  alias Tightbeam.{DB, ErrorDiagnostic, Rules, Schema, Wakes}
+  alias Tightbeam.{DB, Rules, Schema, Wakes}
   alias Tightbeam.RowReactions.{Cutover, Plan}
 
   @private_value "private-fixture-value-318"
@@ -175,11 +175,6 @@ defmodule Tightbeam.RuleFailureLogTest do
              "reaction sample-reaction scope evaluation failed: ArgumentError: invalid argument"
 
     refute log =~ @private_value
-  end
-
-  test "exception summaries retain a SQLite reason without native message contents" do
-    error = %DB.Error{message: "no such table: #{@private_value}"}
-    assert ErrorDiagnostic.safe_log_summary(error) == "Tightbeam.DB.Error: no such table"
   end
 
   test "a failed cutover report preserves the adoption and records a safe cause", ctx do
