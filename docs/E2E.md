@@ -620,3 +620,13 @@ errors, and the source and shared runner revisions. Use the samples and
 report to track trends across comparable runs. The workflow applies no
 performance thresholds and is separate from PR checks and release E2E.
 See [the adapter notes](../perf/README.md) for workloads and metric definitions.
+
+The CLI/gateway integration journey in `test/sentinel_subscriptions_test.exs`
+also runs Uncle Enzo's shipped `build-watch --once` against an isolated
+`/__chat/version` endpoint. It checks that publication and mismatched builds
+leave an assignment-linked wait pending, while an exact product/tag/commit
+match fires it once. Supplied verifier measurements exercise report custody,
+idempotent evidence dispatch, verdict/completion, and the owner's remaining
+open request and repair handoff for a remaining jump or an old browser asset.
+These supplied measurements test the recording workflow; they do not measure
+Chat scrolling or establish recovery on a deployment.
