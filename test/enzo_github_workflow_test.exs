@@ -266,18 +266,28 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
     assert %{"id" => _} =
              cli!(ctx, [
-               "sentinel", "subscribe", "--event", @prefix <> "issue.changed",
-               "--where", "repo=github.com/example/widget", "--where", "label=ready",
-               "--mode", "standing"
+               "sentinel",
+               "subscribe",
+               "--event",
+               @prefix <> "issue.changed",
+               "--where",
+               "repo=github.com/example/widget",
+               "--where",
+               "label=ready",
+               "--mode",
+               "standing"
              ])
 
     run!(ctx, "issues")
+
     assert {:ok, [[count]]} =
              DB.query(ctx.db, "SELECT count(*) FROM condition_facts WHERE kind=?1", [
                @prefix <> "issue.changed"
              ])
+
     assert count > 0
     run!(ctx, "issues")
+
     assert {:ok, [[^count]]} =
              DB.query(ctx.db, "SELECT count(*) FROM condition_facts WHERE kind=?1", [
                @prefix <> "issue.changed"
@@ -287,14 +297,21 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     # must not prevent a simultaneous issue text edit or reopen from posting.
     run!(ctx, "issues-edited")
     run!(ctx, "issues-reopened")
+
     assert {:ok, rows} =
              DB.query(ctx.db, "SELECT payload FROM condition_facts WHERE kind=?1", [
                @prefix <> "issue.changed"
              ])
+
     changes =
       for [payload] <- rows do
-        payload |> JSON.decode!() |> Map.fetch!("observation") |> JSON.decode!() |> Map.fetch!("change")
+        payload
+        |> JSON.decode!()
+        |> Map.fetch!("observation")
+        |> JSON.decode!()
+        |> Map.fetch!("change")
       end
+
     assert "edited" in changes
     assert "reopened" in changes
     refute "comment" in changes
@@ -305,74 +322,152 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
   test "issue intake resumes keyed creation and routes edits to the replacement owner", ctx do
     original = "Preserve my request and its original constraints"
     source = ~s({"id":4200,"url":"https://github.com/example/widget/issues/42"})
+
     create = [
-      "work-item-create", "--owner", "owner", "--key", "enzo:github.com:issue:4200",
-      "--title", "example/widget#42 Preserve my request",
-      "--memento", "uncle-enzo/github-issue=" <> source
+      "work-item-create",
+      "--owner",
+      "owner",
+      "--key",
+      "enzo:github.com:issue:4200",
+      "--title",
+      "example/widget#42 Preserve my request",
+      "--memento",
+      "uncle-enzo/github-issue=" <> source
     ]
+
     item = cli!(ctx, create)["id"]
     cli!(ctx, ["work-item-update", item, "--body", original])
 
     # A new CLI process after creation returns the original row, including body.
     assert cli!(ctx, create)["id"] == item
+
     assert %{"workItem" => %{"body" => ^original, "deliveryOwnerSessionKey" => nil}} =
              cli!(ctx, ["work-item-get", item])
 
-    cli!(ctx, ["work-item-handoff", "--work-item", item,
-               "--delivery-owner", "fixture-deliverator", "--brief", original])
+    cli!(ctx, [
+      "work-item-handoff",
+      "--work-item",
+      item,
+      "--delivery-owner",
+      "fixture-deliverator",
+      "--brief",
+      original
+    ])
+
     assert %{"workItem" => %{"deliveryOwnerSessionKey" => "fixture-deliverator"}} =
              cli!(ctx, ["work-item-get", item])
 
-    cli!(ctx, ["work-item-handoff", "--work-item", item,
-               "--delivery-owner", "fixture-reviewer", "--brief", original])
+    cli!(ctx, [
+      "work-item-handoff",
+      "--work-item",
+      item,
+      "--delivery-owner",
+      "fixture-reviewer",
+      "--brief",
+      original
+    ])
+
     assert cli!(ctx, create)["id"] == item
     detail = cli!(ctx, ["work-item-get", item])
     owner = detail["workItem"]["deliveryOwnerSessionKey"]
     assert owner == "fixture-reviewer"
-    update = ["wake", "--session", owner, "--key", item <> ":comment-70-v2:" <> owner,
-              "--prompt", "Edited question for " <> item <> ": preserve original constraints"]
+
+    update = [
+      "wake",
+      "--session",
+      owner,
+      "--key",
+      item <> ":comment-70-v2:" <> owner,
+      "--prompt",
+      "Edited question for " <> item <> ": preserve original constraints"
+    ]
+
     cli!(ctx, update)
     cli!(ctx, update)
+
     assert {:ok, [[1]]} =
-             DB.query(ctx.db,
+             DB.query(
+               ctx.db,
                "SELECT count(*) FROM wakes WHERE sessionKey=?1 AND prompt LIKE ?2",
-               [owner, "Edited question for " <> item <> "%"])
+               [owner, "Edited question for " <> item <> "%"]
+             )
+
     assert cli!(ctx, ["work-item-get", item])["workItem"]["body"] == original
 
     # Finish coordination, then reopen the same item with fresh custody.
     assert {:ok, cards} =
-             DB.query(ctx.db, "SELECT id,holderKey FROM assignments WHERE workItemId=?1 AND state='open'", [item])
+             DB.query(
+               ctx.db,
+               "SELECT id,holderKey FROM assignments WHERE workItemId=?1 AND state='open'",
+               [item]
+             )
+
     for [id, holder] <- cards do
-      cli!(session_context(ctx, holder), ["attest", id, "--kind", "completion", "--note", "Delivered"])
+      cli!(session_context(ctx, holder), [
+        "attest",
+        id,
+        "--kind",
+        "completion",
+        "--note",
+        "Delivered"
+      ])
     end
+
     attach(ctx, item, "github-issue-routed", ~s({"lastReopenId":90,"state":"open"}))
     cli!(ctx, ["work-item-close", item, "--reason", "completed"])
     # A replayed source request retains both completion and the consumed reopen
     # boundary. The scripted executive reads these before choosing to reopen.
     assert cli!(ctx, create)["id"] == item
     assert cli!(ctx, ["work-item-get", item])["workItem"]["state"] == "closed"
+
     assert metadata(ctx, item)["uncle-enzo/github-issue-routed"] ==
              [~s({"lastReopenId":90,"state":"open"})]
+
     cli!(ctx, ["work-item-reopen", item])
-    cli!(ctx, ["work-item-handoff", "--work-item", item,
-               "--delivery-owner", owner, "--brief", "Reopened question on the original request"])
+
+    cli!(ctx, [
+      "work-item-handoff",
+      "--work-item",
+      item,
+      "--delivery-owner",
+      owner,
+      "--brief",
+      "Reopened question on the original request"
+    ])
+
     assert cli!(ctx, create)["id"] == item
+
     assert %{"workItem" => %{"state" => "open", "body" => ^original}} =
              cli!(ctx, ["work-item-get", item])
+
     assert {:ok, [[1]]} =
-             DB.query(ctx.db, "SELECT count(*) FROM assignments WHERE workItemId=?1 AND holderKey=?2 AND state='open'", [item, owner])
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM assignments WHERE workItemId=?1 AND holderKey=?2 AND state='open'",
+               [item, owner]
+             )
   end
 
-  test "authorized issue comment retains its PR link through lost response and release edit", ctx do
+  test "authorized issue comment retains its PR link through lost response and release edit",
+       ctx do
     # Script the authorized delivery owner's documented actions against a
     # synthetic GitHub endpoint; this does not run an autonomous intake agent.
     marker = "<!-- uncle-enzo:github-issue:4200 -->"
     pr_body = marker <> "\nProposed change: " <> @pull <> "17"
-    published = pr_body <> "\nReleased in v2.3.1: https://github.com/example/widget/releases/tag/v2.3.1"
+
+    published =
+      pr_body <> "\nReleased in v2.3.1: https://github.com/example/widget/releases/tag/v2.3.1"
+
     env = [{"ENZO_FIXTURE_COMMENT_STORE", Path.join(ctx.root, "comments.json")} | ctx.env]
+
     api = fn args ->
-      System.cmd(Path.join(ctx.root, "bin/gh"), ["api" | args], cd: ctx.root, env: env, stderr_to_stdout: true)
+      System.cmd(Path.join(ctx.root, "bin/gh"), ["api" | args],
+        cd: ctx.root,
+        env: env,
+        stderr_to_stdout: true
+      )
     end
+
     endpoint = "repos/example/widget/issues/42/comments"
     assert {"[]\n", 0} = api.([endpoint])
 
@@ -382,8 +477,14 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     assert [%{"id" => 700, "body" => ^pr_body, "html_url" => permalink}] = JSON.decode!(readback)
 
     {updated, 0} =
-      api.(["repos/example/widget/issues/comments/700", "--method", "PATCH",
-            "--field", "body=" <> published])
+      api.([
+        "repos/example/widget/issues/comments/700",
+        "--method",
+        "PATCH",
+        "--field",
+        "body=" <> published
+      ])
+
     assert %{"id" => 700, "body" => ^published} = JSON.decode!(updated)
     {readback, 0} = api.([endpoint])
     assert [%{"id" => 700, "body" => ^published}] = JSON.decode!(readback)
