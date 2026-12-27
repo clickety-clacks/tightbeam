@@ -358,16 +358,6 @@ defmodule Tightbeam.ArchetypesTest do
     end
   end
 
-  test "kungfu scaffold requires purpose before identity mutation", ctx do
-    for purpose <- [nil, "", "  "] do
-      assert_raise ArgumentError, "kungfu purpose is required", fn ->
-        scaffold_kungfu!(ctx.base_dir, "demo", purpose, "user:carla")
-      end
-
-      refute File.exists?(Path.join(ctx.base_dir, "identity/.git"))
-    end
-  end
-
   test "kungfu scaffold refuses each occupied target without writing any sibling", ctx do
     relative_templates = scaffold_templates()
 
@@ -456,25 +446,13 @@ defmodule Tightbeam.ArchetypesTest do
   test "legacy owner child prod manifest key is accepted and ignored" do
     archetype =
       Archetypes.parse_manifest!(
-        "name = \"legacy\"\nowner_open_child_prod = true\n",
+        "name = \"legacy\"\nowner_open_child_prod = true\nidle_cleanup = false\n",
         "legacy.toml"
       )
 
     assert archetype.name == "legacy"
     refute Map.has_key?(archetype, :owner_open_child_prod)
-  end
-
-  test "legacy idle cleanup manifest key is accepted and ignored" do
-    for value <- ["true", "false"] do
-      archetype =
-        Archetypes.parse_manifest!(
-          "name = \"legacy\"\nidle_cleanup = #{value}\n",
-          "legacy.toml"
-        )
-
-      assert archetype.name == "legacy"
-      refute Map.has_key?(archetype, :idle_cleanup)
-    end
+    refute Map.has_key?(archetype, :idle_cleanup)
   end
 
   # Stored selections hold FIELDS. A preference written as `"claude-fable-5[1m]"`

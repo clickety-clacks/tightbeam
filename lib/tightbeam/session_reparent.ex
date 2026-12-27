@@ -238,7 +238,7 @@ defmodule Tightbeam.SessionReparent do
            assignment = params[:assignment_id]
            key = params[:idempotency_key]
 
-           with true <- valid_key?(key),
+           with true <- Idempotency.valid_key?(key),
                 true <- Enum.all?([child, parent], &(is_binary(&1) and &1 != "")),
                 true <- is_nil(assignment) or (is_binary(assignment) and assignment != ""),
                 [[owner]] <-
@@ -289,7 +289,7 @@ defmodule Tightbeam.SessionReparent do
     assignment = params[:assignment_id]
     key = params[:idempotency_key]
 
-    with true <- valid_key?(key),
+    with true <- Idempotency.valid_key?(key),
          true <- Enum.all?([child, parent], &(is_binary(&1) and &1 != "")),
          true <- is_nil(assignment) or (is_binary(assignment) and assignment != "") do
       fingerprint =
@@ -321,7 +321,7 @@ defmodule Tightbeam.SessionReparent do
     assignment = params[:assignment_id]
     key = params[:idempotency_key]
 
-    with true <- valid_key?(key),
+    with true <- Idempotency.valid_key?(key),
          true <- Enum.all?([child, parent], &(is_binary(&1) and &1 != "")),
          true <- is_nil(assignment) or (is_binary(assignment) and assignment != ""),
          {:ok, owner} <- active_caller_in_txn(txn, caller) do
@@ -721,9 +721,6 @@ defmodule Tightbeam.SessionReparent do
       }
     end)
   end
-
-  defp valid_key?(key),
-    do: is_binary(key) and String.trim(key) != "" and String.length(key) <= 200
 
   defp session_ref(nil), do: nil
   defp session_ref(key), do: "session:" <> key

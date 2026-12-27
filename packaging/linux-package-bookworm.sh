@@ -53,6 +53,8 @@ case "${1:-}" in
         } > _build/npm/toolchain.txt
       '
     cp "$scratch/source"/_build/npm/tightbeam-*.tgz "$scratch/source/_build/npm/toolchain.txt" "$output/"
+    mkdir -p "$output/e2e"
+    cp "$scratch/source"/_build/npm/e2e/* "$output/e2e/"
     cat "$output/toolchain.txt"
     printf '%s\n' "$source" > "$output/source-sha"
     (cd "$output" && sha256sum tightbeam-*.tgz source-sha toolchain.txt > SHA256SUMS)

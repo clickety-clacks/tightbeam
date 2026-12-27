@@ -320,7 +320,9 @@ Completion is not a request for review, and a verdict is not completion. Rules s
 
 ## Authority
 
-Work inside the approved outcome and its explicit constraints. The user decides genuine product choices, scope changes, trust roots and anything outside existing authority: `tightbeam operator-ask --question "..." --note "..." --assignment <id>` returns a `dr_` id; read the answer with `tightbeam decision-requests`.
+Work inside the approved outcome and its explicit constraints. The user decides genuine product choices, scope changes, trust roots and anything outside existing authority: `tightbeam operator-ask --question "..." --concise-ask "..." --note "..." --assignment <id>` returns a `dr_` id; read the answer with `tightbeam decision-requests`.
+
+Put the full ask in --question with all necessary context to make the decision. Supply --concise-ask with just the crisp ask itself, one or two sentences max. The field is optional, nullable and has no enforced length limit. The same distinction applies to tightbeam ask; decision-requests returns both fields.
 
 Write --question for a user who has not followed the work and knows none of its internal terminology. Use plain language. Explain what the product is trying to accomplish, what happened, why their decision is needed, what you recommend, and what each choice would change. Explain any unavoidable technical term. The user should understand the ask without opening a reference or requesting an explanation. Put technical detail, identifiers, evidence links, and history in --note. Include any fact essential to understanding the choice in the question itself; the note is supporting material. Preserve genuine user decisions versus routine owner bookkeeping.
 

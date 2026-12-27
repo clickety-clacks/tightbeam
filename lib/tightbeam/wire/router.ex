@@ -5374,7 +5374,7 @@ defmodule Tightbeam.Wire.Router do
     "memento-set" => ~w(record name values clear)a,
     "mementos" => ~w(record history name limit cursor)a,
     "ask" =>
-      ~w(assignment_id context idempotency_key params question reason role session_key target user_id verb)a,
+      ~w(assignment_id context idempotency_key params question concise_ask reason role session_key target user_id verb)a,
     "assign" =>
       ~w(effect_kind files holder_key idempotency_key mementos prompt reviews reviews_assignment_id role session_key subject succeeds_assignment_id parent_assignment_id work_item_id owner_user_id)a,
     "assignment-commitref-correct" =>
@@ -5431,7 +5431,7 @@ defmodule Tightbeam.Wire.Router do
     "onboard" =>
       ~w(provider phase kind machine lease_id reason source code callback_url owner_user_id account label)a,
     "operator-ask" =>
-      ~w(assignment assignment_id choices context deadline idempotency_key note options owner_user_id project question supersedes work_item work_item_id)a,
+      ~w(assignment assignment_id choices context deadline idempotency_key note options owner_user_id project question concise_ask supersedes work_item work_item_id)a,
     "operator-rule" =>
       ~w(decision harklight_answered_at harklight_message harklight_revision idempotency_key rationale reason request request_id response)a,
     "operator-withdraw" => ~w(idempotency_key reason request request_id)a,

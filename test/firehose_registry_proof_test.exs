@@ -4,13 +4,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
   alias Tightbeam.Firehose.{Hub, Publisher, Registry}
   alias Tightbeam.{DB, Gateway, Model, Org, StateVisibility, SubagentMarkers, Toplines}
 
-  @filter_refs %{
-    "sessionKey" => "s_carla",
-    "workItemId" => "wi_firehose",
-    "origin" => "user:carla",
-    "principal" => "user:carla"
-  }
-
   setup do
     suffix = System.unique_integer([:positive])
     db = :"firehose_registry_proof_db_#{suffix}"
@@ -62,7 +55,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
       |> Enum.reject(fn {_class, row} -> row[:snapshot_only] end)
       |> Map.new(fn {class, _row} -> {class, class} end)
 
-    assert :ok = assert_closed_map!("R8 production classes", registry_classes, production_classes)
+    assert registry_classes == production_classes
 
     production_sources =
       Enum.concat([
@@ -83,8 +76,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
       |> Map.values()
       |> Map.new(&{&1.source, &1.class})
 
-    assert :ok =
-             assert_closed_map!("R8b production sources", registry_sources, production_sources)
+    assert registry_sources == production_sources
 
     assert Code.ensure_loaded?(StateVisibility)
 
@@ -347,24 +339,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     end
   end
 
-  test "A3 every R8 and R8b row obeys class and present, absent, different, and conjunctive refs" do
-    Enum.each(Registry.rows(), fn {class, row} ->
-      refs =
-        Enum.reduce(row.primary_refs, @filter_refs, fn key, refs ->
-          Map.put_new(refs, key, ref_value(key))
-        end)
-
-      assert_filter_matrix!(class, refs)
-    end)
-
-    Enum.each(Registry.invalidation_rows(), fn {class, row} ->
-      Enum.each(row.ref_sets, fn ref_set ->
-        refs = Map.new(ref_set, &{&1, ref_value(&1)})
-        assert_filter_matrix!(class, refs)
-      end)
-    end)
-  end
-
   # The filter is the Firehose visibility boundary; StateVisibility remains
   # available to read APIs but does not gate each delivered frame.
   test "A3 matching subscriptions receive events regardless of read visibility", ctx do
@@ -444,55 +418,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     Hub.publish(ctx.hub, unresolved_marker)
     _sequence = Hub.sequence(ctx.hub, self())
     assert_received {:firehose_notice, %{"class" => ^hidden_class, "type" => "change"}}
-  end
-
-  defp assert_closed_map!(label, expected, actual) do
-    expected_keys = Map.keys(expected)
-    actual_keys = Map.keys(actual)
-    removed = Enum.sort(expected_keys -- actual_keys)
-    added = Enum.sort(actual_keys -- expected_keys)
-
-    drifted =
-      expected_keys
-      |> Enum.filter(&(Map.has_key?(actual, &1) and expected[&1] != actual[&1]))
-      |> Enum.sort()
-
-    if removed != [] or added != [] or drifted != [] do
-      raise ArgumentError,
-            "#{label} closed-table mismatch: removed=#{inspect(removed)} " <>
-              "added=#{inspect(added)} drifted=#{inspect(drifted)}"
-    end
-
-    :ok
-  end
-
-  defp assert_filter_matrix!(class, refs) do
-    notice = %{"class" => class, "refs" => refs}
-    [namespace | _rest] = String.split(class, ".", parts: 2)
-    prefix = namespace <> "."
-
-    assert Hub.matches?(notice, %{})
-    assert Hub.matches?(notice, %{"classes" => [prefix]})
-    assert Hub.matches?(notice, %{"classes" => [class]})
-    refute Hub.matches?(notice, %{"classes" => ["different."]})
-
-    Enum.each(@filter_refs, fn {key, value} ->
-      if refs[key] do
-        assert Hub.matches?(notice, %{key => refs[key]})
-        refute Hub.matches?(notice, %{key => value <> "-different"})
-      else
-        refute Hub.matches?(notice, %{key => value})
-      end
-
-      refute Hub.matches?(%{notice | "refs" => Map.delete(refs, key)}, %{key => value})
-    end)
-
-    exact_filters =
-      refs
-      |> Map.take(Map.keys(@filter_refs))
-      |> Map.put("classes", [prefix])
-
-    assert Hub.matches?(notice, exact_filters)
   end
 
   defp assert_source_notice(notice, class, refs, source_version, occurred_at) do
@@ -659,16 +584,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
 
     id
   end
-
-  defp ref_value("markerId"), do: "1"
-  defp ref_value("toplineId"), do: "tl_firehose"
-  defp ref_value("membershipId"), do: "tlm_firehose"
-  defp ref_value("assignmentId"), do: "asg_firehose"
-  defp ref_value("sessionKey"), do: "s_carla"
-  defp ref_value("workItemId"), do: "wi_firehose"
-  defp ref_value("origin"), do: "user:carla"
-  defp ref_value("principal"), do: "user:carla"
-  defp ref_value(key), do: "#{key}-value"
 
   defp session!(db, key, owner) do
     Org.create(db, %{

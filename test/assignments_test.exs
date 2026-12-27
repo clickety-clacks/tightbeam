@@ -3,7 +3,7 @@ defmodule Tightbeam.AssignmentsTest do
   alias Tightbeam.Model
 
   @session_identity_shape "session-identity-v1-0114"
-  @current_shape "holder-role-provenance-v1-0118"
+  @current_shape "decision-request-concise-ask-v1"
 
   alias Tightbeam.{
     Assignments,

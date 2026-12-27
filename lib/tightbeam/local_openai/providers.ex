@@ -85,7 +85,7 @@ defmodule Tightbeam.LocalOpenAi.Providers do
   def configured?(%{host_config: %{ssh: destination, base_dir: base_dir}} = target, name)
       when is_binary(destination) do
     with {:ok, ^name} <- validate_name(name),
-         {:ok, ssh} <- absolute_executable(target, "ssh") do
+         {:ok, ssh} <- Support.absolute_executable(target, "ssh") do
       match?({:ok, _}, remote_read_redacted(target, ssh, name, provider_path(base_dir, name)))
     else
       _ -> false
@@ -120,7 +120,7 @@ defmodule Tightbeam.LocalOpenAi.Providers do
       when is_binary(destination) do
     base_dir = Map.get(target.host_config, :base_dir) || Map.fetch!(target, :base_dir)
 
-    with {:ok, ssh} <- absolute_executable(target, "ssh"),
+    with {:ok, ssh} <- Support.absolute_executable(target, "ssh"),
          {:ok, files} <- remote_provider_files(target, ssh, providers_dir(base_dir)) do
       records =
         Enum.reduce(files, [], fn file, acc ->
@@ -390,21 +390,6 @@ defmodule Tightbeam.LocalOpenAi.Providers do
   defp result_shape(value) when is_list(value), do: :list
   defp result_shape(value) when is_map(value), do: :map
   defp result_shape(_value), do: :other
-
-  defp absolute_executable(container, name) do
-    find =
-      Map.get(container, :find_executable) ||
-        get_in(container, [:options, :find_executable]) ||
-        (&System.find_executable/1)
-
-    case find.(name) do
-      path when is_binary(path) ->
-        if Path.type(path) == :absolute, do: {:ok, path}, else: {:error, name}
-
-      _ ->
-        {:error, name}
-    end
-  end
 
   defp sh(%{options: %{sh: sh}}) when is_function(sh, 1), do: sh
   defp sh(%{sh: sh}) when is_function(sh, 1), do: sh

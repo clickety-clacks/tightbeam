@@ -1303,18 +1303,10 @@ defmodule Tightbeam.Harness.Pi do
     )
   end
 
-  defp absolute_executable(container, name) do
-    find =
-      Map.get(container, :find_executable) ||
-        get_in(container, [:options, :find_executable]) ||
-        (&System.find_executable/1)
-
-    case find.(name) do
-      path when is_binary(path) ->
-        if Path.type(path) == :absolute, do: {:ok, path}, else: :error
-
-      _ ->
-        :error
+  defp absolute_executable(target, name) do
+    case Support.absolute_executable(target, name) do
+      {:ok, path} -> {:ok, path}
+      {:error, _name} -> :error
     end
   end
 

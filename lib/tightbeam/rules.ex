@@ -3729,7 +3729,8 @@ defmodule Tightbeam.Rules do
     end
   end
 
-  defp gated_ref(call) do
+  @doc false
+  def gated_ref(call) do
     params = Map.fetch!(call, :params)
 
     params[:assignment_id] || params["assignment_id"] || params[:reviews_assignment_id] ||

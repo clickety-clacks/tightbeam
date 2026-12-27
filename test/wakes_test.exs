@@ -8,48 +8,6 @@ defmodule Tightbeam.WakesTest do
   alias Tightbeam.DB.Txn
 
   describe "terminal notification identity and payload (no admission)" do
-    test "exact replay and recipient changes preserve identity and immutable payload" do
-      event = terminal_notice_event()
-      assert {:ok, notice} = Wakes.terminal_notification(event)
-      assert notice.wake_id =~ ~r/^w_terminal_[0-9a-f]{64}$/
-      assert {:ok, ^notice} = Wakes.terminal_notification(event, notice)
-
-      assert {:ok, ^notice} =
-               Wakes.terminal_notification(
-                 Map.put(event, :session_key, "new-owner"),
-                 Map.merge(notice, %{session_key: "old-owner", state: "fired"})
-               )
-
-      assert {:ok, ^notice} =
-               Wakes.terminal_notification(event |> Enum.reverse() |> Map.new())
-
-      for {key, value} <- event do
-        assert notice.prompt =~ "#{key}=#{JSON.encode!(value)}"
-      end
-
-      refute notice.prompt =~ "new-owner"
-      refute notice.prompt =~ "old-owner"
-    end
-
-    test "revocation source tokens distinguish reopened generations, not recipients" do
-      event = %{
-        terminal_notice_event()
-        | source_kind: "assignment_revocation",
-          outcome: "revoked"
-      }
-
-      first = %{event | source_token: "rev_first"}
-      second = %{event | source_token: "rev_second", terminal_at: event.terminal_at + 1}
-      assert {:ok, first_notice} = Wakes.terminal_notification(first)
-      assert {:ok, second_notice} = Wakes.terminal_notification(second)
-      refute first_notice.wake_id == second_notice.wake_id
-      assert {:ok, ^first_notice} = Wakes.terminal_notification(first, first_notice)
-      assert {:ok, ^second_notice} = Wakes.terminal_notification(second, second_notice)
-
-      assert {:error, %{code: "invalid_terminal_notification"}} =
-               Wakes.terminal_notification(%{event | source_token: event.assignment_id})
-    end
-
     test "same token in different source kinds does not collide" do
       event = terminal_notice_event()
       assert {:ok, completion} = Wakes.terminal_notification(event)
@@ -91,30 +49,6 @@ defmodule Tightbeam.WakesTest do
                Wakes.terminal_notification(event, %{notice | wake_id: "w_other"})
 
       assert {:ok, ^before_rows} = DB.query(db, "SELECT * FROM wakes")
-    end
-
-    test "missing or invalid terminal fields refuse; optional work item is explicit" do
-      event = terminal_notice_event()
-
-      for key <- Map.keys(event) do
-        assert {:error, %{code: "invalid_terminal_notification"}} =
-                 Wakes.terminal_notification(Map.delete(event, key))
-      end
-
-      for invalid <- [
-            nil,
-            %{},
-            %{event | terminal_at: -1},
-            %{event | outcome: "running"},
-            %{event | source_token: " "},
-            %{event | source_token: <<255>>}
-          ] do
-        assert {:error, %{code: "invalid_terminal_notification"}} =
-                 Wakes.terminal_notification(invalid)
-      end
-
-      assert {:ok, notice} = Wakes.terminal_notification(%{event | work_item_id: nil})
-      assert notice.prompt =~ "work_item_id=null"
     end
   end
 

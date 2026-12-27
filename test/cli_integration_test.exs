@@ -223,6 +223,7 @@ defmodule Tightbeam.CliIntegrationTest do
       binary: binary,
       db: db,
       handlers: handlers,
+      artifact_blob_store: gateway_config[:artifact_blob_store],
       port: port,
       session: session,
       worker: worker,
@@ -2010,8 +2011,35 @@ defmodule Tightbeam.CliIntegrationTest do
     pinned = JSON.decode!(pinned)
     assert pinned["custody"] == "pinned"
     assert pinned["contentSha256"] == Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
-    {duplicate, 0} = run.(record)
+    # A second CLI capture must wait behind a busy store past GenServer's
+    # default five-second timeout, then reuse the first capture's pin.
+    store = ctx.artifact_blob_store
+    :ok = :sys.suspend(store)
+    duplicate_task = Task.async(fn -> run.(record) end)
+
+    try do
+      queued = fn queued, attempts ->
+        {:messages, messages} = Process.info(store, :messages)
+
+        if Enum.any?(messages, &match?({:"$gen_call", _, {:begin_upload, _}}, &1)) do
+          :ok
+        else
+          assert attempts > 0, "CLI upload never reached the store"
+          Process.sleep(20)
+          queued.(queued, attempts - 1)
+        end
+      end
+
+      queued.(queued, 250)
+      assert Task.yield(duplicate_task, 5_500) == nil
+    after
+      :sys.resume(store)
+    end
+
+    {duplicate, 0} = Task.await(duplicate_task, 10_000)
     assert JSON.decode!(duplicate)["contentSha256"] == pinned["contentSha256"]
+    {capacity, 0} = run.(["artifact-content-capacity"])
+    assert JSON.decode!(capacity)["usedBytes"] == byte_size(bytes)
 
     assert {:ok, _} =
              Tightbeam.Placement.register_host(ctx.db, "capture-fixture", %{

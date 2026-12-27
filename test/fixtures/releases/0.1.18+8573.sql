@@ -40,6 +40,7 @@ CREATE TABLE turns (
   thinkingLevel TEXT,
   modelContext  TEXT,
   harness    TEXT,
+  provider   TEXT,
   replyAttention INTEGER NOT NULL DEFAULT 0,
   status     TEXT NOT NULL DEFAULT 'queued'
              CHECK (status IN ('queued','running','delivered','canceled',
@@ -1362,6 +1363,11 @@ CREATE TABLE harklight_agent_captures (
   opId TEXT NOT NULL REFERENCES harklight_send_operations(opId),
   envelope TEXT NOT NULL,
   PRIMARY KEY(connectionId,eventId)
+);
+CREATE TABLE harklight_direct_conversations (
+  handle TEXT PRIMARY KEY REFERENCES harklight_wake_handles(handle),
+  connectionId TEXT NOT NULL,
+  account TEXT
 );
 CREATE TABLE harklight_wake_entries (
   handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
@@ -2902,6 +2908,13 @@ CREATE TABLE session_account_pins (
   pinnedAt INTEGER NOT NULL,
   pinnedBy TEXT
 );
+CREATE TABLE user_related_accounts (
+  userId TEXT NOT NULL REFERENCES users(userId),
+  service TEXT NOT NULL,
+  account TEXT NOT NULL,
+  isDefault INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (userId, service, account)
+);
 DELETE FROM sqlite_sequence;
 INSERT INTO sqlite_sequence VALUES('subagent_markers',0);
 INSERT INTO sqlite_sequence VALUES('messages',2);
@@ -3294,6 +3307,8 @@ CREATE INDEX runtime_changes_pending
 CREATE INDEX health_redelivery_pending ON health_redelivery_attempts(sourceHarness,sourceHost,sourceTurnSeq) WHERE redeliveryTurnSeq IS NULL AND cycleReleaseTurnSeq IS NULL;
 CREATE UNIQUE INDEX health_redelivery_cycle_release_turn ON health_redelivery_attempts(cycleReleaseTurnSeq) WHERE cycleReleaseTurnSeq IS NOT NULL;
 CREATE INDEX health_redelivery_cycle_release_pending ON health_redelivery_attempts(cycleReleaseCorrelation,sourceHarness,sourceHost) WHERE cycleReleaseCorrelation IS NOT NULL AND cycleReleaseTurnSeq IS NULL;
+CREATE INDEX harklight_send_operations_bound_handle
+  ON harklight_send_operations(handle,createdAt) WHERE state='bound';
 CREATE INDEX harklight_pending_supersedes_target
   ON harklight_pending_supersedes(senderId,messageId,opId);
 CREATE UNIQUE INDEX harklight_wake_follows_open
@@ -4007,6 +4022,9 @@ CREATE INDEX assignments_record_event_opener_order ON assignments(openedBySessio
 CREATE INDEX messages_record_event_ids ON messages(recordEventIds, sessionKey, seq, id) WHERE recordEventIds IS NOT NULL;
 CREATE INDEX messages_record_event_reply ON messages(replyToMessageId, sessionKey, seq, id) WHERE replyToMessageId IS NOT NULL;
 CREATE INDEX wakes_record_event_ids ON wakes(recordEventIds, wakeId) WHERE recordEventIds IS NOT NULL;
+CREATE INDEX messages_missing_human_sender ON messages(seq)
+  WHERE role='user' AND messageType IS NULL AND sender IS NULL
+;
 CREATE INDEX holder_prod_open_assignments
   ON assignments(state) WHERE state='open';
 CREATE INDEX holder_prod_settled_block

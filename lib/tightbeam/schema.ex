@@ -424,6 +424,7 @@ defmodule Tightbeam.Schema do
   # reachable from either predecessor.
   @session_custody_artifact_process_shape "session-custody-artifact-process-attribution-v1-0117"
   @attest_lifecycle_actor_shape "attest-lifecycle-actor-v1-0117"
+  @concise_ask_shape "decision-request-concise-ask-v1"
   @holder_role_shape "holder-role-provenance-v1-0118"
   @identity_publication_denial_diagnostic_previous_shape @artifact_origin_shape
   @identity_publication_denial_diagnostic_shape "identity-publication-denial-diagnostic-v1-019"
@@ -456,6 +457,7 @@ defmodule Tightbeam.Schema do
     @artifact_process_attribution_shape,
     @session_custody_artifact_process_shape,
     @attest_lifecycle_actor_shape,
+    @concise_ask_shape,
     @holder_role_shape,
     @evidence_release_shape,
     @decision_request_row_schema_shape,
@@ -2539,7 +2541,8 @@ defmodule Tightbeam.Schema do
      @session_custody_artifact_process_shape, {5, nil}},
     {:attest_lifecycle_actor, @session_custody_artifact_process_shape,
      @attest_lifecycle_actor_shape, {3, nil}},
-    {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
+    {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, nil}},
+    {:decision_request_concise_ask, @holder_role_shape, @concise_ask_shape, {1, 0}}
   ]
   @holder_prod_upgrade_phase :holder_prod_agent_pending_storage
   @recognition_upgrade_phase :recognition_data_format
@@ -3290,6 +3293,7 @@ defmodule Tightbeam.Schema do
             @artifact_process_attribution_shape,
             @session_custody_artifact_process_shape,
             @attest_lifecycle_actor_shape,
+            @concise_ask_shape,
             @holder_role_shape,
             @evidence_release_shape,
             @decision_request_row_schema_shape,
@@ -3463,6 +3467,7 @@ defmodule Tightbeam.Schema do
     :ok = ensure_wait_links_indexes(db)
     :ok = upgrade_attest_lifecycle_actor(db)
     :ok = upgrade_holder_role_v1(db)
+    :ok = upgrade_decision_request_concise_ask(db)
     :ok = Tightbeam.Projection.ensure_submitter_column(db)
     :ok = Tightbeam.Org.ensure_running_model_columns(db)
     :ok = Tightbeam.Schema.RouteIdentifiers.upgrade(db)
@@ -3708,7 +3713,7 @@ defmodule Tightbeam.Schema do
                [[@attest_lifecycle_actor_shape]] ->
                  :ok
 
-               [[@holder_role_shape]] ->
+               [[shape]] when shape in [@holder_role_shape, @concise_ask_shape] ->
                  :ok
 
                rows ->
@@ -3778,7 +3783,7 @@ defmodule Tightbeam.Schema do
                [[@attest_lifecycle_actor_shape]] ->
                  :ok
 
-               [[@holder_role_shape]] ->
+               [[shape]] when shape in [@holder_role_shape, @concise_ask_shape] ->
                  :ok
 
                rows ->
@@ -3809,7 +3814,7 @@ defmodule Tightbeam.Schema do
   def upgrade_holder_role_v1(db, opts \\ []) when is_list(opts) do
     case DB.transaction(db, fn txn ->
            case Txn.q(txn, "SELECT shape FROM schema_stamp") do
-             [[@holder_role_shape]] ->
+             [[shape]] when shape in [@holder_role_shape, @concise_ask_shape] ->
                :current
 
              [[@attest_lifecycle_actor_shape]] ->
@@ -3846,6 +3851,33 @@ defmodule Tightbeam.Schema do
       {:error, error} ->
         raise ShapeError,
           message: "incompatible_holder_role_v1: upgrade failed: #{Exception.message(error)}"
+    end
+  end
+
+  defp upgrade_decision_request_concise_ask(db) do
+    case DB.transaction(db, fn txn ->
+           case Txn.q(txn, "SELECT shape FROM schema_stamp") do
+             [[@holder_role_shape]] ->
+               :ok = Txn.exec(txn, "ALTER TABLE decision_requests ADD COLUMN conciseAsk TEXT")
+
+               Txn.q(txn, "UPDATE schema_stamp SET shape=?1, stampedAt=?2 WHERE shape=?3", [
+                 @concise_ask_shape,
+                 System.system_time(:millisecond),
+                 @holder_role_shape
+               ])
+
+               1 = Txn.changes(txn)
+               :ok
+
+             [[@concise_ask_shape]] ->
+               :ok
+
+             rows ->
+               raise ShapeError, message: "incompatible concise ask predecessor: #{inspect(rows)}"
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> raise error
     end
   end
 
@@ -4464,6 +4496,7 @@ defmodule Tightbeam.Schema do
                       @artifact_process_attribution_shape,
                       @session_custody_artifact_process_shape,
                       @attest_lifecycle_actor_shape,
+                      @concise_ask_shape,
                       @holder_role_shape,
                       @evidence_release_shape
                     ] ->
@@ -5511,7 +5544,8 @@ defmodule Tightbeam.Schema do
                  [[@artifact_process_attribution_shape]],
                  [[@session_custody_artifact_process_shape]],
                  [[@attest_lifecycle_actor_shape]],
-                 [[@holder_role_shape]]
+                 [[@holder_role_shape]],
+                 [[@concise_ask_shape]]
                ],
                do: process_actor_table_sql(object.name, object.sql),
                else: object.sql
@@ -5557,7 +5591,8 @@ defmodule Tightbeam.Schema do
            [[@artifact_process_attribution_shape]],
            [[@session_custody_artifact_process_shape]],
            [[@attest_lifecycle_actor_shape]],
-           [[@holder_role_shape]]
+           [[@holder_role_shape]],
+           [[@concise_ask_shape]]
          ],
          do: process_actor_table_sql(name, expected),
          else: expected
@@ -5610,6 +5645,7 @@ defmodule Tightbeam.Schema do
                  @artifact_process_attribution_shape,
                  @session_custody_artifact_process_shape,
                  @attest_lifecycle_actor_shape,
+                 @concise_ask_shape,
                  @holder_role_shape,
                  @evidence_release_shape,
                  @decision_request_row_schema_shape
@@ -5629,6 +5665,7 @@ defmodule Tightbeam.Schema do
           @artifact_process_attribution_shape,
           @session_custody_artifact_process_shape,
           @attest_lifecycle_actor_shape,
+          @concise_ask_shape,
           @holder_role_shape,
           @evidence_release_shape,
           @decision_request_row_schema_shape
@@ -5724,6 +5761,7 @@ defmodule Tightbeam.Schema do
           @artifact_process_attribution_shape,
           @session_custody_artifact_process_shape,
           @attest_lifecycle_actor_shape,
+          @concise_ask_shape,
           @holder_role_shape,
           @evidence_release_shape,
           @decision_request_row_schema_shape,
@@ -5753,6 +5791,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape
@@ -6649,7 +6688,8 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
-                    @holder_role_shape
+                    @holder_role_shape,
+                    @concise_ask_shape
                   ] ->
                # A stamped successor missing its required columns is corruption, not a
                # second opportunity to migrate an inferred shape.
@@ -6762,7 +6802,8 @@ defmodule Tightbeam.Schema do
                       @artifact_process_attribution_shape,
                       @session_custody_artifact_process_shape,
                       @attest_lifecycle_actor_shape,
-                      @holder_role_shape
+                      @holder_role_shape,
+                      @concise_ask_shape
                     ] ->
                  :ok
 
@@ -6814,7 +6855,8 @@ defmodule Tightbeam.Schema do
                    @artifact_process_attribution_shape,
                    @session_custody_artifact_process_shape,
                    @attest_lifecycle_actor_shape,
-                   @holder_role_shape
+                   @holder_role_shape,
+                   @concise_ask_shape
                  ] ->
               :current
 
@@ -6966,7 +7008,8 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
-                    @holder_role_shape
+                    @holder_role_shape,
+                    @concise_ask_shape
                   ] ->
                Tightbeam.EvidenceSchemaRelease.validate_in_txn!(txn)
 
@@ -7017,6 +7060,7 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
+                    @concise_ask_shape,
                     @holder_role_shape,
                     @evidence_release_shape
                   ] ->
@@ -7143,6 +7187,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape
@@ -7327,6 +7372,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape
@@ -7493,6 +7539,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape
            ] ->
@@ -7832,6 +7879,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape
            ] ->
@@ -7842,7 +7890,8 @@ defmodule Tightbeam.Schema do
              @session_custody_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
-             @holder_role_shape
+             @holder_role_shape,
+             @concise_ask_shape
            ],
            do: check_session_custody_shape(db),
            else: :ok
@@ -7891,9 +7940,9 @@ defmodule Tightbeam.Schema do
         this Tightbeam database was written by a different build.
 
           stamped: #{found}
-          this build: #{@holder_role_shape}
+          this build: #{@concise_ask_shape}
         This build upgrades databases written by Tightbeam 0.1.16 or newer, whose
-        stamps run from #{@artifact_process_attribution_shape} to #{@holder_role_shape}.
+        stamps run from #{@artifact_process_attribution_shape} to #{@concise_ask_shape}.
         A database written by an older release upgrades through a 0.1.16 or newer
         release first.
         No migration is defined for the stamped shape above. Keep the database
@@ -7908,7 +7957,7 @@ defmodule Tightbeam.Schema do
         this Tightbeam database carries MORE THAN ONE shape stamp.
 
           stamped: #{rows |> List.flatten() |> Enum.join(", ")}
-          this build: #{@holder_role_shape}
+          this build: #{@concise_ask_shape}
         Nothing in Tightbeam writes a second stamp, so this database was
         assembled by something else. Move it aside and let it be recreated.
         """
@@ -8053,6 +8102,7 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
+                    @concise_ask_shape,
                     @holder_role_shape,
                     @evidence_release_shape,
                     @decision_request_row_schema_shape,
@@ -8178,6 +8228,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape,
@@ -8215,6 +8266,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape,
@@ -8343,6 +8395,7 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
+                    @concise_ask_shape,
                     @holder_role_shape,
                     @evidence_release_shape,
                     @decision_request_row_schema_shape,
@@ -8530,6 +8583,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape,
@@ -8631,6 +8685,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape,
@@ -8674,6 +8729,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape,
@@ -8791,6 +8847,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape,
@@ -9059,6 +9116,7 @@ defmodule Tightbeam.Schema do
              @artifact_process_attribution_shape,
              @session_custody_artifact_process_shape,
              @attest_lifecycle_actor_shape,
+             @concise_ask_shape,
              @holder_role_shape,
              @evidence_release_shape,
              @decision_request_row_schema_shape,
@@ -9093,6 +9151,7 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
+                    @concise_ask_shape,
                     @holder_role_shape,
                     @evidence_release_shape,
                     @decision_request_row_schema_shape,
@@ -9140,6 +9199,7 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
+                    @concise_ask_shape,
                     @holder_role_shape,
                     @evidence_release_shape,
                     @decision_request_row_schema_shape,
@@ -9214,6 +9274,7 @@ defmodule Tightbeam.Schema do
                       @artifact_process_attribution_shape,
                       @session_custody_artifact_process_shape,
                       @attest_lifecycle_actor_shape,
+                      @concise_ask_shape,
                       @holder_role_shape,
                       @evidence_release_shape,
                       @decision_request_row_schema_shape,
@@ -9278,6 +9339,7 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
+                    @concise_ask_shape,
                     @holder_role_shape,
                     @evidence_release_shape,
                     @decision_request_row_schema_shape,
@@ -9387,7 +9449,8 @@ defmodule Tightbeam.Schema do
                    @artifact_process_attribution_shape,
                    @session_custody_artifact_process_shape,
                    @attest_lifecycle_actor_shape,
-                   @holder_role_shape
+                   @holder_role_shape,
+                   @concise_ask_shape
                  ] ->
               validate_artifact_process_schema!(
                 txn,
@@ -9642,6 +9705,7 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
+                    @concise_ask_shape,
                     @holder_role_shape,
                     @evidence_release_shape,
                     @decision_request_row_schema_shape,
@@ -9698,6 +9762,7 @@ defmodule Tightbeam.Schema do
                     @artifact_process_attribution_shape,
                     @session_custody_artifact_process_shape,
                     @attest_lifecycle_actor_shape,
+                    @concise_ask_shape,
                     @holder_role_shape,
                     @evidence_release_shape,
                     @decision_request_row_schema_shape

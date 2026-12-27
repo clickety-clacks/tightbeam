@@ -369,13 +369,13 @@ defmodule Tightbeam.Harness.Support do
                shell_quote(Enum.map_join(command, " ", &shell_quote/1))
              ]}
 
-        :error ->
-          {:error, {:executable_not_found, "ssh"}}
+        {:error, name} ->
+          {:error, {:executable_not_found, name}}
       end
     end
   end
 
-  defp absolute_executable(container, name) do
+  def absolute_executable(container, name) do
     find =
       Map.get(container, :find_executable) ||
         get_in(container, [:options, :find_executable]) ||
@@ -383,10 +383,10 @@ defmodule Tightbeam.Harness.Support do
 
     case find.(name) do
       path when is_binary(path) ->
-        if Path.type(path) == :absolute, do: {:ok, path}, else: :error
+        if Path.type(path) == :absolute, do: {:ok, path}, else: {:error, name}
 
       _ ->
-        :error
+        {:error, name}
     end
   end
 

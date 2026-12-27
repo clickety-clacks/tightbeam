@@ -17,7 +17,7 @@ try do
   marker = File.read!(Path.join(base, "build-owner.json"))
   alias Tightbeam.DeployReadiness, as: Ready
 
-  assert {:ok, [["holder-role-provenance-v1-0118"]]} =
+  assert {:ok, [["decision-request-concise-ask-v1"]]} =
            DB.query(db, "SELECT shape FROM schema_stamp")
 
   :ok =

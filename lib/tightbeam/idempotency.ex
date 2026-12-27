@@ -28,22 +28,23 @@ defmodule Tightbeam.Idempotency do
   );
   """
 
+  @lookup """
+    SELECT ownerUserId, operation, idempotencyKey, sessionKey
+    FROM wire_idempotency
+    WHERE ownerUserId = ?1 AND operation = ?2 AND idempotencyKey = ?3
+  """
+
   @spec ensure_schema(db()) :: :ok | {:error, term()}
   def ensure_schema(db \\ Tightbeam.DB), do: DB.execute(db, @ddl)
+
+  @doc false
+  def valid_key?(key),
+    do: is_binary(key) and String.trim(key) != "" and String.length(key) <= 200
 
   @doc "Prior result for this (owner, operation, key), or nil."
   @spec get(db(), String.t(), String.t(), String.t()) :: row() | nil
   def get(db \\ Tightbeam.DB, owner_user_id, operation, idempotency_key) do
-    {:ok, rows} =
-      DB.query(
-        db,
-        """
-          SELECT ownerUserId, operation, idempotencyKey, sessionKey
-          FROM wire_idempotency
-          WHERE ownerUserId = ?1 AND operation = ?2 AND idempotencyKey = ?3
-        """,
-        [owner_user_id, operation, idempotency_key]
-      )
+    {:ok, rows} = DB.query(db, @lookup, [owner_user_id, operation, idempotency_key])
 
     row_from_query(rows)
   end
@@ -51,16 +52,7 @@ defmodule Tightbeam.Idempotency do
   @doc "Prior result lookup inside an existing DB transaction."
   @spec get_in_txn(Txn.t(), String.t(), String.t(), String.t()) :: row() | nil
   def get_in_txn(%Txn{} = txn, owner_user_id, operation, idempotency_key) do
-    rows =
-      Txn.q(
-        txn,
-        """
-          SELECT ownerUserId, operation, idempotencyKey, sessionKey
-          FROM wire_idempotency
-          WHERE ownerUserId = ?1 AND operation = ?2 AND idempotencyKey = ?3
-        """,
-        [owner_user_id, operation, idempotency_key]
-      )
+    rows = Txn.q(txn, @lookup, [owner_user_id, operation, idempotency_key])
 
     row_from_query(rows)
   end
