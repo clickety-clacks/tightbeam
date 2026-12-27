@@ -2784,7 +2784,10 @@ def scenario_direct(w):
     delivers each answer and Chat, by a keyed plain wake or by `tightbeam
     harklight-capture`, as observed once for each installed binary, and the session is woken."""
     assert w.baseline, "direct-sends needs --baseline-agent-binary: the other Agent of the support window"
-    older, newer = sorted({os.path.realpath(w.agent), os.path.realpath(w.baseline)}, key=lambda b: agent_version(w, b))
+    # Unstamped target builds can report the same version as the published baseline.
+    # Preserve baseline -> target on ties; a set would randomly turn that upgrade into a downgrade.
+    binaries = dict.fromkeys((os.path.realpath(w.baseline), os.path.realpath(w.agent)))
+    older, newer = sorted(binaries, key=lambda b: agent_version(w, b))
     for i, (name, flags) in enumerate((("direct-listeners", []), ("direct-shared-feed", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"]))):
         g = Gateway(w, name, flags + ["TIGHTBEAM_DEFAULT_HARNESS=pi", "TIGHTBEAM_DEFAULT_MODEL=fake/echo"])
         g.start()
