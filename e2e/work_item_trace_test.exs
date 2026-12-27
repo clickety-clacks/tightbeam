@@ -106,6 +106,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     check_principals(ctx, user, as_other, item, short_item, first)
     check_session_keys(ctx, user, as_other, worker, bare_worker, short_item)
     check_artifacts(ctx, user, as_other, lead, worker_dir, item, short_item)
+    check_scoped_reads(ctx, as_other, item)
     check_help(ctx)
     # Last: it seeds rows that share the item's and assignment's short ids.
     check_unknown_and_ambiguous_ids(ctx, user, item, first)
@@ -150,6 +151,43 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     assert cli!(ctx, person, record ++ ["assignment:#{short(assignment)}"] ++ user) ==
              cli!(ctx, person, record ++ ["assignment:#{assignment}"] ++ user)
+  end
+
+  # Where a read shows a person only what they can see, a short id counts only
+  # those rows. The second person's own work item shares its short id with a
+  # hidden copy of the owner's, and their own agent holds an assignment linked
+  # to no work item; each shortened read matches the full-id read.
+  defp check_scoped_reads(ctx, as_other, owners_item) do
+    person = ctx.sandbox.dir
+    mine = cli!(ctx, person, ["work-item-create", "--title", "Their work"] ++ as_other)["id"]
+    copy_row!(ctx, "work_items", "id", owners_item, short(mine) <> "-0000-4000-8000-00000000e2e1")
+
+    trace = fn id -> cli!(ctx, person, ["work-item-trace", id] ++ as_other) end
+    full = trace.(mine)
+    assert ids_in(full) =~ mine
+    assert ids_in(trace.(short(mine))) == ids_in(full)
+
+    agent = spawn!(ctx, "their agent", as_other)
+    assign = ["assign", "--subject", "Unlinked", "--session", agent] ++ as_other
+    unlinked = cli!(ctx, person, assign)["id"]
+    assert cli!(ctx, person, ["assignment-get", unlinked] ++ as_other)["workItemId"] == nil
+
+    select = fn id ->
+      cli!(ctx, person, ["execution-map-select", "--assignments", id] ++ as_other)
+    end
+
+    full = select.(unlinked)
+    assert ids_in(full) =~ unlinked
+    assert ids_in(select.(short(unlinked))) == ids_in(full)
+  end
+
+  # The full row ids a read names, in order of first appearance.
+  defp ids_in(result) do
+    ~r/(?:asg|wi)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/
+    |> Regex.scan(JSON.encode!(result))
+    |> List.flatten()
+    |> Enum.uniq()
+    |> Enum.join(" ")
   end
 
   # A short id that names no row is refused as an unknown id is today. One
