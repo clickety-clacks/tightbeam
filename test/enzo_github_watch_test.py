@@ -320,13 +320,111 @@ class WatchTest(unittest.TestCase):
     def test_repair_lost_ack_replays_same_occurrence_after_restart(self):
         fixture = RepairFixture([demand("pr.repair-changed", PULL + "89")], "repair-start")
         fixture.fail_post = True
-        self.assertFalse(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
         first = fixture.posts[0]
         fixture.fail_post = False
         self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
         self.assertEqual(fixture.posts, [first, first])
         self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
         self.assertEqual(fixture.posts, [first, first])
+
+    def test_thread_comments_inline_then_paginated_and_resolved(self):
+        class Threads(RepairFixture):
+            def graphql(self, query, **variables):
+                self.reads.append((query, variables))
+                comment = lambda number: {"id": str(number), "updatedAt": "2026-01-01T00:00:00Z",
+                                          "url": PULL + "89#discussion-" + str(number),
+                                          "pullRequestReview": {"id": "review-1", "commit": {"oid": HEAD}}}
+                if "node(id:" in query:
+                    self_outer.assertEqual(variables["cursor"], "page-2")
+                    return {"node": {"comments": {"nodes": [comment(2)],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None}}}}
+                result = super().graphql(query, **variables)
+                if "reviewThreads" in query:
+                    result["repository"]["pullRequest"]["reviewThreads"]["nodes"] = [{
+                        "id": "thread-1", "isResolved": self.pattern == "repair-green", "isOutdated": False,
+                        "comments": {"nodes": [comment(1)],
+                                     "pageInfo": {"hasNextPage": True, "endCursor": "page-2"}}}]
+                return result
+        self_outer = self
+        fixture = Threads([demand("pr.repair-changed", PULL + "89")], "repair-start")
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        changes = json.loads(fixture.posts[-1]["observation"])["changes"]
+        self.assertEqual([row["id"] for row in changes["review"]["threads"][0]["comments"]], ["1", "2"])
+        queries = [row[0] for row in fixture.reads if isinstance(row, tuple)]
+        self.assertEqual(sum("node(id:" in query for query in queries), 1)
+        self.assertTrue(all("body" not in query for query in queries))
+        fixture.pattern = "repair-green"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        review = json.loads(fixture.posts[-1]["observation"])["changes"]["review"]
+        self.assertTrue(review["threads"][0]["isResolved"])
+
+    def test_repair_post_outage_does_not_hold_up_checks_or_closure(self):
+        class Outage(RepairFixture):
+            def tightbeam_json(self, args):
+                if args[:2] == ["sentinel", "post"] and args[3] == PREFIX + "pr.repair-changed":
+                    super().tightbeam_json(args)
+                    raise OSError("repair post unavailable")
+                return super().tightbeam_json(args)
+
+            def rest(self, endpoint):
+                if "/issues/89/timeline" in endpoint and self.pattern != "repair-closed":
+                    return []
+                if self.pattern == "repair-closed" and endpoint.split("?")[0].endswith("/pulls/89"):
+                    return {"head": {"sha": HEAD2}, "base": {"ref": "release/2.x", "sha": MERGE},
+                            "state": "closed"}
+                return super().rest(endpoint)
+
+        scope = PULL + "89"
+        fixture = Outage([demand(kind, scope) for kind in
+                          ["pr.repair-changed", "pr.observed-checks-terminal", "pr.settled"]], "repair-green")
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertIn(PREFIX + "pr.observed-checks-terminal", [post["event"] for post in fixture.posts])
+        first = fixture.posts[0]
+        fixture.pattern = "repair-closed"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(fixture.posts[2], first)
+        self.assertEqual(fixture.posts[-1]["event"], PREFIX + "pr.settled")
+        self.assertEqual(json.loads(fixture.posts[-1]["observation"])["state"], "closed-unmerged")
+
+    def test_base_movement_does_not_repeat_conflict_or_claim_clearance(self):
+        class Moving(RepairFixture):
+            base_revision = MERGE
+            move_during_read = False
+
+            def graphql(self, query, **variables):
+                result = super().graphql(query, **variables)
+                metadata = result["repository"]["pullRequest"]
+                if "baseRefOid" in metadata:
+                    metadata["baseRefOid"] = self.base_revision
+                return result
+
+            def rest(self, endpoint):
+                result = super().rest(endpoint)
+                if endpoint.split("?")[0].endswith("/pulls/89"):
+                    result["base"]["sha"] = QUEUE if self.move_during_read else self.base_revision
+                return result
+
+        fixture = Moving([demand("pr.repair-changed", PULL + "89")], "repair-conflict")
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        fixture.base_revision = QUEUE
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(len(fixture.posts), 1)
+        fixture.base_revision = MERGE
+        fixture.move_during_read = True
+        fixture.pattern = "repair-start"
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(len(fixture.posts), 1)
+        fixture.move_during_read = False
+        self.assertTrue(self.watch.Observer(fixture, self.cursor).poll())
+        self.assertEqual(json.loads(fixture.posts[-1]["observation"])["changes"]["conflict"]["state"], "MERGEABLE")
+
+    def test_graphql_sends_numeric_number_but_literal_string_cursors(self):
+        runner = self.watch.Runner(None)
+        with unittest.mock.patch.object(runner, "_gh", return_value='{"data":{}}') as gh:
+            runner.graphql("query", number=89, cursor="001", owner="example")
+        self.assertEqual(gh.call_args.args[0], ["api", "graphql", "-f", "query=query",
+                                               "-F", "number=89", "-f", "cursor=001", "-f", "owner=example"])
 
     def test_trunk_merge_replays_identically_after_restart(self):
         fixture = Fixture([demand("pr.merged", PULL + "17"), demand("pr.settled", PULL + "17")], "trunk")
