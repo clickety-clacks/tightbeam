@@ -366,6 +366,28 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     assert await_turn(ctx, lead, notice)["content"] =~ ~s(outcome="completed")
     assert_arrived_once(ctx, lead, notice)
 
+    # Stage overlapping record references on the real delivered batch and its
+    # canceled members, while the packaged gateway is stopped. Terminal notices
+    # without linked work-item records legitimately have no event references.
+    carriers = "SELECT wakeId FROM turns WHERE sessionKey='#{lead}' AND wakeId IS NOT NULL"
+    members = "SELECT wakeId FROM wake_cancellations WHERE replacementWakeId IN (#{carriers})"
+    assert Substrate.query(ctx.base_dir, members) != []
+    client = SimClient.disconnect(ctx.client)
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn ->
+        sql =
+          "UPDATE messages SET recordEventIds='[\"z\",\"a\"]' WHERE sessionKey='#{lead}'; " <>
+            "UPDATE wakes SET recordEventIds='[\"b\",\"a\"]' WHERE wakeId IN (#{carriers}); " <>
+            "UPDATE wakes SET recordEventIds='[\"c\",\"b\"]' WHERE wakeId IN (#{members});"
+
+        {"", 0} = System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql])
+        :ok
+      end)
+
+    {:ok, client} = SimClient.reconnect(client)
+    ctx = %{ctx | client: client, sandbox: sandbox, gateway: sandbox.gateway}
+
     # Read the ordinary message and the delivered completion batch through
     # Chat's history endpoint. A schema restart must retain their event IDs.
     {:ok, history} = SimClient.history(ctx.client, lead)
@@ -374,7 +396,7 @@ defmodule Tightbeam.E2E.PlainWakeTest do
       Enum.find(history, &String.contains?(&1["content"], "terminal-child-owner-notification"))
 
     assert notice_message
-    assert notice_message["recordEventIds"] != []
+    assert notice_message["recordEventIds"] == ["a", "b", "c", "z"]
 
     for message <- history do
       ids = message["recordEventIds"]
