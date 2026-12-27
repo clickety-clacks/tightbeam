@@ -44,7 +44,7 @@ The route names a configured running-version endpoint, not a release page.
    `artifact-record --kind report --work-item <original> --produced-by-assignment <evidence> --title "<check result>" --path <report>`.
    Report target, expected and observed builds, observation times, actual coverage,
    before/after values, check source, result and missing evidence. File
-   `attest --assignment <evidence> --kind verdict --verdict <result> --note "<finding>" --memento uncle-enzo/github-evidence=<report ID>`,
+   `attest <evidence> --kind verdict --verdict <result> --note "<finding>" --memento uncle-enzo/github-evidence=<report ID>`,
    then a separate completion attest. Completion closes the check; the verdict
    answers whether the symptom recovered. The default completion notice wakes
    the accountable owner.
