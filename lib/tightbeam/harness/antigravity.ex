@@ -647,7 +647,12 @@ defmodule Tightbeam.Harness.Antigravity do
         %{case: "negative", envelope: %{}, expected: :skip}
       ],
       catalog_state: fn _case, base ->
-        %{base_dir: base, host_config: %{base_dir: base, ssh: nil}}
+        %{
+          base_dir: base,
+          host_name: "vector-host",
+          host_config: %{base_dir: base, ssh: nil},
+          options: %{}
+        }
       end,
       catalog_expected: %{
         "valid" => disabled,

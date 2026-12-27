@@ -41,9 +41,13 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
       unavailable(:adapter_exited)
   end
 
-  # An added account's login home when the check names one, else the native home.
-  defp sign_in_home(%{sign_in: %{}} = target), do: Support.sign_in_home(target, Antigravity.id())
-  defp sign_in_home(_target), do: nil
+  # The added account the check names, else the shared login. Either can live in
+  # a login home; a shared login without one launches from the native home.
+  defp sign_in_home(target) do
+    target
+    |> Map.put_new(:sign_in, %{"slot" => "shared"})
+    |> Support.sign_in_home(Antigravity.id())
+  end
 
   # Only the reason's class: an atom, or the tag of a tagged tuple. Never
   # adapter output, frames or paths.
