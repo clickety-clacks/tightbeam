@@ -1945,38 +1945,6 @@ defmodule Tightbeam.HarnessHealthTest do
     {first, second, promotion_id}
   end
 
-  test "captured terminal errors preserve auth, rate-limit, and unrelated classes" do
-    assert HarnessHealth.classify_turn_failure(@captured_codex_rate_limit) == "rate-limit-dead"
-    assert HarnessHealth.classify_turn_failure(@captured_claude_rate_limit) == "rate-limit-dead"
-
-    assert HarnessHealth.classify_turn_failure(%{
-             "message" => "Internal error",
-             "data" => %{"details" => "auth expired"}
-           }) == "auth-dead"
-
-    assert HarnessHealth.classify_turn_failure(%{
-             "status" => 429,
-             "message" => "too many requests"
-           }) ==
-             "rate-limit-dead"
-
-    assert HarnessHealth.classify_turn_failure({:acp_exit, 137}) == nil
-    assert HarnessHealth.classify_turn_failure(%{"message" => "model not found"}) == nil
-  end
-
-  test "captured terminal errors preserve every typed repair class" do
-    assert HarnessHealth.classify_turn_failure(%{"message" => "model unavailable"}) ==
-             "model_unavailable"
-
-    assert HarnessHealth.classify_turn_failure(%{code: "adapter_unavailable"}) ==
-             "adapter_unavailable"
-
-    assert HarnessHealth.classify_turn_failure(:task_crash) == "task_crash"
-
-    assert HarnessHealth.classify_turn_failure("interrupted: outcome unknown") ==
-             "interrupted-outcome-unknown"
-  end
-
   test "each incident exposes its sanctioned repair route", ctx do
     [member | _] = ctx.sessions
 

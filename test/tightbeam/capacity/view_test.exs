@@ -38,6 +38,23 @@ defmodule Tightbeam.Capacity.ViewTest do
              View.forecast(@account, %{Observation.empty() | sample: sample}, @now,
                history_error: "HISTORY_PERSISTENCE_ERROR"
              )
-  end
 
+    stale_sample = %{
+      sample
+      | observed_at: @now - :timer.hours(1),
+        subscription: %{observed_at: @now - :timer.hours(1), period_end_at: @now - 1}
+    }
+
+    stale_result = %{
+      status: "stale",
+      sample: stale_sample,
+      error: %{code: "UPSTREAM_RATE_LIMITED"}
+    }
+
+    stale_usage = View.usage(@account, stale_result, nil, true, @now)
+    assert stale_usage.summary.usage_freshness == "stale"
+    assert stale_usage.summary.usage_age_seconds == 3600
+    assert stale_usage.summary.subscription_status == "unknown"
+    assert stale_usage.summary.subscription_status_reason == "period_end_passed"
+  end
 end

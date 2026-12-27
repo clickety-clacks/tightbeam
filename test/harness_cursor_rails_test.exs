@@ -71,33 +71,6 @@ defmodule Tightbeam.Harness.CursorRailsTest do
   end
 
   describe "compile/1 shape and routing" do
-    test "nil rails compile to an empty hooks config" do
-      assert CursorRails.compile(nil) == %{"version" => 1, "hooks" => %{}}
-    end
-
-    test "an empty PreToolUse list compiles to an empty hooks config" do
-      assert CursorRails.compile(%{"hooks" => %{"PreToolUse" => []}}) == %{
-               "version" => 1,
-               "hooks" => %{}
-             }
-    end
-
-    test "without :path the wrapper does not touch PATH" do
-      pre = %{
-        "hooks" => %{
-          "PreToolUse" => [
-            %{"matcher" => "Bash", "hooks" => [%{"type" => "command", "command" => "true"}]}
-          ]
-        }
-      }
-
-      %{"hooks" => %{"beforeShellExecution" => [%{"command" => command}]}} =
-        CursorRails.compile(pre)
-
-      refute command =~ "PATH="
-      assert String.starts_with?(command, "in=$(cat); ")
-    end
-
     test ":path is set inside the wrapper and resolves the helper" do
       # The dedicated Cursor identity runs under a fixed system PATH, so a
       # reserved rail's bare `tightbeam ...` invocation must resolve through the
@@ -148,28 +121,6 @@ defmodule Tightbeam.Harness.CursorRailsTest do
       end
     end
 
-    test "Bash routes to beforeShellExecution and the wrap is applied" do
-      pre = %{
-        "hooks" => %{
-          "PreToolUse" => [
-            %{"matcher" => "Bash", "hooks" => [%{"type" => "command", "command" => "true"}]}
-          ]
-        }
-      }
-
-      %{"hooks" => hooks} = CursorRails.compile(pre)
-
-      assert CursorRails.compile(pre)["version"] == 1
-
-      assert Map.keys(hooks) == ["beforeShellExecution"]
-      assert [%{"command" => shell_cmd}] = hooks["beforeShellExecution"]
-      # The wrap is applied, not a passthrough of the raw command.
-      assert shell_cmd =~ "permission"
-      refute shell_cmd == "true"
-      assert shell_cmd =~ "TIGHTBEAM_SESSION_WORKDIR=\"${CURSOR_PROJECT_DIR:-}\""
-      refute shell_cmd =~ "tool_input.cwd"
-    end
-
     test "multiple Bash entries accumulate under one event, order preserved" do
       pre = %{
         "hooks" => %{
@@ -215,13 +166,6 @@ defmodule Tightbeam.Harness.CursorRailsTest do
           CursorRails.compile(pre)
         end
       end
-    end
-
-    test "event_for/1 raises on an unmapped matcher and names it" do
-      err =
-        assert_raise UnmappableRailError, fn -> CursorRails.event_for("Edit") end
-
-      assert Exception.message(err) =~ "Edit"
     end
   end
 

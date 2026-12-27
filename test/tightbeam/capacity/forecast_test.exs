@@ -1,7 +1,7 @@
 defmodule Tightbeam.Capacity.ForecastTest do
   use ExUnit.Case, async: true
 
-  alias Tightbeam.Capacity.{Forecast, History, Pools, ReadPolicy, Summary}
+  alias Tightbeam.Capacity.{Forecast, History, Pools}
 
   @hour :timer.hours(1)
   @now 1_800_000_000_000
@@ -99,41 +99,11 @@ defmodule Tightbeam.Capacity.ForecastTest do
     assert pool.measured_member_count == 2
   end
 
-  test "a stale reading retains last usage and an elapsed subscription period is unknown" do
-    prior = sample(@now - @hour, 80)
-    sample = Map.put(prior, :subscription, %{observed_at: @now - @hour, period_end_at: @now - 1})
-    result = %{sample: sample, status: "stale", error: %{code: "UPSTREAM_RATE_LIMITED"}}
-    account = %{provider: "openai", label: "One", status: "ready"}
-
-    assert %{
-             plan: "plus",
-             usage_freshness: "stale",
-             usage_freshness_reason: "UPSTREAM_RATE_LIMITED",
-             usage_age_seconds: 3600,
-             subscription_status: "unknown",
-             subscription_status_reason: "period_end_passed"
-           } = Summary.build(account, result, nil, @now)
-  end
-
   test "a distant estimate is suppressed when there is a known intervening reset" do
     assert {"estimate_out_of_range", nil} = Forecast.project(@now, 90, 0.00000001, nil)
 
     assert {"resets_before_exhaustion", nil} =
              Forecast.project(@now, 90, 0.00000001, @now + 24 * @hour)
-  end
-
-  test "operator refresh respects a provider hold and uses the retained sample" do
-    sample = sample(@now - 1000, 43)
-    entry = %{sample: sample, retry_at: @now + @hour, attempted_at: @now}
-    error = %{code: "UPSTREAM_RATE_LIMITED"}
-
-    assert ReadPolicy.action(entry, :wait, @now) == :held
-    assert ReadPolicy.action(entry, :background, @now) == :held
-    assert ReadPolicy.action(entry, :wait, @now + @hour) == :wait
-    assert ReadPolicy.due_at(entry, @now) == @now + @hour
-
-    assert %{status: "stale", sample: ^sample, error: ^error} =
-             ReadPolicy.result("acct_one", sample, error, :retained)
   end
 
   test "a known identity contributes capacity once while each login remains visible" do

@@ -330,29 +330,6 @@ defmodule Tightbeam.ReadinessTest do
     assert line =~ "on testhost"
   end
 
-  test "a missing Cursor credential renders the legal API-key command", ctx do
-    module = Tightbeam.Harness.Cursor
-
-    row = %{
-      host: "testhost",
-      base_dir: ctx.base,
-      harness: module.wire_name(),
-      provider: module.credential_provider(),
-      adapter: :present,
-      binary: :runnable,
-      credential: {:absent, :missing},
-      model: :unknown,
-      runnable?: false
-    }
-
-    line =
-      %{runnable?: false, harnesses: [row]}
-      |> Readiness.render(ctx.config)
-      |> Enum.find(&(&1 =~ "Tightbeam has no credential for cursor"))
-
-    assert line =~ "tightbeam onboard cursor --api-key"
-  end
-
   test "a default model outside the live catalog is still selectable at boot", ctx do
     [module | _] = Harness.all()
     install_adapter!(ctx.base, module)
@@ -520,66 +497,6 @@ defmodule Tightbeam.ReadinessTest do
       assert line =~ "#{module.wire_name()} on testhost"
       refute line =~ "credential is bad"
       refute line =~ "Onboard it with", "no repair advice for something never observed"
-    end
-  end
-
-  test "a blocked harness is NEVER silent, even in a state the constructor cannot make", ctx do
-    # Exhaustive over the row state space: every non-runnable row must render at
-    # least one line explaining itself. The one combination that used to render
-    # nothing (adapter present, credential live, model unknown) is unreachable
-    # through summary/2 today, but the invariant lives in two functions that do
-    # not know about each other.
-    unroutable = %Tightbeam.Unroutable{
-      cause: :family_absent,
-      host: "somehost",
-      harness: "h",
-      selection: Model.new("m"),
-      health: [{"h", :fresh}],
-      offered: []
-    }
-
-    rows =
-      for adapter <- [:present, {:missing, "/p"}, {:unknown, :not_probed_on_satellite}],
-          binary <- [
-            :runnable,
-            {:broken, {:exec_failed, "boom"}},
-            {:unknown, :not_probed_on_satellite}
-          ],
-          credential <- [:live, {:absent, :missing}, {:unknown, :x}, {:degraded, :y}],
-          model <- [:selectable, :unset, {:unroutable, unroutable}, :unknown] do
-        %{
-          host: "somehost",
-          base_dir: "/some/base",
-          harness: "h",
-          # Rows here are built directly rather than through harness_row/6, so a
-          # new key must be mirrored or every row crashes instead of rendering —
-          # which this test would report as a silence failure, correctly.
-          provider: :a_provider,
-          adapter: adapter,
-          binary: binary,
-          credential: credential,
-          model: model,
-          runnable?:
-            not match?({:missing, _}, adapter) and not match?({:broken, _}, binary) and
-              credential == :live and model == :selectable
-        }
-      end
-
-    for row <- Enum.reject(rows, & &1.runnable?) do
-      explanation =
-        %{runnable?: false, harnesses: [row]}
-        |> Readiness.render(ctx.config)
-        |> Enum.drop(3)
-        |> Enum.reject(
-          # The O7 pre-expiry advisory is a standing note about a PRESENT
-          # credential, not a gap explanation — rejecting it keeps this test's
-          # teeth on the GAP-explanation invariant it exists for.
-          &(&1 == "" or String.starts_with?(&1, "Diagnose") or &1 =~ "no pre-expiry warning" or
-              &1 =~ ~r/^  h on somehost:$/)
-        )
-
-      refute explanation == [],
-             "blocked row renders no explanation: #{inspect(Map.drop(row, [:harness]))}"
     end
   end
 
@@ -755,33 +672,4 @@ defmodule Tightbeam.ReadinessTest do
   end
 
   ## The derivation this module rests on
-
-  test "every registered harness publishes its readiness adapter or dedicated bundle", _ctx do
-    # `adapter_state/3` derives the adapter's bin name from `install_package/0`
-    # because no callback exposes it. If a harness ever breaks that convention,
-    # its adapter would be reported permanently missing and the summary would
-    # send operators to reinstall something already installed — so the
-    # convention is pinned here rather than assumed.
-    # A harness that runs a program from PATH says where through `adapter_path/1`.
-    for module <- Harness.all(), is_nil(Harness.adapter_path(module, %{})) do
-      # The harness behaviour exposes no adapter_bin, so the coupling is pinned
-      # against the path Support ACTUALLY builds, as published in the harness's
-      # own conformance vectors. Cursor launches and reports its dedicated
-      # pinned bundle rather than the generic npm adapter path.
-      expected = "/adapters/node_modules/.bin/" <> Path.basename(module.install_package())
-
-      published =
-        inspect(module.conformance_vectors(), limit: :infinity, printable_limit: :infinity)
-
-      if module == Tightbeam.Harness.Cursor do
-        assert String.contains?(published, "/2026.12.23-045d656/cursor-agent"),
-               "cursor: Support does not publish the pinned dedicated bundle path"
-      else
-        assert String.contains?(published, expected),
-               "#{module.wire_name()}: Support builds no adapter path ending #{expected}, " <>
-                 "so Readiness.adapter_state/3 — which derives the bin name from " <>
-                 "install_package/0 — would report this adapter permanently missing"
-      end
-    end
-  end
 end

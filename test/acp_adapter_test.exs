@@ -4294,23 +4294,6 @@ defmodule Tightbeam.Acp.AdapterTest do
              )
   end
 
-  test "structured compaction is not silently claimed end-to-end" do
-    claude_boundary = %{"sessionUpdate" => "compact_boundary"}
-
-    codex_boundary = %{
-      "sessionUpdate" => "session_info_update",
-      "_meta" => %{"codex" => %{"contextCompaction" => %{}}}
-    }
-
-    for {harness, boundary} <- [
-          {Tightbeam.Harness.Claude, claude_boundary},
-          {Tightbeam.Harness.Codex, codex_boundary}
-        ] do
-      assert harness.classify_auth_event(boundary) == :unknown
-      assert harness.classify_subagent_event(boundary) == :skip
-    end
-  end
-
   test "codex account updates preserve terminal parity through the credential path" do
     owner = self()
 

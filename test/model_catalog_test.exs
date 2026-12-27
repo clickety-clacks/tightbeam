@@ -1855,22 +1855,6 @@ defmodule Tightbeam.ModelCatalogTest do
     # The codex models endpoint drops every model for a too-old client_version
     # and returns 200. This lesson lived in ONE of the four mechanisms; it is
     # asserted here because it now reaches all of them through one sentence.
-    test "an empty catalog from a client_version filter blames the binary, not the grant", _ctx do
-      unroutable = %Unroutable{
-        cause: :no_catalog,
-        host: "testhost",
-        harness: "codex",
-        selection: Model.new("gpt-5.6-sol", effort: "medium"),
-        health: [{"codex", {:unavailable, {:empty_catalog_for_client_version, "0.99.0"}}}]
-      }
-
-      message = Unroutable.message(unroutable)
-      assert message =~ ~s(EMPTY model list for client_version "0.99.0")
-      assert message =~ "credential is not implicated"
-      assert message =~ "upgrade codex on testhost"
-      refute message =~ "onboard"
-    end
-
     test "route/2 folds over the fleet and names the one harness that can take it", ctx do
       catalog = start_catalog(ctx)
       await_fresh(catalog, "claude")

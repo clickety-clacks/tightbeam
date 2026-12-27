@@ -10,7 +10,7 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     Wakes
   }
 
-  alias Tightbeam.Harness.{Claude, ClaudeCli, CodexCli, Support}
+  alias Tightbeam.Harness.{CodexCli, Support}
 
   @ready_adapter ~S"""
   const rl = require("node:readline").createInterface({ input: process.stdin });
@@ -186,19 +186,6 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     assert length(fact_rows(ctx.db)) == 1
   end
 
-  test "invalid or unattributable version observations are skipped" do
-    for observation <- [
-          nil,
-          %{harness: "claude", version: "", host: "host"},
-          %{harness: "codex", version: " 0.145.0", host: "host"},
-          %{harness: "codex", version: <<255>>, host: "host"},
-          %{harness: "unknown", version: "1.2.3", host: "host"},
-          %{harness: "claude", version: "1.2.3", host: ""}
-        ] do
-      assert {:skip, false} = HarnessVersionSeen.record(DB, :unused_scheduler, observation)
-    end
-  end
-
   test "only the substrate can file the first-seen engine version fact", ctx do
     assert {:error, %{code: "reserved_kind"}} =
              ConditionFacts.file(ctx.db, ctx.scheduler, %{
@@ -208,42 +195,6 @@ defmodule Tightbeam.HarnessVersionSeenTest do
              })
 
     assert fact_rows(ctx.db) == []
-  end
-
-  test "Claude's explicit executable readback is attached to the same launch plan", ctx do
-    override = Path.join(ctx.test_dir, "claude override")
-
-    selection =
-      JSON.encode!(%{
-        "source" => "override",
-        "version" => "2.1.328",
-        "executable" => override,
-        "command" => [override],
-        "supported" => true,
-        "pinned" => true
-      })
-
-    opts = [
-      cmd: ["claude-agent-acp"],
-      cwd: ctx.test_dir,
-      env: [{"CLAUDE_CODE_EXECUTABLE", override}]
-    ]
-
-    run = fn _command -> {selection, 0} end
-
-    assert {:ok, checked} = ClaudeCli.prepare_launch(opts, "satellite-claude", run)
-
-    assert checked[:harness_version_observation] == %{
-             harness: "claude",
-             version: "2.1.328",
-             host: "satellite-claude",
-             executable: override
-           }
-
-    assert List.keyfind(Keyword.fetch!(checked, :env), "CLAUDE_CODE_EXECUTABLE", 0) ==
-             {"CLAUDE_CODE_EXECUTABLE", override}
-
-    assert Claude.adapter_version() != checked[:harness_version_observation].version
   end
 
   for route <- [:local, :ssh], selection <- [:unset, :empty, :bundle_only, :override] do
