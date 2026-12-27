@@ -88,6 +88,17 @@ details = [
   { name = "observation", description = "JSON with source identity, state and evidence." },
 ]
 
+[[sentinels.events]]
+name = "issue.changed"
+description = "A selected GitHub issue was observed or changed, including comments and reopening."
+details = [
+  { name = "repo", description = "Repository identity: github.com/owner/repository." },
+  { name = "label", description = "Repository selection label; removal does not stop tracking." },
+  { name = "scope", description = "Canonical GitHub issue URL." },
+  { name = "revision", description = "Stable identity of this observed occurrence." },
+  { name = "observation", description = "JSON with issue ID, change kind, source references and observed text/state." },
+]
+
 [[mementos]]
 name = "github-target"
 records = ["work_item", "assignment"]
