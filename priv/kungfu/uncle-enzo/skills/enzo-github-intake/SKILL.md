@@ -14,6 +14,8 @@ tightbeam sentinel subscribe --event uncle-enzo/github-watch/issue.changed \
 
 Subscribe before reading. Take the repository issue-event position, page through open issues with the label, then read events since that position to pick up intervening selections. Exclude pull requests. A label starts tracking. Removing it leaves the work item linked. Look for label events even when the label has since been removed or the issue has closed.
 
+A fresh `selected` observation includes `lastReopenId` and `commentRevisions` for history before selection. Use those values as the baseline for the first brief. Re-read the issue and compare current comment revisions against the baseline so questions added or edited since selection reach the owner. An offline label event sets the selection boundary when available. For already linked work, use the stored routed snapshot to reconcile after a restart or executive transfer.
+
 On a new executive, a missed turn, or watcher downtime, reconcile directly with GitHub. Use the last complete repository event position where available and page through current selections. Recover linked issues from `execution-map --origin all` and `work-item-get` under the same owning user, including closed items. Page through the issue timeline and comments, and compare them and the current issue with the last routed snapshot. Old facts can predate the subscription. GitHub can only return the history it still retains.
 
 ## Create, read and hand off
