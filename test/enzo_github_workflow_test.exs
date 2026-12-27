@@ -282,6 +282,22 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
              DB.query(ctx.db, "SELECT count(*) FROM condition_facts WHERE kind=?1", [
                @prefix <> "issue.changed"
              ])
+
+    # The real gh CLI reports a 304 with exit status 1. Unchanged comments
+    # must not prevent a simultaneous issue text edit or reopen from posting.
+    run!(ctx, "issues-edited")
+    run!(ctx, "issues-reopened")
+    assert {:ok, rows} =
+             DB.query(ctx.db, "SELECT payload FROM condition_facts WHERE kind=?1", [
+               @prefix <> "issue.changed"
+             ])
+    changes =
+      for [payload] <- rows do
+        payload |> JSON.decode!() |> Map.fetch!("observation") |> JSON.decode!() |> Map.fetch!("change")
+      end
+    assert "edited" in changes
+    assert "reopened" in changes
+    refute "comment" in changes
   end
 
   # This is a scripted operator following the shipped intake skill, not an
