@@ -222,7 +222,8 @@ defmodule Tightbeam.TerminalCredentialFailure do
                  "artifact-process-attribution-v1-015",
                  "session-custody-artifact-process-attribution-v1-0117",
                  "attest-lifecycle-actor-v1-0117",
-                 "holder-role-provenance-v1-0118"
+                 "holder-role-provenance-v1-0118",
+                 "decision-request-concise-ask-v1"
                ] ->
             readonly_views_from_conn(conn)
 

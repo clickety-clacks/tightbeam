@@ -507,6 +507,7 @@ pub enum Command {
         identity: Identity,
         target: Target,
         question: String,
+        concise_ask: Option<String>,
         assignment_id: Option<String>,
     },
     Answer {
@@ -522,6 +523,7 @@ pub enum Command {
     OperatorAsk {
         identity: Identity,
         question: String,
+        concise_ask: Option<String>,
         note: Option<String>,
         options: Option<Vec<String>>,
         project: Option<String>,
@@ -1634,12 +1636,15 @@ COMMANDS:
       An invalid explicit parent leaves the new assignment unlinked, without refusal.
       For assign/dispatch without a work item, an external process supplies
       --owner <user> for notices. Session callers retain their own attribution.
-  ask (--session <key> | --role <name> | --user <id>) --question <text> [--about <assignment>]
+  ask (--session <key> | --role <name> | --user <id>) --question <text> [--concise-ask <text>] [--about <assignment>]
   answer --request <dr_id> --answer <text>
   return --request <dr_id> --reason <text>
-  operator-ask --question <q> [--project <product>] (--assignment <asgId> | --work-item <wiId>)
+  operator-ask --question <q> [--concise-ask <text>] [--project <product>] (--assignment <asgId> | --work-item <wiId>)
                [--note <t>] [--options a,b,c] [--deadline <dur>] [--supersedes <dr_id>]
       File an owner-scoped operator decision request linked to existing work.
+      For ask and operator-ask, put the full ask and all decision context in --question.
+      Supply --concise-ask with just the crisp ask, one or two sentences max.
+      The concise ask is optional and has no enforced length limit.
       --project optionally records the product name for display.
   operator-rule <dr_id> (--decision <label> | --response <text>)
                 [--rationale <text>]
@@ -1657,7 +1662,7 @@ COMMANDS:
       Page open coordinator holds for the selected owner. Pass nextCursor verbatim
       as one argument. A null nextCursor means the page exhausted the visible rows.
   decision-requests [--status open|ruled|consumed|withdrawn|superseded|returned|all]
-      List decision requests visible to your principal.
+      List decision requests visible to your principal, including conciseAsk and the full question.
   decision-request --request <decisionRequestId>
       Read one decision request by complete id.
   assignment-stop-turn <assignmentId> --reason "<why>"
@@ -4673,10 +4678,11 @@ fn parse_flags(
             .flatten()
             .collect::<Vec<_>>();
             if parsed.positional.len() != 1 || targets.len() != 1 {
-                return Err("usage: tightbeam ask (--session <key> | --role <name> | --user <id>) --question <text> [--about <assignment>]".to_owned());
+                return Err("usage: tightbeam ask (--session <key> | --role <name> | --user <id>) --question <text> [--concise-ask <text>] [--about <assignment>]".to_owned());
             }
             Ok(Command::Ask {
                 identity: identity(flags)?,
+                concise_ask: nonempty(flags, "concise-ask"),
                 target: targets.into_iter().next().unwrap(),
                 question: nonempty(flags, "question")
                     .ok_or_else(|| "--question is required".to_owned())?,
@@ -4735,7 +4741,7 @@ fn parse_flags(
         }
         "operator-ask" => {
             if parsed.positional.len() != 1 {
-                return Err("usage: tightbeam operator-ask --question <q> [--project <product>] (--assignment <asgId> | --work-item <wiId>) [--note <t>] [--options a,b,c] [--deadline <dur>] [--supersedes <dr_id>]".to_owned());
+                return Err("usage: tightbeam operator-ask --question <q> [--concise-ask <text>] [--project <product>] (--assignment <asgId> | --work-item <wiId>) [--note <t>] [--options a,b,c] [--deadline <dur>] [--supersedes <dr_id>]".to_owned());
             }
             let question =
                 nonempty(flags, "question").ok_or_else(|| "--question is required".to_owned())?;
@@ -4757,6 +4763,7 @@ fn parse_flags(
                 .transpose()?;
             Ok(Command::OperatorAsk {
                 identity: identity(flags)?,
+                concise_ask: nonempty(flags, "concise-ask"),
                 question,
                 note: nonempty(flags, "note"),
                 options,

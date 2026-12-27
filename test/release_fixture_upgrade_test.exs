@@ -416,6 +416,9 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   defp assert_rows_after_upgrade(db, original, rows \\ &preserved_rows/1) do
     assert Map.delete(rows.(db), :close_reasons) == Map.delete(original, :close_reasons)
 
+    assert sqlite(db, "SELECT count(*) FROM decision_requests WHERE conciseAsk IS NOT NULL") ==
+             "0\n"
+
     expected_reasons =
       original[:close_reasons] || sqlite(db, "SELECT NULL FROM work_items ORDER BY id")
 
@@ -438,8 +441,21 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
 
     rows =
       Map.new(@preserved_tables, fn
-        "work_items" -> {"work_items", sqlite(db, "SELECT #{fields} FROM work_items")}
-        table -> {table, sqlite(db, "SELECT * FROM #{table}")}
+        "work_items" ->
+          {"work_items", sqlite(db, "SELECT #{fields} FROM work_items")}
+
+        "decision_requests" ->
+          prior_fields =
+            sqlite(
+              db,
+              "SELECT group_concat(name, ',') FROM pragma_table_info('decision_requests') WHERE name != 'conciseAsk'"
+            )
+            |> String.trim()
+
+          {"decision_requests", sqlite(db, "SELECT #{prior_fields} FROM decision_requests")}
+
+        table ->
+          {table, sqlite(db, "SELECT * FROM #{table}")}
       end)
 
     if sqlite(db, "SELECT name FROM pragma_table_info('work_items') WHERE name='closeReason'") !=

@@ -118,6 +118,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
       ~r/\AALTER TABLE decision_requests ADD COLUMN current(Raiser|Expecter)SessionKey TEXT REFERENCES sessions\(sessionKey\)\z/,
       ~r/\AALTER TABLE harklight_(wake_deliveries|wake_handles|send_operations) ADD COLUMN current(Recipient|Receiver)SessionKey TEXT REFERENCES sessions\(sessionKey\)\z/
     ],
+    {:stamp, "decision-request-concise-ask-v1"} => [
+      ~r/\AALTER TABLE decision_requests ADD COLUMN conciseAsk TEXT\z/
+    ],
     {:stamp, "attest-lifecycle-actor-v1-0117"} => [
       ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='attests'\z/
     ]
@@ -668,6 +671,13 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
              Enum.find(before, &(&1.name == :route_identifiers))
 
     assert :ok = DB.execute(db, "DROP TABLE subagent_markers_route_identifiers_v1")
+    # Earlier stamped migrations committed before the route rebuild failed.
+    # Reopen the owner as startup would, admitting that committed stamp.
+    stop_supervised!(DB)
+
+    base = Path.join(tmp, "base")
+    payload = Path.join(tmp, "tightbeam")
+    db = open_fixture(base, payload, Path.join(base, "state.db"))
     assert :ok = Schema.ensure_all(db)
     assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
   end
@@ -789,6 +799,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
              :harklight_account_identity,
              :harness_health,
              :harklight_briefing_multi_binding,
+             :decision_request_concise_ask,
              :turn_provider
            ] = Enum.map(steps, & &1.name)
 
@@ -956,7 +967,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert {"", 0} = System.cmd("sqlite3", ["-batch", "-bail", path, ".read \"#{fixture}\""])
 
     prepare_db.(path)
+    open_fixture(base, payload, path)
+  end
 
+  defp open_fixture(base, payload, path) do
     assert {stamp, 0} =
              System.cmd("sqlite3", ["-batch", "-bail", path, "SELECT shape FROM schema_stamp"])
 

@@ -52,7 +52,7 @@ defmodule Tightbeam.Wire.RouterTest do
     actionKey assignmentId consumedAt context currentExpecterSessionKey currentRaiserSessionKey
     deadlineAt deadlineWakeId decision
     effortGeneration expecterSessionKey expecterUserId id kind lineageRung options
-    ownerUserId parkWakeId question raiserId raiserSessionKey raisedAt rationale
+    ownerUserId parkWakeId question conciseAsk raiserId raiserSessionKey raisedAt rationale
     ruledAt ruledBy ruledViaSessionKey rulingFactId statuteName status withdrawnAt
     withdrawnBy withdrawnReason project projectAttribution projectUnresolvedReason
     workItemId associationStatus rowVersion
@@ -2143,7 +2143,7 @@ defmodule Tightbeam.Wire.RouterTest do
     exact_row = JSON.decode!(exact.resp_body)["result"]["decisionRequest"]
 
     parity_fields = ~w(
-      id kind status question options raiserId raiserSessionKey ownerUserId
+      id kind status question conciseAsk options raiserId raiserSessionKey ownerUserId
       assignmentId raisedAt deadlineAt decision rationale ruledBy
       ruledViaSessionKey ruledAt rulingFactId consumedAt rulingAttribution
     )

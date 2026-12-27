@@ -83,6 +83,10 @@ defmodule Tightbeam.HolderProdUpgradeTest do
              """)
 
     assert :ok = DB.execute(db, "DROP TRIGGER interrupt_bundle_upgrade")
+    # Admit earlier committed stamp transitions as a restarted owner would.
+    stop_supervised!(DB)
+    base = Path.join(tmp, "base")
+    db = open_fixture(base, Path.join(tmp, "tightbeam"), Path.join(base, "state.db"))
     assert :ok = Schema.ensure_all(db)
     assert_pinned_objects(db)
     assert :ok = Schema.ensure_all(db)
@@ -97,6 +101,10 @@ defmodule Tightbeam.HolderProdUpgradeTest do
     path = Path.join(base, "state.db")
     assert {"", 0} = System.cmd("sqlite3", ["-batch", "-bail", path, ".read \"#{@fixture}\""])
 
+    open_fixture(base, payload, path)
+  end
+
+  defp open_fixture(base, payload, path) do
     assert {stamp, 0} =
              System.cmd("sqlite3", ["-batch", "-bail", path, "SELECT shape FROM schema_stamp"])
 
