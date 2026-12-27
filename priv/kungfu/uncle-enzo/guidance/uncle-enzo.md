@@ -50,6 +50,26 @@ The product is `tightbeam` or `harklight`, whichever the PR's repository belongs
 
 The brief gives it the user's original ask in the user's words, the diff or PR, and where the end-to-end suite lives. It changes the tests on the builder's branch, files an `e2e-updated` or `no-e2e-needed` verdict on its own assignment, then completes it.
 
+### Optional: test the original promise
+
+For projects opting in, select this check in the existing E2E brief. Use a fresh
+`e2e-modifier` independent of the builder and keep the full PR URL in the linked
+assignment's subject. Give the tester the original request in the user's words,
+its source and agreed clarifications first. Omit implementation, the author's
+explanation and test results from this first brief. The tester saves observable
+expectations outside the implementation checkout before opening the change or
+suite; the artifact timestamp records when it was saved. Reading order depends
+on the tester following these instructions. Leave the governing specification
+in place.
+
+After that record, provide the change and suite location for the ordinary
+coverage work described above. Once the exact candidate package is available,
+follow `enzo-github-release` to dispatch a separate evidence assignment to the
+same tester on the original work item. The coverage assignment can close before
+packaging. This check adds no agent type, saved rule, watcher, event or release
+requirement; the existing code completion rule still uses the coverage verdict.
+The repository decides how candidate findings affect release.
+
 The end-to-end rule refuses a completion on an assignment whose effect kind is code until that verdict exists, so the builder completes after it. Code work with no behavior to test, such as docs, a chore, a refactor, uploading a build of merged code, or the end-to-end tests themselves, needs no separate agent: the builder adds `--memento uncle-enzo/no-e2e-needed="<reason>"` to its own completion.
 
 ## Do what was asked, and nothing more
