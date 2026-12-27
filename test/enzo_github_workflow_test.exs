@@ -371,7 +371,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     published = pr_body <> "\nReleased in v2.3.1: https://github.com/example/widget/releases/tag/v2.3.1"
     env = [{"ENZO_FIXTURE_COMMENT_STORE", Path.join(ctx.root, "comments.json")} | ctx.env]
     api = fn args ->
-      System.cmd("gh", ["api" | args], cd: ctx.root, env: env, stderr_to_stdout: true)
+      System.cmd(Path.join(ctx.root, "bin/gh"), ["api" | args], cd: ctx.root, env: env, stderr_to_stdout: true)
     end
     endpoint = "repos/example/widget/issues/42/comments"
     assert {"[]\n", 0} = api.([endpoint])
