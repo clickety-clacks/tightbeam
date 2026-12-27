@@ -1015,9 +1015,8 @@ defmodule Tightbeam.StateResources do
   end
 
   # A batch digest's turn also carries the record events of the wakes it
-  # replaced. They are read for all of a page's turns in one pass over
-  # wake_cancellations: that table has no index on replacementWakeId, so the
-  # per-message lookup this replaces scanned the whole table once per message.
+  # replaced. They are read for all of a page's turns in one indexed lookup
+  # on wake_cancellations.replacementWakeId, rather than one lookup per message.
   # The merged list is the same distinct, sorted list the per-message lookup
   # produced.
   defp with_replaced_wake_record_events(rows, txn) do
