@@ -630,7 +630,7 @@ defmodule Tightbeam.LaneManager do
       {:error, :lane_supervisor_unavailable}
   end
 
-  defp lane_opts(state, session_key, extra \\ []) do
+  defp lane_opts(state, session_key, extra) do
     [
       session_key: session_key,
       lane_manager: state.name,

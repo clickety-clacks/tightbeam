@@ -671,10 +671,10 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
           String.contains?(message, "model") and
               String.contains?(message, [
-               "model_not_found",
-               "not found",
-               "may not exist",
-               "do not have access"
+                "model_not_found",
+                "not found",
+                "may not exist",
+                "do not have access"
               ]) ->
             {:model_unavailable, result}
 
@@ -751,7 +751,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   defp binary_args(args), do: List.flatten(args)
 
-  defp run_cli(binary, args, harness, host_config, path, home, capture_limit, opts \\ []) do
+  defp run_cli(binary, args, harness, host_config, path, home, capture_limit, opts) do
     timeout_ms = Keyword.get(opts, :timeout_ms, 30_000)
     schema = Keyword.get(opts, :schema)
     capture_stdout? = Keyword.get(opts, :capture_stdout, false)
@@ -958,14 +958,14 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     end
   end
 
-  defp sanitize_excerpt(nil), do: nil
+  def sanitize_excerpt(nil), do: nil
 
-  defp sanitize_excerpt(value) do
+  def sanitize_excerpt(value) do
     value
     |> to_string()
     |> ErrorDiagnostic.redact_text()
     |> String.slice(0, @error_limit)
   end
 
-  defp diagnostic(reason), do: reason |> inspect() |> sanitize_excerpt()
+  def diagnostic(reason), do: reason |> inspect() |> sanitize_excerpt()
 end

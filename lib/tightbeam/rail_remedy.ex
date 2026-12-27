@@ -657,14 +657,8 @@ defmodule Tightbeam.RailRemedy do
     }
   end
 
-  defp bind_target(db, "assign", %{target: %{target_role: role}} = resolved) do
-    case Roles.resolve(db, role) do
-      {:ok, key, false} -> {:ok, Map.put(resolved, :bound_session, key)}
-      _ -> {:error, :unbound_role}
-    end
-  end
-
-  defp bind_target(db, "wake", %{target: %{target_role: role}} = resolved) do
+  defp bind_target(db, action, %{target: %{target_role: role}} = resolved)
+       when action in ["assign", "wake"] do
     case Roles.resolve(db, role) do
       {:ok, key, false} -> {:ok, Map.put(resolved, :bound_session, key)}
       _ -> {:error, :unbound_role}
