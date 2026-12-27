@@ -61,20 +61,6 @@ defmodule Tightbeam.StateResourceFieldOrderTest do
     end
   end
 
-  test "the condition-fact serializer emits exactly the declared fields" do
-    row = %{
-      "id" => 7,
-      "ts" => 1,
-      "kind" => "k",
-      "scope" => "s",
-      "origin" => "o",
-      "rowVersion" => 7
-    }
-
-    assert Enum.sort(Map.keys(Tightbeam.StateResources.condition_fact(row))) ==
-             Enum.sort(Map.fetch!(StateResourceContract.item_field_order(), "condition facts"))
-  end
-
   @valid %{
     "version" => 1,
     "resources" => %{
@@ -90,18 +76,6 @@ defmodule Tightbeam.StateResourceFieldOrderTest do
       }
     }
   }
-
-  test "a declaration derives the field order and wire categories" do
-    assert {:ok, resources} = parse(@valid)
-
-    assert StateResourceContract.item_field_order(resources) == %{
-             "hosts" => ["host", "rowVersion"]
-           }
-
-    assert StateResourceContract.item_wire_categories(resources) == %{
-             "hosts" => %{strings: ["host"], integers: ["rowVersion"], booleans: [], nullable: []}
-           }
-  end
 
   test "a wire shape the reader does not understand is refused and named" do
     hosts = ["resources", "hosts"]

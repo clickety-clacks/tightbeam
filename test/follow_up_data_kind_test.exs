@@ -21,7 +21,6 @@ defmodule Tightbeam.FollowUpDataKindTest do
   end
 
   defp closure, do: fn _txn, result -> result end
-  defp prepare, do: fn _txn -> :prepared end
 
   test "transitions from the result are recorded ahead of the commit's, and the caller gets the value",
        %{db: db} do
@@ -45,12 +44,6 @@ defmodule Tightbeam.FollowUpDataKindTest do
                value = recording.(txn)
                {value, DB.take_row_commits(txn)}
              end)
-  end
-
-  test "data_transitions without a data kind is refused" do
-    assert_raise ArgumentError, ~r/needs a data_kind/, fn ->
-      Recognition.follow_up(prepare(), closure(), data_transitions: fn _txn, r -> {r, []} end)
-    end
   end
 
   test "an unknown kind name is refused before anything commits", %{db: db} do

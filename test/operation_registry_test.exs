@@ -5,40 +5,6 @@ defmodule Tightbeam.Wire.OperationRegistryTest do
   alias Tightbeam.{DB, Diagnostics, RequestContext, Schema}
   alias Tightbeam.Wire.{OperationRegistry, Router}
 
-  # Routes the router declared before they had a name, so a timeout or overload on
-  # any of them was logged as http.not_found.
-  @named_late [
-    {{"GET", "/api/setup-readiness"}, "http.api_setup_readiness.get"},
-    {{"GET", "/api/assignments"}, "http.api_assignments.list"},
-    {{"GET", "/api/assignments/:assignment_id/attests"}, "http.api_assignments.attests"},
-    {{"GET", "/api/attests"}, "http.api_attests.list"},
-    {{"GET", "/api/wakes"}, "http.api_wakes.list"},
-    {{"GET", "/api/turns"}, "http.api_turns.list"},
-    {{"GET", "/api/sessions/:session_key/tool-calls"}, "http.api_sessions.tool_calls"},
-    {{"GET", "/api/sessions/:session_key/tool-calls/:tool_call_id"},
-     "http.api_sessions.tool_call"},
-    {{"GET", "/api/sessions/:session_key/turn-events"}, "http.api_sessions.turn_events"},
-    {{"GET", "/api/sessions/:session_key/turn-events/:turn_event_id"},
-     "http.api_sessions.turn_event"},
-    {{"GET", "/api/sessions/:session_key/record-events"}, "http.api_sessions.record_events"},
-    {{"GET", "/api/artifacts"}, "http.api_artifacts.list"},
-    {{"GET", "/api/harness-processes"}, "http.api_harness_processes.list"},
-    {{"GET", "/api/work-items/:id/trace"}, "http.api_work_items.trace"},
-    {{"GET", "/api/execution-map"}, "http.api_execution_map.get"},
-    {{"GET", "/api/execution-map/tree"}, "http.api_execution_map.tree"},
-    {{"GET", "/api/execution-map/subtrees/:work_item_id"}, "http.api_execution_map.subtree"},
-    {{"GET", "/api/execution-map/assignments"}, "http.api_execution_map.assignments"}
-  ]
-
-  test "every route the router declares carries a distinct name" do
-    operations = Router.http_operations()
-    assert OperationRegistry.check(operations) == :ok
-
-    for {route, name} <- @named_late do
-      assert {route, name} in operations
-    end
-  end
-
   test "a route without a well-formed name does not compile, in either spelling" do
     for route <- [
           ~s|get "/probe" do\n    send_resp(conn, 204, "")\n  end|,

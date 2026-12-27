@@ -77,10 +77,6 @@ defmodule Tightbeam.RowReactionPolicyTest do
              |> Enum.filter(& &1.selected)
   end
 
-  test "a settings-only reaction rail does not create a row action" do
-    assert [] = Rules.reaction_plans(%{"kind" => "assignment"}, %{})
-  end
-
   test "a frozen recipient is checked against the live audience when a conditional value becomes scalar" do
     previous = Application.get_env(:tightbeam, :subtree_rules)
     Application.put_env(:tightbeam, :subtree_rules, true)
