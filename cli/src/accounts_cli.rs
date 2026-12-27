@@ -7,13 +7,13 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 #[derive(Debug, PartialEq, Eq)]
-enum ReadError {
+pub(crate) enum ReadError {
     Transport,
     InvalidJson,
     Http { status: u16, body: Value },
 }
 
-fn read_json(
+pub(crate) fn read_json(
     endpoint: &Endpoint,
     selection: &ReadSelection,
     path: &str,

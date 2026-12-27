@@ -56,6 +56,7 @@ impl CommandContext {
                 ..
             }
             | Capacity { .. }
+            | ArtifactGet { .. }
             | SessionConnect { .. }
             | DecisionWatch { .. }
             | SessionDiagnose { .. } => {
@@ -366,6 +367,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | SessionConnect { .. }
         | DecisionWatch { .. }
         | Capacity { .. }
+        | ArtifactGet { .. }
         | Accounts {
             action: AccountAction::List | AccountAction::Show(_),
             ..

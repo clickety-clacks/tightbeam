@@ -386,7 +386,8 @@ defmodule Tightbeam.Wire.Router do
             with {:ok, verb} <- required_string(body["verb"]),
                  :ok <- allowed_agent_verb(verb, auth),
                  {:ok, origin, principal} <- agent_identity(body, auth, conn),
-                 {:ok, session_key, target_meta} <- typed_target(verb, body, conn),
+                 {:ok, body} <- expand_short_ids(verb, body, principal, conn),
+                 {:ok, session_key, target_meta} <- typed_target(verb, body, principal, conn),
                  :ok <- visible_cancel_target(verb, session_key, principal, conn),
                  :ok <- unknown_params(verb, body["params"], auth, conn) do
               call = %{
@@ -4745,7 +4746,7 @@ defmodule Tightbeam.Wire.Router do
     Enum.any?(["target" | @target_fields], &Map.has_key?(body, &1))
   end
 
-  defp typed_target(verb, body, conn) do
+  defp typed_target(verb, body, principal, conn) do
     given = Enum.filter(@target_fields, &is_binary(body[&1]))
 
     cond do
@@ -4779,7 +4780,13 @@ defmodule Tightbeam.Wire.Router do
           # the router's existing eager target semantics.
           {:ok, body["sessionKey"], %{role: nil, fallback: false}}
         else
-          case Org.get(db(conn), body["sessionKey"]) do
+          visible? = cancel_visible(verb, principal, conn)
+
+          case resolve_session_key(db(conn), body["sessionKey"], visible?) do
+            {:ambiguous, matches} ->
+              {:error, 404, "not_found",
+               "unknown sessionKey: #{body["sessionKey"]} (matches #{Enum.join(matches, ", ")})"}
+
             nil ->
               {:error, 404, "not_found", "unknown sessionKey: #{body["sessionKey"]}"}
 
@@ -4888,6 +4895,65 @@ defmodule Tightbeam.Wire.Router do
 
       _ ->
         {:error, 404, "not_found", nil}
+    end
+  end
+
+  # Which sessions a bare s_ id may resolve to. cancel shows a user only the
+  # sessions it can see, so a hidden session counts as no session there.
+  defp cancel_visible("cancel", {:user, user_id}, conn) do
+    case Devices.user(db(conn), user_id) do
+      %{is_admin: is_admin} ->
+        device = %{user_id: user_id, is_admin: is_admin}
+        &match?({:ok, _}, visible_session(&1, device, conn))
+
+      nil ->
+        fn _key -> false end
+    end
+  end
+
+  defp cancel_visible(_verb, _principal, _conn), do: fn _key -> true end
+
+  # A session key given as its bare s_ id, or with the agent: prefix doubled,
+  # resolves to the one session it names. An exact key always wins.
+  defp resolve_session_key(db, key, visible?) do
+    case Org.get(db, key) do
+      nil ->
+        candidates =
+          cond do
+            String.starts_with?(key, "agent:agent:") ->
+              {:exact, String.replace_prefix(key, "agent:", "")}
+
+            Regex.match?(~r/\As_[0-9a-f]+\z/, key) ->
+              {:suffix, " " <> key}
+
+            true ->
+              nil
+          end
+
+        case candidates do
+          nil ->
+            nil
+
+          {:exact, fixed} ->
+            Org.get(db, fixed)
+
+          {:suffix, suffix} ->
+            {:ok, rows} =
+              DB.query(
+                db,
+                "SELECT sessionKey FROM sessions WHERE substr(sessionKey, -?2) = ?1 ORDER BY sessionKey",
+                [suffix, String.length(suffix)]
+              )
+
+            case Enum.filter(Enum.map(rows, &hd/1), visible?) do
+              [full] -> Org.get(db, full)
+              [] -> nil
+              many -> {:ambiguous, many}
+            end
+        end
+
+      session ->
+        session
     end
   end
 
@@ -5584,6 +5650,115 @@ defmodule Tightbeam.Wire.Router do
   end
 
   defp unknown_params(_verb, _params, _auth, _conn), do: :ok
+
+  # A short assignment or work item id is the first eight hex digits of the
+  # id, as the CLI prints it (asg_073dc84f for asg_073dc84f-d7d2-...). Only a
+  # parameter the verb declares as an assignment or work item reference is
+  # expanded: a single reference and the id inside a memento `record` selector.
+  # Notes, prompts, titles, paths, memento values and every other id stay
+  # exactly as given. A short id resolves wherever the full id would: verbs
+  # that accept any row by full id count every row; work-item-trace counts the
+  # rows its own read allows, so a hidden row is the same as no row there.
+  # execution-map-select resolves its own `under` and `assignments` short ids
+  # against the rows it lets the caller select. A short id that names exactly
+  # one such row is replaced by the full id. One that names none is left as
+  # given, so the verb refuses it as today. One that names several is refused
+  # with the ids that matched.
+  @short_id ~r/\A(asg|wi)_[0-9a-f]{8}\z/
+  @short_id_tables %{"asg" => "assignments", "wi" => "work_items"}
+  @short_id_record_prefixes %{"assignment" => "asg", "work_item" => "wi"}
+
+  defp expand_short_ids("execution-map-select", body, _principal, _conn), do: {:ok, body}
+
+  defp expand_short_ids(verb, %{"params" => params} = body, principal, conn)
+       when is_map(params) do
+    declared = Map.get(@param_keys, verb, %{})
+    readable? = short_id_readable(verb, principal, conn)
+    expand = &expand_short_id(&1, &2, readable?, conn)
+
+    Enum.reduce_while(params, {:ok, params}, fn {key, value}, {:ok, acc} ->
+      case expand_short_id_param(short_id_reference(key, declared), value, expand) do
+        {:ok, ^value} -> {:cont, {:ok, acc}}
+        {:ok, full} -> {:cont, {:ok, Map.put(acc, key, full)}}
+        {:error, _, _, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, params} -> {:ok, Map.put(body, "params", params)}
+      error -> error
+    end
+  end
+
+  defp expand_short_ids(_verb, body, _principal, _conn), do: {:ok, body}
+
+  # Which rows a short id may name: those the verb would read by full id.
+  defp short_id_readable("work-item-trace", principal, conn),
+    do: fn _prefix, id -> WorkItems.trace_visible?(db(conn), principal, id) end
+
+  defp short_id_readable(_verb, _principal, _conn), do: fn _prefix, _id -> true end
+
+  # How a declared reference parameter carries its id, or nil.
+  defp short_id_reference(key, declared) when is_binary(key) do
+    name = Macro.underscore(key)
+
+    cond do
+      not Map.has_key?(declared, name) -> nil
+      name == "record" -> :record
+      name in ["assignment", "reviews"] or String.ends_with?(name, "assignment_id") -> "asg"
+      name == "work_item" or String.ends_with?(name, "work_item_id") -> "wi"
+      true -> nil
+    end
+  end
+
+  defp short_id_reference(_key, _declared), do: nil
+
+  defp expand_short_id_param(nil, value, _expand), do: {:ok, value}
+
+  defp expand_short_id_param(:record, value, expand) when is_binary(value) do
+    with [kind, id] <- String.split(value, ":", parts: 2),
+         prefix when is_binary(prefix) <- Map.get(@short_id_record_prefixes, kind) do
+      case expand.(prefix, id) do
+        {:ok, full} -> {:ok, kind <> ":" <> full}
+        error -> error
+      end
+    else
+      _ -> {:ok, value}
+    end
+  end
+
+  defp expand_short_id_param(:record, value, _expand), do: {:ok, value}
+
+  defp expand_short_id_param(prefix, value, expand), do: expand.(prefix, value)
+
+  defp expand_short_id(prefix, value, readable?, conn)
+       when is_binary(prefix) and is_binary(value) do
+    case Regex.run(@short_id, value) do
+      [_, ^prefix] ->
+        table = Map.fetch!(@short_id_tables, prefix)
+
+        {:ok, rows} =
+          DB.query(db(conn), "SELECT id FROM #{table} WHERE substr(id, 1, ?2) = ?1 ORDER BY id", [
+            value <> "-",
+            String.length(value) + 1
+          ])
+
+        case Enum.filter(Enum.map(rows, &hd/1), &readable?.(prefix, &1)) do
+          [full] ->
+            {:ok, full}
+
+          [] ->
+            {:ok, value}
+
+          many ->
+            {:error, 404, "not_found", "unknown id: #{value} (matches #{Enum.join(many, ", ")})"}
+        end
+
+      _ ->
+        {:ok, value}
+    end
+  end
+
+  defp expand_short_id(_prefix, value, _readable?, _conn), do: {:ok, value}
 
   defp credential_kind({:session, _session}), do: "session"
   defp credential_kind({:device, _device}), do: "device"

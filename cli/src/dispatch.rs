@@ -235,7 +235,8 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         | Command::Assimilate(_)
         | Command::SessionConnect { .. }
         | Command::DecisionWatch { .. }
-        | Command::Capacity { .. } => {
+        | Command::Capacity { .. }
+        | Command::ArtifactGet { .. } => {
             Err("command does not dispatch through /agent/dispatch".to_owned())
         }
         Command::Accounts {
@@ -4759,6 +4760,14 @@ where
             );
             Ok(())
         }
+        Command::ArtifactGet {
+            identity,
+            artifact_id,
+        } => crate::artifact_get_cli::run_artifact_get(
+            &discover_endpoint()?,
+            &identity,
+            &artifact_id,
+        ),
         Command::Accounts {
             action: action @ (AccountAction::List | AccountAction::Show(_)),
             identity,
@@ -5269,6 +5278,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::ArtifactContentCapacity { identity, .. }
         | Command::WorkspaceCleanup { identity, .. }
         | Command::Artifacts { identity, .. }
+        | Command::ArtifactGet { identity, .. }
         | Command::HarklightSend { identity, .. }
         | Command::HarklightBriefingsCatchup { identity, .. }
         | Command::HarklightProgress { identity, .. }

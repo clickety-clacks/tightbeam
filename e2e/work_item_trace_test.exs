@@ -4,9 +4,18 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   # fields empty. The history includes decision requests linked to assignments.
   # The decision-request and decision-requests commands return their concise
   # asks. Every call is the packaged CLI against the packaged gateway.
+  #
+  # The same journey uses the forms agents commonly type: the short ids the CLI
+  # prints (asg_<8 hex>, wi_<8 hex>), a bare s_<id> or doubled agent: session
+  # key, `attest --assignment`, `artifact-get`, an unknown artifact kind, and
+  # the effect kinds listed in assign/dispatch help, each read as the owner,
+  # an agent, a process and a second person who cannot see the owner's work.
   use Tightbeam.E2E.Case, area: "work-item-trace", harnesses: ["claude"]
 
-  alias Tightbeam.ClientE2E.Substrate
+  alias Tightbeam.ClientE2E.{SimClient, Substrate}
+
+  @effect_kinds "--effect-kind is one of code, policy, release, live_mutation, evidence,\n" <>
+                  "      review, coordination."
 
   test "the history stays readable when an assignment has no recorded opener", context do
     ctx = journey_ctx(context)
@@ -17,31 +26,59 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     lead = spawn!(ctx, "lead", user)
     worker = spawn!(ctx, "worker", user)
+    worker_dir = session_dir(ctx, worker)
 
     item =
       cli!(ctx, person, ["work-item-create", "--title", "Traced work"] ++ user)["id"]
 
+    short_item = short(item)
+
+    # The worker is named three ways: its exact key, its bare s_<id>, and its
+    # key with the agent: prefix doubled. Each must open on the worker.
+    [_, bare_worker] = Regex.run(~r/ (s_[0-9a-f]+)\z/, worker)
+    assert "agent:" <> _ = worker
+
     openers = [
-      {"user:#{owner}", person, user},
-      {"session:#{lead}", session_dir(ctx, lead), []},
-      {nil, person, ["--as-process", "courier", "--owner", owner]}
+      {"user:#{owner}", person, user, worker},
+      {"session:#{lead}", session_dir(ctx, lead), [], bare_worker},
+      {nil, person, ["--as-process", "courier", "--owner", owner], "agent:" <> worker}
     ]
 
     expected =
-      for {opener_ref, dir, caller} <- openers do
-        assign = ["assign", "--subject", "Part", "--session", worker, "--work-item", item]
+      for {opener_ref, dir, caller, target} <- openers do
+        assign = [
+          "assign",
+          "--subject",
+          "Part",
+          "--session",
+          target,
+          "--work-item",
+          short_item
+        ]
+
         assignment = cli!(ctx, dir, assign ++ caller)
+        assert assignment["holderKey"] == worker
+        assert assignment["workItemId"] == item
 
         if opener_ref == nil do
           assert %{"openedByUser" => nil, "openedBySession" => nil} = assignment
         end
 
-        progress = ["attest", assignment["id"], "--kind", "progress", "--note", "Started"]
-        cli!(ctx, session_dir(ctx, worker), progress)
+        # attest by the short id, given as --assignment. The note quotes the
+        # short id as free text, which stays exactly as written.
+        note = "Started #{short(assignment["id"])}"
+        progress = ["attest", "--assignment", short(assignment["id"]), "--kind", "progress"]
+        attest = cli!(ctx, worker_dir, progress ++ ["--note", note])
+        assert attest["assignment"]["id"] == assignment["id"]
+
+        assert [%{"note" => ^note}] =
+                 cli!(ctx, worker_dir, ["attests", assignment["id"]])["attests"]
+
         {assignment["id"], opener_ref}
       end
 
-    trace = cli!(ctx, person, ["work-item-trace", item] ++ user)
+    trace = cli!(ctx, person, ["work-item-trace", short_item] ++ user)
+    assert trace["workItem"]["id"] == item or trace["workItemId"] == item or trace["id"] == item
 
     assert Map.new(trace["assignments"], &{&1["id"], &1["openerRef"]}) ==
              Map.new(expected)
@@ -59,7 +96,271 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     traced = for %{"type" => "decision_request"} = entry <- retraced["timeline"], do: entry["id"]
     assert Enum.sort(traced) == Enum.sort(asked)
 
+    [{first, _} | _] = expected
+    got = cli!(ctx, person, ["assignment-get", short(first)] ++ user)
+    assert got["id"] == first
+    assert id_of(cli!(ctx, person, ["work-item-get", short_item] ++ user)) == item
+
+    other = enroll(ctx, "fixture-other")
+    as_other = ["--as-user", other.user_id]
+    check_principals(ctx, user, as_other, item, short_item, first)
+    check_session_keys(ctx, user, as_other, worker, bare_worker, short_item)
+    check_artifacts(ctx, user, as_other, lead, worker_dir, item, short_item)
+    check_scoped_reads(ctx, user, as_other, item)
+    check_help(ctx)
+    # Last: it seeds rows that share the item's and assignment's short ids.
+    check_unknown_and_ambiguous_ids(ctx, user, item, first)
+
     assert_rows(ctx, rows)
+  end
+
+  # Short ids resolve against what the caller can already read: a process that
+  # reads an assignment by its full id reads it by its short id too, and so
+  # does a second person, who otherwise finds the short id names nothing. Typed
+  # selectors (execution-map-select --under, mementos --record) take short
+  # ids as well.
+  defp check_principals(ctx, user, as_other, item, short_item, assignment) do
+    person = ctx.sandbox.dir
+    process = ["--as-process", "courier"]
+    full = cli!(ctx, person, ["assignment-get", assignment] ++ process)
+    assert full["id"] == assignment
+    assert cli!(ctx, person, ["assignment-get", short(assignment)] ++ process) == full
+
+    # Whatever the second person's read of the full id gives, the short id
+    # gives the same: the same item, or the same refusal as an unknown id,
+    # naming neither a match nor the full id.
+    case run(ctx, person, ["work-item-get", item] ++ as_other, false) do
+      {out, 0} ->
+        assert id_of(cli!(ctx, person, ["work-item-get", short_item] ++ as_other)) ==
+                 id_of(JSON.decode!(out))
+
+      _ ->
+        hidden = refused!(ctx, person, ["work-item-get", short_item] ++ as_other)
+        assert hidden =~ short_item
+        refute hidden =~ "(matches"
+        refute hidden =~ item
+    end
+
+    subtree = cli!(ctx, person, ["execution-map-select", "--under", short_item] ++ user)
+    assert JSON.encode!(subtree) =~ item
+
+    record = ["mementos", "--record"]
+
+    assert cli!(ctx, person, record ++ ["work_item:#{short_item}"] ++ user) ==
+             cli!(ctx, person, record ++ ["work_item:#{item}"] ++ user)
+
+    assert cli!(ctx, person, record ++ ["assignment:#{short(assignment)}"] ++ user) ==
+             cli!(ctx, person, record ++ ["assignment:#{assignment}"] ++ user)
+  end
+
+  # Where a read shows a person only what they can see, a short id counts only
+  # those rows. The second person's own work item shares its short id with a
+  # hidden copy of the owner's, and their own agent holds an assignment linked
+  # to no work item that the owner opened, so the person neither opened it nor
+  # owns a work item for it; each shortened read matches the full-id read.
+  defp check_scoped_reads(ctx, user, as_other, owners_item) do
+    person = ctx.sandbox.dir
+    mine = cli!(ctx, person, ["work-item-create", "--title", "Their work"] ++ as_other)["id"]
+    twin = short(mine) <> "-0000-4000-8000-00000000e2e1"
+    copy_row!(ctx, "work_items", "id", owners_item, twin)
+
+    trace = fn id -> cli!(ctx, person, ["work-item-trace", id] ++ as_other) end
+    full = trace.(mine)
+    assert ids_in(full) =~ mine
+    assert ids_in(trace.(short(mine))) == ids_in(full)
+
+    agent = spawn!(ctx, "their agent", as_other)
+    assign = ["assign", "--subject", "Unlinked", "--session", agent] ++ user
+    unlinked = cli!(ctx, person, assign)["id"]
+    [_, owner] = user
+    opened = cli!(ctx, person, ["assignment-get", unlinked] ++ user)
+    assert %{"openedByUser" => ^owner, "holderKey" => ^agent, "workItemId" => nil} = opened
+
+    select = fn id ->
+      cli!(ctx, person, ["execution-map-select", "--assignments", id] ++ as_other)
+    end
+
+    full = select.(unlinked)
+    assert ids_in(full) =~ unlinked
+    assert ids_in(select.(short(unlinked))) == ids_in(full)
+  end
+
+  # The full row ids a read names, in order of first appearance.
+  defp ids_in(result) do
+    ~r/(?:asg|wi)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/
+    |> Regex.scan(JSON.encode!(result))
+    |> List.flatten()
+    |> Enum.uniq()
+    |> Enum.join(" ")
+  end
+
+  # A short id that names no row is refused as an unknown id is today. One
+  # that names several rows is refused with every matching id. Full ids still
+  # name their own row.
+  defp check_unknown_and_ambiguous_ids(ctx, user, item, assignment) do
+    person = ctx.sandbox.dir
+    unknown = refused!(ctx, person, ["work-item-get", "wi_00000000"] ++ user)
+    assert unknown =~ "wi_00000000"
+    refute unknown =~ "(matches"
+
+    twin_item = binary_part(item, 0, 11) <> "-0000-4000-8000-00000000e2e0"
+    twin_assignment = binary_part(assignment, 0, 12) <> "-0000-4000-8000-00000000e2e0"
+    copy_row!(ctx, "work_items", "id", item, twin_item)
+    copy_row!(ctx, "assignments", "id", assignment, twin_assignment)
+
+    for {verb, full, twin} <- [
+          {"work-item-get", item, twin_item},
+          {"assignment-get", assignment, twin_assignment}
+        ] do
+      out = refused!(ctx, person, [verb, short(full)] ++ user)
+      assert out =~ "unknown id: #{short(full)} (matches"
+      assert out =~ full
+      assert out =~ twin
+      assert id_of(cli!(ctx, person, [verb, full] ++ user)) == full
+    end
+  end
+
+  # A bare s_<id> shared by two session keys is refused with both keys; the
+  # exact key still opens on its session. A key that itself looks bare
+  # resolves to itself even when another key ends with it.
+  defp check_session_keys(ctx, user, as_other, worker, bare_worker, short_item) do
+    person = ctx.sandbox.dir
+    shadow = "agent:e2e:shadow " <> bare_worker
+    copy_row!(ctx, "sessions", "sessionKey", worker, shadow)
+
+    assign = ["assign", "--subject", "Again", "--work-item", short_item] ++ user
+    out = refused!(ctx, person, assign ++ ["--session", bare_worker])
+    assert out =~ "unknown sessionKey: #{bare_worker} (matches"
+    assert out =~ worker
+    assert out =~ shadow
+
+    assert cli!(ctx, person, assign ++ ["--session", worker])["holderKey"] == worker
+
+    # cancel shows a person only the sessions they can see: neither key is
+    # theirs, so the bare id names no session for them.
+    cancel = ["cancel-turn", "--session", bare_worker] ++ as_other
+    out = refused!(ctx, person, cancel)
+    assert out =~ "unknown sessionKey: #{bare_worker}"
+    refute out =~ "(matches"
+
+    exact = "s_0e2e0e2e"
+    copy_row!(ctx, "sessions", "sessionKey", worker, exact)
+    copy_row!(ctx, "sessions", "sessionKey", worker, "agent:e2e:shadow " <> exact)
+    assert cli!(ctx, person, assign ++ ["--session", exact])["holderKey"] == exact
+
+    out = refused!(ctx, person, assign ++ ["--session", "s_0e2effff"])
+    assert out =~ "unknown sessionKey: s_0e2effff"
+    refute out =~ "(matches"
+  end
+
+  # artifact-get reads back one recorded row through the gateway's artifact
+  # detail route. The recorder, another of the owner's agents and the owner
+  # all read the same row. An unknown kind is refused with the valid kinds and
+  # records nothing.
+  defp check_artifacts(ctx, user, as_other, lead, worker_dir, item, short_item) do
+    person = ctx.sandbox.dir
+    File.write!(Path.join(worker_dir, "report.md"), "# Report\n")
+
+    record = [
+      "artifact-record",
+      "--title",
+      "Report",
+      "--path",
+      "report.md",
+      "--work-item",
+      short_item
+    ]
+
+    recorded = cli!(ctx, worker_dir, record ++ ["--kind", "report"])
+    id = recorded["artifactId"] || recorded["id"]
+    assert is_binary(id)
+
+    row = cli!(ctx, worker_dir, ["artifact-get", id])
+    assert %{"resource" => "artifacts", "item" => artifact} = row
+    assert artifact["artifactId"] == id
+    assert artifact["title"] == "Report"
+    assert artifact["kind"] == "report"
+    assert artifact["workItemId"] == item
+    assert cli!(ctx, session_dir(ctx, lead), ["artifact-get", id]) == row
+    assert cli!(ctx, person, ["artifact-get", id] ++ user) == row
+
+    # Another person cannot read the owner's artifact. --as-user takes an
+    # organization credential, as accounts show does; a session's is refused.
+    refused!(ctx, person, ["artifact-get", id] ++ as_other)
+    out = refused!(ctx, worker_dir, ["artifact-get", id] ++ user)
+    assert out =~ "requires an organization credential"
+
+    missing =
+      refused!(ctx, worker_dir, ["artifact-get", "art_00000000-0000-4000-8000-000000000000"])
+
+    assert missing =~ "not_found"
+
+    out = refused!(ctx, worker_dir, record ++ ["--kind", "screenshot"])
+    assert out =~ "invalid_artifact_kind"
+    assert out =~ "artifact kind must be one of spec, report, doc, data, other"
+
+    listed = cli!(ctx, person, ["artifacts", "--work-item", item] ++ user)["artifacts"]
+    assert Enum.map(listed, &(&1["id"] || &1["artifactId"])) == [id]
+  end
+
+  defp check_help(ctx) do
+    for verb <- ["assign", "dispatch"] do
+      assert help(ctx, verb) =~ @effect_kinds
+    end
+
+    assert help(ctx, "attest") =~ "--assignment <assignmentId> is accepted"
+    assert help(ctx, "artifact-get") =~ "artifact-get <artifactId>"
+  end
+
+  defp enroll(ctx, name) do
+    device = name <> "-device"
+    opts = [device_id: device, claimed_name: name]
+    assert {:error, "pair_pending"} = SimClient.pair(ctx.host, ctx.port, opts)
+
+    assert {200, _} =
+             SimClient.post_json_as(ctx.client, ctx.client.cli_token, "/agent/dispatch", %{
+               "verb" => "approve-device",
+               "asUser" => ctx.client.user_id,
+               "params" => %{"deviceId" => device}
+             })
+
+    {:ok, %{token: token, user_id: ^name}} = SimClient.pair(ctx.host, ctx.port, opts)
+    {:ok, client} = SimClient.connect(ctx.host, ctx.port, token, device_id: device)
+    on_exit(fn -> SimClient.disconnect(client) end)
+    refute client.is_admin
+    client
+  end
+
+  defp help(ctx, verb) do
+    {out, code} = run(ctx, ctx.sandbox.dir, ["help", verb])
+    assert code == 0, "tightbeam help #{verb} exited #{code}: #{out}"
+    out
+  end
+
+  # work-item-get wraps its row; assignment-get prints it bare.
+  defp id_of(%{"workItem" => %{"id" => id}}), do: id
+  defp id_of(%{"id" => id}), do: id
+
+  defp short(id), do: id |> String.split("-") |> hd()
+
+  # Seeds a copy of one row under a new key, as another row sharing a prefix
+  # or suffix would exist in a long-lived organization.
+  defp copy_row!(ctx, table, key, from, to) do
+    clear = if table == "sessions", do: ", cliToken = NULL, handle = NULL", else: ""
+
+    sql = """
+    CREATE TEMP TABLE e2e_copy AS SELECT * FROM #{table} WHERE #{key} = '#{from}';
+    UPDATE e2e_copy SET #{key} = '#{to}'#{clear};
+    INSERT INTO #{table} SELECT * FROM e2e_copy;
+    SELECT changes();
+    """
+
+    {out, code} =
+      System.cmd("sqlite3", ["-cmd", ".timeout 10000", Path.join(ctx.base_dir, "state.db"), sql],
+        stderr_to_stdout: true
+      )
+
+    assert code == 0 and String.trim(out) == "1", "seeding #{table} #{to} failed: #{out}"
   end
 
   # Decision requests filed on the work, with and without a concise ask: the
@@ -203,17 +504,26 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   end
 
   defp cli!(ctx, dir, args) do
-    {out, code} =
-      System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
-        cd: dir,
-        env: [
-          {"HOME", ctx.sandbox.home},
-          {"TMPDIR", ctx.sandbox.tmp},
-          {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
-        ]
-      )
-
+    {out, code} = run(ctx, dir, args, false)
     assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
     JSON.decode!(out)
+  end
+
+  defp refused!(ctx, dir, args) do
+    {out, code} = run(ctx, dir, args)
+    assert code != 0, "tightbeam #{Enum.join(args, " ")} unexpectedly succeeded: #{out}"
+    out
+  end
+
+  defp run(ctx, dir, args, merge_stderr \\ true) do
+    System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
+      cd: dir,
+      stderr_to_stdout: merge_stderr,
+      env: [
+        {"HOME", ctx.sandbox.home},
+        {"TMPDIR", ctx.sandbox.tmp},
+        {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
+      ]
+    )
   end
 end

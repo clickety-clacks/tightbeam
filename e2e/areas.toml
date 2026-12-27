@@ -318,10 +318,13 @@ paths = [
 
 [area.work-item-trace]
 # A work item's history through the packaged CLI, including the decision
-# requests filed on it and their concise asks (e2e/work_item_trace_test.exs).
+# requests filed on it and their concise asks, with the short ids, session key
+# forms, attest --assignment and artifact-get agents commonly type
+# (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/job_trace.ex",
   "lib/tightbeam/escalation.ex",
+  "lib/tightbeam/artifacts.ex",
   "e2e/work_item_trace_test.exs",
 ]
 

@@ -251,6 +251,10 @@ pub enum Command {
         work_item_id: Option<String>,
         session_key: Option<String>,
     },
+    ArtifactGet {
+        identity: Identity,
+        artifact_id: String,
+    },
     PeopleMessage {
         verb: String,
         params: serde_json::Value,
@@ -1068,6 +1072,14 @@ TARGET (for commands that take one — pass exactly one):
   --session <key>      this exact session incarnation
   --role <name>        the office; falls back to its owner's Main if unstaffed
   --user <id>          that human's Main
+  An exact session key always wins. Otherwise --session also accepts the bare
+  s_<id> when exactly one session key ends with it, and a key whose agent:
+  prefix is doubled.
+
+IDS:
+  Where a command takes an assignment or work item id, the short form the CLI
+  prints (asg_<8 hex>, wi_<8 hex>) names the one row whose id starts with it.
+  When several rows match, the command is refused with the matching ids.
 
 COMMANDS:
   gateway-version
@@ -1221,6 +1233,8 @@ COMMANDS:
       Pin a file's bytes. At capacity, --allow-unpinned explicitly records a pointer instead.
   artifacts [--work-item <workItemId>] [--session <key>]
       List artifact rows matching every supplied exact filter.
+  artifact-get <artifactId>
+      Print one artifact row.
   harklight-connect <name> [--server <https-origin>] [--ca-file <pem-file>]
       Connect your Tightbeam user to Harklight. Open the displayed link to approve it.
       With no --server, connects to Harklight Hosted. No gateway restart is needed.
@@ -1621,6 +1635,8 @@ COMMANDS:
          [--reviews <assignmentId>] [--effect-kind <kind>]
          [--files '["lib/a.ex","test/a_test.exs"]'] [--succeeds <assignmentId>]
          [--parent-assignment <assignmentId>] [--memento <name=value>]...
+      --effect-kind is one of code, policy, release, live_mutation, evidence,
+      review, coordination.
       Open an obligation held by a session; a work item is the durable thread
       across assignments. --files is an advisory suggestion that others can see;
       it reserves no path and does not limit the assignment's work.
@@ -1633,6 +1649,8 @@ COMMANDS:
            [--succeeds <assignmentId>] [--parent-assignment <assignmentId>] [--owner <user>]
            [--memento <name=value>]...
       Atomically open an assignment and wake its holder with the brief.
+      --effect-kind is one of code, policy, release, live_mutation, evidence,
+      review, coordination.
       --parent-assignment explicitly links an open assignment held by the opener.
       It takes precedence over the current turn or delivered batch evidence.
       An invalid explicit parent leaves the new assignment unlinked, without refusal.
@@ -1693,6 +1711,7 @@ COMMANDS:
       assignment. This does not create an attest, change the assignment outcome,
       or rewrite lifecycle history.
   attest <assignmentId> --kind progress|completion|cannot-proceed|verdict
+      (--assignment <assignmentId> is accepted in place of the positional id.)
       [--commit-refs '[{"repo":"host:/abs/path","commit":"<commit>"}]']
       [--note "..."]
       Verdict: --verdict <kind> [--artifact <artifactId> --sha256 <hash>] [--wait <wakeId>]
@@ -3790,6 +3809,19 @@ fn parse_flags(
                 text_template: nonempty(flags, "text-template"),
             })
         }
+        "artifact-get" => {
+            if parsed.positional.len() != 2
+                || flags
+                    .keys()
+                    .any(|flag| !matches!(flag.as_str(), "as" | "as-user" | "as-process"))
+            {
+                return Err("usage: tightbeam artifact-get <artifactId>".to_owned());
+            }
+            Ok(Command::ArtifactGet {
+                identity: identity(flags)?,
+                artifact_id: parsed.positional[1].clone(),
+            })
+        }
         "artifacts" => {
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
@@ -5595,10 +5627,13 @@ fn parse_flags(
             })
         }
         "attest" => {
-            let assignment_id =
-                parsed.positional.get(1).cloned().ok_or_else(|| {
-                    "usage: tightbeam attest <assignmentId> --kind <kind>".to_owned()
-                })?;
+            // `--assignment <id>` is accepted as the same as the positional id.
+            let assignment_id = parsed
+                .positional
+                .get(1)
+                .cloned()
+                .or_else(|| nonempty(flags, "assignment"))
+                .ok_or_else(|| "usage: tightbeam attest <assignmentId> --kind <kind>".to_owned())?;
             let kind = nonempty(flags, "kind").ok_or_else(|| "--kind is required".to_owned())?;
             let verdict = nonempty(flags, "verdict");
             if kind == "verdict" && verdict.is_none() {
