@@ -73,6 +73,14 @@ pub(crate) fn probe(args: &[String]) -> Result<i32, String> {
             print!("{}", rendered(&body, status));
             Ok(0)
         }
+        Err(ureq::Error::Transport(transport))
+            if matches!(
+                transport.kind(),
+                ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
+            ) =>
+        {
+            Err(format!("catalog connection failed: {transport}"))
+        }
         Err(error) => Err(format!("catalog request failed: {error}")),
     }
 }

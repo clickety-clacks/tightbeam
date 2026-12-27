@@ -1497,11 +1497,54 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
-  # curl exit 7 means the connection to the provider could not be established.
-  # The catalog probe shape is shared by harnesses; a few provider paths wrap
-  # that same error to retain provider identity.
-  defp retryable_catalog_failure?({:probe_failed, 7, output}) when is_binary(output),
-    do: String.starts_with?(output, "curl: (7)")
+  @catalog_connection_error_codes ~w(
+    ECONNABORTED
+    ECONNREFUSED
+    ECONNRESET
+    EAI_AGAIN
+    EHOSTUNREACH
+    ENETUNREACH
+    ENOTFOUND
+    ETIMEDOUT
+    UND_ERR_CONNECT_TIMEOUT
+  )
+
+  # curl exit 7 is a connection failure. Its captured stderr includes the
+  # diagnostic; probes that leave stderr alone return just curl's 000 trailer.
+  defp retryable_catalog_failure?({:probe_failed, 7, output}) when is_binary(output) do
+    String.contains?(output, "curl: (7)") or output == "000" or
+      String.ends_with?(output, "\n000")
+  end
+
+  # The remote Claude probe marks only ureq DNS and connection-establishment
+  # failures; other request, credential-read, response-read, and HTTP errors differ.
+  defp retryable_catalog_failure?({:probe_failed, 1, "catalog connection failed: " <> _}),
+    do: true
+
+  # Local Claude's :httpc connection stage has its own exact failure tag.
+  defp retryable_catalog_failure?({:network, {:failed_connect, _detail}}), do: true
+
+  # OpenCode's provider fetch and Cursor's CLI surface standard network errno
+  # codes. HTTP statuses, malformed catalogs, and empty inventories do not match.
+  defp retryable_catalog_failure?({:unreachable, detail}),
+    do: catalog_connection_error?(detail)
+
+  defp retryable_catalog_failure?({:cursor_catalog_probe_failed, exit, output})
+       when is_integer(exit) and exit != 0 and is_binary(output),
+       do: catalog_connection_error?(output)
+
+  # Provider aggregates are retryable only when each reported failure is a
+  # connection failure. Empty maps are absence sentinels, not failures.
+  defp retryable_catalog_failure?({tag, errors})
+       when tag in [:no_pi_catalog, :no_opencode_catalog] and is_map(errors) and
+              map_size(errors) > 0,
+       do: Enum.all?(Map.values(errors), &retryable_catalog_failure?/1)
+
+  # OpenCode preserves an absent HTTP status for provider requests that failed
+  # before receiving a response; match only a recognized connection code.
+  defp retryable_catalog_failure?(%{"status" => nil, "message" => message})
+       when is_binary(message),
+       do: catalog_connection_error?(message)
 
   defp retryable_catalog_failure?({:local_openai_catalog_failed, _name, reason}),
     do: retryable_catalog_failure?(reason)
@@ -1523,6 +1566,12 @@ defmodule Tightbeam.ModelCatalog do
        do: true
 
   defp retryable_catalog_failure?(_reason), do: false
+
+  defp catalog_connection_error?(detail) when is_binary(detail) do
+    Enum.any?(@catalog_connection_error_codes, &String.contains?(detail, &1))
+  end
+
+  defp catalog_connection_error?(_detail), do: false
 
   defp now_ms(%{now: now}), do: now.()
 

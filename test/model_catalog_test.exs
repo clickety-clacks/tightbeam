@@ -2619,7 +2619,100 @@ defmodule Tightbeam.ModelCatalogTest do
     end
   end
 
-  test "provider connection failures keep cached models and wait for the retry interval", ctx do
+  test "catalog retry classification matches connection failures and excludes sentinels", ctx do
+    ttl_ms = :timer.minutes(15)
+    retry_ms = :timer.seconds(60)
+    key = {@host, "codex"}
+    attempts = :counters.new(1, [])
+    {:ok, clock} = Agent.start_link(fn -> 0 end)
+
+    on_exit(fn ->
+      if Process.alive?(clock), do: Agent.stop(clock)
+    end)
+
+    sh = fn command ->
+      if codex_catalog_command?(command), do: :counters.add(attempts, 1, 1)
+      ctx.codex_sh.(command)
+    end
+
+    catalog =
+      start_catalog(ctx,
+        sh: sh,
+        ttl_ms: ttl_ms,
+        now: fn -> Agent.get(clock, & &1) end
+      )
+
+    await_fresh(catalog, "codex")
+    {models, :fresh} = ModelCatalog.get(@host, "codex", catalog)
+    baseline_attempts = :counters.get(attempts, 1)
+
+    Agent.update(clock, fn _ -> ttl_ms + retry_ms - 1 end)
+
+    set_failure = fn reason ->
+      :sys.replace_state(catalog, fn state ->
+        cache = Map.fetch!(state.entries, key)
+
+        stale = %{
+          cache
+          | derived_at: 0,
+            attempted_at: ttl_ms,
+            reason: reason,
+            refreshing: false
+        }
+
+        %{state | entries: Map.put(state.entries, key, stale)}
+      end)
+    end
+
+    connection_failures = [
+      {:probe_failed, 7, "curl: (7) Failed to connect"},
+      {:probe_failed, 7, "000"},
+      {:probe_failed, 1, "catalog connection failed: connection refused"},
+      {:network, {:failed_connect, [:econnrefused]}},
+      {:unreachable, "ECONNREFUSED"},
+      {:catalog_provider_failed, :local_openai,
+       {:local_openai_catalog_failed, "named", {:unreachable, "ECONNRESET"}}},
+      {:cursor_catalog_probe_failed, 1, "connect ECONNREFUSED"},
+      {:pi_catalog_provider_failed, :opencode_go, {:probe_failed, 7, "000"}},
+      {:no_pi_catalog, %{opencode_go: {:probe_failed, 7, "000"}}},
+      {:no_opencode_catalog,
+       %{
+         "first" => %{"status" => nil, "message" => "ECONNREFUSED"},
+         "second" => %{"status" => nil, "message" => "ETIMEDOUT"}
+       }}
+    ]
+
+    for reason <- connection_failures do
+      set_failure.(reason)
+      assert {^models, :stale} = ModelCatalog.get(@host, "codex", catalog)
+      assert :counters.get(attempts, 1) == baseline_attempts
+    end
+
+    unrelated_failures = [
+      {:probe_failed, 7, "permission denied"},
+      {:probe_failed, 1, "catalog request failed: invalid request"},
+      {:probe_failed, 1, "could not read the credential: missing"},
+      {:http_status, 503, "provider unavailable"},
+      {:no_pi_catalog, %{}},
+      {:no_opencode_catalog, %{}},
+      {:no_opencode_catalog,
+       %{
+         "first" => %{"status" => nil, "message" => "ECONNREFUSED"},
+         "second" => %{"status" => 503, "message" => "provider unavailable"}
+       }},
+      {:cursor_catalog_probe_failed, 1, "authentication required"},
+      {:antigravity_catalog_unavailable, :no_listed_models}
+    ]
+
+    for {reason, index} <- Enum.with_index(unrelated_failures, 1) do
+      set_failure.(reason)
+      ModelCatalog.get(@host, "codex", catalog)
+      await_fresh(catalog, "codex")
+      assert :counters.get(attempts, 1) == baseline_attempts + index
+    end
+  end
+
+  test "bare curl connection failures keep cached models and wait for the retry interval", ctx do
     ttl_ms = :timer.minutes(15)
     retry_ms = :timer.seconds(60)
     key = {@host, "codex"}
@@ -2636,7 +2729,9 @@ defmodule Tightbeam.ModelCatalogTest do
         :counters.add(attempts, 1, 1)
 
         if Agent.get(failing?, & &1),
-          do: {"curl: (7) Failed to connect to provider\n", 7},
+          # Pi and named local OpenAI probes leave curl's stderr uncaptured.
+          # curl -w still returns the bare HTTP status trailer when connection fails.
+          do: {"000", 7},
           else: ctx.codex_sh.(command)
       else
         ctx.codex_sh.(command)
@@ -2669,8 +2764,7 @@ defmodule Tightbeam.ModelCatalogTest do
     end
 
     settled.(ttl_ms)
-    assert :sys.get_state(catalog).entries[key].reason ==
-             {:probe_failed, 7, "curl: (7) Failed to connect to provider"}
+    assert :sys.get_state(catalog).entries[key].reason == {:probe_failed, 7, "000"}
 
     assert :counters.get(attempts, 1) == 2
 
