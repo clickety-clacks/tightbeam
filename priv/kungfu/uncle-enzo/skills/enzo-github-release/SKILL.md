@@ -98,7 +98,7 @@ assignment may already be complete. When the exact candidate is available,
 dispatch a separate evidence assignment to the same independent tester:
 
 ```sh
-tightbeam dispatch --session <tester-session> --work-item <original-work-item-id> \
+tightbeam dispatch --to <tester-session> --work-item <original-work-item-id> \
   --effect-kind evidence --subject "Original promise on <candidate-package>" \
   --memento uncle-enzo/github-evidence=<expectation-artifact-id> \
   --brief "Retrieve expectation <artifact-id> (SHA-256 <expectation-sha256>). Test its saved steps on package <download-location>, source <commit-url>, build run <run-url> attempt <attempt>, package SHA-256 <package-sha256>. Use <isolated-harness-and-runner-contract>. Follow the E2E modifier report template; deliver a report and verdict, then complete this evidence assignment for any outcome."
