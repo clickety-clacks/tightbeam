@@ -114,7 +114,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
     File.write!(
       gh,
-      "#!/bin/sh\n[ \"$1\" = api ] || exit 2\nexec python3 '#{@fixture}' --gh-fixture \"$2\" \"$3\" \"$4\" \"$5\"\n"
+      "#!/bin/sh\n[ \"$1\" = api ] || exit 2\nshift\nexec python3 '#{@fixture}' --gh-fixture \"$@\"\n"
     )
 
     File.chmod!(gh, 0o700)
@@ -354,6 +354,35 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
              cli!(ctx, ["work-item-get", item])
     assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT count(*) FROM assignments WHERE workItemId=?1 AND holderKey=?2 AND state='open'", [item, owner])
+  end
+
+  test "authorized issue comment retains its PR link through lost response and release edit", ctx do
+    # Script the authorized delivery owner's documented actions against a
+    # synthetic GitHub endpoint; this does not run an autonomous intake agent.
+    marker = "<!-- uncle-enzo:github-issue:4200 -->"
+    pr_body = marker <> "\nProposed change: " <> @pull <> "17"
+    published = pr_body <> "\nReleased in v2.3.1: https://github.com/example/widget/releases/tag/v2.3.1"
+    env = [{"ENZO_FIXTURE_COMMENT_STORE", Path.join(ctx.root, "comments.json")} | ctx.env]
+    api = fn args ->
+      System.cmd("gh", ["api" | args], cd: ctx.root, env: env, stderr_to_stdout: true)
+    end
+    endpoint = "repos/example/widget/issues/42/comments"
+    assert {"[]\n", 0} = api.([endpoint])
+
+    # GitHub accepted the first write but the response was lost.
+    assert {_, 1} = api.([endpoint, "--method", "POST", "--field", "body=" <> pr_body])
+    {readback, 0} = api.([endpoint])
+    assert [%{"id" => 700, "body" => ^pr_body, "html_url" => permalink}] = JSON.decode!(readback)
+
+    {updated, 0} =
+      api.(["repos/example/widget/issues/comments/700", "--method", "PATCH",
+            "--field", "body=" <> published])
+    assert %{"id" => 700, "body" => ^published} = JSON.decode!(updated)
+    {readback, 0} = api.([endpoint])
+    assert [%{"id" => 700, "body" => ^published}] = JSON.decode!(readback)
+    item = work!(ctx, "Issue comment publication evidence")
+    attach(ctx, item, "github-evidence", permalink)
+    assert metadata(ctx, item)["uncle-enzo/github-evidence"] == [permalink]
   end
 
   defp elect_evidence_rule!(ctx, pattern) do
