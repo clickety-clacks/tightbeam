@@ -2009,6 +2009,16 @@ defmodule Tightbeam.Wire.RouterTest do
     assert detail.status == 200
     assert JSON.decode!(detail.resp_body)["result"]["decisionRequest"]["id"] == id
 
+    briefing_detail =
+      dispatch_cli(ctx, reader.cli_token, %{
+        verb: "decision-request",
+        params: %{request: id, harklightBriefings: true}
+      })
+
+    assert briefing_detail.status == 200
+    assert %{"decisionRequest" => %{"id" => ^id}, "harklightBriefings" => []} =
+             JSON.decode!(briefing_detail.resp_body)["result"]
+
     refused =
       dispatch_cli(ctx, reader.cli_token, %{
         verb: "return",

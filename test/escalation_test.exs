@@ -1184,6 +1184,13 @@ defmodule Tightbeam.EscalationTest do
                owner_operator_rule(ruled.id, %{decision: "accept"})
              )
 
+    assert %{
+             "transition" => "ruled",
+             "status" => "ruled",
+             "resolverPrincipal" => "user:carla",
+             "resolverSessionKey" => nil
+           } = lifecycle_fact(ctx.db, ruled.id)
+
     assert Wakes.get(ctx.db, ruled_deadline.wake_id).state == "canceled"
 
     withdrawn =
@@ -2381,6 +2388,17 @@ defmodule Tightbeam.EscalationTest do
     assert operator_request(ctx, old.id).status == "superseded"
     assert Escalation.operator_ask(ctx.db, replacement_call).id == replacement.id
 
+    assert %{
+             "transition" => "superseded",
+             "status" => "superseded",
+             "supersedingRequestId" => replacement_id,
+             "resolverPrincipal" => "session:" <> resolver,
+             "resolverSessionKey" => resolver
+           } = lifecycle_fact(ctx.db, old.id)
+
+    assert replacement_id == replacement.id
+    assert resolver == successor.session_key
+
     other_origin =
       operator_call(successor, %{question: "steal?", supersedes: replacement.id})
       |> Map.put(:origin, "agent:other")
@@ -2399,6 +2417,15 @@ defmodule Tightbeam.EscalationTest do
     assert withdrawn.status == "withdrawn"
     assert withdrawn.withdrawn_reason == "replaced elsewhere"
     assert Escalation.operator_withdraw(ctx.db, raiser_withdraw).id == successor_request.id
+
+    assert %{
+             "transition" => "withdrawn",
+             "status" => "withdrawn",
+             "resolverPrincipal" => "session:" <> resolver,
+             "resolverSessionKey" => resolver
+           } = lifecycle_fact(ctx.db, successor_request.id)
+
+    assert resolver == successor.session_key
 
     owner_request =
       Escalation.operator_ask(ctx.db, operator_call(ctx.raiser, %{question: "owner withdraw?"}))
@@ -3337,6 +3364,27 @@ defmodule Tightbeam.EscalationTest do
                })
              )
 
+    assert {:ok, [["decision-request-filed", _], ["decision-request-lifecycle", payload]]} =
+             DB.query(
+               ctx.db,
+               "SELECT kind,payload FROM condition_facts WHERE scope=?1 ORDER BY id",
+               [
+                 request.id
+               ]
+             )
+
+    assert %{
+             "requestId" => request_id,
+             "transition" => "answered",
+             "previousStatus" => "open",
+             "status" => "answered",
+             "resolverPrincipal" => "session:" <> resolver,
+             "resolverSessionKey" => resolver
+           } = JSON.decode!(payload)
+
+    assert request_id == request.id
+    assert resolver == stranger.session_key
+
     assert Enum.count(EventLog.lifecycle_events(ctx.db), fn event ->
              event.kind == "decision_request_answered" and event.subject == request.id
            end) == 1
@@ -3493,8 +3541,21 @@ defmodule Tightbeam.EscalationTest do
     terminal = Escalation.raw_by_id(ctx.db, request.id)
     assert terminal.status in ["answered", "returned"]
 
-    assert {:ok, [["decision-request-filed"]]} =
-             DB.query(ctx.db, "SELECT kind FROM condition_facts WHERE scope=?1", [request.id])
+    assert {:ok, [["decision-request-filed", _], ["decision-request-lifecycle", payload]]} =
+             DB.query(
+               ctx.db,
+               "SELECT kind,payload FROM condition_facts WHERE scope=?1 ORDER BY id",
+               [
+                 request.id
+               ]
+             )
+
+    assert %{
+             "requestId" => request.id,
+             "transition" => terminal.status,
+             "status" => terminal.status
+           } ==
+             Map.take(JSON.decode!(payload), ~w(requestId transition status))
 
     assert Enum.count(EventLog.lifecycle_events(ctx.db), fn event ->
              event.subject == request.id and
@@ -3880,6 +3941,21 @@ defmodule Tightbeam.EscalationTest do
       },
       overrides
     )
+  end
+
+  defp lifecycle_fact(db, request_id) do
+    assert {:ok, [["process:tightbeam", encoded]]} =
+             DB.query(
+               db,
+               "SELECT origin,payload FROM condition_facts WHERE kind='decision-request-lifecycle' AND scope=?1",
+               [request_id]
+             )
+
+    assert %{"requestId" => ^request_id, "previousStatus" => "open"} =
+             payload =
+             JSON.decode!(encoded)
+
+    payload
   end
 
   defp table_count(db, table) do

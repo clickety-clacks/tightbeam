@@ -1541,6 +1541,230 @@ prompt = "Brief decision request {{decision_request_id}}"
             f"staged={d.get('staged')} briefing wakes made={wakes}" + ("" if rc == 0 else " " + raw))
 
 
+BRIEFING_LIFECYCLE_REQUIRED = [
+    "briefing.association", "briefing.origin", "briefing.revision",
+    "briefing.ruled", "briefing.superseded", "briefing.pending", "briefing.pending_notice",
+    "briefing.late_retract", "briefing.answer_origin",
+]
+
+
+def scenario_briefing_lifecycle(w):
+    """Follow a filed request through the saved send and its eventual closure."""
+    g = Gateway(w, "briefing-lifecycle", ["TIGHTBEAM_HARKLIGHT_MULTI_BINDING=true"])
+    g.start()
+    try:
+        g.setup_org()
+        step(g.R, "briefing.association", lambda: briefing_lifecycle(g))
+    finally:
+        g.stop()
+
+
+def briefing_lifecycle(g):
+    def session_call(*args, session_dir=None):
+        rc, result, raw = g.tb(*args, session_dir=session_dir)
+        assert rc == 0, raw
+        return result
+
+    created = session_call("work-item-create", "--title", "Briefing lifecycle")
+    work = created.get("id") or created.get("workItemId") or (created.get("workItem") or {}).get("id")
+    assert work, created
+    other_key, other_dir = g.spawn("Other session", "other-session")
+    rule = "briefing-filing"
+    g.stop()
+    os.makedirs(f"{g.base}/identity/rules", exist_ok=True)
+    for name, target in [(rule, g.key), ("briefing-second", other_key)]:
+        with open(f"{g.base}/identity/rules/{name}.toml", "w") as f:
+            f.write(f"""[[rule]]
+name = "{name}"
+archetypes = ["*"]
+verb = "condition"
+edges = ["row-commit"]
+effect = "notice"
+text = "Route filed decisions"
+deny_when = [
+  {{ fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" }},
+  {{ fact = "condition_fact.matches", op = "eq", value = true }},
+]
+
+[rule.notice]
+target_session = {json.dumps(target)}
+prompt = "File {name} {{decision_request_id}}"
+""")
+    with open(f"{g.base}/identity/rules/briefing-sync.toml", "w") as f:
+        f.write(f"""[[rule]]
+name = "briefing-sync"
+archetypes = ["*"]
+verb = "condition"
+edges = ["row-commit"]
+effect = "notice"
+text = "Synchronize an existing briefing"
+deny_when = [
+  {{ fact = "condition_fact.kind", op = "eq", value = "decision-request-lifecycle" }},
+  {{ fact = "condition_fact.matches", op = "eq", value = true }},
+]
+
+[rule.notice]
+target_session = {json.dumps(g.key)}
+prompt = "Sync {{decision_request_id}} {{decision_request_transition}} {{decision_request_status}} {{decision_request_resolver_session}}"
+""")
+    g.start()
+
+    def ask(question, *extra):
+        return session_call("operator-ask", "--work-item", work, "--question", question, *extra)["id"]
+
+    def send(request, title, *extra, second=False):
+        filing_rule = "briefing-second" if second else rule
+        prompt = f"File {filing_rule} {request}"
+        assert g.wait(lambda: g.model_saw(prompt)), f"filing notice not delivered: {prompt}"
+        [(filing_wake,)] = g.db("SELECT wakeId FROM wakes WHERE origin=? AND prompt=?",
+                               ("remedy:" + filing_rule, prompt))
+        return g.send("--type", "request", "--title", title, "--reply",
+                      "--decision-request-id", request, "--filing-wake-id", filing_wake, *extra,
+                      session_dir=other_dir if second else None)
+
+    def lookup(request, session_dir=other_dir):
+        return session_call("decision-request", "--request", request, "--harklight-briefings", session_dir=session_dir)
+
+    def facts(request):
+        return [(origin, json.loads(payload)) for origin, payload in g.db(
+            "SELECT origin,payload FROM condition_facts WHERE kind='decision-request-lifecycle' AND scope=? ORDER BY id",
+            (request,))]
+
+    def retract(op, item, session_dir=None):
+        session_call("harklight-retract", "--message", op, session_dir=session_dir)
+        return (g.item(item)[0].get("terminal") or {}).get("state") == "retracted"
+
+    request = ask("Approve the draft?")
+    ok, sent, raw = send(request, "Draft approval")
+    assert ok, raw
+    op, item = sent["opId"], sent["messageId"]
+    [binding] = lookup(request)["harklightBriefings"]
+    g.R.check("briefing.association", binding["originatingSessionKey"] == g.key
+              and binding["sendOpId"] == op and binding["messageId"] == item
+              and binding["handle"] == sent["handle"] and binding["sendOutcome"] == "committed"
+              and bool(binding["filingWakeId"]),
+              f"lookup from another session returns the committed originating binding: {binding}")
+
+    wrong_read, refusal, _ = g.tb("harklight-read", "--message", op, session_dir=other_dir)
+    current = session_call("harklight-read", "--message", op)["item"]
+    g.R.check("briefing.origin", wrong_read != 0 and refusal.get("code") == "harklight_send_not_found"
+              and current["item_id"] == item and current["revision"] == 1,
+              f"the originating session reads the item and revision, and the other session gets {refusal.get('code')}")
+
+    session_call("harklight-revise", "--message", op, "--base-revision", str(current["revision"]), "--title", "Draft approval revised")
+    revised = session_call("harklight-read", "--message", op)["item"]
+    title = (g.item(item)[0].get("message") or {}).get("title")
+    g.R.check("briefing.revision", revised["revision"] == 2 and title == "Draft approval revised",
+              f"origin reads the next revision and the recipient sees the revised title: {title!r}")
+
+    ruling = ("operator-rule", request, "--response", "Approved")
+    for _ in range(2):
+        rc, out, err = g.admin(*ruling)
+        assert rc == 0, out + err
+    [(origin, payload)] = facts(request)
+    closed = retract(op, item)
+    g.R.check("briefing.ruled", origin == "process:tightbeam" and payload["transition"] == "ruled"
+              and payload["resolverPrincipal"] == "user:compat" and payload["resolverSessionKey"] is None
+              and lookup(request)["decisionRequest"]["status"] == "ruled" and closed,
+              f"one lifecycle fact after ruling and replay; recipient item retracted={closed}: {payload}")
+
+    old = ask("Use the first proposal?")
+    replacement = session_call("operator-ask", "--work-item", work, "--question", "Use the second proposal?",
+                               "--supersedes", old, session_dir=other_dir)["id"]
+    [(origin, payload)] = facts(old)
+    g.R.check("briefing.superseded", origin == "process:tightbeam" and payload["transition"] == "superseded"
+              and payload["resolverSessionKey"] == other_key and payload["supersedingRequestId"] == replacement
+              and not facts(replacement)
+              and lookup(replacement)["decisionRequest"]["status"] == "open",
+              f"old request names the replacement and its originating session: {payload}")
+
+    late = ask("Wait for the receipt?")
+    # Prepare in the real Agent journal, then stop execution before it reaches the Server.
+    real_agent, held_agent = g.agent, f"{g.d}/hold-send"
+    with open(held_agent, "w") as f:
+        f.write(f"""#!/bin/bash
+case "$1 $2" in
+    "send --execute"|"retry --op-id") exit 1 ;;
+esac
+exec '{real_agent}' "$@"
+""")
+    os.chmod(held_agent, 0o755)
+    g.use(held_agent)
+    try:
+        ok, pending, raw = send(late, "Pending briefing")
+        assert not ok and pending.get("outcome") == "outcome_unknown" and pending.get("opId"), raw
+        op = pending["opId"]
+        [binding] = lookup(late)["harklightBriefings"]
+        rc, unresolved, raw = g.tb("harklight-read", "--message", op)
+        g.R.check("briefing.pending", binding["sendOutcome"] == "pending" and binding["sendOpId"] == op
+                  and rc != 0 and unresolved.get("code") == "harklight_send_unresolved",
+                  f"the pending operation remains discoverable while item read is refused: {raw}")
+
+        withdraw = ("operator-withdraw", late, "--reason", "No longer needed")
+        for _ in range(2):
+            session_call(*withdraw)
+        assert g.wait(lambda: g.model_saw(f"Sync {late} withdrawn withdrawn {g.key}")), "closing notice did not arrive"
+        closed_request = lookup(late, session_dir=g.session_dir)
+        [(origin, payload)] = facts(late)
+        rc, retry, raw = g.tb("harklight-settle", "--op-id", op)
+        [still_pending] = lookup(late, session_dir=g.session_dir)["harklightBriefings"]
+        g.R.check("briefing.pending_notice", closed_request["decisionRequest"]["status"] == "withdrawn"
+                  and rc != 0 and retry.get("outcome") == "outcome_unknown"
+                  and still_pending["sendOpId"] == op and still_pending["sendOutcome"] == "pending"
+                  and still_pending.get("messageId") is None,
+                  f"the originating session handles the closing notice while settlement stays unresolved: {raw}")
+        continuation = f"Resume briefing {late} using original send {op}"
+        session_call("wake", "--session", g.key, "--after", "1s", "--prod-id", f"briefing:{late}:{op}",
+                     "--wait-reason", "Original briefing send is unresolved", "--prompt", continuation)
+    finally:
+        g.use(real_agent)
+    assert g.wait(lambda: g.model_saw(continuation)), "the originating session's continuation did not arrive"
+    settled = session_call("harklight-settle", "--op-id", op)
+    item = settled["messageId"]
+    [binding] = lookup(late, session_dir=g.session_dir)["harklightBriefings"]
+    late_item = session_call("harklight-read", "--message", op)["item"]
+    closed = retract(op, item)
+    g.R.check("briefing.late_retract", settled["outcome"] == "committed" and settled["opId"] == op
+              and binding["sendOpId"] == op and binding["messageId"] == item and binding["sendOutcome"] == "committed"
+              and late_item["item_id"] == item and not late_item.get("terminal")
+              and lookup(late)["decisionRequest"] == closed_request["decisionRequest"]
+              and facts(late) == [(origin, payload)] and origin == "process:tightbeam"
+              and payload["resolverSessionKey"] == g.key and closed,
+              f"the same operation commits late and its item is retracted without another request transition: {payload}")
+
+    answered = ask("Use the proposed format?", "--options", "Red,Blue")
+    ok, first, raw = send(answered, "Pick a format", "--choices-json", '["Red","Blue"]')
+    assert ok, raw
+    ok, second, raw = send(answered, "Pick a format (second briefing)", second=True)
+    assert ok, raw
+    first_item, second_item = first["messageId"], second["messageId"]
+    action = next(a for a in g.item(first_item)[0]["message"]["answer_ui"]["actions"] if a["label"] == "Red")
+    rc, _, raw = g.person("answer", "--item-id", first_item, "--request-revision", "1", "--choice", action["id"])
+    assert rc == 0, raw
+    [event] = g.wait_event(first["handle"], is_terminal(first_item))
+    session_call("operator-rule", answered, "--decision", "Red",
+                 "--rationale", f"Recorded Harklight answer from event {event['event_id']}")
+    assert g.wait(lambda: g.model_saw(f"Sync {answered} ruled ruled {g.key}")), "ruling notice did not arrive"
+    before_sync = lookup(answered)
+    [(origin, payload)] = facts(answered)
+    reads = {}
+    for binding in before_sync["harklightBriefings"]:
+        session_dir = g.session_dir if binding["originatingSessionKey"] == g.key else other_dir
+        send_op = binding["sendOpId"]
+        current = session_call("harklight-read", "--message", send_op, session_dir=session_dir)["item"]
+        reads[current["item_id"]] = (current.get("terminal") or {}).get("state")
+        if not current.get("terminal"):
+            assert retract(send_op, current["item_id"], session_dir=session_dir)
+    g.R.check("briefing.answer_origin", payload["resolverSessionKey"] == g.key
+              and payload["resolverPrincipal"] == f"session:{g.key}"
+              and before_sync["decisionRequest"]["decision"] == "Red"
+              and reads == {first_item: "answered", second_item: None}
+              and (g.item(first_item)[0].get("terminal") or {}).get("state") == "answered"
+              and (g.item(second_item)[0].get("terminal") or {}).get("state") == "retracted"
+              and facts(answered) == [(origin, payload)],
+              f"the originating item stayed answered while the separate open item was retracted: {reads}")
+
+
 def show(g):
     """harklight-show opens a sent message on the person's app and says whether it was sent to the app or is held for it."""
     R, op = g.R, "pending_answer.show"
@@ -4497,6 +4721,7 @@ LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": 
 LONG["direct-sends"] = (DIRECT_REQUIRED, scenario_direct)
 LONG["direct-service"] = (DIRECT_SERVICE_REQUIRED, scenario_direct_service)
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
+LONG["briefing-lifecycle"] = (BRIEFING_LIFECYCLE_REQUIRED, scenario_briefing_lifecycle)
 LONG["refused-receipt"] = (REFUSED_RECEIPT_REQUIRED, scenario_refused_receipt)
 LONG["threads"] = (THREADS_REQUIRED, scenario_threads)
 LONG["asks"] = (ASK_REQUIRED, scenario_asks)

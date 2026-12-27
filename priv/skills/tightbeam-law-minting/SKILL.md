@@ -41,6 +41,15 @@ markers or gates.
 
 Hooks on decision requests: filing a decision request commits the `decision-request-filed` condition fact (edge `row-commit`); a rule with verb `condition` may react to it. The request itself is already a proper ask, so a rule built on the hook may add a briefing but never makes a missing or refused briefing a failure that blocks the ask.
 
+Use the separate `decision-request-lifecycle` kind on the same edge for changes
+to existing requests. Match `condition_fact.matches` and the addressed principal.
+The `decision_request.lifecycle_transition`, `decision_request.lifecycle_status`,
+`decision_request.lifecycle_resolver_principal`, and
+`decision_request.lifecycle_resolver_session` facts describe the committed event.
+Prompt tokens are `{decision_request_id}`, `{decision_request_transition}`,
+`{decision_request_status}`, `{decision_request_resolver_principal}`, and
+`{decision_request_resolver_session}`. Reread the current request before acting.
+
 ## Facts about a session's AI vendor (provider)
 
 A rule can read the provider the harness adapter reports for a session. It is never

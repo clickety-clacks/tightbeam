@@ -444,3 +444,67 @@ For `tightbeam operator-ask` and `tightbeam ask`, put the full ask in
 `--concise-ask` with just the crisp ask itself, one or two sentences max.
 `decision-requests`, REST and Firehose read payloads include `conciseAsk`
 alongside `question`. Filing calls use the `concise_ask` parameter.
+
+## Synchronizing decision request briefings
+
+Filing uses the `decision-request-filed` condition fact. A committed change on
+an existing open request files the gateway-owned `decision-request-lifecycle`
+condition fact. Both use the complete request ID as the fact scope. The
+lifecycle payload includes `requestId`, the request `kind`, `transition`,
+`previousStatus`, `status`, `resolverPrincipal`, and `resolverSessionKey`.
+`supersedingRequestId` identifies the replacement request for a supersession.
+A resolver session is present when the gateway knows the originating session.
+An idempotent replay produces no additional lifecycle fact.
+
+The `updated` transition describes a same-ID change to open request content,
+such as the question, choices, note, concise ask, or deadline. Use the content
+from a fresh exact read. The current way to replace an operator ask is
+`operator-ask --supersedes <request-id>`, which closes the old request with a
+`superseded` transition and files a new request with a new ID. The other closing
+transitions are `answered`, `ruled`, `returned`, and `withdrawn`.
+
+To notify a briefing consumer, configure a rule with `verb = "condition"`,
+`edges = ["row-commit"]`, and `effect = "notice"`. Match
+`condition_fact.kind` against `decision-request-lifecycle` and
+`condition_fact.matches` against `true`. Scope the notice using
+`decision_request.addressed_principal` as for a filing notice. The event facts
+`decision_request.lifecycle_transition`, `decision_request.lifecycle_status`,
+`decision_request.lifecycle_resolver_principal`, and
+`decision_request.lifecycle_resolver_session` expose the committed transition.
+A rule prompt can interpolate `{decision_request_id}`,
+`{decision_request_transition}`, `{decision_request_status}`,
+`{decision_request_resolver_principal}`, and
+`{decision_request_resolver_session}`. A missing resolver session renders as
+`none`. A lifecycle notice may arrive after another change, so use the
+current request status to decide what to do.
+
+- Link a new briefing to its request with
+  `tightbeam harklight-send --session new --sender-id <sender> --type request --reply --decision-request-id <request-id> --title "<title>"`.
+  If more than one filing notice matches, add `--filing-wake-id <wake-id>` for
+  the exact delivered filing action. Keep this flag on the original send.
+- Read the exact request and its saved associations with
+  `tightbeam decision-request --request <request-id> --harklight-briefings`.
+  Run from an active session owned by the request's owner. The response
+  includes legacy and rule-scoped associations, their originating session,
+  filing wake, original send operation, thread handle and item identity when
+  known. A pending send can be reconciled with
+  `tightbeam harklight-settle --op-id <send-operation-id>`.
+- Run item operations in each association's originating session. A consumer
+  receiving a notice in a different session should route the request ID there
+  and let that session reread the current state. Use the original send
+  operation ID for account and item selection.
+- For an open request with updated content, read the current item with
+  `tightbeam harklight-read --message <send-operation-id>`. Use `item.revision`
+  from the response in
+  `tightbeam harklight-revise --message <send-operation-id> --base-revision <revision> --title "<title>" --body "<body>"`.
+  Add `--choices-json <array>` or `--clear-choices` when the choices change.
+  On a revision conflict, reread the request and item before retrying.
+- For a closing transition, read each linked item and check `item.terminal`.
+  Use `tightbeam harklight-retract --message <send-operation-id>` for each
+  item still awaiting a decision, including when the briefing consumer was
+  the resolver. Resolver provenance identifies who recorded the transition.
+  The item's terminal state determines whether retraction is still needed.
+  Lifecycle notices synchronize Harklight. The Harklight reply handler
+  remains responsible for recording explicit answers in Tightbeam.
+- For an uncertain revise or retract, retain the returned change operation ID
+  and run `tightbeam harklight-settle --op-id <change-operation-id>`.

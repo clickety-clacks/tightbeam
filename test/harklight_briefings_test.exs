@@ -114,6 +114,17 @@ defmodule Tightbeam.HarklightBriefingsTest do
 
     Application.put_env(:tightbeam, :harklight_multi_binding, false)
 
+    assert %{harklight_briefings: associations} = exact_briefings(ctx, request_id)
+
+    assert MapSet.new(
+             associations,
+             &{&1.originating_session_key, &1.filing_wake_id, &1.send_op_id}
+           ) ==
+             MapSet.new([
+               {receiver_a, binding_a.wake, operation_a},
+               {receiver_b, binding_b.wake, operation_b}
+             ])
+
     for %{rule: rule, key: binding, wake: wake_id, call: call, operation: operation} <-
           [binding_b, binding_a] do
       catchup_call = %{ctx.call | params: %{rule: rule, limit: 1}}
@@ -720,6 +731,19 @@ defmodule Tightbeam.HarklightBriefingsTest do
     assert session_key == ctx.consumer.session_key
     assert briefing_wake_count(ctx.db) == 1
 
+    assert %{
+             harklight_briefings: [
+               %{
+                 originating_session_key: ^session_key,
+                 send_op_id: ^first_op,
+                 send_outcome: "committed",
+                 handle: ^handle,
+                 sender_id: "briefing-sender",
+                 message_id: ^message_id
+               }
+             ]
+           } = exact_briefings(ctx, request.id)
+
     follow_call = %{
       session_call(ctx.main.session_key)
       | verb: "harklight-follow",
@@ -927,6 +951,105 @@ defmodule Tightbeam.HarklightBriefingsTest do
 
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM harklight_decision_briefings")
+  end
+
+  test "a same-ID briefing edit publishes one role notice and preserves filing", ctx do
+    rule = "briefing-lifecycle"
+    target = ctx.consumer.session_key
+    source = ctx.compiler.session_key
+    Tightbeam.Roles.create!(ctx.db, rule, @owner, target)
+    load_briefing_rule(ctx, target)
+
+    File.write!(Path.join(ctx.base_dir, "identity/rules/#{rule}.toml"), """
+    [[rule]]
+    name = "#{rule}"
+    archetypes = ["*"]
+    verb = "condition"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "synchronize the briefing"
+    deny_when = [
+      { fact = "condition_fact.kind", op = "eq", value = "decision-request-lifecycle" },
+      { fact = "condition_fact.matches", op = "eq", value = true },
+      { fact = "decision_request.lifecycle_transition", op = "eq", value = "updated" }
+    ]
+
+    [rule.notice]
+    target_role = "#{rule}"
+    prompt = "Sync {decision_request_id} {decision_request_transition} {decision_request_status} {decision_request_resolver_principal} {decision_request_resolver_session}"
+    """)
+
+    handlers = Gateway.handlers(%{db: ctx.db, wake_tick_ms: 1_000})
+    Rules.load!(ctx.base_dir, Map.keys(handlers))
+
+    request = open_request(ctx, "Approve the draft?")
+    id = request.id
+    assert %{harklight_briefings: []} = exact_briefings(ctx, id)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Tightbeam.DB.Txn.q(txn, "UPDATE decision_requests SET question=?2 WHERE id=?1", [
+                 id,
+                 "Approve the revised draft?"
+               ])
+
+               updated =
+                 Escalation.publish_decision_transition_in_txn(
+                   txn,
+                   request,
+                   request,
+                   Tightbeam.Firehose.Hub,
+                   ctx.call
+                 )
+
+               assert updated.question == "Approve the revised draft?"
+
+               assert ^updated =
+                        Escalation.publish_decision_transition_in_txn(
+                          txn,
+                          updated,
+                          updated,
+                          Tightbeam.Firehose.Hub,
+                          ctx.call
+                        )
+
+               Tightbeam.Wakes.row_commit_in_txn(txn, [])
+               :ok
+             end)
+
+    assert {:ok, [["decision-request-filed", _], ["decision-request-lifecycle", encoded]]} =
+             DB.query(
+               ctx.db,
+               "SELECT kind,payload FROM condition_facts WHERE scope=?1 ORDER BY id",
+               [
+                 id
+               ]
+             )
+
+    principal = "session:" <> source
+
+    assert %{
+             "requestId" => ^id,
+             "transition" => "updated",
+             "previousStatus" => "open",
+             "status" => "open",
+             "resolverPrincipal" => ^principal,
+             "resolverSessionKey" => ^source
+           } = JSON.decode!(encoded)
+
+    prompt = "Sync #{id} updated open #{principal} #{source}"
+
+    assert {:ok, [[^target, ^rule, ^prompt]]} =
+             DB.query(ctx.db, "SELECT sessionKey,targetRole,prompt FROM wakes WHERE origin=?1", [
+               "remedy:" <> rule
+             ])
+
+    assert briefing_wake_count(ctx.db) == 1
+  end
+
+  defp exact_briefings(ctx, request_id) do
+    handler = Gateway.handlers(%{db: ctx.db, wake_tick_ms: 1_000})["decision-request"]
+    handler.(%{ctx.call | params: %{request_id: request_id, harklight_briefings: true}})
   end
 
   defp catchup(ctx, limit) do

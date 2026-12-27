@@ -46,6 +46,12 @@ use the default connection for bare item IDs. Add `--account <name>` for a
 named connection. Original operation IDs and explicit conversation handles
 keep their saved connection.
 
+For decision briefings, use `decision-request --request <id> --harklight-briefings`
+to read the request and its saved associations from an active session owned by
+the request's owner. In each originating session, use `harklight-read --message
+<send-operation-id>` to read the current item. Use the same original send
+operation as `--message` with `harklight-revise` or `harklight-retract`.
+
 ## Harklight entries
 
 Use the native Tightbeam commands for entries delivered to this session. The handle in the delivered entry belongs to its originating session:

@@ -769,6 +769,58 @@
       ]
     },
     {
+      "path": "decision_request.lifecycle_transition",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "row_commit",
+      "domains": [
+        "condition_fact"
+      ]
+    },
+    {
+      "path": "decision_request.lifecycle_status",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "row_commit",
+      "domains": [
+        "condition_fact"
+      ]
+    },
+    {
+      "path": "decision_request.lifecycle_resolver_principal",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "row_commit",
+      "domains": [
+        "condition_fact"
+      ]
+    },
+    {
+      "path": "decision_request.lifecycle_resolver_session",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "row_commit",
+      "domains": [
+        "condition_fact"
+      ]
+    },
+    {
       "path": "artifact.present",
       "family": "rule",
       "eventKind": "artifact",
