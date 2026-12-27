@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Observe a configured running build only while Uncle Enzo has demand."""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from urllib.request import urlopen
+
+EVENT = "uncle-enzo/build-watch/build.observed"
+PRODUCER = "uncle-enzo/build-watch"
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+class Observer:
+    def __init__(self, targets, as_process):
+        self.targets = targets
+        self.as_process = as_process
+        self.claimed_at = None
+
+    def tightbeam(self, args):
+        command = ["tightbeam", *args]
+        if self.as_process:
+            command += ["--as-process", self.as_process]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip())
+        return json.loads(result.stdout)
+
+    def claim(self):
+        now = time.monotonic()
+        if self.claimed_at is None or now - self.claimed_at >= 900:
+            self.tightbeam(["fact-producer-claim", "--producer", PRODUCER,
+                            "--kind", EVENT, "--live-for", "1h"])
+            self.claimed_at = now
+
+    def observe(self, scope):
+        values = json.loads(scope)
+        if (not isinstance(values, list) or len(values) != 5
+                or not all(isinstance(value, str) and value for value in values)
+                or compact(values) != scope):
+            return
+        product, route, tag, revision, follow_up = values
+        endpoint = self.targets.get(route)
+        if endpoint is None:
+            return
+        with urlopen(endpoint) as response:
+            observed = json.load(response)
+        if (observed.get("product"), observed.get("tag"),
+                observed.get("sourceCommit")) != (product, tag, revision):
+            return
+        key = "enzo-build:" + hashlib.sha256(compact([EVENT, scope]).encode()).hexdigest()
+        self.claim()
+        self.tightbeam(["sentinel", "post", "--event", EVENT, "--key", key,
+                        "--detail", "scope=" + scope, "--detail", "tag=" + tag,
+                        "--detail", "revision=" + revision])
+
+    def poll(self):
+        self.claim()
+        demand = self.tightbeam(["sentinel", "demand", "--kind-prefix", EVENT])
+        scopes = set()
+        for entry in demand["demand"]:
+            if entry["kind"] == EVENT:
+                scopes.update(entry.get("filter", {}).get("scope", []))
+        complete = True
+        for scope in sorted(scopes):
+            try:
+                self.observe(scope)
+            except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as error:
+                print(f"build-watch: observation failed: {error}", file=sys.stderr)
+                complete = False
+        return complete
+
+
+def run(argv, env):
+    if argv[1:] not in ([], ["--once"]):
+        return 2
+    try:
+        targets = json.loads(env["BUILD_WATCH_TARGETS"])
+        if not isinstance(targets, dict):
+            raise ValueError("expected a route-to-endpoint object")
+    except (KeyError, ValueError) as error:
+        print(f"build-watch: BUILD_WATCH_TARGETS: {error}", file=sys.stderr)
+        return 2
+    observer = Observer(targets, env.get("TIGHTBEAM_AS_PROCESS", "sentinel:" + PRODUCER))
+    while True:
+        try:
+            complete = observer.poll()
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+            print(f"build-watch: cannot read demand: {error}", file=sys.stderr)
+            complete = False
+        if argv[1:]:
+            return 0 if complete else 1
+        time.sleep(60)
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv, os.environ))

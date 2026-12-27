@@ -149,3 +149,17 @@ records = ["work_item"]
 [[mementos]]
 name = "github-issue-routed"
 records = ["work_item"]
+
+[[sentinels]]
+name = "build-watch"
+command = "sentinels/build-watch"
+requires = ["BUILD_WATCH_TARGETS"]
+
+[[sentinels.events]]
+name = "build.observed"
+description = "A configured running route serves the exact demanded product, tag and source commit."
+details = [
+  { name = "scope", description = "Compact JSON array: product, configured route, tag, source commit, follow-up progress record ID." },
+  { name = "tag", description = "Observed release tag." },
+  { name = "revision", description = "Observed source commit." },
+]
