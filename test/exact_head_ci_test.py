@@ -224,6 +224,25 @@ class ExactHeadCI(unittest.TestCase):
             self.assertEqual((package_dir / stamped_name).read_bytes(), b'package contents')
             self.assertEqual(marker.read_text(), stamped_name + '\n')
 
+    def test_release_stamps_archive_without_journey_package_name(self):
+        step = self.jobs['release'].split('      - name: Stamp provenance\n', 1)[1]
+        script = step.split('        run: |\n', 1)[1].split('\n      - ', 1)[0]
+        source_sha = 'fedcba9876543210' * 2 + 'fedcba98'
+        archive_name = 'tightbeam-0.1.18-darwin-aarch64.tgz'
+        stamped_name = 'tightbeam-0.1.18-darwin-aarch64-fedcba9.tgz'
+        with tempfile.TemporaryDirectory() as directory:
+            package_dir = Path(directory) / '_build/npm'
+            package_dir.mkdir(parents=True)
+            archive = package_dir / archive_name
+            archive.write_bytes(b'other package contents')
+
+            subprocess.run(['bash', '-e', '-c', script], check=True, cwd=directory,
+                           env={**os.environ, 'CI_SOURCE_SHA': source_sha})
+
+            self.assertFalse(archive.exists())
+            self.assertEqual((package_dir / stamped_name).read_bytes(), b'other package contents')
+            self.assertEqual(sorted(p.name for p in package_dir.iterdir()), [stamped_name])
+
 
     def test_full_linux_and_non_pr_mac_suites_cannot_be_skipped_by_path(self):
         # Path classification only controls PR macOS smoke.
