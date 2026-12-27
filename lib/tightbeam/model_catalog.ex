@@ -721,17 +721,17 @@ defmodule Tightbeam.ModelCatalog do
             {:noreply, state}
 
           cache ->
-            credential_failure? = credential_probe_failure?(reason)
+            retryable_failure? = retryable_catalog_failure?(reason)
 
             unless optional_harness_absence?(harness, reason) or
-                     (credential_failure? and cache.reason == reason) do
+                     (retryable_failure? and cache.reason == reason) do
               Logger.warning(
                 "model catalog #{harness} on #{host} refresh degraded: #{inspect(reason)}"
               )
             end
 
             recheck? = Map.get(cache, :recheck, false)
-            attempted_at = if credential_failure?, do: now_ms(state), else: cache.attempted_at
+            attempted_at = if retryable_failure?, do: now_ms(state), else: cache.attempted_at
 
             cache =
               cache
@@ -1483,30 +1483,95 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
-  # Reads retry credential failures on a shorter interval than the catalog TTL.
-  # A credential-present event bypasses the interval via a forced refresh.
+  # Reads retry transient catalog and credential failures on a shorter interval
+  # than the catalog TTL. A credential-present event bypasses it via a forced
+  # refresh.
   defp expired?(cache, now, ttl) do
     cond do
-      credential_probe_failure?(cache.reason) -> now - cache.attempted_at >= @credential_retry_ms
+      retryable_catalog_failure?(cache.reason) ->
+        now - cache.attempted_at >= @credential_retry_ms
+
       cache.derived_at -> now - cache.derived_at >= ttl
       cache.attempted_at -> now - cache.attempted_at >= ttl
       true -> true
     end
   end
 
-  defp credential_probe_failure?({:needs_onboarding, _reason}), do: true
-  defp credential_probe_failure?({:credential_status_unavailable, _detail}), do: true
+  @catalog_connection_error_codes ~w(
+    ECONNABORTED
+    ECONNREFUSED
+    ECONNRESET
+    EAI_AGAIN
+    EHOSTUNREACH
+    ENETUNREACH
+    ENOTFOUND
+    ETIMEDOUT
+    UND_ERR_CONNECT_TIMEOUT
+  )
+
+  # curl exit 7 is a connection failure. Its captured stderr includes the
+  # diagnostic; probes that leave stderr alone return just curl's 000 trailer.
+  defp retryable_catalog_failure?({:probe_failed, 7, output}) when is_binary(output) do
+    String.contains?(output, "curl: (7)") or output == "000" or
+      String.ends_with?(output, "\n000")
+  end
+
+  # The remote Claude probe marks only ureq DNS and connection-establishment
+  # failures; other request, credential-read, response-read, and HTTP errors differ.
+  defp retryable_catalog_failure?({:probe_failed, 1, "catalog connection failed: " <> _}),
+    do: true
+
+  # Local Claude's :httpc connection stage has its own exact failure tag.
+  defp retryable_catalog_failure?({:network, {:failed_connect, _detail}}), do: true
+
+  # OpenCode's provider fetch and Cursor's CLI surface standard network errno
+  # codes. HTTP statuses, malformed catalogs, and empty inventories do not match.
+  defp retryable_catalog_failure?({:unreachable, detail}),
+    do: catalog_connection_error?(detail)
+
+  defp retryable_catalog_failure?({:cursor_catalog_probe_failed, exit, output})
+       when is_integer(exit) and exit != 0 and is_binary(output),
+       do: catalog_connection_error?(output)
+
+  # Provider aggregates are retryable only when each reported failure is a
+  # connection failure. Empty maps are absence sentinels, not failures.
+  defp retryable_catalog_failure?({tag, errors})
+       when tag in [:no_pi_catalog, :no_opencode_catalog] and is_map(errors) and
+              map_size(errors) > 0,
+       do: Enum.all?(Map.values(errors), &retryable_catalog_failure?/1)
+
+  # OpenCode preserves an absent HTTP status for provider requests that failed
+  # before receiving a response; match only a recognized connection code.
+  defp retryable_catalog_failure?(%{"status" => nil, "message" => message})
+       when is_binary(message),
+       do: catalog_connection_error?(message)
+
+  defp retryable_catalog_failure?({:local_openai_catalog_failed, _name, reason}),
+    do: retryable_catalog_failure?(reason)
+
+  defp retryable_catalog_failure?({tag, _provider, reason})
+       when tag in [:pi_catalog_provider_failed, :catalog_provider_failed],
+       do: retryable_catalog_failure?(reason)
+
+  defp retryable_catalog_failure?({:needs_onboarding, _reason}), do: true
+  defp retryable_catalog_failure?({:credential_status_unavailable, _detail}), do: true
 
   # `Tightbeam.Credentials.kind/2` timed out: its server is busy with a host
   # that is not answering.
-  defp credential_probe_failure?(
+  defp retryable_catalog_failure?(
          {:diagnosed,
           {:exit, {:timeout, {GenServer, :call, [_server, {:kind, _provider}, _timeout]}}},
           _diagnostic}
        ),
        do: true
 
-  defp credential_probe_failure?(_reason), do: false
+  defp retryable_catalog_failure?(_reason), do: false
+
+  defp catalog_connection_error?(detail) when is_binary(detail) do
+    Enum.any?(@catalog_connection_error_codes, &String.contains?(detail, &1))
+  end
+
+  defp catalog_connection_error?(_detail), do: false
 
   defp now_ms(%{now: now}), do: now.()
 

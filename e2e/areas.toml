@@ -105,6 +105,17 @@ paths = [
   "lib/tightbeam/db_*.ex",
 ]
 
+[area.model-list-retry]
+# A harness's model list when its provider cannot be reached: the models stay
+# listed, reads wait out the retry interval, and a sign-in re-reads at once,
+# for Codex and for OpenCode on a local provider
+# (e2e/model_list_unreachable_test.exs). The Codex test waits out the catalog's
+# 15-minute lifetime, so the area takes about 25 minutes.
+paths = [
+  "lib/tightbeam/model_catalog.ex",
+  "e2e/model_list_unreachable_test.exs",
+]
+
 [area.slash-commands]
 paths = [
   "lib/tightbeam/harness/**",
