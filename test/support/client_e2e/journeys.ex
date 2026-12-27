@@ -3158,6 +3158,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
           do: {file["filename"], got}
 
     cond do
+      Enum.map(attachments, & &1["size"]) !=
+          Enum.map(sent, fn {_, _, bytes} -> byte_size(bytes) end) ->
+        "the upload reported sizes #{inspect(Enum.map(attachments, & &1["size"]))}, not the bytes sent #{inspect(Enum.map(sent, fn {_, _, bytes} -> byte_size(bytes) end))}"
+
       Enum.map(echo["attachments"], & &1["assetId"]) != ids ->
         "the echo names #{inspect(echo["attachments"])}, not the files sent"
 
