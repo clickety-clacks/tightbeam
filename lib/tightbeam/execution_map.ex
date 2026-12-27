@@ -202,10 +202,20 @@ defmodule Tightbeam.ExecutionMap do
         invalid("--under and --assignments are mutually exclusive")
 
       is_binary(params[:under]) and params[:under] != "" ->
-        under(world(db, call), params, params[:under])
+        world = world(db, call)
+
+        case short_id(params[:under], "wi", Map.keys(world.items_by_id)) do
+          {:ok, anchor} -> under(world, params, anchor)
+          error -> error
+        end
 
       not is_nil(params[:assignments]) ->
-        assignment_selection(world(db, call), params[:assignments])
+        world = world(db, call)
+
+        case short_assignment_ids(world, params[:assignments]) do
+          {:ok, ids} -> assignment_selection(world, ids)
+          error -> error
+        end
 
       true ->
         invalid("topline requires --under <workItemId> or --assignments <id,...>")
@@ -282,6 +292,15 @@ defmodule Tightbeam.ExecutionMap do
   defp classify(_world, [], items, no_item), do: {Enum.uniq(items), Enum.uniq(no_item)}
 
   defp classify(world, [id | rest], items, no_item) do
+    case selectable(world, id) do
+      :not_found -> :not_found
+      {:item, item_id} -> classify(world, rest, [item_id | items], no_item)
+      :no_item -> classify(world, rest, items, [id | no_item])
+    end
+  end
+
+  # Whether this caller may select the assignment, and where it lands.
+  defp selectable(world, id) do
     case Map.fetch(world.assignments_by_id, id) do
       :error ->
         :not_found
@@ -289,15 +308,49 @@ defmodule Tightbeam.ExecutionMap do
       {:ok, assignment} ->
         case Map.get(world.resolved, id) do
           nil ->
-            if assignment_detail_visible?(world, assignment),
-              do: classify(world, rest, items, [id | no_item]),
-              else: :not_found
+            if assignment_detail_visible?(world, assignment), do: :no_item, else: :not_found
 
           item_id ->
-            if Map.has_key?(world.items_by_id, item_id),
-              do: classify(world, rest, [item_id | items], no_item),
-              else: :not_found
+            if Map.has_key?(world.items_by_id, item_id), do: {:item, item_id}, else: :not_found
         end
+    end
+  end
+
+  # A short id (wi_<8 hex>, asg_<8 hex>, as the CLI prints ids) names the one
+  # id among those this caller may select that starts with it. None leaves it
+  # as given, so it is refused as an unknown id is; several are refused with
+  # the selectable ids. A hidden row is the same as no row.
+  defp short_id(value, prefix, selectable_ids) when is_binary(value) do
+    if Regex.match?(~r/\A#{prefix}_[0-9a-f]{8}\z/, value) do
+      case Enum.sort(Enum.filter(selectable_ids, &String.starts_with?(&1, value <> "-"))) do
+        [full] -> {:ok, full}
+        [] -> {:ok, value}
+        many -> not_found("unknown id: #{value} (matches #{Enum.join(many, ", ")})")
+      end
+    else
+      {:ok, value}
+    end
+  end
+
+  defp short_id(value, _prefix, _selectable_ids), do: {:ok, value}
+
+  defp short_assignment_ids(world, raw) do
+    selectable_ids =
+      world.assignments_by_id
+      |> Map.keys()
+      |> Enum.filter(&(selectable(world, &1) != :not_found))
+
+    raw
+    |> selected_ids()
+    |> Enum.reduce_while({:ok, []}, fn id, {:ok, acc} ->
+      case short_id(id, "asg", selectable_ids) do
+        {:ok, full} -> {:cont, {:ok, [full | acc]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, ids} -> {:ok, Enum.reverse(ids)}
+      error -> error
     end
   end
 

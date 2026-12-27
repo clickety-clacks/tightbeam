@@ -1454,6 +1454,16 @@ defmodule Tightbeam.WorkItems do
     end
   end
 
+  @doc false
+  # Whether work-item-trace would read this work item for the principal: the
+  # router uses it to resolve a short id exactly where the full id resolves.
+  def trace_visible?(db, principal, id) do
+    case fetch(db, id) do
+      nil -> false
+      item -> trace_allowed?(db, principal, item)
+    end
+  end
+
   defp trace_allowed?(_db, {:user, user}, item) when user == item.ownerUserId, do: true
 
   defp trace_allowed?(db, {:user, user}, _item) do
