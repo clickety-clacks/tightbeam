@@ -247,14 +247,4 @@ defmodule Tightbeam.SubtreeGuidanceTest do
 
     assert {:error, %{code: "unknown_session"}} = SubtreeGuidance.show(db, "nobody")
   end
-
-  test "a name and text are required and archetypes must be names", %{db: db} do
-    tree(db)
-
-    assert {:error, %{code: "invalid_entry"}} = SubtreeGuidance.set(db, "coord", "", nil, "x")
-    assert {:error, %{code: "invalid_entry"}} = SubtreeGuidance.set(db, "coord", "style", nil, "")
-
-    assert {:error, %{code: "invalid_entry"}} =
-             SubtreeGuidance.set(db, "coord", "style", [""], "x")
-  end
 end

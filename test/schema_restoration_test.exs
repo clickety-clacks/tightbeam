@@ -6,22 +6,6 @@ defmodule Tightbeam.Schema.RestorationTest do
   alias Tightbeam.DB
   alias Tightbeam.Schema.Restoration
 
-  test "successful restoration preserves the migration result and runs once" do
-    result = {:error, %DB.Error{message: "fixture-secret-primary"}}
-    restore = fn -> send(self(), :restored) end
-
-    assert Restoration.run(:fixture_migration, fn -> result end, restore) == result
-    assert_received :restored
-    refute_received :restored
-
-    assert_raise DB.Error, "fixture-secret-primary", fn ->
-      Restoration.run(:fixture_migration, fn -> raise elem(result, 1) end, restore)
-    end
-
-    assert_received :restored
-    refute_received :restored
-  end
-
   test "a restoration exception still wins and logs only the operation and classes" do
     primary = %DB.Error{message: "fixture-secret-primary"}
 

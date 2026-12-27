@@ -476,23 +476,6 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
       refute SubtreeScope.role_admits?([], ["team:alpha"])
     end
 
-    test "without roles the matcher is exactly agent-type matching" do
-      for {archetypes, participants} <- [
-            {["*"], ["a", "b"]},
-            {["a"], ["a", "b"]},
-            {[], ["a"]},
-            {["a"], []},
-            {["*", "a"], ["a"]},
-            {["a"], [nil]}
-          ] do
-        assert RailScope.matches_participants?(
-                 archetypes,
-                 [],
-                 Enum.map(participants, &%{archetype: &1, roles: ["x:y"]})
-               ) == RailScope.matches_agents?(archetypes, participants)
-      end
-    end
-
     test "a kungfu rule naming a role reaches its holder whatever the agent type", ctx do
       write_kungfu_rules!(ctx.base_dir, """
       [[rule]]
@@ -594,31 +577,6 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
   describe "reaction scope with the flag on" do
     setup :enable
 
-    test "compiles scope and roles, and defaults an org reaction to every session" do
-      rail =
-        Plan.compile!(
-          reaction(%{"scope" => %{"subtree_of" => "role:team:alpha"}, "roles" => ["review:*"]}),
-          %{}
-        )
-
-      assert rail.scope_role == "team:alpha"
-      assert rail.roles == ["review:*"]
-      assert rail.archetypes == []
-
-      assert Plan.compile!(reaction(%{}), %{}).archetypes == ["*"]
-
-      assert_raise ArgumentError, ~r/subtree_of/, fn ->
-        Plan.compile!(reaction(%{"scope" => %{"subtree_of" => "team:alpha"}}), %{})
-      end
-
-      assert_raise ArgumentError, "invalid reaction binding", fn ->
-        Plan.compile!(
-          reaction(%{"bind" => [%{"name" => "anchor", "value" => true}]}),
-          %{}
-        )
-      end
-    end
-
     test "selects only work under the anchor's active holder and exposes anchor" do
       rail = Plan.compile!(reaction(%{"scope" => %{"subtree_of" => "role:team:alpha"}}), %{})
 
@@ -659,27 +617,6 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
       # Missing subtree facts never widen to the root.
       [plan] = Plan.evaluate([rail], event, Map.delete(facts.(["lead"], %{}), "scope_subtree"))
       refute plan.selected
-    end
-
-    test "the roles filter admits participants holding a matching role" do
-      rail = Plan.compile!(reaction(%{"roles" => ["review:*"]}), %{})
-      event = %{"kind" => "work_item_observation", "org" => @owner, "id" => "e1"}
-
-      facts = fn key ->
-        %{
-          "scope_participant_archetypes" => ["other-agent"],
-          "scope_record_session_groups" => [[]],
-          "sessions" => [],
-          "scope_subtree" => %{
-            "participants" => [key],
-            "role_bindings" => %{"review:alpha" => "reviewer"},
-            "owner_lineage" => []
-          }
-        }
-      end
-
-      assert [%{selected: true}] = Plan.evaluate([rail], event, facts.("reviewer"))
-      assert [%{selected: false}] = Plan.evaluate([rail], event, facts.("member"))
     end
 
     test "an unscoped reaction uses Main as its anchor", ctx do

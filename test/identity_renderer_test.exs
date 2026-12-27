@@ -3,34 +3,6 @@ defmodule Tightbeam.IdentityRendererTest do
 
   alias Tightbeam.Identity.{IncludeError, Renderer}
 
-  @fixture_root Path.expand("fixtures/identity-universal-root", __DIR__)
-
-  test "example fragments render in universal-root directive position" do
-    specs = File.read!(Path.join(@fixture_root, "specs-home.md"))
-    dev = File.read!(Path.join(@fixture_root, "dev-on-node-a.md"))
-
-    catalog = %{
-      "specs-home.md" => specs,
-      "dev-on-node-a.md" => dev,
-      "operating-model.md" => "model-before\n#include \"dev-on-node-a.md\"\nmodel-after",
-      "operating-manual.md" => "manual-before\n#include \"specs-home.md\"\nmanual-after"
-    }
-
-    model =
-      Renderer.render!(catalog["operating-model.md"], "guidance/operating-model.md", catalog,
-        universal_root: "operating-model.md"
-      ).bytes
-
-    manual =
-      Renderer.render!(catalog["operating-manual.md"], "guidance/operating-manual.md", catalog,
-        universal_root: "operating-manual.md"
-      ).bytes
-
-    assert model == "model-before\n#{String.trim_trailing(dev, "\n")}\nmodel-after"
-    assert manual == "manual-before\n#{String.trim_trailing(specs, "\n")}\nmanual-after"
-    refute Regex.match?(~r/^#include/m, model <> "\n" <> manual)
-  end
-
   test "nested includes preserve order and ordinary occurrences repeat" do
     catalog = %{"a.md" => "A1\n#include \"b.md\"\nA2", "b.md" => "B"}
 

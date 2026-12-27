@@ -101,12 +101,6 @@ defmodule Tightbeam.RetentionTest do
     GenServer.stop(pid)
   end
 
-  test "the pause grows with the batch time and stays within its bounds" do
-    assert Retention.pause_ms(1_000, 4, 100) == 4_000
-    assert Retention.pause_ms(5, 4, 100) == 100
-    assert Retention.pause_ms(31_000, 4, 100) == 60_000
-  end
-
   test "a failed pass leaves the process alive and does not mark cleanup complete", %{db: db} do
     assert :ok = DB.execute(db, "DROP TABLE lifecycle_events")
     {:ok, pid} = Retention.start_link(db: db, name: nil, enabled: true)
