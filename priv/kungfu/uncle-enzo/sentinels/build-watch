@@ -2,6 +2,7 @@
 """Observe a configured running build only while Uncle Enzo has demand."""
 
 import hashlib
+from http.client import HTTPException
 import json
 import os
 import subprocess
@@ -11,6 +12,8 @@ from urllib.request import urlopen
 
 EVENT = "uncle-enzo/build-watch/build.observed"
 PRODUCER = "uncle-enzo/build-watch"
+HTTP_TIMEOUT = 120
+TIGHTBEAM_TIMEOUT = 60
 
 
 def compact(value):
@@ -27,7 +30,8 @@ class Observer:
         command = ["tightbeam", *args]
         if self.as_process:
             command += ["--as-process", self.as_process]
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = subprocess.run(command, capture_output=True, text=True,
+                                timeout=TIGHTBEAM_TIMEOUT)
         if result.returncode:
             raise RuntimeError(result.stderr.strip())
         return json.loads(result.stdout)
@@ -49,7 +53,7 @@ class Observer:
         endpoint = self.targets.get(route)
         if endpoint is None:
             return
-        with urlopen(endpoint) as response:
+        with urlopen(endpoint, timeout=HTTP_TIMEOUT) as response:
             observed = json.load(response)
         if (observed.get("product"), observed.get("tag"),
                 observed.get("sourceCommit")) != (product, tag, revision):
@@ -71,7 +75,8 @@ class Observer:
         for scope in sorted(scopes):
             try:
                 self.observe(scope)
-            except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as error:
+            except (OSError, HTTPException, subprocess.TimeoutExpired,
+                    ValueError, TypeError, AttributeError, RuntimeError) as error:
                 print(f"build-watch: observation failed: {error}", file=sys.stderr)
                 complete = False
         return complete
@@ -91,7 +96,8 @@ def run(argv, env):
     while True:
         try:
             complete = observer.poll()
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        except (OSError, HTTPException, subprocess.TimeoutExpired,
+                ValueError, TypeError, KeyError, RuntimeError) as error:
             print(f"build-watch: cannot read demand: {error}", file=sys.stderr)
             complete = False
         if argv[1:]:
