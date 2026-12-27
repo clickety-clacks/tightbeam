@@ -191,7 +191,6 @@ class ExactHeadCI(unittest.TestCase):
             self.assertIn(pattern, [entry.strip().strip("'\"") for entry in entries.split(',')])
         release = self.jobs['release']
         self.assertRegex(release, r'(?m)^    needs: test$')
-        self.assertRegex(release, r'(?m)^ +mv "\$f" "[^"\n]*-\$\{CI_SOURCE_SHA::7\}\.tgz"$')
         condition = re.search(r'(?m)^    if: (.*)$', release).group(1)
         # Packaging refuses the event itself, whatever ref it carries.
         for ref in (queue_ref, 'refs/heads/0.1.9', 'refs/tags/v0.1.9'):
@@ -203,6 +202,27 @@ class ExactHeadCI(unittest.TestCase):
         self.assertIn('workflow_dispatch:', publish)
         self.assertNotIn('merge_group:', publish)
         self.assertNotIn('on:\n  push:', publish)
+
+    def test_release_stamps_archive_and_updates_journey_package_name(self):
+        step = self.jobs['release'].split('      - name: Stamp provenance\n', 1)[1]
+        script = step.split('        run: |\n', 1)[1].split('\n      - ', 1)[0]
+        source_sha = '0123456789abcdef' * 2 + '01234567'
+        archive_name = 'tightbeam-0.1.18-linux-x86_64.tgz'
+        stamped_name = 'tightbeam-0.1.18-linux-x86_64-0123456.tgz'
+        with tempfile.TemporaryDirectory() as directory:
+            package_dir = Path(directory) / '_build/npm'
+            marker = package_dir / 'e2e/package-name'
+            marker.parent.mkdir(parents=True)
+            archive = package_dir / archive_name
+            archive.write_bytes(b'package contents')
+            marker.write_text(archive_name + '\n')
+
+            subprocess.run(['bash', '-e', '-c', script], check=True, cwd=directory,
+                           env={**os.environ, 'CI_SOURCE_SHA': source_sha})
+
+            self.assertFalse(archive.exists())
+            self.assertEqual((package_dir / stamped_name).read_bytes(), b'package contents')
+            self.assertEqual(marker.read_text(), stamped_name + '\n')
 
 
     def test_full_linux_and_non_pr_mac_suites_cannot_be_skipped_by_path(self):
