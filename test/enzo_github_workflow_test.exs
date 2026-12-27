@@ -345,7 +345,14 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     for [id, holder] <- cards do
       cli!(session_context(ctx, holder), ["attest", id, "--kind", "completion", "--note", "Delivered"])
     end
+    attach(ctx, item, "github-issue-routed", ~s({"lastReopenId":90,"state":"open"}))
     cli!(ctx, ["work-item-close", item, "--reason", "completed"])
+    # A replayed source request retains both completion and the consumed reopen
+    # boundary. The scripted executive reads these before choosing to reopen.
+    assert cli!(ctx, create)["id"] == item
+    assert cli!(ctx, ["work-item-get", item])["workItem"]["state"] == "closed"
+    assert metadata(ctx, item)["uncle-enzo/github-issue-routed"] ==
+             [~s({"lastReopenId":90,"state":"open"})]
     cli!(ctx, ["work-item-reopen", item])
     cli!(ctx, ["work-item-handoff", "--work-item", item,
                "--delivery-owner", owner, "--brief", "Reopened question on the original request"])
@@ -874,6 +881,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     {output, status} =
       System.cmd("python3", [program, "--once"], cd: ctx.root, env: env, stderr_to_stdout: true)
 
+    IO.write(output)
     assert status == 0, output
   end
 
