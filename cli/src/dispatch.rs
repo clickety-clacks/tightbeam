@@ -235,7 +235,8 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         | Command::Assimilate(_)
         | Command::SessionConnect { .. }
         | Command::DecisionWatch { .. }
-        | Command::Capacity { .. } => {
+        | Command::Capacity { .. }
+        | Command::ArtifactGet { .. } => {
             Err("command does not dispatch through /agent/dispatch".to_owned())
         }
         Command::Accounts {
@@ -581,15 +582,6 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         } => Ok(request(
             identity,
             "artifact-content-fetch",
-            vec![],
-            vec![string_field("artifactId", artifact_id)],
-        )),
-        Command::ArtifactGet {
-            identity,
-            artifact_id,
-        } => Ok(request(
-            identity,
-            "artifact-get",
             vec![],
             vec![string_field("artifactId", artifact_id)],
         )),
@@ -4752,6 +4744,14 @@ where
             );
             Ok(())
         }
+        Command::ArtifactGet {
+            identity,
+            artifact_id,
+        } => crate::artifact_get_cli::run_artifact_get(
+            &discover_endpoint()?,
+            &identity,
+            &artifact_id,
+        ),
         Command::Accounts {
             action: action @ (AccountAction::List | AccountAction::Show(_)),
             identity,

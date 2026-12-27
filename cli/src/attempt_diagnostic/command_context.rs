@@ -56,6 +56,7 @@ impl CommandContext {
                 ..
             }
             | Capacity { .. }
+            | ArtifactGet { .. }
             | SessionConnect { .. }
             | DecisionWatch { .. }
             | SessionDiagnose { .. } => {
@@ -104,7 +105,6 @@ impl CommandContext {
             ArtifactContentCapacity { .. } => ("cli.artifact_content_capacity", DispatchPath),
             WorkspaceCleanup { .. } => ("cli.workspace_cleanup", DispatchPath),
             Artifacts { .. } => ("cli.artifacts", DispatchPath),
-            ArtifactGet { .. } => ("cli.artifact_get", DispatchPath),
             ToolCallObserved => ("cli.tool_call_observed", Requests::ToolCallObserved),
             Spawn { .. } => ("cli.spawn", CatalogAndDispatch),
             List { .. } => ("cli.list", DispatchPath),
@@ -367,6 +367,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | SessionConnect { .. }
         | DecisionWatch { .. }
         | Capacity { .. }
+        | ArtifactGet { .. }
         | Accounts {
             action: AccountAction::List | AccountAction::Show(_),
             ..
@@ -389,7 +390,6 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | ArtifactContentFetch { .. }
         | ArtifactContentCapacity { .. }
         | Artifacts { .. }
-        | ArtifactGet { .. }
         | SavedRuleShow { .. }
         | FactGet { .. }
         | FactDemand { .. }

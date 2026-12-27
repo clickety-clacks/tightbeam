@@ -1,6 +1,7 @@
 mod account_identity;
 mod accounts_cli;
 mod args;
+mod artifact_get_cli;
 mod attempt_diagnostic;
 mod base_dir;
 mod capacity_cli;
