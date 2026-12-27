@@ -18,6 +18,10 @@ defmodule Tightbeam.WorkspaceCleanup do
   ]
   @default_runner_timeout_ms 900_000
   @default_stuck_attempts 3
+  # How many artifacts one cleanup database call reads or moves. Each call is
+  # short whatever the session holds, so the single database owner is never
+  # held for a time that grows with the session.
+  @default_batch_size 200
   @external_resource Path.join(__DIR__, "workspace_inventory.py")
   @inventory_script File.read!(@external_resource)
   @archive_limits %{
@@ -497,7 +501,8 @@ defmodule Tightbeam.WorkspaceCleanup do
           held_archive: previous["held_archive"] == true,
           runner: Map.get(config, :workspace_cleanup_runner),
           runner_timeout_ms:
-            Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
+            Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms),
+          batch_size: batch_size(config)
         )
       rescue
         error ->
@@ -626,7 +631,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         runner = Map.get(config, :workspace_cleanup_runner) || (&system_runner/3)
         timeout = Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
 
-        case run_bounded(runner, invocation, script, "", timeout) do
+        case run_bounded(runner, invocation, script, script_input(%{}, history), timeout) do
           {output, 0} when is_binary(output) ->
             lines = String.split(output, "\n")
             if "M" in lines, do: {:ok, "A" in lines}, else: :retry
@@ -721,11 +726,11 @@ defmodule Tightbeam.WorkspaceCleanup do
 
     {report, cause_logged?} =
       try do
-        case DB.transaction(db, fn txn -> cleanup_plan_in_txn(txn, opts) end) do
-          {:ok, {:ok, plan}} ->
+        case cleanup_plan(db, opts) do
+          {:ok, plan} ->
             run_cleanup_plan(db, plan, opts)
 
-          {:ok, {:error, blocker}} ->
+          {:blocked, blocker} ->
             {blocked_report(opts, blocker), false}
 
           {:error, reason} ->
@@ -778,25 +783,45 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  defp cleanup_plan_in_txn(txn, opts) do
+  # The route is checked in one short transaction; the artifacts to keep are
+  # then read a page at a time, so planning never holds the database for a
+  # time that grows with the session's artifacts.
+  defp cleanup_plan(db, opts) do
     session_key = Keyword.fetch!(opts, :session_key)
     host_name = Keyword.fetch!(opts, :host_name)
     requested_workspace = Keyword.fetch!(opts, :workspace)
+    batch = Keyword.get(opts, :batch_size, @default_batch_size)
 
-    with {:ok, host, hosts, workspace} <-
-           current_route(txn, session_key, host_name, requested_workspace, opts),
-         {:ok, keep} <- protection_plan(txn, host_name, host, hosts, workspace) do
-      keep = with_archived_artifacts(txn, keep, opts)
+    route =
+      DB.transaction(db, fn txn ->
+        current_route(txn, session_key, host_name, requested_workspace, opts)
+      end)
 
-      {:ok,
-       %{
-         session_key: session_key,
-         host_name: host_name,
-         host: host,
-         hosts: hosts,
-         workspace: workspace,
-         keep: keep
-       }}
+    case route do
+      {:ok, {:ok, host, hosts, workspace}} ->
+        case protection_plan(db, host_name, host, hosts, workspace, batch) do
+          {:ok, keep} ->
+            keep = with_archived_artifacts(db, keep, Keyword.get(opts, :archive_path), batch)
+
+            {:ok,
+             %{
+               session_key: session_key,
+               host_name: host_name,
+               host: host,
+               hosts: hosts,
+               workspace: workspace,
+               keep: keep
+             }}
+
+          {:error, blocker} ->
+            {:blocked, blocker}
+        end
+
+      {:ok, {:error, blocker}} ->
+        {:blocked, blocker}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -821,20 +846,13 @@ defmodule Tightbeam.WorkspaceCleanup do
         # workspace was archived whole.
         if (execution.status == "completed" or Map.get(execution, :held_archived, false)) and
              Keyword.get(opts, :archive_path) do
-          destination = Keyword.fetch!(opts, :archive_path)
-
-          {:ok, :ok} =
-            DB.transaction(db, fn txn ->
-              Enum.each(plan.keep.artifacts, fn artifact ->
-                unless Enum.any?(
-                         execution.blockers,
-                         &(&1.reason == "artifact_missing" and &1.path == artifact.relative_path)
-                       ) do
-                  home = Path.join(destination, artifact.relative_path)
-                  Tightbeam.Artifacts.archive_cleaned_in_txn(txn, artifact.artifact_id, home)
-                end
-              end)
-            end)
+          move_custody(
+            db,
+            plan.keep.artifacts,
+            execution.blockers,
+            Keyword.fetch!(opts, :archive_path),
+            Keyword.get(opts, :batch_size, @default_batch_size)
+          )
         end
 
         {Map.merge(execution, %{
@@ -855,6 +873,28 @@ defmodule Tightbeam.WorkspaceCleanup do
     kind, reason ->
       Logger.warning("workspace cleanup execution failed (#{kind})")
       {failed_report(opts, "cleanup_failed", "#{kind}: #{inspect(reason)}"), true}
+  end
+
+  # Each artifact found in the archive moves from in-workspace to archived, a
+  # batch per transaction. A batch moves only artifacts still in-workspace and
+  # publishes only the ones it moves, so a pass cut short between batches is
+  # finished by the next one: the next plan keeps the archived ones' files.
+  defp move_custody(db, artifacts, blockers, destination, batch) do
+    missing =
+      for %{reason: "artifact_missing", path: path} <- blockers, into: MapSet.new(), do: path
+
+    artifacts
+    |> Enum.reject(&MapSet.member?(missing, &1.relative_path))
+    |> Enum.chunk_every(batch)
+    |> Enum.each(fn chunk ->
+      {:ok, :ok} =
+        DB.transaction(db, fn txn ->
+          Enum.each(chunk, fn artifact ->
+            home = Path.join(destination, artifact.relative_path)
+            Tightbeam.Artifacts.archive_cleaned_in_txn(txn, artifact.artifact_id, home)
+          end)
+        end)
+    end)
   end
 
   defp blocked_report(opts, blocker) do
@@ -985,10 +1025,8 @@ defmodule Tightbeam.WorkspaceCleanup do
         host = Map.fetch!(hosts, session.host)
         workspace = Tightbeam.Placement.workdir_path(config, session)
 
-        with {:ok, {:ok, keep}} <-
-               DB.transaction(db, fn txn ->
-                 protection_plan(txn, session.host, host, hosts, workspace)
-               end),
+        with {:ok, keep} <-
+               protection_plan(db, session.host, host, hosts, workspace, batch_size(config)),
              {:ok, execution} <-
                execute(
                  host,
@@ -1021,7 +1059,6 @@ defmodule Tightbeam.WorkspaceCleanup do
             {:unavailable, inspect(Enum.map(execution.blockers, & &1.reason))}
           end
         else
-          {:ok, {:error, blocker}} -> {:unavailable, inspect(blocker)}
           {:error, blocker} -> {:unavailable, inspect(blocker)}
           other -> {:unavailable, inspect(other)}
         end
@@ -1374,6 +1411,19 @@ defmodule Tightbeam.WorkspaceCleanup do
     |> Enum.uniq()
   end
 
+  defp batch_size(config) do
+    size =
+      Map.get(
+        config || %{},
+        :workspace_cleanup_batch_size,
+        Application.get_env(:tightbeam, :workspace_cleanup_batch_size, @default_batch_size)
+      )
+
+    if is_integer(size) and size > 0,
+      do: size,
+      else: raise(ArgumentError, "workspace_cleanup_batch_size must be a positive integer")
+  end
+
   defp stuck_attempt_limit(config) do
     limit =
       Map.get(
@@ -1622,25 +1672,25 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  defp protection_plan(txn, host_name, host, hosts, workspace) do
+  defp protection_plan(db, host_name, host, hosts, workspace, batch) do
     with true <- Path.type(workspace) == :absolute,
          false <- contains_line_break?(workspace) do
       root = Path.expand(workspace)
 
       rows =
-        Txn.q(
-          txn,
+        db
+        |> artifact_pages(
           """
           SELECT artifactId, originPath, originHost, originWorkspace
           FROM artifacts WHERE state='in-workspace'
             AND (originWorkspace=?1 OR originPath=?1
                  OR substr(originPath,1,length(?1)+1)=?1 || '/'
                  OR instr(originPath,':' || ?1)>0)
-          ORDER BY artifactId
           """,
-          [root]
+          [root],
+          batch
         )
-        |> Enum.map(fn [artifact_id, origin_path, origin_host, origin_workspace] ->
+        |> Stream.map(fn [artifact_id, origin_path, origin_host, origin_workspace] ->
           %{
             artifact_id: artifact_id,
             origin_path: origin_path,
@@ -1677,17 +1727,18 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  # A workspace archived whole while held already moved its artifacts' custody
-  # into the archive; a later pass in the archive keeps them there.
-  defp with_archived_artifacts(txn, keep, opts) do
-    archive = Keyword.get(opts, :archive_path)
-
-    if Keyword.get(opts, :held_archive) && is_binary(archive) do
+  # Artifacts already in custody in this session's archive keep their files
+  # there on a later pass: a held workspace archived whole moved its
+  # artifacts' custody with it, and a pass cut short between custody batches
+  # left some moved and some not.
+  defp with_archived_artifacts(db, keep, archive, batch) do
+    if is_binary(archive) do
       archived =
-        Txn.q(
-          txn,
-          "SELECT artifactId, home FROM artifacts WHERE state='archived' AND substr(home,1,length(?1)+1)=?1||'/' ORDER BY artifactId",
-          [archive]
+        db
+        |> artifact_pages(
+          "SELECT artifactId, home FROM artifacts WHERE state='archived' AND substr(home,1,length(?1)+1)=?1||'/'",
+          [archive],
+          batch
         )
         |> Enum.flat_map(fn [id, home] ->
           case relative_inside(home, archive) do
@@ -1705,6 +1756,35 @@ defmodule Tightbeam.WorkspaceCleanup do
     else
       keep
     end
+  end
+
+  # The rows of an artifacts query, in artifactId order, read a page of
+  # `batch` rows at a time; each page is its own short read. A later page
+  # seeks past the last artifactId read rather than walking the index from
+  # its start, so the reads stay linear in the session's artifacts. The
+  # query's own parameters come first, then that artifactId and the page size.
+  defp artifact_pages(db, sql, params, batch) do
+    next = length(params) + 1
+    first = "#{sql} ORDER BY artifactId LIMIT ?#{next}"
+    later = "#{sql} AND artifactId > ?#{next} ORDER BY artifactId LIMIT ?#{next + 1}"
+
+    Stream.unfold({:next, nil}, fn
+      :done ->
+        nil
+
+      {:next, after_id} ->
+        {:ok, rows} =
+          if is_nil(after_id),
+            do: DB.query(db, first, params ++ [batch]),
+            else: DB.query(db, later, params ++ [after_id, batch])
+
+        case rows do
+          [] -> nil
+          _ when length(rows) < batch -> {rows, :done}
+          _ -> {rows, {:next, rows |> List.last() |> hd()}}
+        end
+    end)
+    |> Stream.concat()
   end
 
   defp protect_or_skip(row, origin_host, origin_path, host_name, host, hosts, root, acc) do
@@ -1784,17 +1864,13 @@ defmodule Tightbeam.WorkspaceCleanup do
         {:error, %{reason: "cleanup_runner_timeout_invalid"}}
 
       true ->
-        script =
-          cleanup_script(
-            Path.expand(workspace),
-            archive_path,
-            timeout_ms,
-            acknowledged,
-            limits,
-            run
-          )
+        script = cleanup_script(Path.expand(workspace), archive_path, timeout_ms, limits, run)
 
-        manifest = if keep.paths == [], do: "", else: Enum.join(keep.paths, "\n") <> "\n"
+        manifest =
+          script_input(
+            %{keep: keep.paths, acknowledged: acknowledged},
+            Map.get(run, :history) || %{}
+          )
 
         invocation =
           case host.ssh do
@@ -2006,20 +2082,69 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  defp history_variables(history) do
-    entries =
-      history
-      |> Map.get(:entries, [])
-      |> Enum.map_join("\n", fn {harness, id} -> harness <> " " <> id end)
-
+  # Everything whose size grows with the session reaches the script on its
+  # standard input, never in its text: the text is one command-line argument,
+  # and Linux refuses an argument over 128 KiB (E2BIG) before the script runs
+  # a line. Each value is one line behind a one-letter section tag, so no value
+  # can be read as another section's. Paths and keys with a line break are
+  # refused before they get here; a newline would split a value, so one stops
+  # the run rather than go through. The lines sit between BEGIN and an END
+  # line that counts them, so the script can tell its input arrived whole (see
+  # script_input_reader/0).
+  defp script_input(lists, history) do
     sandbox = history[:sandbox] || %{root: "", kept: []}
-    kept = Enum.map_join(sandbox.kept, "\n", fn {harness, path} -> harness <> " " <> path end)
+
+    [
+      {"K", Map.get(lists, :keep, [])},
+      {"A", Map.get(lists, :acknowledged, [])},
+      {"H",
+       history |> Map.get(:entries, []) |> Enum.map(fn {harness, id} -> harness <> " " <> id end)},
+      {"S", Enum.map(sandbox.kept, fn {harness, path} -> harness <> " " <> path end)}
+    ]
+    |> Enum.flat_map(fn {tag, values} ->
+      Enum.map(values, fn value ->
+        if String.contains?(value, "\n"),
+          do: raise(ArgumentError, "cleanup script input value contains a newline")
+
+        [tag, " ", value, "\n"]
+      end)
+    end)
+    |> then(&IO.iodata_to_binary(["BEGIN\n", &1, "END #{length(&1)}\n"]))
+  end
+
+  # Reads the script's standard input once and defines `input_values TAG`,
+  # which prints that section's values one per line, in order.
+  #
+  # Over ssh the script runs under `sh -lc`, so the remote login profile runs
+  # first on the same standard input; one that reads it would leave the script
+  # short lists, and a short keep list removes kept files. Whatever such a
+  # reader takes starts at the first line and runs on, so the script stops
+  # with exit 65, before it acts, unless BEGIN, every value and the END line
+  # that counts them all arrived. A read that ends inside a value can leave a
+  # line reading BEGIN first, but never as many lines as END counts.
+  defp script_input_reader do
+    """
+    script_input=$(cat)
+    input_lines=$(printf '%s\\n' "$script_input" | sed -n '$=')
+    if [ "$(printf '%s\\n' "$script_input" | sed -n '1p')" != BEGIN ] ||
+       [ "$(printf '%s\\n' "$script_input" | sed -n '$p')" != "END $((input_lines - 2))" ]; then
+      printf 'cleanup input incomplete\\n' >&2
+      exit 65
+    fi
+    input_values() {
+      printf '%s\\n' "$script_input" | LC_ALL=C sed -n "s/^$1 //p"
+    }
+    """
+  end
+
+  defp history_variables(history) do
+    sandbox = history[:sandbox] || %{root: "", kept: []}
 
     """
     history_homes=#{shell_quote(Map.get(history, :homes, ""))}
-    history_list=#{shell_quote(entries)}
+    history_list=$(input_values H)
     history_sandbox=#{shell_quote(sandbox.root)}
-    history_kept=#{shell_quote(kept)}
+    history_kept=$(input_values S)
     history_dir=.tightbeam-harness-history
     history_moved=0
     history_failed=0
@@ -2116,6 +2241,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     umask 077
     archive=#{shell_quote(archive)}
     had_error=0
+    #{script_input_reader()}
     #{history_variables(history)}
     emit_path() {
       printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'
@@ -2132,7 +2258,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     """
   end
 
-  defp cleanup_script(root, archive_path, timeout_ms, acknowledged, limits, run) do
+  defp cleanup_script(root, archive_path, timeout_ms, limits, run) do
     history = Map.get(run, :history) || %{}
 
     """
@@ -2141,8 +2267,9 @@ defmodule Tightbeam.WorkspaceCleanup do
     root=#{shell_quote(root)}
     workspace_root=$root
     archive=#{shell_quote(archive_path || "")}
-    ack_list=#{shell_quote(Enum.join(acknowledged, "\n"))}
-    keep_list=$(cat)
+    #{script_input_reader()}
+    ack_list=$(input_values A)
+    keep_list=$(input_values K)
     loss_hold=0
     scan_only=#{if run.scan_only, do: 1, else: 0}
     archive_held=0
