@@ -705,6 +705,40 @@ class Observer:
                         "reviews": sorted(reviews, key=lambda row: row["id"]),
                         "threads": sorted(threads, key=lambda row: row["id"])}
 
+    @staticmethod
+    def changed_records(previous, current):
+        """Source records changed since the checkpoint, including explicit removals."""
+        old = {row["id"]: row for row in previous}
+        new = {row["id"]: row for row in current}
+        changed = [row for key, row in new.items() if row != old.get(key)]
+        changed.extend({**row, "removed": True} for key, row in old.items() if key not in new)
+        return sorted(changed, key=lambda row: row["id"])
+
+    def review_changes(self, previous, current):
+        changes = {}
+        if previous["decision"] != current["decision"]:
+            changes["decision"] = current["decision"]
+        reviews = self.changed_records(previous["reviews"], current["reviews"])
+        if reviews:
+            changes["reviews"] = reviews
+        old_threads = {row["id"]: row for row in previous["threads"]}
+        threads = []
+        for thread in self.changed_records(previous["threads"], current["threads"]):
+            metadata = {key: value for key, value in thread.items() if key != "comments"}
+            old = old_threads.get(thread["id"])
+            if thread.get("removed"):
+                threads.append(metadata)
+            elif old is None:
+                threads.append(thread)
+            else:
+                comments = self.changed_records(old["comments"], thread["comments"])
+                if comments:
+                    metadata["comments"] = comments
+                threads.append(metadata)
+        if threads:
+            changes["threads"] = threads
+        return changes
+
     def repair_path(self, scope):
         return self.cursor_dir / ("repair-" + digest(scope) + ".json")
 
@@ -738,8 +772,9 @@ class Observer:
             metadata, evidence = review
             snapshot["review"] = evidence
             if "review" in previous:
-                if previous["review"] != evidence:
-                    changes["review"] = evidence
+                changed = self.review_changes(previous["review"], evidence)
+                if changed:
+                    changes["review"] = changed
             else:
                 open_reviews = [row for row in evidence["reviews"] if row["state"] == "CHANGES_REQUESTED"]
                 open_threads = [row for row in evidence["threads"] if not row["isResolved"]]
