@@ -122,6 +122,8 @@ defmodule Tightbeam.E2E.Package do
       "-p",
       "SHA256SUMS",
       "-p",
+      "release-provenance.json",
+      "-p",
       "tightbeam-*-#{platform}-*.tgz",
       "-p",
       "tightbeam-*-linux-x86_64-*.tgz"
