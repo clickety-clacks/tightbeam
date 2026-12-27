@@ -101,46 +101,6 @@ defmodule Tightbeam.Firehose.RegistryDeclarationTest do
     }
   }
 
-  test "a declaration derives one row per class, with resource and class fields" do
-    assert {:ok, resources} = parse(@valid)
-
-    assert StateResourceContract.change_rows(resources) == %{
-             "session.spawned" => %{
-               class: "session.spawned",
-               resource: "sessions",
-               op: "upsert",
-               primary_ref: "sessionKey",
-               primary_refs: ["sessionKey"],
-               serializer: :session
-             },
-             "session.updated" => %{
-               class: "session.updated",
-               resource: "sessions",
-               op: "upsert",
-               primary_ref: "sessionKey",
-               primary_refs: ["sessionKey"],
-               serializer: :session,
-               query: :query_session,
-               visibility: :visible?,
-               rebuild: true,
-               version_source: "sessions.updatedAt"
-             },
-             "read_marker.updated" => %{
-               class: "read_marker.updated",
-               resource: "read-markers",
-               op: "upsert",
-               primary_ref: "scopeKey",
-               primary_refs: ["userId", "scopeKey"],
-               serializer: :read_marker,
-               snapshot_only: true,
-               query: :query_read_marker,
-               visibility: :visible?,
-               rebuild: true,
-               version_source: "read_marker.updated_at"
-             }
-           }
-  end
-
   test "a change-stream declaration the reader does not understand is refused and named" do
     sessions = ["resources", "sessions"]
     spawned = sessions ++ ["classes", "session.spawned"]

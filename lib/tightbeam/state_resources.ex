@@ -4119,16 +4119,8 @@ defmodule Tightbeam.StateResources do
   defp sorted_string_map!(_value),
     do: raise(ArgumentError, "sessionRevisions must be a string-to-string map")
 
-  defp encode_admin_field("identity", "sessionRevisions", value) do
-    encoded =
-      value
-      |> sorted_string_pairs!()
-      |> Enum.map_join(",", fn {key, item} ->
-        JSON.encode!(key) <> ":" <> JSON.encode!(item)
-      end)
-
-    "{" <> encoded <> "}"
-  end
+  defp encode_admin_field("identity", "sessionRevisions", value),
+    do: encode_item_field("identity", "sessionRevisions", value)
 
   defp encode_admin_field(_resource, _field, value), do: JSON.encode!(value)
 

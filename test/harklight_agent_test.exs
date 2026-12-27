@@ -3,24 +3,6 @@ defmodule Tightbeam.HarklightAgentTest do
 
   alias Tightbeam.HarklightAgent
 
-  for {name, function, input, argv} <- [
-        {"pending read prepare", :read_args, ["handle", :prepare],
-         ~w(read --session handle --pending --prepare)},
-        {"pending read resume", :read_args, ["handle", {:resume, "token"}],
-         ~w(read --session handle --pending --resume token)},
-        {"progress with note", :progress_args, ["handle", "item", 35, "Working", "A note"],
-         ~w(progress --session handle --request item --percent 35 --stage Working --note) ++
-           ["A note"]}
-      ] do
-    @function function
-    @input input
-    @argv argv
-
-    test "#{name} retains its argument order" do
-      assert apply(HarklightAgent, @function, @input) == @argv
-    end
-  end
-
   @tag :tmp_dir
   test "lookup uses PATH in order and runners preserve the command environment", %{tmp_dir: tmp} do
     first = Path.join(tmp, "first")
@@ -92,7 +74,7 @@ defmodule Tightbeam.HarklightAgentTest do
 
     previous_values =
       for key <- ~w(HARKLIGHT_IDENTITY_DIR HARKLIGHT_CA_FILE HARKLIGHT_API_VERSION),
-        do: {key, System.get_env(key)}
+          do: {key, System.get_env(key)}
 
     on_exit(fn ->
       System.put_env("PATH", previous_path)

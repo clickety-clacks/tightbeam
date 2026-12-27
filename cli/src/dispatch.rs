@@ -1367,6 +1367,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             identity,
             target,
             question,
+            concise_ask,
             assignment_id,
         } => {
             let target = match target {
@@ -1375,6 +1376,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 Target::User(value) => string_field("userId", value),
             };
             let mut params = vec![string_field("question", question)];
+            if let Some(value) = concise_ask {
+                params.push(string_field("concise_ask", value));
+            }
             if let Some(value) = assignment_id {
                 params.push(string_field("assignmentId", value));
             }
@@ -1409,6 +1413,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         Command::OperatorAsk {
             identity,
             question,
+            concise_ask,
             note,
             options,
             project,
@@ -1418,6 +1423,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             supersedes,
         } => {
             let mut params = vec![string_field("question", question)];
+            if let Some(value) = concise_ask {
+                params.push(string_field("concise_ask", value));
+            }
             if let Some(value) = note {
                 params.push(string_field("note", value));
             }

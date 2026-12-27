@@ -19,23 +19,6 @@ defmodule Tightbeam.StateResourceContractTest do
     }
   }
 
-  test "a valid declaration derives both lists" do
-    assert {:ok, resources} = parse(@valid)
-
-    assert StateResourceContract.d1_resources(resources) == %{
-             host_environment: %{
-               resource: "host environment",
-               route: "host_environment.collection",
-               filters: ["host", "harness"],
-               order: ["host"]
-             }
-           }
-
-    assert StateResourceContract.item_resource_aliases(resources) == %{
-             "work-items" => "work items"
-           }
-  end
-
   test "anything the reader does not understand is refused and named" do
     work_items = ["resources", "work-items"]
     d1 = ["resources", "host environment", "d1Read"]

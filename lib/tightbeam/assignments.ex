@@ -3578,6 +3578,7 @@ defmodule Tightbeam.Assignments do
             asked: %{session_key: target, owner_user_id: target_owner},
             asked_of_role: nil,
             role_fallback: false,
+            concise_ask: "Resolve or dispose the blocked assignment.",
             question:
               "Assignment #{assignment.id} cannot proceed: #{attest.note}. " <>
                 "Resolve or dispose this exact assignment; condition #{condition_id} remains standing until then.",

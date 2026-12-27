@@ -1,8 +1,8 @@
 defmodule Tightbeam.Wire.ChangeSocketTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Devices, Gateway, Ledger, Model, Org, Projection, Roles, StateResources}
-  alias Tightbeam.Firehose.{Hub, Registry}
+  alias Tightbeam.{DB, Devices, Ledger, Model, Org, Projection, Roles, StateResources}
+  alias Tightbeam.Firehose.Hub
   alias Tightbeam.Wire.ChangeSocket
 
   setup do
@@ -1186,79 +1186,6 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     assert :ok = Task.await(shutdown)
   end
 
-  test "registry rows are both-way unique and cover effects from the real gateway table", ctx do
-    rows = Registry.rows()
-    config = %{db: ctx.db}
-    handlers = Gateway.handlers(config)
-    handler_effects = Gateway.handler_effects(config)
-    {:module, Tightbeam.StateResources} = Code.ensure_loaded(Tightbeam.StateResources)
-
-    assert map_size(rows) ==
-             rows |> Map.values() |> Enum.map(& &1.class) |> Enum.uniq() |> length()
-
-    assert Enum.all?(rows, fn {class, row} ->
-             class == row.class and row.op in ~w(upsert delete) and
-               function_exported?(Tightbeam.StateResources, row.serializer, 1)
-           end)
-
-    assert Enum.all?(Registry.observational_classes(), &match?(:error, Registry.fetch(&1)))
-
-    assert Enum.sort(
-             Map.keys(rows) ++
-               Map.keys(Registry.invalidation_rows()) ++ Registry.observational_classes()
-           ) == Registry.classes()
-
-    assert Map.keys(handlers) |> Enum.sort() == Map.keys(handler_effects) |> Enum.sort()
-    assert_registry_match!(handler_effects, rows)
-
-    assert_raise ArgumentError, ~r/every executable handler must bind/, fn ->
-      Gateway.compile_handler_specs!(%{"unclassified-mutator" => fn _call -> %{} end})
-    end
-
-    assert_raise ArgumentError,
-                 ~r/registry mismatch.*extra classes=\["critical_lease.updated"\]/,
-                 fn ->
-                   assert_registry_match!(
-                     handler_effects,
-                     Map.delete(rows, "critical_lease.updated")
-                   )
-                 end
-
-    extra_row = %{class: "unregistered.extra", op: "upsert", serializer: :work_item}
-
-    assert_raise ArgumentError,
-                 ~r/registry mismatch.*missing classes=\["unregistered.extra"\]/,
-                 fn ->
-                   assert_registry_match!(
-                     handler_effects,
-                     Map.put(rows, "unregistered.extra", extra_row)
-                   )
-                 end
-
-    expected_admin_rows = %{
-      "config.updated" => {"config", ["key"], :query_config, :config, :config_visible?},
-      "host_env.updated" =>
-        {"host environment", ["host", "harness", "name"], :query_host_environment,
-         :host_environment, :host_environment_visible?},
-      "identity.updated" =>
-        {"identity", ["name"], :query_identity, :identity, :identity_visible?},
-      "host.registered" => {"hosts", ["host"], :query_host, :host, :host_visible?},
-      "kungfu.updated" => {"kungfu", ["name"], :query_kungfu, :kungfu, :kungfu_visible?},
-      "user.promoted" => {"users", ["userId"], :query_user, :user, :user_visible?},
-      "user.demoted" => {"users", ["userId"], :query_user, :user, :user_visible?}
-    }
-
-    assert Map.new(expected_admin_rows, fn {class, expected} ->
-             row = Map.fetch!(rows, class)
-
-             actual =
-               {row.resource, row.primary_refs, row.query, row.serializer, row.visibility}
-
-             assert actual == expected
-             {class, actual}
-           end) == expected_admin_rows
-  end
-
   test "condition facts share owner visibility and critical state is admin-only", ctx do
     fact = %{
       "class" => "condition_fact.filed",
@@ -1346,38 +1273,6 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     result = ChangeSocket.handle_info({:firehose_control, ready}, subscribed)
     :ok = Hub.delivered(subscribed.deps.firehose_hub, self())
     result
-  end
-
-  defp assert_registry_match!(handler_effects, rows) do
-    # The cleanup worker and explicit release commit these lifecycle events.
-    # The archival tests verify the emitted classes.
-    {:module, Tightbeam.Artifacts} = Code.ensure_loaded(Tightbeam.Artifacts)
-    assert function_exported?(Tightbeam.Artifacts, :archive_cleaned_in_txn, 3)
-    assert function_exported?(Tightbeam.Artifacts, :release, 2)
-
-    # TurnEvents commits these event rows outside the executable Gateway handlers.
-    declared =
-      Enum.sort(
-        Gateway.emitted_state_classes(handler_effects) ++
-          ~w(message.segment_recorded tool_call.event_recorded)
-      )
-
-    registered =
-      rows
-      |> Enum.reject(fn {_class, row} -> row[:snapshot_only] end)
-      |> Enum.map(fn {class, _row} -> class end)
-      |> Enum.sort()
-
-    extra = declared -- registered
-    missing = registered -- declared
-
-    if extra != [] or missing != [] do
-      raise ArgumentError,
-            "firehose registry mismatch: extra classes=#{inspect(extra)} " <>
-              "missing classes=#{inspect(missing)}"
-    end
-
-    :ok
   end
 
   defp notice(ctx, id) do

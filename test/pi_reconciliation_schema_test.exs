@@ -12,7 +12,7 @@ defmodule Tightbeam.PiReconciliationSchemaTest do
     assert :ok = Schema.ensure_all(db)
     assert :ok = Schema.ensure_all(db)
 
-    assert {:ok, [["holder-role-provenance-v1-0118"]]} =
+    assert {:ok, [["decision-request-concise-ask-v1"]]} =
              DB.query(db, "SELECT shape FROM schema_stamp")
 
     assert :ok =

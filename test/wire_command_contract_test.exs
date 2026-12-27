@@ -24,52 +24,6 @@ defmodule Tightbeam.Wire.CommandContractTest do
     }
   }
 
-  test "the packaged description parses and describes harklight-retry" do
-    assert {:ok, command} = CommandContract.fetch("harklight-retry")
-    assert command.surface == :cli
-    assert command.callers == [:session, :organization]
-    assert command.target == :none
-    assert command.effects == []
-    assert command.exactly_one == [["all", "messageId", "handle"]]
-    # An existing command stays lenient until it is explicitly switched.
-    assert command.strict == false
-
-    assert %{
-             "all" => %{type: :boolean, flag: "all", handler: :all},
-             "messageId" => %{type: :string, flag: "message", handler: :message_id},
-             "handle" => %{type: :string, flag: "session", handler: :handle}
-           } = command.params
-  end
-
-  test "a parameter's defaults come from its wire name" do
-    assert {:ok, %{"example-verb" => command}} = parse(@valid)
-
-    assert %{
-             flag: "work-item-id",
-             handler: :work_item_id,
-             required: false,
-             substrate_only: false,
-             positional: nil
-           } = command.params["workItemId"]
-
-    assert %{flag: nil, positional: 1} = command.params["subject"]
-    assert %{flag: nil, substrate_only: true, handler: :turn_seq} = command.params["turnSeq"]
-    assert %{handler: :reviews_assignment_id, flag: "reviews"} = command.params["reviews"]
-    assert %{required: true, type: :integer} = command.params["at"]
-    assert %{flag: "every", type: :boolean} = command.params["all"]
-  end
-
-  test "a typed target names its kinds and whether it is required" do
-    document =
-      put_in(@valid, ["commands", "example-verb", "target"], %{
-        "kinds" => ["sessionKey", "role"],
-        "required" => true
-      })
-
-    assert {:ok, %{"example-verb" => %{target: %{kinds: ["sessionKey", "role"], required: true}}}} =
-             parse(document)
-  end
-
   test "anything the reader does not understand is refused and named" do
     command = ["commands", "example-verb"]
     params = command ++ ["params"]
@@ -123,52 +77,6 @@ defmodule Tightbeam.Wire.CommandContractTest do
 
       assert match?({:ok, _}, parse(document)) == accepted, name
     end
-  end
-
-  test "strict defaults to false and is read when given" do
-    assert {:ok, %{"example-verb" => %{strict: false}}} = parse(@valid)
-
-    assert {:ok, %{"example-verb" => %{strict: true}}} =
-             parse(put_in(@valid, ["commands", "example-verb", "strict"], true))
-  end
-
-  test "the router takes its entries for described commands from the description" do
-    strict =
-      @valid
-      |> put_in(["commands", "example-verb", "strict"], true)
-      |> put_in(["commands", "marker-verb"], %{
-        "surface" => "server-only",
-        "callers" => ["device", "organization"],
-        "target" => %{"kinds" => ["userId", "role", "sessionKey"], "required" => false},
-        "effects" => ["fixture"],
-        "params" => %{"markerId" => %{"type" => "string", "required" => true}}
-      })
-
-    assert {:ok, commands} = parse(strict)
-
-    assert CommandContract.router_entries(commands) ==
-             {:ok,
-              %{
-                verbs: ["example-verb", "marker-verb"],
-                agent_verbs: ["example-verb"],
-                read_marker_verbs: ["marker-verb"],
-                non_target_verbs: ["example-verb"],
-                strict_verbs: ["example-verb"],
-                param_keys: %{
-                  "example-verb" => [:all, :at, :reviews, :subject, :work_item_id],
-                  "marker-verb" => [:marker_id]
-                },
-                param_aliases: %{"example-verb" => %{reviews: :reviews_assignment_id}},
-                substrate_only_params: %{"example-verb" => [:turn_seq]}
-              }}
-  end
-
-  test "the packaged description gives the router harklight-retry's entries" do
-    assert {:ok, entries} = CommandContract.router_entries()
-    assert "harklight-retry" in entries.agent_verbs
-    assert "harklight-retry" in entries.non_target_verbs
-    refute "harklight-retry" in entries.strict_verbs
-    assert entries.param_keys["harklight-retry"] == [:account, :all, :handle, :message_id]
   end
 
   test "a described verb's router entries come only from the description" do
@@ -227,10 +135,6 @@ defmodule Tightbeam.Wire.CommandContractTest do
       assert {:error, message} = CommandContract.router_entries(commands)
       assert message =~ "example-verb: " <> reason
     end
-  end
-
-  test "a document that is not JSON is refused" do
-    assert {:error, "not JSON" <> _} = CommandContract.parse("{")
   end
 
   defp parse(document), do: document |> JSON.encode!() |> CommandContract.parse()

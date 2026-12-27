@@ -474,14 +474,18 @@ jobs:
         run: |
           cd _build/npm
           for f in tightbeam-*.tgz; do
-            mv "$f" "${f%.tgz}-${CI_SOURCE_SHA::7}.tgz"
+            stamped="${f%.tgz}-${CI_SOURCE_SHA::7}.tgz"
+            mv "$f" "$stamped"
+            if [ -f e2e/package-name ]; then printf '%s\n' "$stamped" > e2e/package-name; fi
           done
           ls -la
 
       - uses: actions/upload-artifact@v4
         with:
           name: tightbeam-${{ matrix.name }}
-          path: _build/npm/tightbeam-*.tgz
+          path: |
+            _build/npm/tightbeam-*.tgz
+            _build/npm/e2e/
           retention-days: 90
           if-no-files-found: error
 

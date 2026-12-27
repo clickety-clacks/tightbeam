@@ -20,7 +20,7 @@ defmodule Tightbeam.SchemaShapeTest do
     Wakes
   }
 
-  @shape "holder-role-provenance-v1-0118"
+  @shape "decision-request-concise-ask-v1"
   @holder_role_previous_shape "attest-lifecycle-actor-v1-0117"
   @agent_reparent_shape "delivery-owner-reparent-v1-019"
   @owner_link_history_ddl """
@@ -299,6 +299,8 @@ defmodule Tightbeam.SchemaShapeTest do
                     ('asg_unbound','unbound','unbound-holder',NULL,'carla',3),
                     ('asg_preserved','preserved','unique-holder','historical-role','carla',4)
              """)
+
+    Tightbeam.SchemaShapeRuntimeFixture.downgrade_concise_ask!(db)
 
     assert {:ok, _} =
              DB.query(db, "UPDATE schema_stamp SET shape=?1", [@holder_role_previous_shape])

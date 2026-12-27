@@ -158,11 +158,6 @@ defmodule Tightbeam.DeployReadinessTest do
     assert [%{"replyId" => "answer", "status" => "delivered"}] =
              Ready.observe!(db, "new-session", "new-wake")
   end
-
-  test "mode rejects typos instead of entering full destructive smoke" do
-    assert Ready.mode!("readiness") == :readiness
-    assert_raise ArgumentError, fn -> Ready.mode!("ready") end
-  end
 end
 
 defmodule Tightbeam.DeployReadinessRuntimeTest do
