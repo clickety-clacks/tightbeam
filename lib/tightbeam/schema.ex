@@ -4091,6 +4091,13 @@ defmodule Tightbeam.Schema do
   end
 
   defp migrate_unconstrained_trigger_source!(txn) do
+    :ok =
+      Txn.exec(txn, """
+      CREATE INDEX IF NOT EXISTS turns_unrecognized_trigger_source ON turns(triggerSource)
+      WHERE triggerSource IS NOT NULL
+        AND triggerSource NOT IN ('batch','human','agent','process','other')
+      """)
+
     case unconstrained_turn_trigger_source!(txn) do
       :neutral_rows ->
         :ok
@@ -4107,13 +4114,6 @@ defmodule Tightbeam.Schema do
   end
 
   defp unconstrained_turn_trigger_source!(txn) do
-    :ok =
-      Txn.exec(txn, """
-      CREATE INDEX IF NOT EXISTS turns_unrecognized_trigger_source ON turns(triggerSource)
-      WHERE triggerSource IS NOT NULL
-        AND triggerSource NOT IN ('batch','human','agent','process','other')
-      """)
-
     unrecognized =
       Txn.q(
         txn,
