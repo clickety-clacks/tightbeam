@@ -391,13 +391,21 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--gh-fixture":
         with open(os.environ["ENZO_FIXTURE_READS"], "a", encoding="utf-8") as reads:
             print(sys.argv[2], file=reads)
-        fixture = IssueFixture() if os.environ["ENZO_FIXTURE_PATTERN"] == "issues" else Fixture([], os.environ["ENZO_FIXTURE_PATTERN"])
+        pattern = os.environ["ENZO_FIXTURE_PATTERN"]
+        fixture = IssueFixture() if pattern.startswith("issues") else Fixture([], pattern)
+        if pattern in {"issues-edited", "issues-reopened"}:
+            fixture.issue["body"] = "Edited original request"
+            fixture.issue["updated_at"] = "2099-01-01T00:00:00Z"
+        if pattern == "issues-reopened":
+            fixture.events = [{"id": 90, "event": "reopened", "issue": fixture.issue}]
+            fixture.timeline = [{"id": 90, "event": "reopened", "created_at": "2099-01-01T00:00:00Z"}]
         value = fixture.rest(sys.argv[2])
         if "--include" in sys.argv:
             etag = '"' + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() + '"'
             if "If-None-Match: " + etag in sys.argv:
-                print("HTTP/2 304 Not Modified\nETag: " + etag + "\n")
-                sys.exit(0)
+                print("HTTP/2.0 304 Not Modified\nETag: " + etag + "\n")
+                print("gh: HTTP 304", file=sys.stderr)
+                sys.exit(1)
             print("HTTP/2 200 OK\nETag: " + etag + "\n")
         print(json.dumps(value))
     else:
