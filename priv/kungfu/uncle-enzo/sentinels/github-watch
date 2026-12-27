@@ -52,7 +52,7 @@ class Runner:
         self.as_process = as_process
         self.last_claim_at = None
 
-    def _gh(self, args: list[str]) -> str:
+    def _gh(self, args: list[str], *, allow_not_modified=False) -> str:
         try:
             done = subprocess.run(
                 ["gh", *args],
@@ -64,7 +64,19 @@ class Runner:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ReadError(f"gh failed: {error}") from error
         if done.returncode != 0:
-            raise ReadError(f"gh exited {done.returncode}: {one_line(done.stderr or done.stdout)}")
+            # gh can exit 1 for a successful conditional cache validation. Only
+            # conditional callers may accept a complete, bodyless HTTP 304;
+            # transport failures and every other HTTP error retain diagnostics.
+            response = done.stdout.replace("\r\n", "\n")
+            headers, separator, body = response.partition("\n\n")
+            lines = headers.splitlines()
+            not_modified = (
+                allow_not_modified and separator and not body.strip() and lines
+                and re.fullmatch(r"HTTP/[0-9.]+ 304(?: [^\n]*)?", lines[0])
+                and all(":" in line for line in lines[1:])
+            )
+            if not not_modified:
+                raise ReadError(f"gh exited {done.returncode}: {one_line(done.stderr or done.stdout)}")
         return done.stdout
 
     def rest(self, path: str):
@@ -77,7 +89,7 @@ class Runner:
         args = ["api", path, "--include"]
         if etag:
             args += ["--header", "If-None-Match: " + etag]
-        response = self._gh(args).replace("\r\n", "\n")
+        response = self._gh(args, allow_not_modified=bool(etag)).replace("\r\n", "\n")
         headers, separator, body = response.partition("\n\n")
         if not separator or not headers.startswith("HTTP/"):
             raise ReadError("gh returned an incomplete HTTP response")
