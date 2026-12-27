@@ -216,7 +216,14 @@ the map.
   started is still running must keep its conversation, leave one copy running,
   and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account
   and conversation through a gateway restart, and answer the messages it
-  interrupted once each.
+  interrupted once each. Also in restart-recovery, on the Claude leg, a
+  stopped store is given the older unconstrained `turns.triggerSource`
+  column with synthetic history: the next start must build the partial index
+  of unrecognized values, read through it when it checks the stored values,
+  turn the one historical value on user turns into `human`, and reuse the
+  index on the start after. A store with two unrecognized values must be
+  refused, with nothing changed. Index build and start times are printed,
+  not asserted.
   Every test gateway starts with provider accounts on, as a working
   installation runs them. A test that needs them off sets
   `TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED` to `0`.
