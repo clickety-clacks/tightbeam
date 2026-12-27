@@ -46,4 +46,5 @@
 # 2026-12-25: Added OpenCode to the harnesses skill and CLI help.
 # 2026-12-25: Updated the keys OpenCode uses in the harnesses skill.
 # 2026-12-26: Checked onboarding guidance for the structured sign-in output and local delivery file.
+# 2026-12-26: Checked CLI guidance for local command dispatch and help.
 # 2026-12-27: Described short assignment and work item ids, bare s_ session keys, attest --assignment, artifact-get and the effect kinds in CLI help; checked shipped guidance, which needs no change for accepting these extra forms.

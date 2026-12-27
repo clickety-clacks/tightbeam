@@ -515,13 +515,8 @@ defmodule Tightbeam.HarklightReceipts do
   end
 
   defp run_operation(runner, argv, op, operations) do
-    case run(runner, argv) do
-      {frames, status} = result ->
-        HarklightFailures.write_error(frames, status, op, operations) || result
-
-      error ->
-        error
-    end
+    {frames, status} = run(runner, argv)
+    HarklightFailures.write_error(frames, status, op, operations) || {frames, status}
   end
 
   defp run(runner, argv) do
