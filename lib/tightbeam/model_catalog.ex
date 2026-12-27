@@ -721,17 +721,17 @@ defmodule Tightbeam.ModelCatalog do
             {:noreply, state}
 
           cache ->
-            credential_failure? = credential_probe_failure?(reason)
+            retryable_failure? = retryable_catalog_failure?(reason)
 
             unless optional_harness_absence?(harness, reason) or
-                     (credential_failure? and cache.reason == reason) do
+                     (retryable_failure? and cache.reason == reason) do
               Logger.warning(
                 "model catalog #{harness} on #{host} refresh degraded: #{inspect(reason)}"
               )
             end
 
             recheck? = Map.get(cache, :recheck, false)
-            attempted_at = if credential_failure?, do: now_ms(state), else: cache.attempted_at
+            attempted_at = if retryable_failure?, do: now_ms(state), else: cache.attempted_at
 
             cache =
               cache
@@ -1483,30 +1483,46 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
-  # Reads retry credential failures on a shorter interval than the catalog TTL.
-  # A credential-present event bypasses the interval via a forced refresh.
+  # Reads retry transient catalog and credential failures on a shorter interval
+  # than the catalog TTL. A credential-present event bypasses it via a forced
+  # refresh.
   defp expired?(cache, now, ttl) do
     cond do
-      credential_probe_failure?(cache.reason) -> now - cache.attempted_at >= @credential_retry_ms
+      retryable_catalog_failure?(cache.reason) ->
+        now - cache.attempted_at >= @credential_retry_ms
+
       cache.derived_at -> now - cache.derived_at >= ttl
       cache.attempted_at -> now - cache.attempted_at >= ttl
       true -> true
     end
   end
 
-  defp credential_probe_failure?({:needs_onboarding, _reason}), do: true
-  defp credential_probe_failure?({:credential_status_unavailable, _detail}), do: true
+  # curl exit 7 means the connection to the provider could not be established.
+  # The catalog probe shape is shared by harnesses; a few provider paths wrap
+  # that same error to retain provider identity.
+  defp retryable_catalog_failure?({:probe_failed, 7, output}) when is_binary(output),
+    do: String.starts_with?(output, "curl: (7)")
+
+  defp retryable_catalog_failure?({:local_openai_catalog_failed, _name, reason}),
+    do: retryable_catalog_failure?(reason)
+
+  defp retryable_catalog_failure?({tag, _provider, reason})
+       when tag in [:pi_catalog_provider_failed, :catalog_provider_failed],
+       do: retryable_catalog_failure?(reason)
+
+  defp retryable_catalog_failure?({:needs_onboarding, _reason}), do: true
+  defp retryable_catalog_failure?({:credential_status_unavailable, _detail}), do: true
 
   # `Tightbeam.Credentials.kind/2` timed out: its server is busy with a host
   # that is not answering.
-  defp credential_probe_failure?(
+  defp retryable_catalog_failure?(
          {:diagnosed,
           {:exit, {:timeout, {GenServer, :call, [_server, {:kind, _provider}, _timeout]}}},
           _diagnostic}
        ),
        do: true
 
-  defp credential_probe_failure?(_reason), do: false
+  defp retryable_catalog_failure?(_reason), do: false
 
   defp now_ms(%{now: now}), do: now.()
 

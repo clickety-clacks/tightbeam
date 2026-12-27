@@ -2619,6 +2619,77 @@ defmodule Tightbeam.ModelCatalogTest do
     end
   end
 
+  test "provider connection failures keep cached models and wait for the retry interval", ctx do
+    ttl_ms = :timer.minutes(15)
+    retry_ms = :timer.seconds(60)
+    key = {@host, "codex"}
+    attempts = :counters.new(1, [])
+    {:ok, clock} = Agent.start_link(fn -> 0 end)
+    {:ok, failing?} = Agent.start_link(fn -> false end)
+
+    on_exit(fn ->
+      for agent <- [clock, failing?], Process.alive?(agent), do: Agent.stop(agent)
+    end)
+
+    sh = fn command ->
+      if codex_catalog_command?(command) do
+        :counters.add(attempts, 1, 1)
+
+        if Agent.get(failing?, & &1),
+          do: {"curl: (7) Failed to connect to provider\n", 7},
+          else: ctx.codex_sh.(command)
+      else
+        ctx.codex_sh.(command)
+      end
+    end
+
+    catalog =
+      start_catalog(ctx,
+        sh: sh,
+        ttl_ms: ttl_ms,
+        now: fn -> Agent.get(clock, & &1) end
+      )
+
+    await_fresh(catalog, "codex")
+    {models, :fresh} = ModelCatalog.get(@host, "codex", catalog)
+    assert :counters.get(attempts, 1) == 1
+
+    Agent.update(failing?, fn _ -> true end)
+    Agent.update(clock, fn _ -> ttl_ms end)
+    assert {^models, :stale} = ModelCatalog.get(@host, "codex", catalog)
+
+    settled = fn attempted_at ->
+      await(fn ->
+        state = :sys.get_state(catalog)
+        cache = state.entries[key]
+
+        not cache.refreshing and cache.attempted_at == attempted_at and
+          state.background == nil and :queue.is_empty(state.pending)
+      end)
+    end
+
+    settled.(ttl_ms)
+    assert :sys.get_state(catalog).entries[key].reason ==
+             {:probe_failed, 7, "curl: (7) Failed to connect to provider"}
+
+    assert :counters.get(attempts, 1) == 2
+
+    for elapsed <- [0, div(retry_ms, 2), retry_ms - 1] do
+      Agent.update(clock, fn _ -> ttl_ms + elapsed end)
+      assert {^models, :stale} = ModelCatalog.get(@host, "codex", catalog)
+      settled.(ttl_ms)
+      assert :counters.get(attempts, 1) == 2
+    end
+
+    Agent.update(failing?, fn _ -> false end)
+    Agent.update(clock, fn _ -> ttl_ms + retry_ms end)
+    assert {^models, :stale} = ModelCatalog.get(@host, "codex", catalog)
+
+    await_fresh(catalog, "codex")
+    assert {^models, :fresh} = ModelCatalog.get(@host, "codex", catalog)
+    assert :counters.get(attempts, 1) == 3
+  end
+
   defp flush(message) do
     receive do
       ^message -> flush(message)
