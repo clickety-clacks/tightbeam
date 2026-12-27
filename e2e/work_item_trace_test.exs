@@ -6,10 +6,11 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   # The same journey uses the forms agents commonly type: the short ids the CLI
   # prints (asg_<8 hex>, wi_<8 hex>), a bare s_<id> or doubled agent: session
   # key, `attest --assignment`, `artifact-get`, an unknown artifact kind, and
-  # the effect kinds listed in assign/dispatch help.
+  # the effect kinds listed in assign/dispatch help, each read as the owner,
+  # an agent, a process and a second person who cannot see the owner's work.
   use Tightbeam.E2E.Case, area: "work-item-trace", harnesses: ["claude"]
 
-  alias Tightbeam.ClientE2E.Substrate
+  alias Tightbeam.ClientE2E.{SimClient, Substrate}
 
   @effect_kinds "--effect-kind is one of code, policy, release, live_mutation, evidence,\n" <>
                   "      review, coordination."
@@ -89,13 +90,46 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert got["id"] == first
     assert id_of(cli!(ctx, person, ["work-item-get", short_item] ++ user)) == item
 
-    check_session_keys(ctx, user, worker, bare_worker, short_item)
-    check_artifacts(ctx, user, lead, worker_dir, item, short_item)
+    other = enroll(ctx, "fixture-other")
+    as_other = ["--as-user", other.user_id]
+    check_principals(ctx, user, as_other, item, short_item, first)
+    check_session_keys(ctx, user, as_other, worker, bare_worker, short_item)
+    check_artifacts(ctx, user, as_other, lead, worker_dir, item, short_item)
     check_help(ctx)
     # Last: it seeds rows that share the item's and assignment's short ids.
     check_unknown_and_ambiguous_ids(ctx, user, item, first)
 
     assert_rows(ctx, rows)
+  end
+
+  # Short ids resolve against what the caller can already read: a process that
+  # reads an assignment by its full id reads it by its short id too, and a
+  # person who cannot see a work item finds its short id names nothing. Typed
+  # selectors (execution-map-select --under, mementos --record) take short
+  # ids as well.
+  defp check_principals(ctx, user, as_other, item, short_item, assignment) do
+    person = ctx.sandbox.dir
+    process = ["--as-process", "courier"]
+    full = cli!(ctx, person, ["assignment-get", assignment] ++ process)
+    assert full["id"] == assignment
+    assert cli!(ctx, person, ["assignment-get", short(assignment)] ++ process) == full
+
+    hidden = refused!(ctx, person, ["work-item-get", short_item] ++ as_other)
+    assert hidden =~ short_item
+    refute hidden =~ "(matches"
+    refute hidden =~ item
+    refused!(ctx, person, ["work-item-get", item] ++ as_other)
+
+    subtree = cli!(ctx, person, ["execution-map-select", "--under", short_item] ++ user)
+    assert JSON.encode!(subtree) =~ item
+
+    record = ["mementos", "--record"]
+
+    assert cli!(ctx, person, record ++ ["work_item:#{short_item}"] ++ user) ==
+             cli!(ctx, person, record ++ ["work_item:#{item}"] ++ user)
+
+    assert cli!(ctx, person, record ++ ["assignment:#{short(assignment)}"] ++ user) ==
+             cli!(ctx, person, record ++ ["assignment:#{assignment}"] ++ user)
   end
 
   # A short id that names no row is refused as an unknown id is today. One
@@ -127,7 +161,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   # A bare s_<id> shared by two session keys is refused with both keys; the
   # exact key still opens on its session. A key that itself looks bare
   # resolves to itself even when another key ends with it.
-  defp check_session_keys(ctx, user, worker, bare_worker, short_item) do
+  defp check_session_keys(ctx, user, as_other, worker, bare_worker, short_item) do
     person = ctx.sandbox.dir
     shadow = "agent:e2e:shadow " <> bare_worker
     copy_row!(ctx, "sessions", "sessionKey", worker, shadow)
@@ -139,6 +173,13 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert out =~ shadow
 
     assert cli!(ctx, person, assign ++ ["--session", worker])["holderKey"] == worker
+
+    # cancel shows a person only the sessions they can see: neither key is
+    # theirs, so the bare id names no session for them.
+    cancel = ["cancel-turn", "--session", bare_worker] ++ as_other
+    out = refused!(ctx, person, cancel)
+    assert out =~ "unknown sessionKey: #{bare_worker}"
+    refute out =~ "(matches"
 
     exact = "s_0e2e0e2e"
     copy_row!(ctx, "sessions", "sessionKey", worker, exact)
@@ -154,7 +195,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   # detail route. The recorder, another of the owner's agents and the owner
   # all read the same row. An unknown kind is refused with the valid kinds and
   # records nothing.
-  defp check_artifacts(ctx, user, lead, worker_dir, item, short_item) do
+  defp check_artifacts(ctx, user, as_other, lead, worker_dir, item, short_item) do
     person = ctx.sandbox.dir
     File.write!(Path.join(worker_dir, "report.md"), "# Report\n")
 
@@ -181,6 +222,12 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert cli!(ctx, session_dir(ctx, lead), ["artifact-get", id]) == row
     assert cli!(ctx, person, ["artifact-get", id] ++ user) == row
 
+    # Another person cannot read the owner's artifact. --as-user takes an
+    # organization credential, as accounts show does; a session's is refused.
+    refused!(ctx, person, ["artifact-get", id] ++ as_other)
+    out = refused!(ctx, worker_dir, ["artifact-get", id] ++ user)
+    assert out =~ "requires an organization credential"
+
     missing = refused!(ctx, worker_dir, ["artifact-get", "art_00000000-0000-4000-8000-000000000000"])
     assert missing =~ "not_found"
 
@@ -199,6 +246,25 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     assert help(ctx, "attest") =~ "--assignment <assignmentId> is accepted"
     assert help(ctx, "artifact-get") =~ "artifact-get <artifactId>"
+  end
+
+  defp enroll(ctx, name) do
+    device = name <> "-device"
+    opts = [device_id: device, claimed_name: name]
+    assert {:error, "pair_pending"} = SimClient.pair(ctx.host, ctx.port, opts)
+
+    assert {200, _} =
+             SimClient.post_json_as(ctx.client, ctx.client.cli_token, "/agent/dispatch", %{
+               "verb" => "approve-device",
+               "asUser" => ctx.client.user_id,
+               "params" => %{"deviceId" => device}
+             })
+
+    {:ok, %{token: token, user_id: ^name}} = SimClient.pair(ctx.host, ctx.port, opts)
+    {:ok, client} = SimClient.connect(ctx.host, ctx.port, token, device_id: device)
+    on_exit(fn -> SimClient.disconnect(client) end)
+    refute client.is_admin
+    client
   end
 
   defp help(ctx, verb) do
