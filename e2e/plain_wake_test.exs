@@ -390,7 +390,7 @@ defmodule Tightbeam.E2E.PlainWakeTest do
         INSERT INTO wake_cancellations(wakeId,canceledAt,requesterKind,requesterId,
           reasonKind,causalSourceKind,causalSourceId,outcomeKind,replacementWakeId,
           workImpactKind,actionNeeded)
-        SELECT 'e2e-history-member-' || wakeId, 1, 'process', 'e2e', 'superseded',
+        SELECT 'e2e-history-member-' || wakeId, 1, 'process', 'tightbeam:batcher', 'superseded',
                'wake', wakeId, 'replacement', wakeId, 'no_linked_work', 0
         FROM wakes WHERE wakeId IN (#{carriers});
         UPDATE wakes SET state='canceled',canceledAt=1
@@ -399,7 +399,11 @@ defmodule Tightbeam.E2E.PlainWakeTest do
         COMMIT;
         """
 
-        {"", 0} = System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql])
+        {"", 0} =
+          System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql],
+            stderr_to_stdout: true
+          )
+
         :ok
       end)
 
