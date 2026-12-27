@@ -114,7 +114,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
     File.write!(
       gh,
-      "#!/bin/sh\n[ \"$1\" = api ] || exit 2\nexec python3 '#{@fixture}' --gh-fixture \"$2\"\n"
+      "#!/bin/sh\n[ \"$1\" = api ] || exit 2\nexec python3 '#{@fixture}' --gh-fixture \"$2\" \"$3\" \"$4\" \"$5\"\n"
     )
 
     File.chmod!(gh, 0o700)
@@ -258,6 +258,86 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     assert_feature_owner(ctx, item)
     assert %{"uncle-enzo/github-target" => [^main, ^target]} = metadata(ctx, item)
     assert metadata(ctx, sibling) == %{}
+  end
+
+  test "standing issue demand starts the real process observer with recovery visibility", ctx do
+    executive = Identity.snapshot!(ctx.base, "uncle-enzo.exec", :codex)
+    assert Map.has_key?(executive.skills, "enzo-github-intake")
+
+    assert %{"id" => _} =
+             cli!(ctx, [
+               "sentinel", "subscribe", "--event", @prefix <> "issue.changed",
+               "--where", "repo=github.com/example/widget", "--where", "label=ready",
+               "--mode", "standing"
+             ])
+
+    run!(ctx, "issues")
+    assert {:ok, [[count]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM condition_facts WHERE kind=?1", [
+               @prefix <> "issue.changed"
+             ])
+    assert count > 0
+    run!(ctx, "issues")
+    assert {:ok, [[^count]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM condition_facts WHERE kind=?1", [
+               @prefix <> "issue.changed"
+             ])
+  end
+
+  # This is a scripted operator following the shipped intake skill, not an
+  # autonomous model executing that skill. All record mutations use the real CLI.
+  test "issue intake resumes keyed creation and routes edits to the replacement owner", ctx do
+    original = "Preserve my request and its original constraints"
+    source = ~s({"id":4200,"url":"https://github.com/example/widget/issues/42"})
+    create = [
+      "work-item-create", "--owner", "owner", "--key", "enzo:github.com:issue:4200",
+      "--title", "example/widget#42 Preserve my request",
+      "--memento", "uncle-enzo/github-issue=" <> source
+    ]
+    item = cli!(ctx, create)["id"]
+    cli!(ctx, ["work-item-update", item, "--body", original])
+
+    # A new CLI process after creation returns the original row, including body.
+    assert cli!(ctx, create)["id"] == item
+    assert %{"workItem" => %{"body" => ^original, "deliveryOwnerSessionKey" => nil}} =
+             cli!(ctx, ["work-item-get", item])
+
+    cli!(ctx, ["work-item-handoff", "--work-item", item,
+               "--delivery-owner", "fixture-deliverator", "--brief", original])
+    assert %{"workItem" => %{"deliveryOwnerSessionKey" => "fixture-deliverator"}} =
+             cli!(ctx, ["work-item-get", item])
+
+    cli!(ctx, ["work-item-handoff", "--work-item", item,
+               "--delivery-owner", "fixture-reviewer", "--brief", original])
+    assert cli!(ctx, create)["id"] == item
+    detail = cli!(ctx, ["work-item-get", item])
+    owner = detail["workItem"]["deliveryOwnerSessionKey"]
+    assert owner == "fixture-reviewer"
+    update = ["wake", "--session", owner, "--key", item <> ":comment-70-v2:" <> owner,
+              "--prompt", "Edited question for " <> item <> ": preserve original constraints"]
+    cli!(ctx, update)
+    cli!(ctx, update)
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db,
+               "SELECT count(*) FROM wakes WHERE sessionKey=?1 AND prompt LIKE ?2",
+               [owner, "Edited question for " <> item <> "%"])
+    assert cli!(ctx, ["work-item-get", item])["workItem"]["body"] == original
+
+    # Finish coordination, then reopen the same item with fresh custody.
+    assert {:ok, cards} =
+             DB.query(ctx.db, "SELECT id,holderKey FROM assignments WHERE workItemId=?1 AND state='open'", [item])
+    for [id, holder] <- cards do
+      cli!(session_context(ctx, holder), ["attest", id, "--kind", "completion", "--note", "Delivered"])
+    end
+    cli!(ctx, ["work-item-close", item, "--reason", "completed"])
+    cli!(ctx, ["work-item-reopen", item])
+    cli!(ctx, ["work-item-handoff", "--work-item", item,
+               "--delivery-owner", owner, "--brief", "Reopened question on the original request"])
+    assert cli!(ctx, create)["id"] == item
+    assert %{"workItem" => %{"state" => "open", "body" => ^original}} =
+             cli!(ctx, ["work-item-get", item])
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM assignments WHERE workItemId=?1 AND holderKey=?2 AND state='open'", [item, owner])
   end
 
   defp elect_evidence_rule!(ctx, pattern) do
