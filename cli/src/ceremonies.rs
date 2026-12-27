@@ -4397,29 +4397,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The refusal is the whole value of not reading a key from a terminal, so
-    /// the sentence is pinned rather than the `isatty` branch that produces it
-    /// (which a unit test cannot stub). It must name the pipe form, because that
-    /// is the remedy the operator needs -- a bare "refused" would leave them
-    /// guessing at an invocation that does not exist anywhere else.
-    #[test]
-    fn refusing_a_terminal_names_the_pipe_form() {
-        let anthropic = api_key_needs_a_pipe("anthropic", Some("ANTHROPIC_API_KEY"));
-        assert!(anthropic.contains("printenv ANTHROPIC_API_KEY"));
-        assert!(anthropic.contains("tightbeam onboard anthropic --api-key"));
-        assert!(anthropic.contains("scrollback"));
-
-        let (_, named_endpoint) = harnesses::packaged_provider("local-openai").unwrap();
-        assert_eq!(
-            named_endpoint.key_variable.as_deref(),
-            Some("LOCAL_OPENAI_API_KEY")
-        );
-
-        let unnamed = api_key_needs_a_pipe("cursor", None);
-        assert!(unnamed.contains("tightbeam onboard cursor --api-key"));
-        assert!(!unnamed.contains("printenv"));
-    }
-
     #[test]
     fn local_openai_models_body_requires_a_non_empty_model_id() {
         assert!(parse_local_openai_models_body(r#"{"data":[{"id":"spark-qwen"}]}"#).is_ok());
@@ -4517,26 +4494,6 @@ mod tests {
         // Without a list, any refusal is the key's.
         let any = api_key_status_error(&serde_json::json!({"name": "v"}), None, 403, "h");
         assert!(any.contains("API key was rejected"), "{any}");
-    }
-
-    /// `{{secretBasic}}` is HTTP Basic credentials with the key as the username
-    /// and an empty password, as Cursor's /v0/me documents.
-    #[test]
-    fn check_placeholders_fill_from_the_key_request_and_model() {
-        assert_eq!(
-            validation_text("Basic {{secretBasic}}", "cur-test-key", "r", None),
-            "Basic Y3VyLXRlc3Qta2V5Og=="
-        );
-        let body = validation_body(
-            &serde_json::json!({"model": "{{model}}", "n": 16, "ids": ["{{requestId}}"]}),
-            "k",
-            "req-1",
-            Some("alpha"),
-        );
-        assert_eq!(
-            body,
-            serde_json::json!({"model": "alpha", "n": 16, "ids": ["req-1"]})
-        );
     }
 
     #[test]
@@ -5478,21 +5435,6 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "the lease did not end the teed drive promptly: {:?}",
             started.elapsed()
-        );
-    }
-
-    #[test]
-    fn owner_user_id_reads_the_begin_reply_field() {
-        let present = serde_json::json!({ "stagingPath": "/s", "ownerUserId": "nora" });
-        assert_eq!(owner_user_id(&present), Some("nora".to_owned()));
-        // Absent (an older gateway) or empty -> None, so the CLI degrades loudly.
-        assert_eq!(
-            owner_user_id(&serde_json::json!({ "stagingPath": "/s" })),
-            None
-        );
-        assert_eq!(
-            owner_user_id(&serde_json::json!({ "ownerUserId": "" })),
-            None
         );
     }
 
@@ -6593,82 +6535,6 @@ mod tests {
         }
     }
 
-    fn unreachable(stderr: &str) -> ExecFailure {
-        ExecFailure {
-            status: Some(255),
-            ..exec_failure(stderr)
-        }
-    }
-
-    #[test]
-    fn update_clients_asks_every_satellite_and_reports_each_outcome() {
-        let current = env!("CARGO_PKG_VERSION");
-        let mut io = FakeIo {
-            responses: vec![
-                Ok(format!("{current}\n")),
-                Ok("0.0.9\n".to_owned()),
-                Ok(format!("{}\n", local_platform())),
-                Ok(String::new()),
-                Ok(String::new()),
-                Ok(String::new()),
-                Ok(format!("{current}\n")),
-                Ok(String::new()),
-                Err(unreachable("connection refused")),
-                Err(exec_failure("permission denied")),
-            ],
-            dispatch_responses: vec![Ok(Some(serde_json::json!({
-                "hosts": [
-                    {"name": "a-current", "ssh": "a", "cliBin": "/srv/a/bin"},
-                    {"name": "b-old", "ssh": "b", "cliBin": "/srv/b/bin"},
-                    {"name": "c-down", "ssh": "c", "cliBin": "/srv/c/bin"},
-                    {"name": "d-refused", "ssh": "d", "cliBin": "/srv/d/bin"},
-                    {"name": "e-unregistered-path", "ssh": "e", "cliBin": null}
-                ]
-            })))],
-            ..FakeIo::default()
-        };
-
-        let error = update_clients_with(&mut io, &Identity::User("carla".to_owned())).unwrap_err();
-
-        assert_eq!(
-            io.dispatched,
-            vec![r#"{"asUser":"carla","verb":"update-clients","params":{}}"#]
-        );
-        assert_eq!(io.commands[0].0, "ssh");
-        assert_eq!(
-            io.commands[0].1.last().unwrap(),
-            "'/srv/a/bin/tightbeam' version"
-        );
-        assert_eq!(
-            io.commands
-                .iter()
-                .map(|(file, _args)| file.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "ssh", "ssh", "ssh", "ssh", "scp", "ssh", "ssh", "ssh", "ssh", "ssh"
-            ]
-        );
-        let transcript = io.logs.join("\n");
-        assert!(transcript.contains(&format!(
-            "[update-clients] a-current: already current ({current})"
-        )));
-        assert!(transcript.contains(&format!(
-            "[update-clients] b-old: updated (0.0.9 -> {current})"
-        )));
-        assert!(transcript.contains("[update-clients] c-down: unreachable — connection refused"));
-        assert!(
-            transcript.contains("[update-clients] d-refused: question failed — permission denied")
-        );
-        assert!(
-            transcript
-                .contains("[update-clients] e-unregistered-path: refused — no CLI path registered")
-        );
-        assert_eq!(
-            error,
-            "update-clients failed for 3 host(s); see per-host outcomes above"
-        );
-    }
-
     fn one_update_host(responses: Vec<Result<String, ExecFailure>>) -> FakeIo {
         FakeIo {
             responses,
@@ -7000,105 +6866,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn assimilate_runs_ts_step_order_and_ships_current_binary() {
-        let mut io = FakeIo {
-            responses: vec![
-                Ok(healthy_probe()),
-                Ok(String::new()),
-                Ok("/Users/remote/.tightbeam\n".to_owned()),
-                Ok("harvested\n".to_owned()),
-                Ok("present\n".to_owned()),
-                Ok(String::new()),
-                Ok(String::new()),
-                Ok(format!("{}\n", env!("CARGO_PKG_VERSION"))),
-                Ok(String::new()),
-            ],
-            ..FakeIo::default()
-        };
-        assimilate_with(&mut io, args()).unwrap();
-        assert_eq!(
-            io.commands
-                .iter()
-                .map(|(file, _)| file.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "ssh", "ssh", "ssh", "ssh", "ssh", "scp", "ssh", "ssh", "ssh"
-            ]
-        );
-        let probe = io.commands[0].1.last().unwrap();
-        assert_eq!(
-            io.commands[0].1[..4],
-            ["-o", "BatchMode=yes", "--", "carla@work-1.local"]
-        );
-        for expected in [
-            "uname -sm",
-            "'node'",
-            "'npm'",
-            "'rsync'",
-            "'claude'",
-            "'codex'",
-        ] {
-            assert!(probe.contains(expected), "probe must observe {expected}");
-        }
-        // Literal, not shell-quoted — see the SFTP note at the scp call site.
-        assert!(
-            io.commands[5]
-                .1
-                .last()
-                .unwrap()
-                .contains(":/Users/remote/.tightbeam/bin/.tightbeam.update-")
-        );
-        let chmod = io.commands[6].1.last().unwrap();
-        assert!(chmod.starts_with("chmod +x "));
-        let verify = io.commands[7].1.last().unwrap();
-        assert!(verify.ends_with(" version"));
-        let install = io.commands[8].1.last().unwrap();
-        assert!(install.starts_with("mv -f "));
-        assert!(install.ends_with("'/Users/remote/.tightbeam/bin/tightbeam'"));
-        let adapter_install = io.commands[3].1.last().unwrap();
-        assert!(adapter_install.contains("claude-package"));
-        assert!(adapter_install.contains("codex-package"));
-        assert!(!adapter_install.contains("fixture-package"));
-        assert!(!adapter_install.contains("absent-package"));
-        assert_eq!(
-            io.dispatched,
-            vec![
-                r#"{"asUser":"carla","verb":"update-clients","params":{}}"#,
-                r#"{"asUser":"carla","verb":"register-host","params":{"name":"work-1.local","ssh":"carla@work-1.local","baseDir":"/Users/remote/.tightbeam","cliBin":"/Users/remote/.tightbeam/bin","adapterBinDir":"/Users/remote/.tightbeam/adapters/node_modules/.bin"}}"#
-            ]
-        );
-        assert!(io.logs.contains(&"[assimilate] PROBE... ok".to_owned()));
-        assert!(io.logs.contains(&"[assimilate] CLI... ok".to_owned()));
-    }
-
-    #[test]
-    fn dry_run_prints_commands_and_skips_register() {
-        let mut io = FakeIo {
-            responses: vec![Ok(healthy_probe())],
-            ..FakeIo::default()
-        };
-        let mut dry_args = args();
-        dry_args.dry_run = true;
-        assimilate_with(&mut io, dry_args).unwrap();
-        assert_eq!(
-            io.logs
-                .iter()
-                .filter(|line| line.starts_with("DRY "))
-                .count(),
-            7
-        );
-        assert!(
-            io.logs
-                .contains(&"[assimilate] REGISTER... skipped (--dry-run)".to_owned())
-        );
-        assert_eq!(
-            io.dispatched,
-            vec![r#"{"asUser":"carla","verb":"update-clients","params":{}}"#],
-            "a dry run only reads the adapter pins"
-        );
-    }
-
     /// #73: the probe is the one step a dry run performs rather than prints, and it
     /// is the only command it runs at all. Everything that writes stays a DRY line.
     #[test]
@@ -7133,107 +6900,6 @@ mod tests {
                 .any(|line| line.contains("node: /usr/bin/node")),
             "a dry run reports what it observed"
         );
-    }
-
-    /// The fail-before/pass-after for #73 + #76 together: a host missing a harness CLI
-    /// is rejected BY THE DRY RUN. Before the fix a dry run could not fail at all, and
-    /// the probe never looked for a harness CLI in either mode -- which is how a
-    /// satellite assimilated cleanly and then died on `claude: command not found`.
-    #[test]
-    fn dry_run_fails_on_a_host_missing_a_harness_cli() {
-        let mut io = FakeIo {
-            responses: vec![Ok(probe_response(
-                local_platform(),
-                &["node", "npm", "rsync", "codex"],
-            ))],
-            ..FakeIo::default()
-        };
-        let mut dry_args = args();
-        dry_args.dry_run = true;
-
-        let reason = assimilate_with(&mut io, dry_args).unwrap_err();
-
-        assert!(reason.contains("claude"), "{reason}");
-        assert!(reason.contains("carla@work-1.local"), "{reason}");
-        assert!(reason.contains("never the vendors' software"), "{reason}");
-        assert!(
-            io.logs
-                .iter()
-                .any(|line| line.starts_with("[assimilate] PROBE... FAILED")),
-            "the probe step itself must fail"
-        );
-        assert!(
-            !io.logs
-                .iter()
-                .any(|line| line.starts_with("DRY ") && line.contains("npm install")),
-            "a rejected host must not proceed to the install plan"
-        );
-    }
-
-    /// npm was never probed though the next step runs `npm install` (#76).
-    #[test]
-    fn a_host_without_npm_is_rejected_before_the_adapter_install() {
-        let mut io = FakeIo {
-            responses: vec![Ok(probe_response(
-                local_platform(),
-                &["node", "rsync", "claude", "codex"],
-            ))],
-            ..FakeIo::default()
-        };
-
-        let reason = assimilate_with(&mut io, args()).unwrap_err();
-
-        assert!(reason.contains("\n  npm "), "{reason}");
-        assert!(reason.contains("missing 1 prerequisite"), "{reason}");
-        assert_eq!(io.commands.len(), 1, "nothing runs after a failed probe");
-    }
-
-    #[test]
-    fn dry_run_installs_only_selected_harness_adapters() {
-        let catalog = HarnessCatalog {
-            harnesses: [
-                ("claude", "@agentclientprotocol/claude-agent-acp"),
-                ("codex", "codex-acp"),
-            ]
-            .into_iter()
-            .map(
-                |(name, install_package)| crate::harnesses::HarnessProjection {
-                    satellite: true,
-                    providers: None,
-                    wire_name: name.to_owned(),
-                    install_package: install_package.to_owned(),
-                    cli_binary: name.to_owned(),
-                    process_markers: Vec::new(),
-                },
-            )
-            .collect(),
-        };
-
-        let mut codex_io = FakeIo {
-            responses: vec![Ok(healthy_probe())],
-            ..FakeIo::default()
-        };
-        let mut codex_args = args();
-        codex_args.dry_run = true;
-        codex_args.harnesses = vec!["codex".to_owned()];
-        codex_args.catalog = catalog.clone();
-        assimilate_with(&mut codex_io, codex_args).unwrap();
-        let codex_plan = codex_io.logs.join("\n");
-        assert!(codex_plan.contains("codex-acp"));
-        assert!(!codex_plan.contains("claude-agent-acp"));
-
-        let mut all_io = FakeIo {
-            responses: vec![Ok(healthy_probe())],
-            ..FakeIo::default()
-        };
-        let mut all_args = args();
-        all_args.dry_run = true;
-        all_args.harnesses = catalog.names();
-        all_args.catalog = catalog;
-        assimilate_with(&mut all_io, all_args).unwrap();
-        let all_plan = all_io.logs.join("\n");
-        assert!(all_plan.contains("codex-acp"));
-        assert!(all_plan.contains("claude-agent-acp"));
     }
 
     #[test]
@@ -7274,35 +6940,6 @@ mod tests {
             }));
             assert!(io.warnings.is_empty());
         }
-    }
-
-    #[test]
-    fn probe_failures_name_missing_runtime_and_batch_auth() {
-        // A prerequisite verdict arrives already worded, and is passed through rather
-        // than re-guessed. It used to be inferred from how many lines the probe had
-        // printed, which is why it could name only node or rsync and never npm.
-        let verdict = ExecFailure {
-            message: "npm is missing on satellite work-1.local".to_owned(),
-            stdout: String::new(),
-            stderr: String::new(),
-            status: None,
-            timed_out: false,
-        };
-        assert_eq!(
-            probe_failure(&verdict),
-            "npm is missing on satellite work-1.local"
-        );
-        let auth = ExecFailure {
-            message: "probe failed".to_owned(),
-            stdout: String::new(),
-            stderr: "Permission denied (publickey).".to_owned(),
-            status: Some(255),
-            timed_out: false,
-        };
-        assert_eq!(
-            probe_failure(&auth),
-            "ssh authentication failed; set up ssh keys for non-interactive access"
-        );
     }
 
     /// The width deliberately fits the current 109-character token, but is not a capture

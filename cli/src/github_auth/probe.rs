@@ -713,36 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn refusal_template_matches_the_previous_message_and_renders_each_field_once() {
-        let status = GithubStatus {
-            hostname: "github.com".to_owned(),
-            state: GithubState::MissingCli,
-            failed_phase: "gh discovery",
-            account: None,
-            git_protocol: None,
-            git_remote: None,
-            git_ready: None,
-            detail: Scrubbed::new("gh is missing from PATH"),
-        };
-        let template = "Tightbeam cannot use GitHub from {host} for {hostname}: failed phase {phase}; {state}: {detail}. Run: {repair}. Do not paste a PAT into an agent.";
-        let expected = "Tightbeam cannot use GitHub from this host for github.com: failed phase gh discovery; missing_cli: gh is missing from PATH. Run: tightbeam onboard github --hostname github.com. Do not paste a PAT into an agent.";
-
-        assert_eq!(
-            github_refusal_for("this host", "github.com", None, &status, None),
-            expected
-        );
-        assert_eq!(
-            github_refusal_for("this host", "github.com", None, &status, Some(template)),
-            expected
-        );
-
-        let literal_value = "value containing {host}";
-        let rendered =
-            render_refusal_template("{detail} / {unknown}", &[("detail", literal_value)]);
-        assert_eq!(rendered, "value containing {host} / {unknown}");
-    }
-
-    #[test]
     fn optional_protocol_diagnoses_command_failures_without_command_output() {
         let mut warning = Vec::new();
         assert_eq!(

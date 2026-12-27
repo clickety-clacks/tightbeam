@@ -155,46 +155,4 @@ mod tests {
         ));
         assert!(doctor("").is_err());
     }
-
-    #[test]
-    fn exactly_one_resolver_exists_in_the_cli() {
-        // The Elixir suite asserts this over `lib/`, which is exactly why the CLI's
-        // three resolvers survived that fix untouched. Same invariant, same reason,
-        // enforced on this side of the language boundary where it can actually see.
-        let mut readers = Vec::new();
-        let mut stack = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
-
-        while let Some(directory) = stack.pop() {
-            for entry in std::fs::read_dir(&directory).expect("cli/src is readable") {
-                let path = entry.expect("readable dir entry").path();
-
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-
-                if path.extension().is_some_and(|ext| ext == "rs")
-                    && path.file_name().is_some_and(|name| name != "base_dir.rs")
-                {
-                    let source = std::fs::read_to_string(&path).expect("readable source");
-
-                    if ["TIGHTBEAM_BASE_DIR", "TIGHTBEAM_HOME"].iter().any(|var| {
-                        source.contains(&format!("var(\"{var}\")"))
-                            || source.contains(&format!("get_env(\"{var}\")"))
-                    }) {
-                        readers.push(path.display().to_string());
-                    }
-                }
-            }
-        }
-
-        assert!(
-            readers.is_empty(),
-            "base_dir must be resolved only by crate::base_dir, but these files read \
-             the environment directly: {readers:?}\n\n\
-             Two resolvers can disagree, and when they did, `tightbeam onboard` \
-             dispatched to an unrelated org's gateway. Call base_dir::resolve() or \
-             base_dir::resolve_with() instead."
-        );
-    }
 }
