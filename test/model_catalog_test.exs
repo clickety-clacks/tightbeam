@@ -2648,12 +2648,15 @@ defmodule Tightbeam.ModelCatalogTest do
       await(fn ->
         state = :sys.get_state(catalog)
         cache = Map.fetch!(state.entries, key)
-        not cache.refreshing and state.background == nil and :queue.is_empty(state.pending)
+
+        not cache.refreshing and
+          Enum.all?(Map.values(state.entries), &(not &1.refreshing)) and
+          state.background == nil and :queue.is_empty(state.pending)
       end)
     end
 
     # A catalog entry can become fresh before its batched startup refresh drains.
-    # Wait until no background work can issue another probe before counting synthetic failures.
+    # Drain every harness refresh before counting synthetic failures.
     settled.()
     baseline_attempts = :counters.get(attempts, 1)
 
@@ -2671,7 +2674,9 @@ defmodule Tightbeam.ModelCatalogTest do
             refreshing: false
         }
 
-        %{state | entries: Map.put(state.entries, key, stale)}
+        versions = Map.update(state.versions, key, 1, &(&1 + 1))
+
+        %{state | entries: Map.put(state.entries, key, stale), versions: versions}
       end)
     end
 
