@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ KINDS = {
     "branch.check-failed": "branch",
     "tag.observed": "tag",
     "release.published": "release",
+    "issue.changed": "issues",
 }
 POLL_SECONDS = 60
 MAX_BACKOFF_SECONDS = 900
@@ -50,7 +52,7 @@ class Runner:
         self.as_process = as_process
         self.last_claim_at = None
 
-    def _gh(self, args: list[str]) -> str:
+    def _gh(self, args: list[str], *, allow_not_modified=False) -> str:
         try:
             done = subprocess.run(
                 ["gh", *args],
@@ -62,12 +64,45 @@ class Runner:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ReadError(f"gh failed: {error}") from error
         if done.returncode != 0:
-            raise ReadError(f"gh exited {done.returncode}: {one_line(done.stderr or done.stdout)}")
+            # gh can exit 1 for a successful conditional cache validation. Only
+            # conditional callers may accept a complete, bodyless HTTP 304;
+            # transport failures and every other HTTP error retain diagnostics.
+            response = done.stdout.replace("\r\n", "\n")
+            headers, separator, body = response.partition("\n\n")
+            lines = headers.splitlines()
+            not_modified = (
+                allow_not_modified and separator and not body.strip() and lines
+                and re.fullmatch(r"HTTP/[0-9.]+ 304(?: [^\n]*)?", lines[0])
+                and all(":" in line for line in lines[1:])
+            )
+            if not not_modified:
+                raise ReadError(f"gh exited {done.returncode}: {one_line(done.stderr or done.stdout)}")
         return done.stdout
 
     def rest(self, path: str):
         try:
             return json.loads(self._gh(["api", path]))
+        except json.JSONDecodeError as error:
+            raise ReadError(f"gh returned malformed JSON: {error}") from error
+
+    def rest_conditional(self, path, etag=None):
+        args = ["api", path, "--include"]
+        if etag:
+            args += ["--header", "If-None-Match: " + etag]
+        response = self._gh(args, allow_not_modified=bool(etag)).replace("\r\n", "\n")
+        headers, separator, body = response.partition("\n\n")
+        if not separator or not headers.startswith("HTTP/"):
+            raise ReadError("gh returned an incomplete HTTP response")
+        status = int(headers.splitlines()[0].split()[1])
+        fields = {name.lower(): value for name, value in
+                  (line.split(":", 1) for line in headers.splitlines()[1:] if ":" in line)}
+        next_etag = fields.get("etag", "").strip() or None
+        if status == 304:
+            return None, next_etag or etag
+        if status != 200:
+            raise ReadError(f"GitHub returned HTTP {status}")
+        try:
+            return json.loads(body), next_etag
         except json.JSONDecodeError as error:
             raise ReadError(f"gh returned malformed JSON: {error}") from error
 
@@ -149,6 +184,24 @@ def demands(response):
     return grouped
 
 
+def issue_demands(response):
+    """Repository/label pairs are independent of concrete subject demand."""
+    pairs = set()
+    for entry in response["demand"]:
+        if entry.get("kind") != PREFIX + "issue.changed":
+            continue
+        filters = entry.get("filter", {})
+        repos, labels = filters.get("repo", []), filters.get("label", [])
+        if not isinstance(repos, list) or not isinstance(labels, list):
+            raise ReadError("malformed issue selection filter")
+        for repo in repos:
+            for label in labels:
+                if (isinstance(repo, str) and re.fullmatch(r"github\.com/[^/]+/[^/]+", repo)
+                        and isinstance(label, str) and label):
+                    pairs.add((repo, label))
+    return sorted(pairs)
+
+
 class Observer:
     def __init__(self, runner, cursor_dir):
         self.runner = runner
@@ -167,7 +220,8 @@ class Observer:
 
     def poll(self):
         self.claim()
-        pending = demands(self.runner.tightbeam_json(["sentinel", "demand", "--kind-prefix", PREFIX]))
+        response = self.runner.tightbeam_json(["sentinel", "demand", "--kind-prefix", PREFIX])
+        pending = demands(response)
         failed = False
         for scope, kinds in pending.items():
             try:
@@ -175,6 +229,12 @@ class Observer:
                 self.observe(scope, kinds)
             except (ReadError, KeyError, TypeError, ValueError, OSError, AttributeError) as error:
                 print(f"github-watch: incomplete observation for {scope}: {error}", file=sys.stderr)
+                failed = True
+        for repo, label in issue_demands(response):
+            try:
+                self.issues(repo, label)
+            except (ReadError, KeyError, TypeError, ValueError, OSError, AttributeError) as error:
+                print(f"github-watch: incomplete issue observation for {repo}: {error}", file=sys.stderr)
                 failed = True
         return not failed
 
@@ -203,6 +263,279 @@ class Observer:
             if len(records) < 100:
                 break
             page += 1
+
+    def issue_save(self, path, state):
+        self.save_checkpoint(path, compact(state))
+
+    def issue_pending(self, path, state):
+        # Keep the exact command through an ambiguous post, including its payload.
+        if state["pending"] is not None:
+            self.claim()
+            self.runner.tightbeam_json(state["pending"])
+            state["pending"] = None
+            self.issue_save(path, state)
+
+    def issue_emit(self, path, state, repo, label, issue, occurrence, observation):
+        identity = digest(occurrence)
+        if identity in issue["sent"]:
+            return
+        scope = issue["url"]
+        observation = dict(observation, issueId=issue["id"], number=issue["number"], url=scope)
+        key = "enzo-github:" + digest([PREFIX + "issue.changed", repo, label, issue["id"], occurrence])
+        state["pending"] = [
+            "sentinel", "post", "--event", PREFIX + "issue.changed", "--key", key,
+            "--detail", "repo=" + repo, "--detail", "label=" + label,
+            "--detail", "scope=" + scope, "--detail", "revision=" + identity,
+            "--detail", "observation=" + compact(observation),
+        ]
+        issue["sent"].append(identity)
+        self.issue_save(path, state)
+        self.issue_pending(path, state)
+
+    @staticmethod
+    def issue_select(state, row, event=None, recovery=False):
+        if "pull_request" in row:
+            return None
+        identity = str(row["id"])
+        if identity not in state["selected"]:
+            state["selected"][identity] = {
+                "id": row["id"], "number": row["number"], "url": row["html_url"],
+                "text": None, "state": None, "comments": {}, "sent": [],
+                "since": None if recovery else state["scanSince"],
+                "eventFloor": None if recovery else state["position"],
+            }
+        issue = state["selected"][identity]
+        if event is not None and issue["text"] is None and issue.get("since") is not None:
+            # A label applied during downtime may precede the current-label scan.
+            issue["since"] = min(issue["since"], event["created_at"])
+            issue["eventFloor"] = min(issue["eventFloor"], event["id"] - 1)
+        return issue
+
+    def issue_recover(self, path, state, repo):
+        # Demand has no subscriber owner selector. Use the existing visible
+        # roster, saving completed item reads so one failure cannot stall intake.
+        if "recovery" not in state:
+            roster = self.runner.tightbeam_json(["execution-map", "--origin", "all"])
+            state["recovery"] = {"remaining": [node["id"] for node in roster["items"]]}
+            self.issue_save(path, state)
+        for item_id in list(state["recovery"]["remaining"]):
+            try:
+                item = self.runner.tightbeam_json(["work-item-get", item_id])["workItem"]
+            except (ReadError, KeyError, TypeError) as error:
+                print(f"github-watch: retry recovery item {item_id}: {error}", file=sys.stderr)
+                continue
+            try:
+                values = item.get("mementos", {}).get("uncle-enzo/github-issue", [])
+                if not isinstance(values, list):
+                    raise TypeError("issue mementos are not a list")
+            except (AttributeError, TypeError) as error:
+                print(f"github-watch: malformed issue mementos on {item_id}: {error}", file=sys.stderr)
+                values = []
+            for value in values:
+                try:
+                    link = json.loads(value)
+                    url = link["url"]
+                    if type(link["id"]) is not int:
+                        raise ValueError("issue memento has no numeric issue ID")
+                    match = re.fullmatch(r"https://" + re.escape(repo) + r"/issues/([1-9][0-9]*)", url,
+                                         flags=re.IGNORECASE)
+                    if match:
+                        self.issue_select(state, {
+                            "id": link["id"], "number": int(match[1]), "html_url": url,
+                        }, recovery=True)
+                except (ValueError, KeyError, TypeError) as error:
+                    print(f"github-watch: malformed issue memento on {item_id}: {error}", file=sys.stderr)
+            state["recovery"]["remaining"].remove(item_id)
+            self.issue_save(path, state)
+        state["recovered"] = not state["recovery"]["remaining"]
+        self.issue_save(path, state)
+
+    def issue_read(self, issue, endpoint):
+        cache = issue.setdefault("reads", {})
+        previous = cache.get(endpoint, {})
+        value, etag = self.runner.rest_conditional(endpoint, previous.get("etag"))
+        if value is None:
+            if "value" not in previous:
+                raise ReadError("GitHub returned 304 without a cached observation")
+            value = previous["value"]
+        cache[endpoint] = {"etag": etag, "value": value}
+        return value
+
+    def issue_comments(self, issue, root):
+        # Comment edits are read independently of the issue timestamp. GitHub's
+        # since filter uses updated_at. Overlap the boundary second because the
+        # filter is exclusive and several edits can share one timestamp.
+        endpoint = root + "/comments"
+        if issue.get("commentsThrough"):
+            since = datetime.fromisoformat(issue["commentsThrough"].replace("Z", "+00:00")) - timedelta(seconds=1)
+            endpoint += "?since=" + quote(since.strftime("%Y-%m-%dT%H:%M:%SZ"), safe="")
+        page = 1
+        comments = []
+        started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        used = set()
+        while True:
+            separator = "&" if "?" in endpoint else "?"
+            url = f"{endpoint}{separator}per_page=100&page={page}"
+            used.add(url)
+            self.claim()
+            rows = self.issue_read(issue, url)
+            if not isinstance(rows, list):
+                raise ReadError("expected issue comments page")
+            comments.extend(rows)
+            if len(rows) < 100:
+                break
+            page += 1
+        # Never advance beyond the start of a paginated read: an older comment
+        # can be edited after its page was read while later pages are fetched.
+        through = min(started, max((row["updated_at"] for row in comments),
+                                   default=issue.get("commentsThrough") or started))
+        return comments, used, max(issue.get("commentsThrough") or through, through)
+
+    def issues(self, repo, label):
+        repository = repo.removeprefix("github.com/")
+        root = f"repos/{repository}/issues"
+        path = self.cursor_dir / ("issues-" + digest([repo, label]) + ".json")
+        if path.exists():
+            state = json.loads(path.read_text())
+        else:
+            # Establish the event position before scanning current selections.
+            initial_since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            first = self.read(root + "/events?per_page=100&page=1")
+            if not isinstance(first, list):
+                raise ReadError("expected repository issue events")
+            state = {"version": 1, "position": max((row["id"] for row in first), default=0),
+                     "selected": {}, "pending": None, "recovered": False, "initialSince": initial_since}
+            self.issue_save(path, state)
+        if state["version"] != 1:
+            raise ReadError("unknown issue checkpoint version")
+        self.issue_pending(path, state)
+        if not state["recovered"]:
+            try:
+                self.issue_recover(path, state, repo)
+            except ReadError as error:
+                print(f"github-watch: retry issue recovery: {error}", file=sys.stderr)
+
+        state["scanSince"] = state.get("initialSince") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Repeat the full selection scan after restart, even if an earlier scan
+        # stopped halfway. Tracked identities remain selected after unlabeling.
+        for _, rows in self.pages(root + "?state=open&labels=" + quote(label, safe="")):
+            for row in rows:
+                self.issue_select(state, row)
+            self.issue_save(path, state)
+
+        position = state["position"]
+        high = position
+        events = []
+        for _, rows in self.pages(root + "/events"):
+            high = max(high, max((row["id"] for row in rows), default=0))
+            events.extend(row for row in rows if row["id"] > position)
+            # GitHub returns repository events newest first. Always consume a
+            # complete page; never checkpoint a page number in this moving list.
+            if any(row["id"] <= position for row in rows):
+                break
+        for event in sorted(events, key=lambda row: row["id"]):
+            row = event["issue"]
+            if event.get("event") == "labeled" and (event.get("label") or {}).get("name") == label:
+                self.issue_select(state, row, event=event)
+            issue = state["selected"].get(str(row["id"]))
+            if issue is not None:
+                issue["timelineDirty"] = True
+        self.issue_save(path, state)
+
+        # Individual failures keep their last complete state for retry, without
+        # blocking unrelated issues or the repository's selection checkpoint.
+        for issue in list(state["selected"].values()):
+            try:
+                current = self.issue_read(issue, f"{root}/{issue['number']}")
+                if "pull_request" in current:
+                    continue
+                self.issue_reconcile(path, state, repo, label, issue, current)
+            except (ReadError, KeyError, TypeError, ValueError) as error:
+                if state["pending"] is not None:
+                    # Posting ambiguity is global to this checkpoint: never
+                    # overwrite the saved pending command with another issue.
+                    raise
+                print(f"github-watch: retry tracked issue {issue['url']}: {error}", file=sys.stderr)
+        state["position"] = high
+        state.pop("initialSince", None)
+        self.issue_save(path, state)
+
+    def issue_reconcile(self, path, state, repo, label, issue, current):
+        root = f"repos/{repo.removeprefix('github.com/')}/issues/{issue['number']}"
+        timeline = []
+        if issue.get("checkedUpdated") != current["updated_at"] or issue.get("timelineDirty"):
+            for _, rows in self.pages(root + "/timeline"):
+                timeline.extend(rows)
+        comments, comment_reads, comments_through = self.issue_comments(issue, root)
+        marker = "<!-- uncle-enzo:github-issue:" + str(issue["id"]) + " -->"
+        snapshot = {"title": current["title"], "body": current.get("body") or "",
+                    "state": current["state"], "updatedAt": current["updated_at"]}
+        text = digest([snapshot["title"], snapshot["body"]])
+        first = issue["text"] is None
+        if first or text != issue["text"]:
+            change = "selected" if first else "edited"
+            issue["text"] = text
+            if first:
+                issue["state"] = current["state"]
+            baseline = {}
+            if first:
+                floor, since = issue.get("eventFloor"), issue.get("since")
+                baseline = {
+                    "lastReopenId": max((event["id"] for event in timeline
+                                         if event.get("event") == "reopened"
+                                         and floor is not None and event["id"] <= floor), default=None),
+                    "commentRevisions": {
+                        str(comment["id"]): [comment["updated_at"], digest(comment.get("body") or "")]
+                        for comment in comments if since is not None and comment["updated_at"] < since
+                        and marker not in (comment.get("body") or "")
+                    },
+                }
+            occurrence = [change, current["updated_at"], text]
+            if first:
+                occurrence.append(baseline)
+            self.issue_emit(path, state, repo, label, issue,
+                            occurrence, dict(snapshot, change=change, **baseline))
+        # Timeline IDs distinguish multiple close/reopen and label occurrences,
+        # even when several happened between observations.
+        for event in timeline:
+            change = event.get("event")
+            if change == "labeled" and (event.get("label") or {}).get("name") != label:
+                continue
+            if change not in {"labeled", "reopened", "closed"}:
+                continue
+            if issue.get("eventFloor") is not None and event["id"] <= issue["eventFloor"]:
+                continue
+            self.issue_emit(path, state, repo, label, issue, [change, event["id"]], dict(
+                change=change, sourceId=event["id"],
+                sourceUrl=event.get("url") or issue["url"], transitionAt=event["created_at"],
+            ))
+        for comment in comments:
+            body = comment.get("body") or ""
+            if marker in body:
+                continue
+            identity = str(comment["id"])
+            revision = [comment["updated_at"], digest(body)]
+            if issue["comments"].get(identity) == revision:
+                continue
+            issue["comments"][identity] = revision
+            if issue.get("since") is not None and comment["updated_at"] < issue["since"]:
+                continue
+            self.issue_emit(path, state, repo, label, issue, ["comment", comment["id"], revision], dict(
+                change="comment", sourceId=comment["id"],
+                sourceUrl=comment["html_url"], commentBody=body,
+                commentUpdatedAt=comment["updated_at"],
+            ))
+        if issue["state"] != current["state"]:
+            issue["state"] = current["state"]
+            self.issue_emit(path, state, repo, label, issue,
+                            ["state", current["state"], current["updated_at"]],
+                            dict(snapshot, change="state"))
+        issue["checkedUpdated"] = current["updated_at"]
+        issue["timelineDirty"] = False
+        issue["commentsThrough"] = comments_through
+        issue["reads"] = {url: cached for url, cached in issue["reads"].items()
+                          if url == root or url in comment_reads}
+        self.issue_save(path, state)
 
     def checks(self, repository, oid):
         root = f"repos/{repository}/commits/{oid}"

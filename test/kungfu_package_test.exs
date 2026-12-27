@@ -136,7 +136,11 @@ defmodule Tightbeam.KungfuPackageTest do
         ctx.base,
         "uncle-enzo.exec",
         :manifest,
-        String.replace(File.read!(exec), "skills = []", ~s(skills = ["human-communication"])),
+        String.replace(
+          File.read!(exec),
+          ~s(skills = ["enzo-github-intake"]),
+          ~s(skills = ["enzo-github-intake", "human-communication"])
+        ),
         "test"
       )
 
@@ -156,6 +160,7 @@ defmodule Tightbeam.KungfuPackageTest do
     assert File.regular?(identity_path(ctx.base, "skills/human-communication/SKILL.md"))
     exec = Identity.snapshot!(ctx.base, "uncle-enzo.exec", :codex)
     assert Map.has_key?(exec.skills, "human-communication")
+    assert Map.has_key?(exec.skills, "enzo-github-intake")
     assert Identity.missing_installed_kungfu(ctx.base) == []
   end
 end
