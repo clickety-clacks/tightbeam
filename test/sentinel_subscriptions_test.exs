@@ -750,6 +750,267 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     cli.(["sentinel", "unsubscribe", standing["id"]])
     cli.(["sentinel", "unsubscribe", once["id"]])
     assert %{"demand" => []} = cli.(["sentinel", "demand"])
+
+    # Release publication is independent of what the selected route serves.
+    # Only the external version endpoint is synthetic: the shipped observer,
+    # CLI, router, demand, fact storage and wake matching run unchanged.
+    enzo = Path.expand("../priv/kungfu/uncle-enzo", __DIR__)
+    destination = Path.join(ctx.bundles, "uncle-enzo")
+    File.mkdir_p!(destination)
+
+    File.write!(
+      Path.join(destination, "manifest.toml"),
+      File.read!(Path.join(enzo, "manifest.toml"))
+      |> String.replace("uncle-enzo.exec", "default")
+    )
+
+    File.cp_r!(Path.join(enzo, "sentinels"), Path.join(destination, "sentinels"))
+    learn!(ctx.base, "uncle-enzo")
+    Tightbeam.Rules.load!(ctx.base, Map.keys(ctx.handlers))
+
+    item = cli.(["work-item-create", "--title", "Check deployed symptom"])["id"]
+
+    assignment =
+      cli.([
+        "assign",
+        "--session",
+        "sub-a",
+        "--work-item",
+        item,
+        "--effect-kind",
+        "coordination",
+        "--subject",
+        "Check the reported jump"
+      ])["id"]
+
+    event = "uncle-enzo/build-watch/build.observed"
+    revision = String.duplicate("a", 40)
+
+    follow_up =
+      cli.([
+        "attest",
+        assignment,
+        "--kind",
+        "progress",
+        "--note",
+        "Published v1; compare the designated conversation with baseline"
+      ])["attest"]["id"]
+
+    scope = JSON.encode!(["tightbeam-chat", "web-a", "v1", revision, follow_up])
+
+    waiting =
+      cli.([
+        "wake",
+        "--session",
+        "sub-a",
+        "--assignment",
+        assignment,
+        "--when-fact",
+        event,
+        "--when-scope",
+        scope,
+        "--fallback-after",
+        "3h",
+        "--wait-reason",
+        "Waiting for the selected build",
+        "--prompt",
+        "Recheck route and symptom"
+      ])["wakeId"]
+
+    {:ok, version} =
+      Agent.start_link(fn ->
+        %{"product" => "tightbeam-chat", "tag" => "v0", "sourceCommit" => revision}
+      end)
+
+    on_exit(fn -> if Process.alive?(version), do: Agent.stop(version) end)
+
+    version_server =
+      start_supervised!(
+        {Bandit,
+         plug: {__MODULE__.VersionEndpoint, version},
+         port: 0,
+         ip: {127, 0, 0, 1},
+         startup_log: false},
+        id: :version_endpoint
+      )
+
+    {:ok, {_, version_port}} = ThousandIsland.listener_info(version_server)
+
+    observer_env =
+      producer_env ++
+        [
+          {"BUILD_WATCH_TARGETS",
+           JSON.encode!(%{"web-a" => "http://127.0.0.1:#{version_port}/__chat/version"})}
+        ]
+
+    observe = fn ->
+      {out, status} =
+        System.cmd("python3", [Path.join(enzo, "sentinels/build-watch"), "--once"],
+          cd: Path.dirname(ctx.root),
+          env: observer_env,
+          stderr_to_stdout: true
+        )
+
+      assert status == 0, out
+    end
+
+    cli.([
+      "condition",
+      "--kind",
+      "uncle-enzo/github-watch/release.published",
+      "--scope",
+      "v1",
+      "--key",
+      "published-v1"
+    ])
+
+    observe.()
+    assert Tightbeam.Wakes.get(ctx.db, waiting).state == "pending"
+
+    for wrong <- [
+          %{"product" => "other", "tag" => "v1", "sourceCommit" => revision},
+          %{
+            "product" => "tightbeam-chat",
+            "tag" => "v1",
+            "sourceCommit" => String.duplicate("b", 40)
+          }
+        ] do
+      Agent.update(version, fn _ -> wrong end)
+      observe.()
+      assert Tightbeam.Wakes.get(ctx.db, waiting).state == "pending"
+    end
+
+    Agent.update(version, fn _ ->
+      %{"product" => "tightbeam-chat", "tag" => "v1", "sourceCommit" => revision}
+    end)
+
+    observe.()
+    fired = Tightbeam.Wakes.get(ctx.db, waiting)
+    assert fired.fired_by == "condition"
+    assert fired.assignment_id == assignment
+    assert fired.prompt == "Recheck route and symptom"
+    observe.()
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM condition_facts WHERE kind=?1 AND scope=?2", [
+               event,
+               scope
+             ])
+
+    assert %{"demand" => []} = cli.(["sentinel", "demand"])
+
+    # These are supplied verifier measurements, not a deployed Chat/browser run.
+    # The feature is guidance: exercise its evidence and ownership commands,
+    # without pretending the gateway classifies symptoms.
+    for {result, measurement} <- [
+          {"still-present",
+           "Matching browser asset; baseline 0px, target 0px after scroll; Latest visible."},
+          {"insufficient-evidence",
+           "Server v1 before/after; browser asset still v0; target attribution missing."}
+        ] do
+      dispatch_args = [
+        "dispatch",
+        "--key",
+        follow_up <> result,
+        "--to",
+        "sub-a",
+        "--work-item",
+        item,
+        "--parent-assignment",
+        assignment,
+        "--effect-kind",
+        "evidence",
+        "--subject",
+        result,
+        "--brief",
+        "Compare the saved baseline on web-a, v1 at " <> revision
+      ]
+
+      dispatched = cli.(dispatch_args)
+      evidence = dispatched["id"]
+      assert cli.(dispatch_args)["id"] == evidence
+
+      report =
+        "Target web-a; expected v1 at " <>
+          revision <> "; synthetic verifier input: " <> measurement
+
+      recorded =
+        cli.([
+          "artifact-record",
+          "--kind",
+          "report",
+          "--title",
+          result,
+          "--path",
+          Path.join(ctx.root, result <> ".txt"),
+          "--work-item",
+          item,
+          "--produced-by-assignment",
+          evidence,
+          "--content-base64",
+          Base.encode64(report)
+        ])
+
+      report_id = recorded["artifactId"]
+
+      cli.([
+        "attest",
+        evidence,
+        "--kind",
+        "verdict",
+        "--verdict",
+        result,
+        "--note",
+        measurement,
+        "--memento",
+        "uncle-enzo/github-evidence=" <> report_id
+      ])
+
+      cli.(["attest", evidence, "--kind", "completion", "--note", "Measurement recorded"])
+      fetched = cli.(["artifact-content-fetch", report_id])
+      assert Base.decode64!(fetched["contentBase64"]) == report
+      assert inspect(cli.(["attests", evidence])) =~ result
+
+      cli.([
+        "attest",
+        assignment,
+        "--kind",
+        "progress",
+        "--note",
+        "Keep request open: " <> result <> "; repair owner needs " <> report_id
+      ])
+
+      handoff =
+        cli.([
+          "wake",
+          "--session",
+          "sub-a",
+          "--assignment",
+          assignment,
+          "--prompt",
+          "Repair follow-up on web-a v1 at " <>
+            revision <> ": " <> measurement <> " Report " <> report_id
+        ])
+
+      assert Tightbeam.Wakes.get(ctx.db, handoff["wakeId"]).assignment_id == assignment
+
+      assert {:ok, [["open"]]} =
+               DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [assignment])
+    end
+  end
+
+  defmodule VersionEndpoint do
+    def init(agent), do: agent
+
+    def call(conn, agent) do
+      case conn.request_path do
+        "/__chat/version" ->
+          Plug.Conn.send_resp(conn, 200, JSON.encode!(Agent.get(agent, & &1)))
+
+        _ ->
+          Plug.Conn.send_resp(conn, 404, "missing")
+      end
+    end
   end
 
   defp subscribe(ctx, session, where, options \\ %{}) do

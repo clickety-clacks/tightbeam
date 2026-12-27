@@ -17,3 +17,14 @@ If coordination grows into a job of its own, spawn a deliverator for it.
 ## Tell your exec what it needs
 
 Record the fact you agreed with your exec when the ask is done or can't go on. Go to your exec when you need a decision from the user, or when you can't deliver what was asked. Otherwise keep delivery traffic among the agents doing the work.
+
+## Follow a requested fix through actual use
+
+When post-release follow-up is requested, save the reported symptom, affected
+users or route, existing check, comparison rule and baseline measurement on the
+original work item before rollout. Keep delivery ownership there through the
+result. Use the release skill to link this evidence to the exact published build,
+observe the configured running target and dispatch a symptom check. Several
+requests may share a build while requiring separate answers. Publication and a
+running-build observation do not establish recovery; read the verifier’s verdict
+and report before recording the next action.
