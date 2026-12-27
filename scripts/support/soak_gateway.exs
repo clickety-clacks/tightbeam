@@ -103,7 +103,9 @@ defmodule Tightbeam.Soak.GatewayProcess do
     arena_env = [
       {~c"TIGHTBEAM_BASE_DIR", String.to_charlist(base_dir)},
       {~c"TIGHTBEAM_PORT", Integer.to_charlist(port_number)},
-      {~c"TIGHTBEAM_CWD", String.to_charlist(Path.join(base_dir, "work"))}
+      {~c"TIGHTBEAM_CWD", String.to_charlist(Path.join(base_dir, "work"))},
+      # Never the real release feed.
+      {~c"TIGHTBEAM_UPDATE_FEED_URL", ~c"http://127.0.0.1:9/"}
     ]
 
     # Arena bindings win over any caller defaults, including a live inherited base.

@@ -231,7 +231,12 @@ defmodule Tightbeam.E2E.Sandbox do
   """
   def restart(sandbox, while_stopped \\ fn -> :ok end, env \\ [], package \\ nil) do
     old = sandbox.gateway
-    boot_opts = Keyword.update!(old.boot_opts, :env, &(&1 ++ env))
+
+    # An upgrade's authorization (`upgrade_env/2`) is for that one start.
+    boot_opts =
+      Keyword.update!(old.boot_opts, :env, fn kept ->
+        List.keydelete(kept, "TIGHTBEAM_LIVE_BASE_TRANSITION", 0) ++ env
+      end)
 
     with :ok <- packaged_stop(sandbox),
          :ok <- while_stopped.() do

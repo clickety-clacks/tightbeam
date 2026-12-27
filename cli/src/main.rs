@@ -42,6 +42,7 @@ mod sign_in_terminal;
 mod skills;
 mod transcript;
 mod transport_receipt;
+mod update_watch;
 mod users;
 
 fn main() {
@@ -157,6 +158,8 @@ fn main() {
                 }
                 std::process::exit(0);
             }
+            // The tightbeam/updates sentinel's program, started by the gateway.
+            "watch-updates" => exit_with_result(update_watch::run().map(|()| 0)),
             // The shipped external-agent skills are local files compiled into this binary;
             // listing or installing them never reaches a gateway. `skill --help` falls
             // through to the ordinary per-command help below.

@@ -133,6 +133,9 @@ defmodule Tightbeam.ClientE2E.LegGateway do
         # process death, and reconnect path remain real.
         {~c"ERL_FLAGS", ~c"+S 4:4 +SDcpu 2 +SDio 2"},
         {~c"TIGHTBEAM_BASE_DIR", to_charlist(base_dir)},
+        # No leg asks the real release feed about updates. A test that needs a feed
+        # passes its own stub's address in `:env`.
+        {~c"TIGHTBEAM_UPDATE_FEED_URL", ~c"http://127.0.0.1:9/"},
         {~c"TIGHTBEAM_PORT", to_charlist(Integer.to_string(port))}
       ] ++ extra_env(opts)
 

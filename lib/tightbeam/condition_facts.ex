@@ -13,7 +13,7 @@ defmodule Tightbeam.ConditionFacts do
   substrate is forbidden to assert an agent's judgment.
   """
 
-  alias Tightbeam.{DB, EventLog, Gateway, Idempotency, SentinelSubscriptions, Wakes}
+  alias Tightbeam.{DB, EventLog, Gateway, Idempotency, SentinelSubscriptions, Updates, Wakes}
   alias Tightbeam.DB.Txn
 
   @reserved_kinds ~w(
@@ -170,7 +170,8 @@ defmodule Tightbeam.ConditionFacts do
     case kind_authority(kind, origin) do
       :ok ->
         with :ok <- sentinel_event_admission(input),
-             :ok <- consequence_admission(txn, input) do
+             :ok <- consequence_admission(txn, input),
+             :ok <- Updates.admission(txn, input) do
           case consequence_replay(txn, input) do
             :new ->
               file_admitted_in_txn(txn, kind, origin, input)
@@ -482,6 +483,7 @@ defmodule Tightbeam.ConditionFacts do
     }
 
     :ok = SentinelSubscriptions.fulfill_fact_in_txn(txn, fact)
+    :ok = Updates.wake_in_txn(txn, fact)
     :ok = Tightbeam.Assignments.release_cannot_proceed_in_txn(txn, fact)
 
     if kind == "escalation-ruled",

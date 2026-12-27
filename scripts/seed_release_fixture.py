@@ -100,6 +100,8 @@ def generate(archive, faketime, output):
             "TZ": "UTC",
             "TIGHTBEAM_BASE_DIR": str(scratch / "base"),
             "TIGHTBEAM_PORT": str(port),
+            # Never the real release feed.
+            "TIGHTBEAM_UPDATE_FEED_URL": "http://127.0.0.1:9/",
             "TIGHTBEAM_DEFAULT_HARNESS": "claude",
             "TIGHTBEAM_LOCAL_HOST_NAME": "fixture",
             "TB_FIXTURE_SEED": str(ROOT / "scripts/seed_release_fixture.exs"),

@@ -28,6 +28,8 @@ prepare_setup_smoke() {
   export TIGHTBEAM_DEFAULT_HARNESS=pi
   export TIGHTBEAM_DEFAULT_MODEL=local/compat-fixture
   export TIGHTBEAM_DEFAULT_EFFORT=off
+  # The installed gateway does not ask the real release feed about updates.
+  export TIGHTBEAM_UPDATE_FEED_URL=http://127.0.0.1:9/
   npm install --silent --prefix "$scratch/harness" @earendil-works/pi-coding-agent
   export PATH="$scratch/harness/node_modules/.bin:$PATH"
   node "$smoke_dir/setup-model.mjs" &

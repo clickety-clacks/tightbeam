@@ -18,6 +18,7 @@ BASE="$HOME/tb-pm-43-$(date +%s)"
 PORT=11486
 DB="$BASE/state.db"
 export TIGHTBEAM_BASE_DIR="$BASE" TIGHTBEAM_PORT="$PORT"
+export TIGHTBEAM_UPDATE_FEED_URL=http://127.0.0.1:9/ # never the real release feed
 export PATH="$PWD/priv/harness_cli:$PATH"
 mkdir -p "$BASE"
 

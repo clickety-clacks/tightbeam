@@ -25,6 +25,27 @@ remember_messages() {
 
 system_unit=/etc/systemd/system/tightbeam.service
 
+# The published release's setup may not pass on TIGHTBEAM_UPDATE_FEED_URL, and an
+# upgrade keeps its service file. Adds the setting there, so the upgraded gateway
+# never asks the real release feed. The upgrade's restart reads it.
+keep_off_release_feed() {
+  local file privileged= manager=(systemctl --user)
+  if [ "$(uname -s)" = Darwin ]; then file="$HOME/Library/LaunchAgents/com.tightbeam.gateway.plist"
+  else file="$HOME/.config/systemd/user/tightbeam.service"; fi
+  if [ "$setup_mode" = full ]; then
+    privileged=sudo manager=(sudo systemctl)
+    if [ "$(uname -s)" = Darwin ]; then file=/Library/LaunchDaemons/com.tightbeam.gateway.plist
+    else file=$system_unit; fi
+  fi
+  if ! grep -q TIGHTBEAM_UPDATE_FEED_URL "$file"; then
+    $privileged env FEED="$TIGHTBEAM_UPDATE_FEED_URL" perl -pi -e '
+      s{^(?=<key>TIGHTBEAM_BASE_DIR</key>)}{<key>TIGHTBEAM_UPDATE_FEED_URL</key><string>$ENV{FEED}</string>\n};
+      s{^(?=Environment="TIGHTBEAM_BASE_DIR=)}{Environment="TIGHTBEAM_UPDATE_FEED_URL=$ENV{FEED}"\n}' "$file"
+    if [ "$(uname -s)" = Linux ]; then "${manager[@]}" daemon-reload; fi
+  fi
+  grep -Fq "$TIGHTBEAM_UPDATE_FEED_URL" "$file" || fail 'The gateway service does not set the release feed.'
+}
+
 # Adds an administrator's own setting to the Linux system service.
 add_drop_in() {
   sudo mkdir -p "$system_unit.d"
@@ -103,6 +124,7 @@ verify_npx_upgrade() {
   local base=${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam} log="$scratch/npx-$1-upgrade.log" installs upgrade status=0
   installs="$HOME/.local/share/tightbeam-install"
   verify_real_setup "$scratch" published-npx npx --yes tightbeam@latest
+  keep_off_release_feed
   remember_messages
   if [ "$setup_mode" = full ] && [ "$(uname -s)" = Linux ]; then add_drop_in; fi
 
@@ -179,6 +201,7 @@ verify_brew_upgrade() {
   else watcher="$HOME/Library/LaunchAgents/com.tightbeam.upgrade.plist"; fi
   brew install clickety-clacks/tap/tightbeam
   PATH="$(brew --prefix node)/bin:$PATH" verify_real_setup "$scratch" published-brew "$(brew --prefix)/bin/tightbeam" setup
+  keep_off_release_feed
   remember_messages
 
   publish_to_tap "$candidate"

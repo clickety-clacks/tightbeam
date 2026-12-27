@@ -4,9 +4,9 @@ defmodule Tightbeam.SentinelSupervisor do
 
   The durable `sentinel_states` rows are the truth; this process reconciles running
   children to them at start and whenever a verb changes them. Each child runs the
-  exact command bytes of the published identity, copied into its run directory
-  under the base dir, with its own settings and nothing else of Tightbeam's
-  environment. Its output is appended to `sentinel.log` there, and the command's
+  exact command bytes of the published identity (the shipped sentinel's come from
+  the release), copied into its run directory under the base dir, with its own
+  settings and nothing else of Tightbeam's environment. Its output is appended to `sentinel.log` there, and the command's
   SHA-256 is recorded on its state row and in the log.
 
   An exit restarts the child with capped backoff. After five consecutive exits
@@ -23,6 +23,7 @@ defmodule Tightbeam.SentinelSupervisor do
   alias Tightbeam.Org
   alias Tightbeam.Placement
   alias Tightbeam.Sentinels
+  alias Tightbeam.Updates
   alias Tightbeam.Wakes
 
   @fast_exit_ms 60_000
@@ -65,7 +66,10 @@ defmodule Tightbeam.SentinelSupervisor do
   end
 
   @impl true
-  def handle_continue(:reconcile, state), do: {:noreply, do_reconcile(state, [])}
+  def handle_continue(:reconcile, state) do
+    DB.background_pass(fn -> Sentinels.enable_shipped(state.db, state.host) end)
+    {:noreply, do_reconcile(state, [])}
+  end
 
   @impl true
   def handle_call({:reconcile, restart}, _from, state) do
@@ -129,9 +133,9 @@ defmodule Tightbeam.SentinelSupervisor do
       |> Enum.reduce(state, &stop_child(&2, &1))
 
     learned =
-      if MapSet.size(enabled) == 0,
-        do: %{revision: nil, sentinels: []},
-        else: Identity.learned_sentinels(state.base_dir)
+      if Enum.all?(enabled, &Updates.sentinel?/1),
+        do: %{revision: nil, sentinels: Updates.sentinels()},
+        else: Sentinels.declared(state.base_dir)
 
     Enum.reduce(enabled, state, fn qualified, acc ->
       waiting = Map.has_key?(acc.failures, qualified) and qualified not in due
@@ -183,7 +187,10 @@ defmodule Tightbeam.SentinelSupervisor do
         state
 
       sentinel ->
-        case Identity.revision_file_bytes(state.base_dir, revision, sentinel.command_path) do
+        # The shipped sentinel's bytes come from the running release, not the identity.
+        revision = Map.get(sentinel, :release, revision)
+
+        case command_bytes(state.base_dir, revision, sentinel) do
           {:ok, bytes} ->
             launch_child(state, sentinel, revision, bytes)
 
@@ -192,6 +199,12 @@ defmodule Tightbeam.SentinelSupervisor do
         end
     end
   end
+
+  defp command_bytes(_base_dir, _revision, %{release: _version, command_path: path}),
+    do: {:ok, File.read!(path)}
+
+  defp command_bytes(base_dir, revision, %{command_path: path}),
+    do: Identity.revision_file_bytes(base_dir, revision, path)
 
   defp launch_child(state, sentinel, revision, bytes) do
     qualified = sentinel.qualified
@@ -258,6 +271,7 @@ defmodule Tightbeam.SentinelSupervisor do
       "TIGHTBEAM_BASE_DIR" => state.base_dir,
       "TIGHTBEAM_AS_PROCESS" => "sentinel:" <> sentinel.qualified
     })
+    |> Map.merge(Map.get(sentinel, :env, %{}))
     |> Map.merge(Map.new(Sentinels.settings(state.db, state.host, sentinel.qualified)))
     |> Enum.map(fn
       {name, false} -> {String.to_charlist(name), false}

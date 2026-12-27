@@ -31,6 +31,11 @@ config :tightbeam, :harness_switch_context_enabled, true
 config :tightbeam, :harklight_pending_open_enabled, false
 config :tightbeam, :harklight_shared_feed, false
 
+# Where the tightbeam/updates sentinel reads the latest published release.
+config :tightbeam,
+       :update_feed_url,
+       "https://api.github.com/repos/clickety-clacks/tightbeam/releases/latest"
+
 # GET /api/work-item-indicators; off means the route answers as if it did not exist.
 config :tightbeam, :work_item_indicators_enabled, false
 

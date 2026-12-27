@@ -1,0 +1,4 @@
+#!/bin/sh
+# Watches for new Tightbeam releases. The packaged CLI does the work, so on macOS and
+# Linux this needs only /bin/sh: no python3, git or Xcode Command Line Tools.
+exec tightbeam watch-updates

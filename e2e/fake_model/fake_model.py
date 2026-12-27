@@ -30,6 +30,8 @@ Endpoints:
   GET  /api/oauth/usage
   GET  /api/oauth/profile    A Claude account's usage and profile, only when
                              the script has "used_up" (see below).
+  GET  /release-feed         The latest Tightbeam release, as the script's
+                             "release" gives it; without one, 404.
   POST /oauth/token          Codex's login renewal (codex is pointed here with
                              CODEX_REFRESH_TOKEN_URL_OVERRIDE). Issues new
                              tokens, or refuses the refresh token
@@ -440,6 +442,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._account_read(path)
         if path in ("/api/oauth/usage", "/api/oauth/profile") and "used_up" in self.script:
             return self._claude_account_read(path)
+        if path == "/release-feed" and "release" in self.script:
+            self._record("release-feed")
+            return self._json(200, self.script["release"])
         self._record("models")
         # One entry shape that both Anthropic and OpenAI clients accept. Tightbeam
         # keeps an Anthropic entry only with max_input_tokens and

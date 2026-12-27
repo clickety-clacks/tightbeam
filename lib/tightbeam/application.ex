@@ -57,6 +57,9 @@ defmodule Tightbeam.Application do
 
   defp start_tree(config) do
     with {:ok, supervisor} <- Supervisor.start_link(children(config), root_opts()) do
+      # Before the runtime starts the update sentinel; the install task takes over below.
+      Tightbeam.Updates.hold_while(self())
+
       {runtime_children, bind_owner} =
         Tightbeam.Gateway.runtime_after_preflight(config, &capacity_children/1)
 
@@ -71,7 +74,7 @@ defmodule Tightbeam.Application do
       # run a single turn it was the wrong one, so the real verdict goes after
       # it. Assembled from what boot already knows; it starts nothing and
       # cannot fail the boot.
-      report_readiness(config)
+      config |> report_readiness() |> Tightbeam.Updates.hold_while()
 
       {:ok, supervisor}
     end
@@ -121,12 +124,15 @@ defmodule Tightbeam.Application do
   # Never allowed to break a boot that would otherwise have succeeded: this is a
   # message, and a message that crashes the thing it describes is worse than no
   # message. Failing to SAY the gateway is unready must not itself make it so.
+  #
+  # Returns the task's pid, or nil when it could not start.
   defp report_readiness(config) do
     # ASYNC on purpose. The catalog refresh boot kicked off is still in flight at
     # this instant, so reading now would report `unknown` on every healthy start.
     # Waiting for a refresh already running is not a new probe, and boot does not
     # wait for us: start/2 has already returned.
-    Task.Supervisor.start_child(Tightbeam.TurnTaskSupervisor, fn ->
+    Tightbeam.TurnTaskSupervisor
+    |> Task.Supervisor.start_child(fn ->
       # THE GATEWAY INSTALLS ITS OWN ADAPTERS, before it judges readiness.
       #
       # This used to be deferred to "the next session spawn", which on a fresh
@@ -150,10 +156,18 @@ defmodule Tightbeam.Application do
       |> Tightbeam.Readiness.render(config)
       |> Enum.each(&Logger.info/1)
     end)
+    |> case do
+      {:ok, pid} -> pid
+      _not_started -> nil
+    end
   rescue
-    error -> Logger.warning("readiness summary unavailable: #{Exception.message(error)}")
+    error ->
+      Logger.warning("readiness summary unavailable: #{Exception.message(error)}")
+      nil
   catch
-    kind, reason -> Logger.warning("readiness summary unavailable: #{inspect({kind, reason})}")
+    kind, reason ->
+      Logger.warning("readiness summary unavailable: #{inspect({kind, reason})}")
+      nil
   end
 
   @doc "The production child list (also started manually by the app test)."

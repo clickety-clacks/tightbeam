@@ -177,6 +177,8 @@ def install(archive, root):
         "TIGHTBEAM_BASE_DIR": str(root / "base"), "TIGHTBEAM_PORT": str(port),
         "TIGHTBEAM_LOCAL_HOST_NAME": "packaged-smoke", "TIGHTBEAM_DEFAULT_HARNESS": "claude",
         "TIGHTBEAM_LOOPBACK_ONLY": "true",
+        # Never the real release feed.
+        "TIGHTBEAM_UPDATE_FEED_URL": "http://127.0.0.1:9/",
         "ERL_FLAGS": "+S 4:4 +SDcpu 2 +SDio 2", "npm_config_offline": "true",
         "BUNDLED_PROOF_ROOT": str(root), "BUNDLED_PROOF_URL": f"http://127.0.0.1:{port}",
         "BUNDLED_PROOF_SEED": str(Path(__file__).with_name("seed.exs").resolve()),

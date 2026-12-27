@@ -1,13 +1,14 @@
 defmodule Tightbeam.Sentinels do
   @moduledoc """
   Sentinels: long-running programs a learned kungfu bundle declares and the gateway
-  supervises on its own host.
+  supervises on its own host. The release itself ships one more, `tightbeam/updates`
+  (`Tightbeam.Updates`), which runs unless someone disables it.
 
   A bundle declares each sentinel in its manifest (`[[sentinels]]` with `name`,
   `command` and `requires`). The sentinel's qualified name is `<bundle>/<name>`.
   Its settings live in the overlay table under the scope `sentinel:<bundle>/<name>`
   on the gateway's host; its durable run state lives in `sentinel_states`. A missing
-  state row means disabled. None of this is a harness, a projection or a firehose
+  state row means disabled; `enable_shipped/2` writes the shipped sentinel's row. None of this is a harness, a projection or a firehose
   resource.
 
   `setup/4` is the one computation behind `learn`, `kungfu setup` and `doctor`:
@@ -20,6 +21,7 @@ defmodule Tightbeam.Sentinels do
   alias Tightbeam.DB.Txn
   alias Tightbeam.Identity
   alias Tightbeam.Placement
+  alias Tightbeam.Updates
   alias Tightbeam.Wakes
 
   @states_ddl """
@@ -44,16 +46,39 @@ defmodule Tightbeam.Sentinels do
   @spec scope(String.t()) :: String.t()
   def scope(qualified), do: "sentinel:" <> qualified
 
-  @doc """
-  Resolve a sentinel reference against the published identity.
+  @doc "The sentinels this gateway knows: the shipped one and every learned one."
+  @spec declared(String.t()) :: %{revision: String.t(), sentinels: [map()]}
+  def declared(base_dir) do
+    Map.update!(Identity.learned_sentinels(base_dir), :sentinels, &(Updates.sentinels() ++ &1))
+  end
 
-  A qualified `<bundle>/<name>` must name a learned sentinel. A bare name resolves
-  only when exactly one learned bundle declares it; otherwise the refusal lists
+  @doc """
+  Record `enabled` for the shipped sentinel at gateway start, unless someone disabled
+  it. One that supervision stopped (for example under an older release that did not
+  ship it) starts again.
+  """
+  @spec enable_shipped(DB.server(), String.t()) :: :ok
+  def enable_shipped(db, host) do
+    states = states(db, host)
+
+    for %{qualified: qualified} <- Updates.sentinels(),
+        get_in(states, [qualified, :state]) in [nil, "stopped"] do
+      :ok = put_state(db, host, qualified, "enabled", enabled_by: "process:tightbeam")
+    end
+
+    :ok
+  end
+
+  @doc """
+  Resolve a sentinel reference against the declared sentinels.
+
+  A qualified `<bundle>/<name>` must name a declared sentinel. A bare name resolves
+  only when exactly one bundle declares it; otherwise the refusal lists
   every qualified candidate.
   """
   @spec resolve(String.t(), String.t()) :: {:ok, map()} | {:error, map()}
   def resolve(base_dir, reference) when is_binary(reference) do
-    %{revision: revision, sentinels: sentinels} = Identity.learned_sentinels(base_dir)
+    %{revision: revision, sentinels: sentinels} = declared(base_dir)
 
     matches =
       if String.contains?(reference, "/"),
@@ -92,11 +117,13 @@ defmodule Tightbeam.Sentinels do
      }}
   end
 
-  @doc "Resolve a qualified event name against the currently learned bundles."
+  @doc "Resolve a qualified event name against the declared events."
   def resolve_event(base_dir, reference) when is_binary(reference) do
-    events = learned_events(base_dir)
+    named = &(&1.qualified == reference)
+    shipped = Enum.flat_map(Updates.sentinels(), & &1.events)
 
-    case Enum.find(events, &(&1.qualified == reference)) do
+    # The shipped event resolves without reading the identity, which takes git.
+    case Enum.find(shipped, named) || Enum.find(learned_events(base_dir), named) do
       nil ->
         {:error,
          %{
@@ -117,9 +144,9 @@ defmodule Tightbeam.Sentinels do
      }}
   end
 
-  @doc "List the event declarations published by all learned bundles."
+  @doc "List the events the shipped sentinel and all learned bundles declare."
   def learned_events(base_dir) do
-    Identity.learned_events(base_dir)
+    Enum.flat_map(Updates.sentinels(), & &1.events) ++ Identity.learned_events(base_dir)
   end
 
   @doc "Every durable state row on `host`, keyed by qualified name."
