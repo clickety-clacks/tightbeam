@@ -2644,6 +2644,17 @@ defmodule Tightbeam.ModelCatalogTest do
 
     await_fresh(catalog, "codex")
     {models, :fresh} = ModelCatalog.get(@host, "codex", catalog)
+    settled = fn ->
+      await(fn ->
+        state = :sys.get_state(catalog)
+        cache = Map.fetch!(state.entries, key)
+        not cache.refreshing and state.background == nil and :queue.is_empty(state.pending)
+      end)
+    end
+
+    # A catalog entry can become fresh before its batched startup refresh drains.
+    # Wait until no background work can issue another probe before counting synthetic failures.
+    settled.()
     baseline_attempts = :counters.get(attempts, 1)
 
     Agent.update(clock, fn _ -> ttl_ms + retry_ms - 1 end)
@@ -2685,6 +2696,7 @@ defmodule Tightbeam.ModelCatalogTest do
     for reason <- connection_failures do
       set_failure.(reason)
       assert {^models, :stale} = ModelCatalog.get(@host, "codex", catalog)
+      settled.()
       assert :counters.get(attempts, 1) == baseline_attempts
     end
 
@@ -2708,6 +2720,7 @@ defmodule Tightbeam.ModelCatalogTest do
       set_failure.(reason)
       ModelCatalog.get(@host, "codex", catalog)
       await_fresh(catalog, "codex")
+      settled.()
       assert :counters.get(attempts, 1) == baseline_attempts + index
     end
   end
