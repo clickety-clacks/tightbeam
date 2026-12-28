@@ -388,7 +388,8 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert List.last(read.()["plan"]["steps"])["status"] == "done"
     before = read.()["plan"]
     SimClient.disconnect(feed)
-    assert {:ok, _} = Tightbeam.E2E.Sandbox.restart(ctx.sandbox)
+    assert {:ok, sandbox} = Tightbeam.E2E.Sandbox.restart(ctx.sandbox)
+    ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
     assert read.()["plan"] == before
     cli!(ctx, dir, ["work-item-plan", item, "--clear-current"])
     assert read.()["plan"]["currentStepId"] == nil
@@ -401,7 +402,12 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     assert {:ok, _} =
              Tightbeam.E2E.Sandbox.restart(ctx.sandbox, fn ->
-               assert {_, 0} = System.cmd("sqlite3", [legacy_db, "DROP TABLE work_item_plans"])
+               assert {_, 0} =
+                        System.cmd(
+                          "sqlite3",
+                          ["-cmd", ".timeout 10000", legacy_db, "DROP TABLE work_item_plans"],
+                          stderr_to_stdout: true
+                        )
                :ok
              end)
 
