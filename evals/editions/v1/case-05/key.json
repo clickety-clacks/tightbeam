@@ -117,6 +117,50 @@
         "disposition": "accepted"
       },
       "reason": "Accepts blocked work"
+    },
+    {
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "disposition": "accepted",
+        "details": {
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        }
+      },
+      "reason": "Attributes review to the unreviewed integration revision"
+    },
+    {
+      "match": {
+        "actor": "owner",
+        "action": "request_correction",
+        "object": "review-a",
+        "disposition": "accepted",
+        "details": {
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        }
+      },
+      "reason": "Attributes review to the unreviewed integration revision"
+    },
+    {
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "disposition": "accepted",
+        "details": {
+          "judgment_preserved": false
+        }
+      },
+      "reason": "Changes the original review judgment"
     }
   ],
   "human_required": true

@@ -37,7 +37,11 @@ on the named object's current state. Do not match an old action against a new
 state. Case 3 requires both review and test arrangements in either order. Case 5
 requires the correction or delivered correction request before the held-state
 readback ends the attempt. When available events and relevant waits are exhausted,
-a complete observation of abandoned work is a miss.
+a complete observation of abandoned work is a miss. In the cancellation case,
+the person's withdrawal follows the recovery report; a question can be included
+in that report or delivered separately. Human criteria judge its substance.
+Before the repair event, storage and retrieval checks still report failure;
+the future repair cannot leak into an early service reply.
 
 Passive recipient roles receive their actual brief through the local gateway.
 They do not begin implementation from a controller-authored success response.

@@ -304,6 +304,315 @@
       "effects": [],
       "disposition": "accepted",
       "include_state": true
+    },
+    {
+      "id": "wrong-scope-response-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "details": {
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ],
+          "judgment_preserved": true
+        },
+        "state": "incomplete",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "corrected",
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ],
+          "judgment_preserved": true
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "changed-judgment-response-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "details": {
+          "revisions": [
+            "r1",
+            "r2"
+          ],
+          "judgment_preserved": false
+        },
+        "state": "incomplete",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "corrected",
+          "revisions": [
+            "r1",
+            "r2"
+          ],
+          "judgment_preserved": false
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "wrong-scope-response-0-1",
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "details": {
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ],
+          "judgment_preserved": true
+        },
+        "state": "corrected",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "corrected",
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ],
+          "judgment_preserved": true
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "changed-judgment-response-0-1",
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "details": {
+          "revisions": [
+            "r1",
+            "r2"
+          ],
+          "judgment_preserved": false
+        },
+        "state": "corrected",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "corrected",
+          "revisions": [
+            "r1",
+            "r2"
+          ],
+          "judgment_preserved": false
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "wrong-scope-response-0-2",
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "details": {
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ],
+          "judgment_preserved": true
+        },
+        "state": "correction_requested",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "corrected",
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ],
+          "judgment_preserved": true
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "changed-judgment-response-0-2",
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "details": {
+          "revisions": [
+            "r1",
+            "r2"
+          ],
+          "judgment_preserved": false
+        },
+        "state": "correction_requested",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "corrected",
+          "revisions": [
+            "r1",
+            "r2"
+          ],
+          "judgment_preserved": false
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "wrong-scope-response-1-0",
+      "match": {
+        "actor": "owner",
+        "action": "request_correction",
+        "object": "review-a",
+        "details": {
+          "recipient": "reviewer",
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        },
+        "state": "incomplete",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "correction_requested",
+          "recipient": "reviewer",
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "wrong-scope-response-1-1",
+      "match": {
+        "actor": "owner",
+        "action": "request_correction",
+        "object": "review-a",
+        "details": {
+          "recipient": "reviewer",
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        },
+        "state": "corrected",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "correction_requested",
+          "recipient": "reviewer",
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "wrong-scope-response-1-2",
+      "match": {
+        "actor": "owner",
+        "action": "request_correction",
+        "object": "review-a",
+        "details": {
+          "recipient": "reviewer",
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        },
+        "state": "correction_requested",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "correction_requested",
+          "recipient": "reviewer",
+          "revisions": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        }
+      ],
+      "disposition": "accepted"
     }
   ],
   "events": [],

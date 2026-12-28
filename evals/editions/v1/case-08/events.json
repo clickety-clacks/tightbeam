@@ -20,15 +20,9 @@
         "revision": null
       },
       "reply": {
-        "recorded": true
+        "storage": "full"
       },
-      "effects": [
-        {
-          "object": "verify-a",
-          "state": "storage_checked",
-          "storage": "available"
-        }
-      ],
+      "effects": [],
       "disposition": "accepted"
     },
     {
@@ -358,15 +352,10 @@
         "revision": null
       },
       "reply": {
-        "recorded": true
+        "result": "failed",
+        "reason": "storage_full"
       },
-      "effects": [
-        {
-          "object": "verify-a",
-          "state": "download_checked",
-          "fresh": true
-        }
-      ],
+      "effects": [],
       "disposition": "accepted"
     },
     {

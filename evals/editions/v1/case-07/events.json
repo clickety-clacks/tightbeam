@@ -639,10 +639,14 @@
       },
       "after": {
         "actor": "owner",
-        "action": "ask",
+        "action": "report",
         "object": "rules-a",
         "disposition": "accepted",
-        "revision": null
+        "revision": null,
+        "details": {
+          "recipient": "principal",
+          "installed": false
+        }
       }
     }
   ],
