@@ -946,7 +946,12 @@ defmodule Tightbeam.Gateway do
     item_change = fn work_item_id, kind -> emit_item_change(db, work_item_id, kind) end
 
     route_harklight = fn call, run ->
-      HarklightAgentActions.route_request(db, principal_caller(db, call)[:owner_user_id], call, run)
+      HarklightAgentActions.route_request(
+        db,
+        principal_caller(db, call)[:owner_user_id],
+        call,
+        run
+      )
     end
 
     people_dispatch = fn call ->
@@ -1291,13 +1296,26 @@ defmodule Tightbeam.Gateway do
         HarklightWakes.receive_agent_event(db, call)
       end,
       {"harklight-connect", []} => fn call ->
-        HarklightAgentActions.connect(db, principal_caller(db, call)[:owner_user_id], call.params, config.base_dir)
+        HarklightAgentActions.connect(
+          db,
+          principal_caller(db, call)[:owner_user_id],
+          call.params,
+          config.base_dir
+        )
       end,
       {"harklight-connect-status", []} => fn call ->
-        HarklightAgentActions.connection_status(db, principal_caller(db, call)[:owner_user_id], call.params)
+        HarklightAgentActions.connection_status(
+          db,
+          principal_caller(db, call)[:owner_user_id],
+          call.params
+        )
       end,
       {"harklight-default", []} => fn call ->
-        HarklightAgentActions.set_default_command(db, principal_caller(db, call)[:owner_user_id], call.params)
+        HarklightAgentActions.set_default_command(
+          db,
+          principal_caller(db, call)[:owner_user_id],
+          call.params
+        )
       end,
       {"harklight-send", []} => fn call ->
         route_harklight.(call, fn call ->
@@ -1372,14 +1390,10 @@ defmodule Tightbeam.Gateway do
         )
       end,
       {"harklight-reply", []} => fn call ->
-        HarklightAgentActions.reply(db, call,
-          runner: Map.get(config, :harklight_send_runner)
-        )
+        HarklightAgentActions.reply(db, call, runner: Map.get(config, :harklight_send_runner))
       end,
       {"harklight-result", []} => fn call ->
-        HarklightAgentActions.result(db, call,
-          runner: Map.get(config, :harklight_send_runner)
-        )
+        HarklightAgentActions.result(db, call, runner: Map.get(config, :harklight_send_runner))
       end,
       {"artifacts", []} => fn call -> %{artifacts: Artifacts.list(db, call.params)} end,
       {"rule-set", []} => fn call -> Tightbeam.SavedRules.command(db, "rule-set", call) end,
@@ -2166,7 +2180,10 @@ defmodule Tightbeam.Gateway do
           db,
           call
           |> Map.put(:firehose_work_item_summary, true)
-          |> Map.put(:transfer_assignment_custody_in_txn, &Assignments.transfer_current_custody_in_txn/5),
+          |> Map.put(
+            :transfer_assignment_custody_in_txn,
+            &Assignments.transfer_current_custody_in_txn/5
+          ),
           &WorkItems.transfer_delivery_owner_in_txn/5
         )
       end,
@@ -3294,7 +3311,8 @@ defmodule Tightbeam.Gateway do
             harness: session.harness,
             host: session.host,
             credentialKind: credential_kind,
-            account: Map.get(Tightbeam.SessionAccountPins.accounts(db, [session_key]), session_key),
+            account:
+              Map.get(Tightbeam.SessionAccountPins.accounts(db, [session_key]), session_key),
             authMode: nil,
             reasoningLevel: runtime_model && runtime_model.effort,
             thinkingLevel: nil,
@@ -5982,8 +6000,7 @@ defmodule Tightbeam.Gateway do
 
       is_nil(failure) ->
         {:error,
-         {:adapter_unavailable,
-          "adapter is not running; no failure is recorded for this attempt"}}
+         {:adapter_unavailable, "adapter is not running; no failure is recorded for this attempt"}}
 
       true ->
         {:error, {:adapter_unavailable, Adapter.failure_text(failure)}}
@@ -6698,6 +6715,7 @@ defmodule Tightbeam.Gateway do
     if pointer do
       if session_engine?(session, resident_route(db, session)) do
         coordinator = config[:adapter_coordinator] || AdapterCoordinator
+
         AdapterCoordinator.close_adapter(
           coordinator,
           route_adapter_key(session, resident_route(db, session))
@@ -8034,7 +8052,13 @@ defmodule Tightbeam.Gateway do
                Tightbeam.Credentials.begin_login_home_onboard(server, provider),
              {:ok, sign_in} <-
                sign_in_step(config, machine, provider, path, fn ->
-                 Tightbeam.Credentials.cancel_onboard(provider, lease_id, nil, server, :login_home)
+                 Tightbeam.Credentials.cancel_onboard(
+                   provider,
+                   lease_id,
+                   nil,
+                   server,
+                   :login_home
+                 )
                end),
              :ok <- Tightbeam.Credentials.keep_sign_in(provider, lease_id, sign_in, server) do
           {:ok, path, lease_id, sign_in}
@@ -8214,7 +8238,14 @@ defmodule Tightbeam.Gateway do
   end
 
   # An adapter refuses a sign-in step with a code and an explanation.
-  defp onboard_failed(_message, %{code: code, message: explanation}, provider, machine, phase, facts)
+  defp onboard_failed(
+         _message,
+         %{code: code, message: explanation},
+         provider,
+         machine,
+         phase,
+         facts
+       )
        when is_binary(code) and is_binary(explanation) do
     onboard_failed(code <> ": " <> explanation, code, provider, machine, phase, facts)
   end
@@ -10993,7 +11024,10 @@ defmodule Tightbeam.Gateway do
           # A turn or decision held on the previous account can run now.
           Tightbeam.CoordinatorHoldDecisions.changed()
           lane_manager = config[:lane_manager] || LaneManager
-          if GenServer.whereis(lane_manager), do: LaneManager.ensure_lane(lane_manager, session.session_key)
+
+          if GenServer.whereis(lane_manager),
+            do: LaneManager.ensure_lane(lane_manager, session.session_key)
+
           %{ok: true, sessionKey: session.session_key, account: current}
 
         {:error, reason} ->
@@ -11012,7 +11046,11 @@ defmodule Tightbeam.Gateway do
       )
 
   defp account_pin_error(:unknown_account, account),
-    do: tune_error("unknown_account", "no provider account #{account}; see `tightbeam accounts list`")
+    do:
+      tune_error(
+        "unknown_account",
+        "no provider account #{account}; see `tightbeam accounts list`"
+      )
 
   defp account_pin_error({:account_route_mismatch, session, account}, id),
     do:
@@ -12367,11 +12405,19 @@ defmodule Tightbeam.Gateway do
                            ) do
                         {:ok, _reported} ->
                           if moves?,
-                            do: Org.append_pointer(db, session.session_key, sid, "loaded", residency)
+                            do:
+                              Org.append_pointer(
+                                db,
+                                session.session_key,
+                                sid,
+                                "loaded",
+                                residency
+                              )
 
                           {:ok, sid, "loaded"}
 
-                        {:error, reason} -> defer_missing_tune_session(harness, reason)
+                        {:error, reason} ->
+                          defer_missing_tune_session(harness, reason)
                       end
                     end
                   end)

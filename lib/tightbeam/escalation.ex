@@ -2860,15 +2860,26 @@ defmodule Tightbeam.Escalation do
 
   @doc false
   def move_assignment_expecter_in_txn(txn, assignment_id, from, to) do
-    ids = Txn.q(txn, """
-      SELECT id FROM decision_requests WHERE assignmentId=?1 AND status='open'
-        AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?2
-      """, [assignment_id, from])
-    Txn.q(txn, """
+    ids =
+      Txn.q(
+        txn,
+        """
+        SELECT id FROM decision_requests WHERE assignmentId=?1 AND status='open'
+          AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?2
+        """,
+        [assignment_id, from]
+      )
+
+    Txn.q(
+      txn,
+      """
       UPDATE decision_requests SET currentExpecterSessionKey=?2,rowVersion=rowVersion+1
       WHERE assignmentId=?1 AND status='open'
         AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?3
-      """, [assignment_id, to, from])
+      """,
+      [assignment_id, to, from]
+    )
+
     Enum.each(ids, fn [id] ->
       Publisher.decision_participants_in_txn(txn, raw_by_id_in_txn(txn, id))
     end)

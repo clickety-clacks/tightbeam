@@ -216,8 +216,14 @@ defmodule Tightbeam.SessionCustodyTransfer do
       end
     end
 
-    unless call.transfer_assignment_custody_in_txn.(txn, selected.holders, selected.openers, source, target),
-      do: raise(Refusal, code: "custody_row_changed")
+    unless call.transfer_assignment_custody_in_txn.(
+             txn,
+             selected.holders,
+             selected.openers,
+             source,
+             target
+           ),
+           do: raise(Refusal, code: "custody_row_changed")
 
     Tightbeam.HolderProd.custody_changed_in_txn(txn, selected.holders, at)
 

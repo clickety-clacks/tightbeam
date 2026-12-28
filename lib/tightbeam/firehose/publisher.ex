@@ -343,8 +343,12 @@ defmodule Tightbeam.Firehose.Publisher do
 
   @doc false
   def decision_participants_in_txn(txn, request, hub \\ Hub) do
-    Txn.handoff(txn, hub, {:decision_participants, request.id,
-      Tightbeam.Firehose.SessionIndex.decision_participants(request)})
+    Txn.handoff(
+      txn,
+      hub,
+      {:decision_participants, request.id,
+       Tightbeam.Firehose.SessionIndex.decision_participants(request)}
+    )
   end
 
   @doc "Capture one artifact lifecycle snapshot independently of dispatch flags."

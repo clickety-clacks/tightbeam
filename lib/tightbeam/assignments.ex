@@ -26,10 +26,15 @@ defmodule Tightbeam.Assignments do
 
   @doc false
   def move_current_opener_in_txn(txn, id, from, to) do
-    Txn.q(txn, """
+    Txn.q(
+      txn,
+      """
       UPDATE assignments SET currentOpenerSessionKey=?2
       WHERE id=?1 AND state='open' AND COALESCE(currentOpenerSessionKey,openedBySession)=?3
-      """, [id, to, from])
+      """,
+      [id, to, from]
+    )
+
     if Txn.changes(txn) == 1 do
       Tightbeam.Firehose.Publisher.assignment_participants_in_txn(txn, id)
       Escalation.move_assignment_expecter_in_txn(txn, id, from, to)
@@ -41,17 +46,31 @@ defmodule Tightbeam.Assignments do
 
   @doc false
   def transfer_current_custody_in_txn(txn, holders, openers, from, to) do
-    moves = [{holders, "holderKey=?3", "holderKey"},
-             {openers, "COALESCE(currentOpenerSessionKey,openedBySession)=?3", "currentOpenerSessionKey"}]
-    changed = Enum.all?(moves, fn {ids, predicate, column} ->
-      Enum.all?(ids, fn id ->
-        Txn.q(txn, "UPDATE assignments SET #{column}=?2 WHERE id=?1 AND #{predicate} AND state='open'", [id, to, from])
-        Txn.changes(txn) == 1
+    moves = [
+      {holders, "holderKey=?3", "holderKey"},
+      {openers, "COALESCE(currentOpenerSessionKey,openedBySession)=?3", "currentOpenerSessionKey"}
+    ]
+
+    changed =
+      Enum.all?(moves, fn {ids, predicate, column} ->
+        Enum.all?(ids, fn id ->
+          Txn.q(
+            txn,
+            "UPDATE assignments SET #{column}=?2 WHERE id=?1 AND #{predicate} AND state='open'",
+            [id, to, from]
+          )
+
+          Txn.changes(txn) == 1
+        end)
       end)
-    end)
+
     if changed do
-      Enum.each(Enum.uniq(holders ++ openers), &Tightbeam.Firehose.Publisher.assignment_participants_in_txn(txn, &1))
+      Enum.each(
+        Enum.uniq(holders ++ openers),
+        &Tightbeam.Firehose.Publisher.assignment_participants_in_txn(txn, &1)
+      )
     end
+
     changed
   end
 
@@ -1680,8 +1699,10 @@ defmodule Tightbeam.Assignments do
 
   @doc false
   def __handle__(db, "assign", call), do: assign_result(db, Map.put(call, :verb, "assign"))
+
   def __handle__(db, "dispatch", call),
     do: dispatch_result(db, Map.put(call, :verb, "dispatch"))
+
   def __handle__(db, "attest", call), do: attest_result(db, call)
   def __handle__(db, "attests", call), do: attests_result(db, call)
   def __handle__(db, "assignment-get", call), do: assignment_get_result(db, call)
@@ -3492,7 +3513,14 @@ defmodule Tightbeam.Assignments do
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
 
     stage =
-      CaptureStage.match_update_in_txn(txn, "assignment.state", position, assignment_id, "open", "closed")
+      CaptureStage.match_update_in_txn(
+        txn,
+        "assignment.state",
+        position,
+        assignment_id,
+        "open",
+        "closed"
+      )
 
     source =
       Map.put(
@@ -3549,7 +3577,8 @@ defmodule Tightbeam.Assignments do
     }
 
     closed_assignment =
-      close_assignment_in_txn(txn, assignment.id, assignment.workItemId, close, fn before, stage ->
+      close_assignment_in_txn(txn, assignment.id, assignment.workItemId, close, fn before,
+                                                                                   stage ->
         closed_assignment = fetch_assignment!(txn, assignment.id)
         admit_completion_notice!(txn, assignment.id, before, stage)
         closed_assignment
@@ -4758,8 +4787,16 @@ defmodule Tightbeam.Assignments do
     )
 
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
+
     stage =
-      CaptureStage.match_update_in_txn(txn, "assignment.state", position, assignment_id, "closed", "open")
+      CaptureStage.match_update_in_txn(
+        txn,
+        "assignment.state",
+        position,
+        assignment_id,
+        "closed",
+        "open"
+      )
 
     # This ledger row represents the closed-to-open transition even without
     # a work item or a publication subscriber.
@@ -4837,7 +4874,12 @@ defmodule Tightbeam.Assignments do
     )
 
     if canonical do
-      Tightbeam.Firehose.Publisher.assignment_reopened_in_txn(txn, canonical, reopened.holderKey, call)
+      Tightbeam.Firehose.Publisher.assignment_reopened_in_txn(
+        txn,
+        canonical,
+        reopened.holderKey,
+        call
+      )
     end
 
     Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
