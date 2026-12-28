@@ -3,7 +3,7 @@ defmodule Tightbeam.Firehose.Hub do
   use GenServer
   require Logger
   alias Tightbeam.DB
-  alias Tightbeam.Firehose.Publisher
+  alias Tightbeam.Firehose.{Publisher, SessionIndex}
 
   # An approximately 2 GB held-backlog budget across 30 stalled apps gives each app about 64 MB.
   @max_app_backlog_bytes 64 * 1_024 * 1_024
@@ -31,7 +31,7 @@ defmodule Tightbeam.Firehose.Hub do
   # archetype filter. It is loaded once at start and then kept current from the
   # session notices this process already receives, so matching never reads the
   # database per notice or subscription.
-  defstruct sockets: %{}, archetypes: %{}, shutting_down: false, shutdown_waiter: nil
+  defstruct sockets: %{}, archetypes: %{}, sessions: %SessionIndex{}, shutting_down: false, shutdown_waiter: nil
 
   # Committed outboxes use the same admission path as direct publications.
   def destination(server), do: server
@@ -105,7 +105,7 @@ defmodule Tightbeam.Firehose.Hub do
         db -> load_archetypes(db)
       end
 
-    {:ok, %__MODULE__{archetypes: archetypes}}
+    {:ok, %__MODULE__{archetypes: archetypes, sessions: SessionIndex.load(Keyword.get(opts, :db))}}
   end
 
   # The name is registered before init runs, so a session change committed
@@ -175,7 +175,7 @@ defmodule Tightbeam.Firehose.Hub do
             remaining_notices = Enum.reverse(remaining_notices)
 
             {snapshot_frames, seq} =
-              matching_notice_frames(notices, id, filters, socket.seq, state.archetypes)
+              matching_notice_frames(notices, id, filters, socket.seq, {state.archetypes, state.sessions})
 
             {pending_frames, seq} =
               matching_notice_frames(
@@ -183,7 +183,7 @@ defmodule Tightbeam.Firehose.Hub do
                 id,
                 filters,
                 seq,
-                state.archetypes
+                {state.archetypes, state.sessions}
               )
 
             ready = %{"type" => "subscription_ready", "subscriptionId" => id}
@@ -245,6 +245,9 @@ defmodule Tightbeam.Firehose.Hub do
   def handle_call({:shutdown_delivered, pid}, _, state), do: {:reply, :ok, drop(state, pid)}
 
   @impl true
+  def handle_cast({:session_parent, key, parent}, state),
+    do: {:noreply, %{state | sessions: SessionIndex.put_parent(state.sessions, key, parent)}}
+
   def handle_cast({:unregister, pid}, state), do: {:noreply, drop(state, pid)}
 
   def handle_cast({:publish, notice}, state),
@@ -253,6 +256,7 @@ defmodule Tightbeam.Firehose.Hub do
   def handle_cast({:publish_scoped, _, _}, %{shutting_down: true} = state), do: {:noreply, state}
 
   def handle_cast({:publish_scoped, %{"class" => class} = notice, audience}, state) do
+    state = %{state | sessions: SessionIndex.track_audience(state.sessions, notice, audience)}
     sockets =
       Map.new(state.sockets, fn {pid, socket} ->
         principal = {socket.principal_kind, socket.principal_id}
@@ -261,7 +265,7 @@ defmodule Tightbeam.Firehose.Hub do
 
         if principal in audience or
              (socket.principal_kind in [:user, :session] and owner_principal in audience) do
-          {pid, deliver_matching_notice(socket, pid, notice, state.archetypes, class)}
+          {pid, deliver_matching_notice(socket, pid, notice, {state.archetypes, state.sessions}, class)}
         else
           {pid, socket}
         end
@@ -301,7 +305,7 @@ defmodule Tightbeam.Firehose.Hub do
             false
 
           true ->
-            interested?(socket, probe, state.archetypes)
+            interested?(socket, probe, {state.archetypes, state.sessions})
         end
       end)
 
@@ -337,7 +341,7 @@ defmodule Tightbeam.Firehose.Hub do
   defp deliver_to_interested(state, recipients, notice) do
     sockets =
       Enum.reduce(recipients, state.sockets, fn {pid, socket}, sockets ->
-        Map.put(sockets, pid, deliver_matching_notice(socket, pid, notice, state.archetypes))
+        Map.put(sockets, pid, deliver_matching_notice(socket, pid, notice, {state.archetypes, state.sessions}))
       end)
 
     %{state | sockets: sockets}
@@ -347,10 +351,11 @@ defmodule Tightbeam.Firehose.Hub do
 
   defp fanout(state, notice) do
     state = track_notice_archetype(state, notice)
+    state = %{state | sessions: SessionIndex.track(state.sessions, notice)}
 
     sockets =
       Map.new(state.sockets, fn {pid, socket} ->
-        {pid, deliver_notice(socket, pid, notice, state.archetypes)}
+        {pid, deliver_notice(socket, pid, notice, {state.archetypes, state.sessions})}
       end)
 
     %{state | sockets: sockets}
@@ -576,16 +581,34 @@ defmodule Tightbeam.Firehose.Hub do
       Enum.all?(
         ~w(sessionKey workItemId origin principal accountId),
         &(is_nil(filters[&1]) or filters[&1] == refs[&1])
-      ) and archetype_matches?(archetypes, notice, filters)
+      ) and archetype_matches?(archetypes, notice, filters) and
+      subtree_matches?(archetypes, notice, filters)
   end
 
   defp scoped_observation?(class, filters)
        when class in ~w(breathing.changed assignment.changed) do
     is_list(filters["classes"]) and
-      (is_binary(filters["workItemId"]) or is_binary(filters["sessionKey"]))
+      (is_binary(filters["workItemId"]) or is_binary(filters["sessionKey"]) or
+         is_binary(filters["sessionSubtree"]))
   end
 
   defp scoped_observation?(_class, _filters), do: true
+
+  defp subtree_matches?(context, notice, filters) do
+    case filters["sessionSubtree"] do
+      nil -> true
+      root when is_binary(root) ->
+        index = case context do
+          {_, index} -> index
+          _ -> %SessionIndex{}
+        end
+        SessionIndex.matches?(index, notice, root)
+      _ -> false
+    end
+  end
+
+  defp archetype_matches?({archetypes, _index}, notice, filters),
+    do: archetype_matches?(archetypes, notice, filters)
 
   defp archetype_matches?(archetypes, notice, filters) do
     case filters["archetype"] do

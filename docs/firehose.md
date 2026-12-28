@@ -101,3 +101,37 @@ The event has `op: "observe"` and a `payload.sourceVersion` derived from the
 gateway's completion timestamp. A successful observation advances that
 timestamp even when usage is unchanged. The event carries no provider account
 identity, upstream response, or credential data.
+
+### Session subtree subscription API
+
+Connect to `/ws/changes?protocolVersion=2`, authenticate, then send:
+
+```json
+{"type":"subscribe","subscriptionId":"tree","filters":{"sessionSubtree":"root-session-key"}}
+```
+
+`sessionSubtree` is an optional string (or null). It matches the root itself
+and transitive descendants along current spawn/reparent lineage. It combines
+with the existing filters using AND; `sessionKey` still means exact equality.
+Classes retain prefix matching. Events with no attributable session are excluded.
+Session, message and turn notices use their session references. Assignment,
+work item and decision notices also use their session participants and linked
+resource references. An organizational role or implicit user ownership does
+not create a descendant relationship. Existing access and selected-session
+requirements apply unchanged.
+
+An open subscription follows committed spawns, explicit reparenting, custody
+transfers and retirement parent moves without reconnecting. Retired rows retain
+their ancestry. An active child moved away during retirement follows its new
+parent. The new filter is live-only, with the same reconnect/rebuild requirements
+as the stream; it does not introduce a subtree snapshot or replay endpoint.
+
+The Hub bootstraps persistent in-memory maps before accepting subscriptions,
+including retired sessions. Canonical session mutations enqueue a parent-edge
+update before their state notice in the same post-commit outbox. The database
+owner sends committed handoffs in order before replying to the mutation;
+rollback sends neither. Thus the spawn/reparent notice and subsequent notices
+see the updated edge even when no socket was open at mutation time. Matching
+per subscriber walks parent pointers in O(depth), with no database reads or
+cross-process lookup. Resource attribution maps update on canonical notices.
+See `test/firehose_subtree_test.exs` for the reproducible matching workload.
