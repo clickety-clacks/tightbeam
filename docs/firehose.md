@@ -145,8 +145,8 @@ openers and work-item delivery owners omitted from public projections. These
 mutation-time snapshots are queued before publication; Hub fan-out performs
 no database queries. Canonical assignment writers own opener and custody
 moves, with the custody writer supplied by gateway composition; the
-publication layer owns the index handoffs. Domain writers do not reference
-the Hub or its matching index directly. Assignment changes also refresh their work item’s holders.
+publication layer constructs these index handoffs rather than the domain
+mutation code. Assignment changes also refresh their work item’s holders.
 `test/firehose_subtree_test.exs` contains a reproducible fan-out workload with
 10,000 session edges, a 65-edge path, 128 draining subscriber processes and
 500 realistic message notices per mode. It compares no-subtree subscriptions
