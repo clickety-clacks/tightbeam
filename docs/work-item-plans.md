@@ -87,7 +87,7 @@ visible list and local matching.
 
 Firehose `work_item.updated`, with `refs.workItemId`, carries the same projection
 for authorized work-item readers. Existing invalidation notices still arrive for
-matched subscriptions; the added plan field is omitted for other subscribers. It carries
-and row version. Reconnects and legacy partial payloads use the existing REST
+matched subscriptions; the added plan field is omitted for other subscribers.
+The payload retains the existing row version. Reconnects and legacy partial payloads use the existing REST
 readback path. Old items need no plan backfill. The additive sidecar table is
 created at schema bootstrap and its declared shape is checked on subsequent boots.

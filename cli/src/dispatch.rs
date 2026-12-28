@@ -1773,7 +1773,11 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             params.push(string_field("brief", brief));
             Ok(request(identity, "work-item-handoff", vec![], params))
         }
-        Command::WorkItemPlan { identity, work_item_id, edit } => {
+        Command::WorkItemPlan {
+            identity,
+            work_item_id,
+            edit,
+        } => {
             let mut params = vec![string_field("workItemId", work_item_id)];
             for (key, value) in edit.as_object().ok_or("invalid plan edit")? {
                 params.push(format!("{}:{}", serde_json::to_string(key).unwrap(), value));
@@ -4820,7 +4824,8 @@ where
                 });
             let mut shown_url = None;
             loop {
-                let result = response.ok_or("the gateway returned no Harklight enrollment status")?;
+                let result =
+                    response.ok_or("the gateway returned no Harklight enrollment status")?;
                 match result["state"].as_str() {
                     Some("connected") => {
                         println!("{result}");
@@ -4832,14 +4837,23 @@ where
                             .as_str()
                             .ok_or("the gateway returned no Harklight approval link")?;
                         if shown_url.as_deref() != Some(url) {
-                            eprintln!("Open this link to approve your Harklight connection:\n{url}");
+                            eprintln!(
+                                "Open this link to approve your Harklight connection:\n{url}"
+                            );
                             shown_url = Some(url.to_owned());
                         }
                     }
-                    _ => return Err("the gateway returned an unknown Harklight enrollment status".to_owned()),
+                    _ => {
+                        return Err(
+                            "the gateway returned an unknown Harklight enrollment status"
+                                .to_owned(),
+                        );
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(2));
-                let status = status.as_ref().ok_or("the gateway returned no enrollment attempt")?;
+                let status = status
+                    .as_ref()
+                    .ok_or("the gateway returned no enrollment attempt")?;
                 response = send_request(&endpoint, status, None)?;
             }
         }
@@ -5099,9 +5113,13 @@ where
                 let receipt = result.as_ref().ok_or("missing Harklight capture receipt")?;
                 if receipt.get("accepted") != Some(&Value::Bool(true))
                     || !["connectionId", "eventId"].iter().all(|key| {
-                        envelope.get(*key).and_then(Value::as_str).is_some_and(|id| {
-                            !id.is_empty() && receipt.get(*key).and_then(Value::as_str) == Some(id)
-                        })
+                        envelope
+                            .get(*key)
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| {
+                                !id.is_empty()
+                                    && receipt.get(*key).and_then(Value::as_str) == Some(id)
+                            })
                     })
                 {
                     return Err("gateway did not confirm this Harklight capture".into());

@@ -112,7 +112,11 @@ defmodule Tightbeam.Firehose.Hub do
       end
 
     {:ok,
-     %__MODULE__{db: Keyword.get(opts, :db), archetypes: archetypes, sessions: SessionIndex.load(Keyword.get(opts, :db))}}
+     %__MODULE__{
+       db: Keyword.get(opts, :db),
+       archetypes: archetypes,
+       sessions: SessionIndex.load(Keyword.get(opts, :db))
+     }}
   end
 
   # The name is registered before init runs, so a session change committed
@@ -192,7 +196,9 @@ defmodule Tightbeam.Firehose.Hub do
 
             {pending_frames, seq} =
               matching_notice_frames(
-                Enum.map(pending_notices, fn {_subscription_id, notice} -> scope_plan_notice(socket, notice) end),
+                Enum.map(pending_notices, fn {_subscription_id, notice} ->
+                  scope_plan_notice(socket, notice)
+                end),
                 id,
                 filters,
                 seq,
@@ -429,6 +435,7 @@ defmodule Tightbeam.Firehose.Hub do
 
   defp deliver_matching_notice(socket, pid, notice, archetypes, exact_class) do
     notice = scope_plan_notice(socket, notice)
+
     subscribed = fn {_id, filters} ->
       is_nil(exact_class) or exact_class in List.wrap(filters["classes"])
     end
@@ -543,6 +550,7 @@ defmodule Tightbeam.Firehose.Hub do
       id: socket.user_id || socket.principal_id,
       is_admin: socket.is_admin
     }
+
     Tightbeam.WorkItemPlans.scope_notice(socket.db, notice, principal)
   end
 

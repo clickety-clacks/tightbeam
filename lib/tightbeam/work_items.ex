@@ -300,7 +300,8 @@ defmodule Tightbeam.WorkItems do
             do: best_effort(:on_work_item_change, fn -> on_change(call).(item.id, "metadata") end)
 
           result =
-            handler_summary_work_item(db, item, call) |> then(&Mementos.attach(db, "work_item", &1))
+            handler_summary_work_item(db, item, call)
+            |> then(&Mementos.attach(db, "work_item", &1))
 
           if Map.has_key?(call.params, :body) or Map.get(call.params, :clear_body, false),
             do: %{workItem: result, bodyUpdate: body_update_descriptor(item, changed?)},
@@ -1790,7 +1791,13 @@ defmodule Tightbeam.WorkItems do
           Txn.q(txn, "SELECT #{columns()} FROM work_items ORDER BY createdAt DESC, id DESC")
           |> Enum.map(&work_item/1)
           |> then(&WorkItemSummary.attach_handler_rows(txn, &1))
-          |> then(&Tightbeam.WorkItemPlans.scope_rows(txn, &1, Tightbeam.WorkItemPlans.reader(txn, call.principal)))
+          |> then(
+            &Tightbeam.WorkItemPlans.scope_rows(
+              txn,
+              &1,
+              Tightbeam.WorkItemPlans.reader(txn, call.principal)
+            )
+          )
           |> Enum.map(&public_summary/1)
         end)
 
@@ -2110,14 +2117,26 @@ defmodule Tightbeam.WorkItems do
   defp handler_summary_work_item(db, item, call) do
     item
     |> then(&WorkItemSummary.attach_handler_row(db, &1))
-    |> then(&Tightbeam.WorkItemPlans.scope_item(db, &1, Tightbeam.WorkItemPlans.reader(db, call.principal)))
+    |> then(
+      &Tightbeam.WorkItemPlans.scope_item(
+        db,
+        &1,
+        Tightbeam.WorkItemPlans.reader(db, call.principal)
+      )
+    )
     |> public_summary()
   end
 
   defp handler_detail_work_item(db, item, call) do
     item
     |> then(&WorkItemSummary.attach_handler_row(db, &1))
-    |> then(&Tightbeam.WorkItemPlans.scope_item(db, &1, Tightbeam.WorkItemPlans.reader(db, call.principal)))
+    |> then(
+      &Tightbeam.WorkItemPlans.scope_item(
+        db,
+        &1,
+        Tightbeam.WorkItemPlans.reader(db, call.principal)
+      )
+    )
     |> public_detail_work_item()
   end
 

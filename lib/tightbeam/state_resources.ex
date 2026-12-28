@@ -595,7 +595,7 @@ defmodule Tightbeam.StateResources do
            rows =
              page.rows
              |> Enum.map(&work_item_query_row/1)
-        |> then(&Tightbeam.WorkItemPlans.attach_many(txn, &1))
+             |> then(&Tightbeam.WorkItemPlans.attach_many(txn, &1))
              |> then(&WorkItemSummary.attach_many(txn, &1))
              |> then(&Tightbeam.WorkItemPlans.scope_rows(txn, &1, principal))
              |> attach_active_turns(query, Map.get(call, :include_active_turn, false))
@@ -2029,16 +2029,19 @@ defmodule Tightbeam.StateResources do
       end)
       |> then(&append_in_filter(where, params, "wi.isBug", &1))
 
-    {where, params} = Enum.reduce(Map.get(filters, "q", []), {where, params}, fn q, {where, params} ->
-      Enum.reduce(String.split(q, ~r/\s+/, trim: true), {where, params}, fn word, {where, params} ->
-        {where <> " AND (instr(lower(wi.id),lower(?)) > 0 OR instr(lower(wi.title),lower(?)) > 0 " <>
-          "OR EXISTS (SELECT 1 FROM work_item_bodies b WHERE b.workItemId=wi.id AND instr(lower(b.body),lower(?)) > 0) " <>
-          "OR EXISTS (SELECT 1 FROM work_item_plans p, json_each(p.document,'$.steps') step WHERE p.workItemId=wi.id AND instr(lower(json_extract(step.value,'$.title')),lower(?)) > 0) " <>
-          "OR EXISTS (SELECT 1 FROM assignments a JOIN memento_current m ON m.recordKind='assignment' AND m.recordId=a.id WHERE a.workItemId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0) " <>
-          "OR EXISTS (SELECT 1 FROM memento_current m WHERE m.recordKind='work_item' AND m.recordId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0))",
-          params ++ List.duplicate(word, 6)}
+    {where, params} =
+      Enum.reduce(Map.get(filters, "q", []), {where, params}, fn q, {where, params} ->
+        Enum.reduce(String.split(q, ~r/\s+/, trim: true), {where, params}, fn word,
+                                                                              {where, params} ->
+          {where <>
+             " AND (instr(lower(wi.id),lower(?)) > 0 OR instr(lower(wi.title),lower(?)) > 0 " <>
+             "OR EXISTS (SELECT 1 FROM work_item_bodies b WHERE b.workItemId=wi.id AND instr(lower(b.body),lower(?)) > 0) " <>
+             "OR EXISTS (SELECT 1 FROM work_item_plans p, json_each(p.document,'$.steps') step WHERE p.workItemId=wi.id AND instr(lower(json_extract(step.value,'$.title')),lower(?)) > 0) " <>
+             "OR EXISTS (SELECT 1 FROM assignments a JOIN memento_current m ON m.recordKind='assignment' AND m.recordId=a.id WHERE a.workItemId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0) " <>
+             "OR EXISTS (SELECT 1 FROM memento_current m WHERE m.recordKind='work_item' AND m.recordId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0))",
+           params ++ List.duplicate(word, 6)}
+        end)
       end)
-    end)
 
     holder_keys = Map.get(filters, "holderKey", [])
 
