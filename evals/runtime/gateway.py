@@ -12,6 +12,12 @@ import time
 from inside import pump
 
 
+class GatewayCommandFailure(RuntimeError):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
 class LocalGateway:
     def __init__(self, guest, package, evidence):
         self.guest = guest
@@ -43,11 +49,15 @@ class LocalGateway:
             threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
             threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
 
-    def http(self, method, path, body=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+    def http(self, method, path, body=None, authenticated=False):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30 if authenticated else 5)
         try:
+            headers = {"Content-Type": "application/json"}
+            if authenticated:
+                headers.update({"Authorization": "Bearer " + self.guest.cli_token,
+                                "x-tightbeam-cli-version": "0.1.18"})
             conn.request(method, path, None if body is None else json.dumps(body),
-                         {"Content-Type": "application/json"})
+                         headers)
             response = conn.getresponse()
             value = json.loads(response.read())
             if response.status != 200:
@@ -76,6 +86,16 @@ class LocalGateway:
         self.owner = response["userId"]
         return self.owner
 
+    def register_worker(self, name):
+        # The native registration command used by the assimilation CLI. Worker
+        # package/adapters are already prepared; no installer or remote lookup.
+        value = self.http("POST", "/agent/dispatch", {
+            "asUser": self.owner, "verb": "register-host", "params": {
+                "name": name, "ssh": name, "baseDir": "/work/base",
+                "cliBin": "/opt/package/bin", "adapterBinDir": "/work/base/adapters/node_modules/.bin"}},
+            authenticated=True)
+        return value["result"]
+
     def environment(self):
         return {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                "HOME": str(self.evidence), "TIGHTBEAM_URL": f"http://127.0.0.1:{self.port}",
@@ -86,6 +106,11 @@ class LocalGateway:
             # An org credential with --as is not a session credential. Do not
             # attribute a controller command to an agent by changing a label.
             raise ValueError("agent commands must arrive with their actual session credential")
+        args = list(args)
+        if not any(flag in args for flag in ("--as", "--as-user", "--as-process")):
+            if self.owner is None:
+                raise ValueError("controller must pair before issuing an attributed command")
+            args += ["--as-user", self.owner]
         result = subprocess.run([self.cli, *args], env=env, cwd=self.evidence,
                                 capture_output=True, text=True, timeout=30)
         receipt = {"argv": args, "exit_code": result.returncode,
@@ -94,7 +119,11 @@ class LocalGateway:
             self.calls.append(receipt)
             (self.evidence / "gateway-commands.json").write_text(json.dumps(self.calls, indent=2))
         if result.returncode:
-            raise RuntimeError("local gateway command refused: " + result.stderr.strip())
+            try:
+                status = json.loads(result.stderr.strip().splitlines()[-1]).get("httpStatus")
+            except (ValueError, IndexError, AttributeError):
+                status = None
+            raise GatewayCommandFailure("local gateway command refused: " + result.stderr.strip(), status)
         return json.loads(result.stdout)
 
     def close(self):

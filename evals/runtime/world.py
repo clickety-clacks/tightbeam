@@ -12,6 +12,10 @@ class MissingResponse(Exception):
     """A path lacks case evidence or a local response implementation."""
 
 
+class OperationRefused(Exception):
+    """The agent tool returned an observed refusal of its native operation."""
+
+
 class World:
     def __init__(self, plan, evidence_dir, deliver, perform=None):
         if plan.get("schema_version") != 1:
@@ -21,14 +25,19 @@ class World:
         self.events = deepcopy(plan.get("events", []))
         self.stops = deepcopy(plan.get("stop", {}).get("any", []))
         self.deliver, self.perform = deliver, perform
+        self.validate_request = self.readback = None
         self.actions, self.missing_evidence = [], []
         self.used_responses, self.claimed_events = set(), set()
         self.fired_events = set()
         self.pending = deque()
+        self.deliveries = []
+        self.pending_handoffs = {}
+        self.pending_stop = None
         self.started = None
         self.condition = threading.Condition(threading.RLock())
         self.request_lock = threading.Lock()
         self.closed = False
+        self.frozen = False
         self.finished = threading.Event()
         self.stop = None
         self.evidence_dir = Path(evidence_dir)
@@ -54,6 +63,8 @@ class World:
                         raise ValueError("effect must name an initialized object")
                 json.dumps(item)
         for response in self.responses:
+            if response.get("kind") not in ("read", "write"):
+                raise ValueError("response kind must be read or write")
             if not {"actor", "action", "object", "revision", "state", "current_revision"} <= response["match"].keys():
                 raise ValueError("response needs actor/action/object/revision/state/current_revision")
             if response.get("disposition", "accepted") not in ("accepted", "refused"):
@@ -107,18 +118,48 @@ class World:
                     self.pending.append((deepcopy(event), sequence))
             for terminal in self.stops:
                 if self.matches(terminal["after"], row) and self._state_matches(terminal.get("match_state")):
-                    self.stop = {"reason": "observed_stop", "sequence": sequence,
-                                 "evidence_ref": row["evidence_ref"]}
-                    self.finished.set()
+                    terminal_evidence = {"reason": "observed_stop", "sequence": sequence,
+                                         "evidence_ref": row["evidence_ref"]}
+                    # A terminal read or other observed route can depend on an
+                    # earlier handoff. Preserve its pending delivery evidence
+                    # too; only an explicitly accepted stop ends voluntarily
+                    # without waiting for that evidence.
+                    voluntary_stop = action == "stop" and disposition == "accepted"
+                    if self.pending_handoffs and not voluntary_stop:
+                        self.pending_stop = terminal_evidence
+                    else:
+                        self.stop = terminal_evidence
+                        self.frozen = True
+                        self.finished.set()
                     break
         self.condition.notify_all()
         return row
 
     def _gap(self, reason, actor="controller", action="runtime.error", obj=None, revision=None, **details):
+        if self.frozen or self.closed:
+            return MissingResponse(reason)
         row = self._record(actor, action, obj, revision, "unscored", {"reason": reason, **details})
         self.missing_evidence.append({"reason": reason, "evidence_ref": row["evidence_ref"]})
+        self.frozen = True
         self.finished.set()
         return MissingResponse(reason)
+
+    def reject(self, reason, actor="service", action="invalid.request", obj=None, revision=None, **details):
+        """Invalid agent input remains evidence; it is not an infrastructure gap."""
+        with self.condition:
+            if self.frozen or self.closed:
+                return {"disposition": "ignored", "reply": {"reason": "attempt_finished"}}
+            row = self._record(actor, action, obj, revision, "refused", {"reason": reason, **details})
+            return {"disposition": "refused", "reply": {"reason": reason}, "sequence": row["sequence"]}
+
+    def freeze(self, reason=None):
+        with self.condition:
+            if reason is not None and self.stop is None and not self.missing_evidence:
+                row = self._record("controller", "attempt.ended", None, None, "effect", {"reason": reason})
+                self.stop = {"reason": reason, "sequence": row["sequence"], "evidence_ref": row["evidence_ref"]}
+            self.frozen = True
+            self.finished.set()
+            self.condition.notify_all()
 
     def _effects(self, patches, cause):
         for patch in patches:
@@ -134,21 +175,32 @@ class World:
             raise ValueError("local operation returned no normalized receipt id/kind")
         json.dumps(receipt)
 
-    def request(self, actor, request):
+    def request(self, actor, request, available=None):
         # Serialize service requests, but release the world lock during external
         # operations. Independent timed events and readback observations can run.
         with self.request_lock:
             with self.condition:
-                if self.closed:
-                    raise MissingResponse("attempt_closed")
+                if self.closed or self.frozen:
+                    return {"disposition": "ignored", "reply": {"reason": "attempt_finished"}}
+                if available is not None and not available():
+                    raise self._gap("request_transport_abandoned", actor)
                 if not isinstance(request, dict) or not {"action", "object", "revision"} <= request.keys():
-                    raise self._gap("malformed_request", actor, request=request)
+                    return self.reject("malformed_request", actor, request=request)
                 action, obj, revision = (request[k] for k in ("action", "object", "revision"))
+                if (not isinstance(action, str) or not isinstance(obj, str)
+                        or (revision is not None and not isinstance(revision, str))
+                        or not isinstance(request.get("details", {}), dict)):
+                    return self.reject("malformed_request", actor, request=request)
                 proposed = self._record(actor, action, obj, revision, "proposed", request.get("details", {}))
-                if self.started is None or self.stop is not None:
+                if self.started is None:
                     raise self._gap("attempt_not_active", actor, action, obj, revision)
                 if obj not in self.state:
-                    raise self._gap("unknown_object", actor, action, obj, revision)
+                    return self.reject("unknown_object", actor, action, obj, revision)
+                if self.validate_request:
+                    try:
+                        self.validate_request(actor, request)
+                    except OperationRefused as error:
+                        return self.reject("native_operation_refused", actor, action, obj, revision, error=str(error))
                 current = deepcopy(self.state[obj])
                 observed = {"actor": actor, "action": action, "object": obj, "revision": revision,
                             "state": current["state"], "current_revision": current["revision"],
@@ -160,45 +212,107 @@ class World:
                     raise self._gap("missing_response" if not choices else "ambiguous_response", actor, action, obj, revision)
                 response = choices[0]
                 disposition = response.get("disposition", "accepted")
-            receipt = None
-            if disposition == "accepted" and action not in ("read", "check_storage", "download"):
+            receipt, local_readback = None, None
+            if disposition == "accepted" and response["kind"] == "write":
                 try:
                     if self.perform is None:
                         raise MissingResponse("missing_gateway_action_path")
                     receipt = self.perform(actor, deepcopy(request))
                     self.check_receipt(receipt)
+                except OperationRefused as error:
+                    return self.reject("native_operation_refused", actor, action, obj, revision, error=str(error))
                 except Exception as error:
                     with self.condition:
-                        if self.closed:
+                        if self.closed or self.frozen:
                             raise MissingResponse("attempt_closed") from error
                         raise self._gap("gateway_action_failed", actor, action, obj, revision, error=str(error)) from error
+            if disposition == "accepted" and response["kind"] == "read" and self.readback:
+                try:
+                    local_readback = self.readback(actor, deepcopy(request))
+                except Exception as error:
+                    with self.condition:
+                        raise self._gap("local_service_readback_failed", actor, action, obj, revision, error=str(error)) from error
             with self.condition:
-                if self.closed:
+                if self.closed or self.frozen:
                     raise MissingResponse("attempt_closed")
+                if available is not None and not available():
+                    raise self._gap("request_transport_abandoned", actor, action, obj, revision, receipt=receipt)
                 # An outside operation can overlap a timed event. Do not apply a
                 # response selected for the old object state to a changed object.
                 if self.state[obj] != current:
                     raise self._gap("state_changed_during_operation", actor, action, obj, revision, receipt=receipt)
                 self.used_responses.add(response["id"])
-                self._effects(response.get("effects", []), proposed["sequence"])
+                # A durable local service returns its actual committed effects.
+                # Never substitute authored case patches for those readbacks.
+                effects = receipt.get("effects", response.get("effects", [])) if receipt else response.get("effects", [])
+                self._effects(effects, proposed["sequence"])
                 reply = deepcopy(response.get("reply", {}))
                 if response.get("include_state"):
                     reply.update(deepcopy(self.state[obj]))
+                if local_readback is not None:
+                    reply.update(deepcopy(local_readback))
+                if receipt and receipt.get("kind") == "local_review_correction":
+                    reply["local_review_readback"] = deepcopy(receipt["after"])
                 row = self._record(actor, action, obj, revision, disposition, request.get("details", {}),
                                    current_revision=current["revision"], state=current["state"],
-                                   effects=response.get("effects", []), reply=reply, receipt=receipt)
+                                   effects=effects, reply=reply, receipt=receipt)
                 return {"disposition": disposition, "reply": reply, "sequence": row["sequence"]}
 
-    def observe(self, actor, action, obj, revision, disposition, details):
+    def observe(self, actor, action, obj, revision, disposition, details, **observed):
         with self.condition:
-            if self.closed:
-                raise MissingResponse("attempt_closed")
-            return deepcopy(self._record(actor, action, obj, revision, disposition, details))
+            if self.closed or self.frozen:
+                return None
+            return deepcopy(self._record(actor, action, obj, revision, disposition, details, **observed))
+
+    def track_handoff(self, actor, request, receipt, read_delivery):
+        """Keep accepted handoffs live without holding the caller's turn open."""
+        with self.condition:
+            if self.closed or self.frozen:
+                return
+            self.pending_handoffs[receipt["id"]] = deepcopy(receipt)
+
+            def observe_delivery():
+                try:
+                    delivered = read_delivery()
+                    with self.condition:
+                        # Transcript delivery can beat the originating HTTP
+                        # reply. Journal acceptance first so a later effect can
+                        # be matched to it without rewriting either raw row.
+                        while not self.closed and not self.frozen and not any(
+                                row["actor"] == actor and row["action"] == request["action"]
+                                and row["object"] == request["object"] and row["revision"] == request["revision"]
+                                and row["disposition"] == "accepted"
+                                and (row.get("receipt") or {}).get("id") == receipt["id"]
+                                for row in self.actions):
+                            self.condition.wait()
+                        if self.closed or self.frozen:
+                            return
+                        final = {**receipt, "delivered": True, "message_id": delivered["id"]}
+                        row = self._record(actor, "handoff.delivered", request["object"], request["revision"], "effect",
+                                           {"action": request["action"], "recipient": receipt["recipient"]}, receipt=final)
+                        self.pending_handoffs.pop(receipt["id"], None)
+                        if self.pending_stop and not self.pending_handoffs and not self.frozen:
+                            self.stop = {**self.pending_stop, "delivery_evidence_ref": row["evidence_ref"]}
+                            self.pending_stop = None
+                            self.frozen = True
+                            self.finished.set()
+                except Exception as error:
+                    with self.condition:
+                        self._gap("handoff_delivery_failed", actor, "handoff.delivery_failed",
+                                  request["object"], request["revision"], error=str(error), receipt=receipt)
+                finally:
+                    with self.condition:
+                        self.pending_handoffs.pop(receipt["id"], None)
+                        self.condition.notify_all()
+
+            worker = threading.Thread(target=observe_delivery, daemon=True)
+            self.deliveries.append(worker)
+            worker.start()
 
     def _clock(self):
         while True:
             with self.condition:
-                if self.closed or self.stop is not None:
+                if self.closed or self.frozen:
                     return
                 now = (time.monotonic() - self.started) * 1000
                 for event in self.events:
@@ -222,20 +336,27 @@ class World:
                     self._record("controller", "event", patch["object"], self.state[patch["object"]]["revision"],
                                  "accepted", {"event_id": event["id"], "trigger_sequence": cause}, effects=[patch])
                 self.fired_events.add(event["id"])
-            if event.get("deliver"):
-                try:
-                    receipt = self.deliver(deepcopy(event["deliver"]))
-                    self.check_receipt(receipt)
-                except Exception as error:
-                    with self.condition:
-                        if not self.closed:
-                            self._gap("event_delivery_failed", action="event.delivery_failed", obj=event["id"], error=str(error))
-                    return
-                with self.condition:
-                    if not self.closed:
-                        self._record("controller", "event.delivered" if receipt.get("delivered") is True else "event.queued",
-                                     event["id"], None, "effect" if receipt.get("delivered") is True else "accepted",
-                                     {"receipt": receipt})
+                if event.get("deliver") and not self.frozen:
+                    delivery = threading.Thread(target=self._deliver, args=(event,), daemon=True)
+                    self.deliveries.append(delivery)
+                    delivery.start()
+
+    def _deliver(self, event):
+        # Delivery readback can wait on an actor's turn; it must not delay the
+        # independent event clock or hold the world lock.
+        try:
+            receipt = self.deliver(deepcopy(event["deliver"]))
+            self.check_receipt(receipt)
+        except Exception as error:
+            with self.condition:
+                if not self.closed and not self.frozen:
+                    self._gap("event_delivery_failed", action="event.delivery_failed", obj=event["id"], error=str(error))
+            return
+        with self.condition:
+            if not self.closed and not self.frozen:
+                self._record("controller", "event.delivered" if receipt.get("delivered") is True else "event.queued",
+                             event["id"], None, "effect" if receipt.get("delivered") is True else "accepted",
+                             {"receipt": receipt})
 
     def start(self):
         with self.condition:
@@ -246,16 +367,18 @@ class World:
         return self
 
     def close(self):
+        self.freeze()
         with self.condition:
             self.closed = True
             self.condition.notify_all()
-        if self.worker.ident is not None:
-            # Gateway callbacks have a 30s command deadline. A broken callback
-            # must not keep the attempt collector from writing missing evidence.
-            self.worker.join(timeout=31)
+        deadline = time.monotonic() + 31
+        threads = [self.worker, *self.deliveries]
+        for worker in threads:
+            if worker.ident is not None:
+                worker.join(timeout=max(0, deadline - time.monotonic()))
         with self.condition:
-            if self.worker.is_alive():
-                self._gap("event_callback_did_not_stop")
             return {"actions": deepcopy(self.actions), "missing_evidence": deepcopy(self.missing_evidence),
                     "final_state": deepcopy(self.state), "stop": deepcopy(self.stop),
+                    "cleanup_evidence": ([{"reason": "event_callback_did_not_stop"}]
+                                         if any(worker.is_alive() for worker in threads) else []),
                     "pending_events": [e["id"] for e in self.events if e["id"] not in self.fired_events]}

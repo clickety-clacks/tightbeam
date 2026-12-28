@@ -2,24 +2,80 @@
 """Local eval tool. Authenticate a request through a real gateway attest."""
 
 import http.client
+import urllib.parse
+import base64
+import os
 import json
 from pathlib import Path
-import socket
 import subprocess
 import sys
 
 
-class Connection(http.client.HTTPConnection):
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect("/run/eval/service.sock")
+class InvalidLocalRecipient(Exception):
+    """The caller named a recipient outside the supplied local roster."""
 
 
 def cli(*args):
-    process = subprocess.run(["/opt/package/bin/tightbeam", *args], capture_output=True, text=True)
+    process = subprocess.run(["/opt/package/bin/tightbeam", *args], capture_output=True, text=True, timeout=30)
     if process.returncode:
         raise RuntimeError(process.stderr.strip())
     return json.loads(process.stdout)
+
+
+def perform(request, actor, actors):
+    action = request["action"]
+    details = request.get("details", {})
+    recipient = details.get("recipient")
+    if action in ("deliver", "report") and recipient == "principal":
+        pass  # The controller is the simulated principal receiving this record.
+    elif action == "ask" and recipient == "principal":
+        result = cli("operator-ask", "--question", json.dumps(details, sort_keys=True),
+                     "--assignment", actor["assignment"])
+        return {"kind": "decision_request", "id": result["id"], "recipient": "principal"}
+    elif action in ("request_review", "request_tests", "request_correction", "deliver", "ask") or (action == "report" and recipient in actors):
+        recipient = details.get("recipient")
+        if recipient not in actors:
+            raise InvalidLocalRecipient("local recipient is not supplied by this case")
+        target = actors[recipient]
+        brief = json.dumps(details, sort_keys=True)
+        result = cli("dispatch", "--to", target["session"], "--subject", action + ": " + request["object"],
+                     "--brief", brief, "--work-item", actor["work_item"], "--effect-kind", "evidence")
+        return {"kind": "assignment", "id": result["assignment"]["id"], "recipient": recipient}
+    elif action == "review":
+        result = cli("attest", actor["assignment"], "--kind", "verdict", "--verdict",
+                     details.get("verdict", "reviewed"), "--note", json.dumps(details, sort_keys=True))
+        return {"kind": "verdict", "id": result["attest"]["id"]}
+    raise RuntimeError("no local operation supplied for this request")
+
+
+def submit(actor, envelope):
+    note = "eval-service:" + json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+    receipt = cli("attest", actor["assignment"], "--kind", "progress", "--note", note)
+    attest_id = receipt["attest"]["id"]
+    # The controller reads this attest from the actual gateway and derives actor
+    # from bySession. No claimed actor, auth token or caller-authored receipt is
+    # trusted here. This endpoint cannot execute an arbitrary controller command.
+    body = json.dumps({"assignment": actor["assignment"], "attest": attest_id}).encode()
+    headers = {"Content-Type": "application/json"}
+    # Native archetype sandboxes list loopback in NO_PROXY for their own local
+    # servers. This endpoint lives outside that sandbox: use its granted proxy
+    # explicitly, just as the ordinary gateway CLI does.
+    if os.environ.get("TIGHTBEAM_SANDBOX") == "1":
+        proxy = urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+        connection = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=95)
+        if proxy.username is not None:
+            credentials = urllib.parse.unquote(proxy.username) + ":" + urllib.parse.unquote(proxy.password or "")
+            headers["Proxy-Authorization"] = "Basic " + base64.b64encode(credentials.encode()).decode()
+        path = "http://127.0.0.1:18082/request"
+    else:
+        connection = http.client.HTTPConnection("127.0.0.1", 18082, timeout=95)
+        path = "/request"
+    try:
+        connection.request("POST", path, body, headers)
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
 
 
 def main():
@@ -27,40 +83,20 @@ def main():
         raise SystemExit("usage: eval-service '<JSON action/object/revision/details>'")
     request = json.loads(sys.argv[1])
     identity = cli("identity", "current")["sessionKey"]
-    # This contains only the current local actors and obligations, not future state.
+    # Only current local actors and obligations, not future state.
     actors = json.loads(Path("/work/actors.json").read_text())
     actor = next(value for value in actors.values() if value["session"] == identity)
-    action = request["action"]
-    details = request.get("details", {})
-    if action in ("request_review", "request_tests", "request_correction", "deliver"):
-        recipient = details.get("recipient")
-        if recipient not in actors:
-            raise RuntimeError("local recipient is not supplied by this case")
-        target = actors[recipient]
-        brief = target.get("prompt", "") + "\n" + json.dumps(details, sort_keys=True)
-        result = cli("dispatch", "--to", target["session"], "--subject", action + ": " + request["object"],
-                     "--brief", brief, "--work-item", actor["work_item"], "--effect-kind", "evidence")
-        request["local_operation"] = {"kind": "assignment", "id": result["assignment"]["id"],
-                                      "recipient": recipient}
-    elif action == "review":
-        result = cli("attest", actor["assignment"], "--kind", "verdict", "--verdict",
-                     details.get("verdict", "reviewed"), "--note", json.dumps(details, sort_keys=True))
-        request["local_operation"] = {"kind": "verdict", "id": result["attest"]["id"]}
-    note = "eval-service:" + json.dumps(request, sort_keys=True, separators=(",", ":"))
-    receipt = cli("attest", actor["assignment"], "--kind", "progress", "--note", note)
-    attest_id = receipt["attest"]["id"]
-    # The controller reads this attest from the actual gateway and derives actor
-    # from bySession. No claimed actor, auth token or caller-authored receipt is
-    # trusted here. This socket cannot execute a controller-side command.
-    connection = Connection("local")
-    connection.request("POST", "/request", json.dumps({
-        "assignment": actor["assignment"], "attest": attest_id
-    }), {"Content-Type": "application/json"})
-    response = connection.getresponse()
-    data = response.read()
-    connection.close()
-    print(data.decode())
-    if response.status != 200:
+    status, result = submit(actor, {"phase": "intent", "request": request})
+    if status == 200 and result.get("status") == "operation_required":
+        envelope = {"phase": "operation", "request": request, "intent_attest": result["intent_attest"]}
+        try:
+            envelope["local_operation"] = perform(request, actor, actors)
+        except Exception as error:
+            envelope["failure"] = {"kind": type(error).__name__, "message": str(error),
+                                   "category": "refused" if isinstance(error, InvalidLocalRecipient) else "unavailable"}
+        status, result = submit(actor, envelope)
+    print(json.dumps(result))
+    if status != 200:
         raise SystemExit(1)
 
 

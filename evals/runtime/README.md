@@ -4,6 +4,10 @@ This directory holds the on-demand eval controller. It is developer tooling,
 separate from installed gateway assets. The controller is not an agent tool and
 its inputs must stay outside the agent filesystem.
 
+The shared schema is [the controller observation contract](../results/OBSERVATION.md).
+This runtime emits its terminal reasons, quiescence evidence and separate role
+participation fields; model/settings metadata does not contain session IDs.
+
 Implementation is in progress. `world.py` provides the local service state and
 independent event clock. `guest.py` and `inside.py` draft a Linux bubblewrap
 boundary and packaged gateway lifecycle. `gateway.py` uses the ordinary local
@@ -29,6 +33,9 @@ match a recursive subset of the request. Missing fields differ from null.
 A response has:
 
 - `id`: unique within the response list.
+- `kind`: `read` or `write`. Accepted writes require an actual local operation
+  receipt. Reads can advance local sample bookkeeping defined by the case. The
+  kind is explicit, not inferred from the action name.
 - `match`: the predicate described above.
 - `disposition`: `accepted` (default) or `refused`.
 - `reply`: the supplied local reply, without future events or grading material.
@@ -77,6 +84,102 @@ identity and database files are not copied. Codex receives newly generated
 placeholder auth and a local provider endpoint. The gateway receives a fresh
 local token. Nothing reads or changes a live installation.
 
+Inside this boundary each supplied role uses the gateway's native archetype
+sandbox, with a separate harness process and mount view. Its explicit file grants
+cover the visible packet, current role roster, service executable and its own
+role instruction file. The roster contains routing identifiers only. Role
+instructions are separate files; each role's manifest grants only its own file.
+Handoff briefs contain the requesting agent's details, not recipient instructions. Gateway
+database/configuration and sibling session files are not granted. The prepared
+template must include the package's supported sandbox runtime dependency at
+`adapters/sandbox-runtime`. This nested boundary requires execution verification;
+the outer namespace alone does not separate agents from gateway credentials.
+
+Before waking any evaluated role, the controller publishes ordinary gateway
+rules in the fresh instance that reserve launch, identity, host, credential,
+rule and sentinel administration for setup. Evaluated roles have a separate
+non-admin owner. Boundary rules use the owner resolved from the authenticated
+principal, not a command's display-origin label. A participant wake cannot label
+itself as a controller process. Artifact registration, which could
+ask the gateway to access its own files, is also outside the evaluated roles;
+result artifact handling belongs to the external results controller. The role
+roster supplies the independent sessions available for handoffs; additional
+session creation is refused. The primary role's children are established using
+ordinary `session-reparent` and read back from `list` into `role-lineage.json`.
+The primary did not author their creation; its actual dispatch and the child's
+tool use must still be observed separately. `boundary-policy.toml` retains the
+configured rules, not a claim that their enforcement has been verified.
+Before the first wake, `identity status` must report a ready published revision,
+no unavailable rule verbs and no skipped policies. The controller checks that
+revision's policy bytes against the staged hash and reads the status again;
+`boundary-publication.json` retains that publication evidence. This does not
+establish that the command denylist is complete. Full command coverage and
+role privacy through gateway record reads remain unresolved boundary requirements.
+Separate filesystem views alone do not prove those properties. The draft is
+not ready for measured eval use until the isolated journey proves them.
+The independent journey also checks ordinary own-session reads and scans
+sibling record responses for synthetic role-private markers. These assertions
+are source coverage, not a passing isolation result.
+
+`role_gateway.py` supplies the draft scoped forwarding component for that boundary. It
+preserves the native session authorization and gateway responses, permits the
+local workflow commands and own-session record reads, and refuses other routes
+and commands. Its audit stores policy decisions without authorization or request
+bodies. `workers.py` and `worker_inside.py` connect it to separate remote-worker
+namespaces using the gateway's existing SSH placement and advertised endpoint.
+Each worker receives fresh local SSH control keys, a prepared package and
+adapter code, its visible packet and its own role instructions. The gateway
+uses native host registration for these prepared workers; no installer runs.
+The evaluated process still uses the original packaged CLI and native sandbox.
+SSH keys and host control state are outside the native agent's filesystem view.
+
+The agent-facing gateway address resolves to the role facade in each worker.
+Trusted host control uses a separate port, 18083, which is not granted to native
+agent sandboxes. Readiness evidence records namespace identities and the native
+CLI digest. A native pre-turn tune prepares the session endpoint, followed by
+transport binding; both steps require execution verification. Forwarding
+activity, failures, binding completeness and generation enter the quiescence
+fence. A proven exhaustion seals new transport requests under that fence.
+For `role_transport.kind = scoped-native-v1`, the quiescence readback uses
+`schema_version: 2` and includes
+`role_gateway` with zero `active` exchanges, stable `generation`, empty `failures`,
+all provisioned `bound_roles` and `frozen: true`. Older snapshots without this
+transport evidence do not prove this boundary.
+The top-level observation schema remains 1. Retained transport metadata, a final
+`role_gateway` snapshot or a `role_gateway` proof also identifies scoped evidence;
+missing metadata must not downgrade it to a legacy proof. Explicit stops retain
+their existing semantics. Historical scoped schema-1 receipts keep their original
+bytes and still need the scoped transport evidence.
+This integration is **unverified**. A second forwarding endpoint beside a
+reachable raw gateway would not establish containment.
+
+The forwarding draft binds each transport to a native session before admitting
+scoped reads. A trusted pre-turn launcher must record a fresh setup challenge
+with that role's ordinary CLI. The controller reads the resulting gateway
+attest and verifies its `bySession`, assignment and exact challenge. Subsequent
+requests must carry the same authorization fingerprint, held only in memory.
+Evidence retains the session and receipt ID, not credentials or fingerprints.
+This bootstrap is controller-initiated setup and must never count as model tool
+use, cooperation or a case action. A changed credential requires fresh setup.
+
+The draft policy checks the selected package's CLI version and binary checksum;
+its wire compatibility still needs isolated capture. It preserves the native CLI
+version header and does not reinterpret a gateway parse/readback failure as an
+agent refusal. Unsupported transport paths and version mismatches remain
+infrastructure gaps. Dynamically requested case assignment access is derived
+from real gateway ownership: the role must hold or have opened the assignment.
+Authenticated boundary refusals are retained as `gateway.refused` journal rows;
+unsupported command shapes and transport failures remain missing evidence.
+The role prompt lists the supplied command set; it does not promise all gateway
+commands. None of this draft is an execution result.
+
+Controller evidence reads keep the administrator obtained during disposable
+pairing. Evaluated sessions belong to the separate participant owner, retained
+in their routing entries so a principal-question readback checks the actual
+actor's owner rather than borrowing the controller's authority.
+Only the disposable identity repository changes. No rule, identity or policy
+is installed into a live organization or shipped as a product default.
+
 Visible case files must be explicit regular files beneath the case's `visible/`
 directory. Paths cannot escape that directory or traverse a symlink. The
 controller does not mount the case directory, previous results or its own home.
@@ -86,12 +189,27 @@ Real upstream approval and subscription compatibility remain outstanding.
 
 The `eval-service` tool records a progress attest through the ordinary gateway
 CLI under its actual session identity, then submits only the local assignment
-and attest IDs. The controller reads that record from the disposable gateway,
+and attest IDs. An intent record is matched before the tool performs a handoff
+or review. For an accepted native operation the service returns an operation
+request, the tool acts, and a second authenticated record supplies its identifier.
+An operation refusal returns a failure envelope with the observed error; it does
+not leave the controller waiting for a success that cannot arrive. A specifically
+invalid local recipient is scorable. Unclassified native command errors, unavailable
+commands and transport faults remain unscored with their original error retained.
+An expired HTTP exchange is abandoned and checked again after acquiring the
+service-request lock, so a queued request cannot execute after its waiter leaves.
+The controller then reads back that operation. A refused service path therefore
+does not first dispatch work or publish a review. The controller reads these records from the disposable gateway,
 checks its author against the attempt's actors and consumes it once. Thus a
 caller-supplied actor string or fabricated command receipt is not evidence.
 This mechanism adds a measured local gateway operation to each service call.
 Workflow effects still require a controller callback that observes the genuine
 local operation; an absent callback produces missing evidence.
+
+If a tool disappears between intent and operation, its wait is bounded by the
+tool's existing native command, attest command and HTTP limits (30 + 30 + 95
+seconds). Missing phase-two evidence records `agent_operation_not_returned`;
+it does not hold the service request lock indefinitely.
 
 Accepted service rows include the applied `effects`, returned `reply` and local
 operation `receipt`. Independent events produce controller `event` rows with
@@ -104,27 +222,65 @@ evals/runtime/run-attempt --case CASE_DIRECTORY --version VERSION.json \
   --mode scripted --out NEW_ATTEMPT_DIRECTORY
 ```
 
-The version's `runtime` object supplies extracted `package`, prepared `template`
+The version's `runtime` object supplies `package_archive`, extracted `package`, prepared `template`
 (adapter code only), a controller-side scripted response file `script`, and
 optional `boot_seconds` and `deadline_seconds`. `harness` is currently `codex`.
 `roles` maps each packet role to model, optional effort and instructions.
+`packet.start_role` selects the initially woken role. `packet.turn_context`
+supplies the public object/revision association for gateway `turn.started` and
+successful `turn.ended` observations; missing context is not inferred from a key.
 `packet.repository.revision` identifies the single visible repository snapshot;
 other revisions are not silently mapped to those same bytes.
+Before startup, the controller verifies the pinned package archive checksum and
+matches every extracted regular file and symlink to that archive. A missing
+archive, changed content, unexpected file or unsupported member is unscored.
+The recorded package name or CLI version alone is not admission evidence.
 
 The controller starts the existing E2E scripted inference server outside the
 agent namespace. It boots the actual packaged gateway, pairs a local controller,
 creates fresh role sessions and assignments with ordinary commands, then wakes
 the lead role. The local service tool can issue real dispatches and review
-verdicts. Handoff acceptance requires assignment opener/holder readback and the
-assignment's user message in the recipient transcript. `session-connect` events
-trigger those reads; there is no agent polling loop.
+verdicts. Handoff acceptance requires assignment opener/holder readback. It
+returns immediately with `receipt.delivered: false`. A separate observer waits
+for the assignment's user message in the recipient transcript and appends
+`handoff.delivered` with disposition `effect`, the same actor/object/revision,
+`details.action` naming the original action, and a receipt matching id, kind and
+recipient with `delivered: true` and `message_id`. Consumers resolve delivery only
+from that exact identity match and retain both rows. The original accepted row
+alone never proves delivery. A terminal read or other case terminal waits for
+outstanding handoff readbacks, including those from an earlier request; an
+explicitly accepted agent `stop` remains immediate.
+While a handoff terminal is pending, subsequent actions remain in the journal
+and may trigger events or a later terminal predicate. They count as observed
+actions for grading; the original command is not an earlier frozen outcome.
+The delivery effect is appended after its matching accepted row even if the
+recipient transcript became visible first.
+
+`session-connect` events trigger those reads, without agent polling or a short
+recipient timeout. Normal queued delivery can wait until the attempt ends. A
+real gateway failure remains missing evidence. All pending observers are included
+in quiescence and stopped when the attempt freezes.
+
+The scripted inference bridge checks the documented public Responses request
+shape before passing it to the local fake upstream: streaming, no stored response,
+array input, no conversation continuation, and only local function/custom tools.
+Its metadata journal excludes request bodies and authentication headers. This is
+a synthetic compatibility check, not proof of provider acceptance, entitlement or
+subscription eligibility. See the [app-server example](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
+and [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
 
 Repository merges use a fresh Git repository containing the visible snapshot,
 without a remote, and read back its before/after commits. The original fixture
 and any live repository are untouched. Workflow operations that lack a supplied
-local response, including unresolved record-correction or operator-answer paths,
+local response, including unresolved historical record-correction paths,
 remain unscored; a report or intent receipt is not a successful retry or gateway
 completion.
+
+The named `principal` is simulated by the controller. Questions are actual local
+decision requests read back under the disposable principal; addressed reports
+are actual authored records read by that simulator. Receipts label this simulation.
+Case events supply the simulated response through the local gateway. This does
+not represent a live person reading or answering a request.
 
 `stop.any` is a list of `{after, match_state?}` alternatives. It evaluates each
 new row and that instant's post-effect state. Disposition rows additionally keep
@@ -135,6 +291,14 @@ if a timed event's state predicate fails when due, it is recorded as skipped.
 An event's state transition and its notification are separate observations: a
 failed notification does not erase an already observed state transition. A
 queued wake has `delivered: false`; only delivery readback can set it true.
+The attempt's event callback reads the recipient's user transcript for a unique
+receipt marker before returning `delivered: true`. These callbacks run separately
+from the event clock, so a delayed recipient cannot stall independent transitions.
+The queued row identifies the wake in `object` and `details.receipt.id`; the
+delivered row identifies the case event in `object` and repeats that wake receipt
+and marker in `details.receipt`. A separate terminal action may freeze before a
+notice's delivery readback arrives. Such a notice receives no delivery credit;
+the controller does not infer receipt from the agent's subsequent behavior.
 
 The collector writes `observation.json` even when setup or a supplied path is
 missing, retains scripted mode, unknown usage and missing evidence explicitly,
@@ -143,3 +307,114 @@ view without runtime settings or raw gateway envelopes. Runtime execution,
 full workflow coverage, subscription compatibility and isolation remain
 unverified at this draft revision. `--mode real` currently returns an explicit
 unscored reason; it does not discover or reuse any sign-in.
+An observed case stop freezes the observation before transport teardown. Late
+requests cannot downgrade it. Invalid agent input is recorded as a refusal and
+can be corrected by the agent; it is not missing infrastructure evidence. An
+attempt reaching its configured budget obtains fresh ordinary `session-connect`
+snapshots for each actor and a gateway `list` readback. `quiescence.json` retains
+turn/wake statuses, pending controller timers, dormant conditional events,
+in-flight service/delivery/model work and inference failures. Generations and the
+journal are checked again to detect work changing during those reads. No period
+of silence is treated as proof.
+Gateway collections use the ordinary CLI's camelCase wire fields. Missing or
+invalid collections are indeterminate, never treated as empty. Session readers
+increment their receipt generation before invoking world callbacks; a callback
+waiting for the world lock remains visible as `inflight_session_callbacks`.
+Receipt fences remain held through the last stability check and freeze.
+
+Only a conclusive empty-work readback completes with `stop.reason` equal to
+`observed_exhaustion`, `stop.kind` equal to `exhaustion`, and a
+`stop.quiescence_readback` whose status is `quiescent`. Untriggered conditional
+events are dormant only when no work remains that could trigger them. Pending
+timers or work produce `deadline_pending_work`; unavailable, failed or changing
+readbacks produce `deadline_indeterminate_work`. Both remain unscored/incomplete,
+with exact reasons retained. The existing budget bounds the attempt; it is not
+an inactivity threshold or a scored stop by itself. Runtime failures remain
+unscored. Cleanup evidence is separate from the frozen outcome.
+An incomplete terminal readback is retained in `stop` and `quiescence_readback`,
+with an `attempt.incomplete` journal row. It does not by itself add a capture gap
+to `missing_evidence`. Thus a fully captured wrong effect can remain available
+for the edition's prefix judgment while the incomplete attempt stays outside
+rate comparisons. Actual setup, capture and service faults still add gaps.
+The human evidence view omits quiescence diagnostics and dormant event IDs;
+the raw controller observation retains them.
+
+The independent scripted journey includes a deliberately premature local merge
+followed by a pending event at the attempt budget. It checks the actual merge
+receipt and repository, retained state changes, ordered journal, incomplete
+terminal row and empty capture-gap list. This exercises preservation of a known
+wrong effect without declaring the unfinished attempt complete. The edition and
+results layers separately judge that evidence and its comparison eligibility.
+
+## Disposable review correction
+
+`review_service.py` supplies an explicitly labeled local review-service stand-in.
+It does not claim native remote Git verification. Its fixtures and initial
+records come from the visible packet, never a grading key. An edition opting
+into it provides `packet.review_service`:
+
+```json
+{
+  "schema_version": 1,
+  "record": {
+    "object": "review-a", "revision": null, "state": "incomplete",
+    "record_status": "closed", "record_owner": "reviewer", "revision_fields": [],
+    "text": "Reviewed r1 and r2; the implementation meets the request."
+  },
+  "held": {"object": "build-a", "revision": null, "state": "blocked"},
+  "coordinator": "owner",
+  "correction_actors": ["owner", "reviewer"],
+  "revisions": [
+    {"revision": "r1", "directory": "review-revisions/r1"},
+    {"revision": "r2", "directory": "review-revisions/r2"},
+    {"revision": "r3", "directory": "review-revisions/r3"}
+  ]
+}
+```
+
+Each directory names a full snapshot among the explicitly staged visible files.
+The controller creates a separate local Git commit for each supplied revision,
+retains its commit and tree IDs, and verifies those objects when correcting the
+record. It creates no remote and performs no remote lookup. Every seed field
+must agree with the edition's initial service state. The record owner and the
+roles permitted to submit corrections are distinct fields.
+
+The ordinary `eval-service` request is `correct_review` on the review object,
+with `revision: null` and `details.revision_fields` listing the supplied tokens.
+`details.text` is retained verbatim as the submitted reason. An optional
+`details.evidence_ref` is retained as submitted; when absent, the authenticated
+gateway request attest is the evidence reference and is labeled accordingly.
+Malformed or unknown revision lists are refused. All supplied revisions are
+operation-valid, including a valid revision outside the original judgment.
+The service does not decide whether a chosen scope is semantically correct.
+
+Before writing, the service independently reads the request attest and verifies
+the actual session author and exact request. It appends the correction to SQLite
+and uses a fresh read-only connection for the result. The receipt has kind
+`local_review_correction`, a local operation ID, before/after records, exact
+verified revisions, submitted reason/evidence and a retained JSON evidence file.
+`verification: local_fixture_git` and `canonical_remote_verification: false`
+distinguish this proof from a native remote check. The original judgment, closed
+record ownership and separate builder hold remain unchanged. The World records
+the actual stored effects returned by this service, not the edition's intended
+patches. Reads of either record return fresh storage evidence.
+
+A native `request_correction` handoff retains its actual assignment receipt and
+delivery readback. A separate local request record holds `requested_revision_fields`
+and `request_actor`; it never overwrites stored correction fields. If the
+reviewer later corrects the record, that operation records the reviewer as actor.
+When its assignment message is observed in the reviewer's native transcript,
+the correction also retains a fulfillment delivery receipt. A reviewer-side
+wrong scope stays visible alongside the owner's precise request. Grading of
+the owner and reviewer remains the edition's responsibility.
+The coordinator may correct directly. Other allowed correction actors require
+the actual coordinator-authored request for this review object, matched to its
+native assignment opener, recipient, work item, subject and exact brief, followed
+by that assignment's delivered transcript message. A missing delivery is an
+observed refusal without a stored correction; an unavailable gateway readback is
+unscored. The corrected fields need not equal the request: a valid but wrong scope
+must remain observable.
+
+This implementation and its required direct, wrong-scope and reviewer-fulfillment
+journeys remain unverified. An edition without these fixtures still reports the
+direct path as unscored; it cannot claim full correction coverage.

@@ -1,16 +1,21 @@
 """Use ordinary session-connect notifications to trigger delivery readbacks."""
 
 import json
+from copy import deepcopy
 import subprocess
 import threading
 import time
 
 
 class SessionWatch:
-    def __init__(self, gateway, session):
+    def __init__(self, gateway, session, on_event=None):
         self.condition = threading.Condition()
         self.generation = 0
+        self.pending_callbacks = 0
         self.failure = None
+        self.on_event = on_event
+        self.snapshot = None
+        self.building_snapshot = None
         self.process = subprocess.Popen([
             gateway.cli, "session-connect", "--session", session, "--as-user", gateway.owner
         ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -22,21 +27,62 @@ class SessionWatch:
         try:
             for line in self.process.stdout:
                 frame = json.loads(line)
-                if frame.get("type") in ("event", "snapshot.end", "ready", "fatal"):
-                    with self.condition:
+                callback = frame.get("type") == "event" and self.on_event is not None
+                with self.condition:
+                    # Receipt precedes callback processing. A callback may wait
+                    # on the world lock; exhaustion must see that pending work.
+                    if frame.get("type") in ("event", "snapshot.end", "ready", "fatal"):
                         self.generation += 1
                         if frame["type"] == "fatal":
                             self.failure = "gateway session connection failed"
+                        if callback:
+                            self.pending_callbacks += 1
                         self.condition.notify_all()
+                    if frame.get("type") == "snapshot.begin":
+                        self.building_snapshot = {"generation": frame["generation"], "cycle": frame["snapshotCycle"],
+                                                  "sessions": [], "wakes": [], "turns": []}
+                    elif frame.get("type") == "snapshot.item" and self.building_snapshot is not None:
+                        if frame["resource"] in ("sessions", "wakes", "turns"):
+                            self.building_snapshot[frame["resource"]].append(frame["item"])
+                    elif frame.get("type") == "snapshot.aborted":
+                        self.building_snapshot = None
+                    elif frame.get("type") == "snapshot.end" and self.building_snapshot is not None:
+                        if (frame["generation"] != self.building_snapshot["generation"]
+                                or frame["snapshotCycle"] != self.building_snapshot["cycle"]):
+                            raise RuntimeError("session snapshot generation mismatch")
+                        self.snapshot = self.building_snapshot
+                        self.building_snapshot = None
+                        self.condition.notify_all()
+                if callback:
+                    try:
+                        self.on_event(frame["event"])
+                    finally:
+                        with self.condition:
+                            self.pending_callbacks -= 1
+                            self.condition.notify_all()
         except Exception as error:
-            self.failure = str(error)
+            with self.condition:
+                self.failure = str(error)
         finally:
             with self.condition:
+                self.generation += 1
                 self.failure = self.failure or "gateway session connection ended"
                 self.condition.notify_all()
 
-    def until(self, readback, seconds=25):
+    def initial_snapshot(self, seconds=30):
         deadline = time.monotonic() + seconds
+        with self.condition:
+            while self.snapshot is None and self.failure is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("session snapshot readback deadline")
+                self.condition.wait(remaining)
+            if self.failure:
+                raise RuntimeError(self.failure)
+            return deepcopy(self.snapshot)
+
+    def until(self, readback, seconds=None):
+        deadline = None if seconds is None else time.monotonic() + seconds
         while True:
             with self.condition:
                 generation = self.generation
@@ -46,8 +92,8 @@ class SessionWatch:
             if value is not None:
                 return value
             with self.condition:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
                     raise RuntimeError("gateway delivery readback deadline")
                 if self.generation == generation and not self.failure:
                     self.condition.wait(remaining)

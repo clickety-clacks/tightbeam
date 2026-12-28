@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from inside import relay
+from compat import ScriptedCompatibility
 
 
 class ScriptedInference:
@@ -24,13 +24,7 @@ class ScriptedInference:
             "--log", str(Path(evidence).resolve() / "model-requests.jsonl")
         ], stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT,
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
-        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.path = Path(channels) / "inference.sock"
-        self.listener.bind(str(self.path))
-        self.listener.listen()
-        self.thread = threading.Thread(target=relay, args=(self.listener,
-            lambda: socket.create_connection(("127.0.0.1", port))), daemon=True)
-        self.thread.start()
+        self.bridge = ScriptedCompatibility(Path(channels) / "inference.sock", port, evidence)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
@@ -45,7 +39,7 @@ class ScriptedInference:
         raise RuntimeError("scripted inference did not bind")
 
     def close(self):
-        self.listener.close()
+        self.bridge.close()
         if self.process.poll() is None:
             self.process.terminate()
             try:
@@ -54,4 +48,3 @@ class ScriptedInference:
                 self.process.kill()
                 self.process.wait()
         self.log.close()
-        self.path.unlink(missing_ok=True)

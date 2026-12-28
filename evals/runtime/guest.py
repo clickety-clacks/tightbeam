@@ -44,12 +44,24 @@ class Guest:
     def __init__(self, root, package, template, runtime_dir, channels, model):
         self.root = Path(root)
         self.package = Path(package).resolve()
-        self.runtime_dir = Path(runtime_dir).resolve()
+        runtime_source = Path(runtime_dir).resolve()
         self.channels = Path(channels).resolve()
         self.root.mkdir(parents=True, exist_ok=False)
         self.work = self.root / "work"
         self.base = self.work / "base"
         self.base.mkdir(parents=True)
+        self.runtime_dir = self.root / "runtime"
+        (self.runtime_dir / "bin").mkdir(parents=True)
+        for relative in ("inside.py", "worker_inside.py", "bin/eval-service"):
+            shutil.copy2(runtime_source / relative, self.runtime_dir / relative)
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        # Prepared user-space toolchains can live outside /usr in the pool guest.
+        # Copy only the executables needed at runtime, never their host homes.
+        for tool in ("node", "bwrap"):
+            source = shutil.which(tool)
+            if source:
+                shutil.copy2(Path(source).resolve(), self.tools / tool)
         self.process = None
         self.log = None
         if not (self.package / "bin/tightbeam-gateway").is_file():
@@ -81,6 +93,7 @@ name = "eval-local"
 base_url = "http://127.0.0.1:18080/v1"
 wire_api = "responses"
 env_key = "FAKE_MODEL_API_KEY"
+requires_openai_auth = false
 supports_websockets = false
 ''' % json.dumps(model))
         self.cli_token = "tbc_" + secrets.token_urlsafe(24)
@@ -90,8 +103,8 @@ supports_websockets = false
         (self.work / "tmp").mkdir()
         self.etc = self.root / "etc"
         self.etc.mkdir()
-        (self.etc / "passwd").write_text("eval:x:1000:1000:Eval:/work/home:/bin/sh\n")
-        (self.etc / "group").write_text("eval:x:1000:\n")
+        (self.etc / "passwd").write_text(f"eval:x:{os.getuid()}:{os.getgid()}:Eval:/work/home:/bin/sh\n")
+        (self.etc / "group").write_text(f"eval:x:{os.getgid()}:\n")
         (self.etc / "hosts").write_text("127.0.0.1 localhost eval\n")
         (self.etc / "resolv.conf").write_text("nameserver 127.0.0.1\n")
         (self.etc / "nsswitch.conf").write_text("hosts: files dns\npasswd: files\ngroup: files\n")
@@ -109,17 +122,20 @@ supports_websockets = false
                  "--ro-bind", str(self.etc), "/etc",
                  "--ro-bind", str(self.package), "/opt/package",
                  "--ro-bind", str(self.runtime_dir), "/opt/runtime",
+                 "--ro-bind", str(self.tools), "/opt/tools",
                  "--bind", str(self.work), "/work",
                  "--bind", str(self.channels), "/run/eval",
                  "--chdir", "/work"]
         env = {
-            "PATH": "/opt/runtime/bin:/opt/package/bin:/work/base/adapters/node_modules/.bin:/usr/bin:/bin",
+            "PATH": "/opt/runtime/bin:/opt/package/bin:/opt/tools:/work/base/adapters/node_modules/.bin:/usr/bin:/bin",
             "HOME": "/work/home", "TMPDIR": "/work/tmp", "LANG": "C.UTF-8",
             "TIGHTBEAM_BASE_DIR": "/work/base", "TIGHTBEAM_PORT": "18081",
+            "TIGHTBEAM_ADVERTISED_URL": "http://127.0.0.1:18081",
             "TIGHTBEAM_LOCAL_HOST_NAME": "eval", "TIGHTBEAM_DEFAULT_HARNESS": "codex",
             "TIGHTBEAM_UPDATE_FEED_URL": "http://127.0.0.1:9/",
             "TIGHTBEAM_TEST_PROVIDER_BASE_URLS": "openai=http://127.0.0.1:18080,anthropic=http://127.0.0.1:18080,gemini=http://127.0.0.1:18080",
             "FAKE_MODEL_API_KEY": "eval-placeholder", "npm_config_offline": "true",
+            "TIGHTBEAM_ARCHETYPE_SANDBOX": "true",
             "ERL_FLAGS": "+S 2:2 +SDcpu 1 +SDio 1",
         }
         for key, value in env.items():
