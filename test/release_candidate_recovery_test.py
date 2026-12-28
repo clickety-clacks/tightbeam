@@ -355,6 +355,28 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             self.validate(data)
 
+    def test_right_aligned_exunit_failure_numbers_and_refusals(self):
+        for count in (1, 9, 10, 99, 100, 101):
+            with self.subTest(count=count):
+                entries = [f'{number:3}) test failure {number}\n'
+                           f'     test/example_test.exs:{number}\n'
+                           for number in range(1, count + 1)]
+                summary = (f'Finished in 1.0 seconds (1.0s async, 0.0s sync)\n'
+                           f'{count} tests, {count} failures\n'
+                           '##[error]Process completed with exit code 2.\n')
+                self.assertEqual(recovery.failed_tests(''.join(entries) + summary),
+                                 sorted(f'test/example_test.exs:{n}' for n in range(1, count + 1)))
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    recovery.failed_tests(''.join(entries[:-1]) + summary)
+                # Keep the complete named list and summary: the extra module
+                # failure must be caught by the separate header scan.
+                module = f'{count:3}) OtherModuleTest: failure on setup_all callback\n'
+                with self.assertRaisesRegex(ValueError, 'module or setup_all'):
+                    recovery.failed_tests(''.join(entries) + module + summary)
+                malformed = entries[-1].replace(f'{count:3})', f'\t{count})', 1)
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    recovery.failed_tests(''.join(entries[:-1]) + malformed + summary)
+
     def test_compile_crash_partial_and_setup_all_failures_block(self):
         for log in (LOG.replace('exit code 2.', 'exit code 1.'),
                     LOG.replace('exit code 2.', 'exit code 139.'),
