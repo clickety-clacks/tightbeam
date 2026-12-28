@@ -593,7 +593,16 @@ account signs in with `agy acp --login --disable-telemetry`, run from a scratch
 `HOME` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. It needs no `kind` file.
 
 These are used only by real legs, and only read, except that a refreshed
-Codex or Antigravity sign-in is written back in place. Use test accounts only.
+Claude subscription, Codex or Antigravity sign-in is written back in place.
+The credential probe and sandbox teardown preserve renewed Claude subscription
+credentials (including Claude Max) in `$TB_E2E_KEYS/claude/.credentials.json`.
+Only a changed, valid `claudeAiOauth` record with nonempty `accessToken` and
+`refreshToken` strings and a future `expiresAt` timestamp (milliseconds) is
+written back. Missing, empty, corrupt, invalid, unchanged and `api_key`
+credentials leave the stored file untouched. Replacement uses an atomic rename
+and mode 0600, as for Codex and Antigravity. Real Claude subscription legs run
+one at a time within a run so copies do not renew the same token concurrently.
+Use test accounts only.
 Before a run with real legs, each harness makes one minimal request through
 its own CLI, from a scratch home with a scratch copy of the credential. A real
 leg whose credential is missing, rejected or out of quota is reported **not

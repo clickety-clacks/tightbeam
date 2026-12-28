@@ -97,20 +97,23 @@ defmodule Tightbeam.E2E.Harnesses do
   end
 
   @doc """
-  Copies a used Codex ChatGPT sign-in, or Antigravity's Google sign-in, back
+  Copies a used Claude, Codex ChatGPT, or Antigravity Google sign-in back
   to `$TB_E2E_KEYS` when it changed. Codex refresh tokens are single-use: once
   a copy refreshes, the stored file's refresh token is spent and the next run
   cannot sign in. agy rewrites its sign-in file when it refreshes it, so a
   rotated token is kept the same way. The replace is atomic and the file stays
-  mode 0600. Any other harness or credential kind is left alone.
+  mode 0600. Claude copies must contain nonempty access and refresh tokens
+  and a future expiry in their OAuth record. Invalid copies, other harnesses
+  and API-key credentials are left alone.
   """
   def write_back_credential(%{name: name, kind: "subscription", keys_dir: dir}, used)
-      when name in ["codex", "antigravity"] and is_binary(dir) do
+      when name in ["claude", "codex", "antigravity"] and is_binary(dir) do
     stored = Path.join(dir, credential_file(name))
 
     with {:ok, new} <- File.read(used),
          {:ok, old} <- File.read(stored),
-         false <- new == old do
+         false <- new == old,
+         true <- valid_write_back?(name, new) do
       tmp = "#{stored}.#{System.unique_integer([:positive])}.tmp"
       File.write!(tmp, "")
       File.chmod!(tmp, 0o600)
@@ -122,6 +125,25 @@ defmodule Tightbeam.E2E.Harnesses do
   end
 
   def write_back_credential(_harness, _used), do: :ok
+
+  defp valid_write_back?("claude", bytes) do
+    with {:ok,
+          %{
+            "claudeAiOauth" => %{
+              "accessToken" => access,
+              "refreshToken" => refresh,
+              "expiresAt" => expiry
+            }
+          }} <- JSON.decode(bytes),
+         true <- is_binary(access) and is_binary(refresh) and is_integer(expiry) do
+      String.trim(access) != "" and String.trim(refresh) != "" and
+        expiry > System.system_time(:millisecond)
+    else
+      _ -> false
+    end
+  end
+
+  defp valid_write_back?(_name, _bytes), do: true
 
   @doc """
   Every tested harness with `:name`, `:cli_version`, `:model`, `:effort` and
@@ -298,8 +320,8 @@ defmodule Tightbeam.E2E.Harnesses do
 
   # The probe runs with a scratch HOME and TMPDIR, and the CLI's config
   # directory is a scratch copy holding only the credential, so the CLI's
-  # working state never lands in $TB_E2E_KEYS. Only a refreshed Codex sign-in
-  # is copied back (`write_back_credential/2`).
+  # working state never lands in $TB_E2E_KEYS. Only refreshed subscription
+  # sign-ins are copied back (`write_back_credential/2`).
   defp probe_command(h, work, scratch) do
     home = Path.join(work, "home")
     tmp = Path.join(work, "tmp")
