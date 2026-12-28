@@ -129,7 +129,7 @@ defmodule Tightbeam.E2E.ClaudeWritebackCheck do
     assert (File.stat!(c.stored).mode &&& 0o777) == 0o600
   end
 
-  defp credential(token, expiry \\ System.system_time(:millisecond) + 600_000) do
+  defp credential(token, expiry \\ 9_999_999_999_999) do
     JSON.encode!(%{
       "claudeAiOauth" => %{
         "accessToken" => token,
