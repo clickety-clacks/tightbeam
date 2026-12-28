@@ -40,7 +40,7 @@ def quiescence_complete(proof):
            ("pending_events", "gateway_pending_wakes", "gateway_recurring_wakes")):
         return False
     if any(type(proof.get(field)) is not int or proof[field] != 0
-           for field in ("inflight_deliveries", "inflight_service_requests")):
+           for field in ("inflight_deliveries", "inflight_service_requests", "inflight_session_callbacks")):
         return False
     inference = proof.get("inference")
     if (not isinstance(inference, dict) or inference.get("generation") is None

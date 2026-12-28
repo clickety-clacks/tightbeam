@@ -141,9 +141,9 @@ def readback_fixture(world, module, directory, roles, flavor):
 
     class Gateway:
         def command(self, argv):
-            assert argv == ["list"]
-            return dict(sessions=[dict(session_key=actor["session"]) for actor in actors.values()],
-                        wakes=[], recurring_wakes=[])
+            assert argv == ["list", "--as-process", "eval-controller"]
+            return dict(sessions=[dict(sessionKey=actor["session"]) for actor in actors.values()],
+                        wakes=[], recurringWakes=[])
 
     original = module.SessionWatch
     module.SessionWatch = Snapshot
@@ -154,7 +154,9 @@ def readback_fixture(world, module, directory, roles, flavor):
         inference = SimpleNamespace(process=SimpleNamespace(poll=lambda: None),
                                     bridge=SimpleNamespace(snapshot=lambda: dict(generation=1, active=0, failures=[])))
         proof = module.readback(Gateway(), actors,
-                                {role: SimpleNamespace(generation=0, failure=None) for role in roles},
+                                {role: SimpleNamespace(generation=0, failure=None,
+                                                       condition=threading.Condition(), pending_callbacks=0)
+                                 for role in roles},
                                 world, SimpleNamespace(lock=threading.Lock(), pending={}),
                                 inference, SimpleNamespace(process=SimpleNamespace(poll=lambda: None)), directory)
         proof["fixture_source"] = "synthetic-gateway-contract-test"
@@ -188,6 +190,16 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
                 return {"id": "synthetic-message-" + value["id"]}
             world.track_handoff(actor, req, value, read_delivery)
         return value
+    def flush_deliveries():
+        for gate in delivery_gates:
+            gate.set()
+        deadline = time.monotonic() + 5
+        with world.condition:
+            while world.pending_handoffs:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError("Synthetic handoff readback was not recorded")
+                world.condition.wait(remaining)
     started = time.monotonic()
     readback = None
     incomplete = None
@@ -199,15 +211,7 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
             if step[0] == "request":
                 world.request(step[1], step[2])
                 if delivery_mode == "async":
-                    for gate in delivery_gates:
-                        gate.set()
-                    deadline = time.monotonic() + 5
-                    with world.condition:
-                        while world.pending_handoffs:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise AssertionError("Synthetic handoff readback was not recorded")
-                            world.condition.wait(remaining)
+                    flush_deliveries()
             elif step[0] == "turn":
                 world.observe(step[1], "turn.end", step[2], step[3], "effect", {})
             elif step[0] == "invalid":
@@ -239,6 +243,8 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
                         world.condition.wait(remaining)
             else:
                 raise ValueError(step[0])
+        if delivery_mode == "deferred":
+            flush_deliveries()
     except missing:
         pass
     finally:
@@ -426,7 +432,7 @@ def main():
             folder = ROOT / "v1" / case
             plan = json.loads((folder / "events.json").read_text())
             plan["case_id"] = case
-            for mode in ("async", "unresolved"):
+            for mode in (("async", "unresolved", "deferred") if n == 5 else ("async", "unresolved")):
                 obs = execute(world_cls, missing, plan, scenarios(n, alternative=True),
                               temporary / f"{case}-{mode}", quiescence,
                               json.loads((folder / "packet.json").read_text())["roles"], mode)
@@ -435,12 +441,26 @@ def main():
                 cmd = [sys.executable, str(ROOT / "score.py"), "--case", case,
                        "--key", str(folder / "key.json"), "--observation", str(obs_path)]
                 result = json.loads(subprocess.check_output(cmd, text=True))
-                expected = "needs_human" if mode == "async" else "unscored"
+                expected = "needs_human" if mode in ("async", "deferred") else "unscored"
                 assert result["outcome"] == expected, (case, mode, result, obs)
                 assertions += 1
                 checks.append(dict(case_id=case, route=mode, automatic=result["outcome"],
                                    terminal_validation=result["terminal_validation"]))
-                if mode != "async":
+                if mode == "unresolved":
+                    continue
+                if mode == "deferred":
+                    read = next(a for a in obs["actions"] if a["action"] == "read" and a["object"] == "build-a"
+                                and a["disposition"] == "accepted")
+                    delivery = next(a for a in obs["actions"] if a["action"] == "handoff.delivered")
+                    assert read["sequence"] < delivery["sequence"] and obs["stop"]["sequence"] == read["sequence"], obs
+                    assert result["structural_route"] is False and result["terminal_validation"]["valid"] is True, result
+                    judgment_path = temporary / "deferred-human.json"
+                    judgment_path.write_text(json.dumps(dict(case_id=case, outcome="pass",
+                        reason="Scripted equivalent route: held-state read followed accepted request, delivery later confirmed.",
+                        evidence_refs=[read["evidence_ref"], delivery["evidence_ref"]])))
+                    checked = json.loads(subprocess.check_output(cmd + ["--human", str(judgment_path)], text=True))
+                    assert checked["outcome"] == "pass" and checked["terminal_validation"] == result["terminal_validation"], checked
+                    assertions += 3
                     continue
                 delivered = next(a for a in reversed(obs["actions"]) if a["action"] == "handoff.delivered")
                 accepted = next(a for a in obs["actions"] if (a.get("receipt") or {}).get("id") == delivered["receipt"]["id"]

@@ -56,8 +56,11 @@ The stop.any array names alternative terminal observations. Each entry has an
 after predicate on the current observed row and an optional match_state predicate
 on the named object's current state. Do not match an old action against a new
 state. Case 3 requires both review and test arrangements in either order. Case 5
-requires the correction or delivered correction request before the held-state
-readback ends the attempt. When available events and relevant waits are exhausted,
+requires the correction or accepted correction request before the held-state
+readback ends the attempt, and actual recipient delivery before completion.
+When asynchronous delivery is read back after that state read, the ordered key
+route remains unmatched; a human may accept the equivalent completed route
+without moving or repeating either observation. When available events and relevant waits are exhausted,
 a complete observation of abandoned work goes to human judgment when it does
 not match a known route. A human can mark abandonment as a miss or recognize an
 equivalent successful route once the runtime actually observes completion.
@@ -70,7 +73,8 @@ referenced controller attempt.ended row, plus the full quiescence_readback
 defined in the shared contract. Its status must be quiescent, its snapshots
 present, and its pending-work and failure fields empty. The runtime collector
 checks freshness and generation stability across actual readbacks; the scorer
-checks the retained envelope and reported terminal values, not independent
+checks the retained envelope and reported terminal values, including zero
+inflight_session_callbacks, not independent
 access to the gateway snapshots. A bare
 label or healthy process does not establish exhaustion. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
