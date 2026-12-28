@@ -482,7 +482,10 @@ A rule prompt can interpolate `{decision_request_id}`,
 `{decision_request_transition}`, `{decision_request_status}`,
 `{decision_request_resolver_principal}`, and
 `{decision_request_resolver_session}`. A missing resolver session renders as
-`none`. A lifecycle notice may arrive after another change, so use the
+`none` in lifecycle notice prompts; the payload and lifecycle resolver-session
+predicate retain `null`. The nullable `supersedingRequestId` is non-null only
+for supersession and has no prompt token or lifecycle predicate binding.
+A lifecycle notice may arrive after another change, so use the
 current request status to decide what to do.
 
 - Link a new briefing to its request with

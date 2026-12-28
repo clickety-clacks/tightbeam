@@ -49,13 +49,14 @@ defmodule Tightbeam.RailRemedy do
   def ensure_schema(db \\ Tightbeam.DB), do: DB.execute(db, @ddl)
 
   @doc false
-  def resolve_notice(db, notice, bindings) when is_map(notice) and is_map(bindings) do
+  def resolve_notice(db, notice, bindings, prompt_overrides \\ %{})
+      when is_map(notice) and is_map(bindings) and is_map(prompt_overrides) do
     target = Map.take(notice, [:target_role, :target_session])
     params = Map.take(notice, [:prompt])
     idempotency = Map.take(notice, [:idempotency_key])
 
     with {:ok, resolved_target} <- resolve_map(target, bindings),
-         {:ok, resolved_params} <- resolve_map(params, bindings),
+         {:ok, resolved_params} <- resolve_map(params, Map.merge(bindings, prompt_overrides)),
          {:ok, resolved_idempotency} <- resolve_map(idempotency, bindings),
          {:ok, resolved} <-
            bind_target(db, "wake", %{target: resolved_target, params: resolved_params}) do

@@ -48,7 +48,9 @@ The `decision_request.lifecycle_transition`, `decision_request.lifecycle_status`
 `decision_request.lifecycle_resolver_session` facts describe the committed event.
 Prompt tokens are `{decision_request_id}`, `{decision_request_transition}`,
 `{decision_request_status}`, `{decision_request_resolver_principal}`, and
-`{decision_request_resolver_session}`. Reread the current request before acting.
+`{decision_request_resolver_session}`. When no resolver session is known, the
+lifecycle prompt token renders as `none`; the payload and resolver-session
+predicate remain `null`. Reread the current request before acting.
 
 ## Facts about a session's AI vendor (provider)
 
