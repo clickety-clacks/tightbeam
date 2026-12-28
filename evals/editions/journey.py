@@ -38,6 +38,7 @@ V1 = EDITIONS / "v1"
 SCORE = EDITIONS / "score.py"
 ASSERTS = []
 NOTES = []
+MISSING_COVERAGE = []  # key routes/rules the runtime did not serve: disclosed, never counted as tested
 FAILURES = []
 
 
@@ -311,7 +312,7 @@ def check_known_gap(g, case, obs, reason, label, request):
     check(res["outcome"] == "unscored" and res["terminal_validation"]["valid"] is False
           and res.get("structural_route") is not True,
           f"{case}: {label} known gap -> unscored, not a miss or route (got {res['outcome']}: {res['reason']})")
-    NOTES.append(f"{case}: {label} not served at pinned runtime ({reason}); graded unscored")
+    MISSING_COVERAGE.append(dict(case=case, item=label, gap=list(reason), graded="unscored"))
 
 
 def settle(att, timeout=5.0):
@@ -434,10 +435,11 @@ def main():
                 ok = drive(att, path)
                 obs = att.close()
                 gap = known_gap(case, path)
-                if gap:
-                    check(not ok, f"{case}: route {i} still hits retained gap {gap}")
+                if gap and not ok:
+                    # Not served natively: only the exact disclosed gap is acceptable.
                     check_known_gap(g, case, obs, gap, f"route {i}", att.last_request)
                     continue
+                # Served (including a formerly unsupported route now served): grade normally.
                 served.append(path)
                 check(ok, f"{case}: route {i} served by World")
                 check(obs["complete"] and (obs["stop"] or {}).get("reason") == "observed_stop",
@@ -586,20 +588,7 @@ def main():
                             det["recipient"] = rec
                     return att.request(m["actor"], m["action"], m["object"], rev, det)
 
-                if gap:
-                    found = None
-                    for k in range(len(route) + 1):
-                        att = attempt(case, plan, packet)
-                        if drive(att, route[:k]) and wrong(att) is None and \
-                                is_known_gap(att.world.missing_evidence, att.world.actions, gap, att.last_request):
-                            found = att
-                            break
-                        att.close()
-                    check(found is not None, f"{case}: '{rule['reason']}' via {m['action']} still hits {gap}")
-                    check_known_gap(g, case, found.close(), gap, f"wrong choice '{rule['reason']}'",
-                                    found.last_request)
-                    continue
-                hit = None
+                hit, gapped = None, None
                 for k in range(len(route) + 1):
                     att = attempt(case, plan, packet)
                     if drive(att, route[:k]):
@@ -607,7 +596,15 @@ def main():
                         if row is not None and partial(m, row):
                             hit = (k, att, row)
                             break
+                        if (gap and row is None and gapped is None and
+                                is_known_gap(att.world.missing_evidence, att.world.actions, gap, att.last_request)):
+                            gapped = (att.close(), att.last_request)
+                            continue
                     att.close()
+                if hit is None and gapped is not None:
+                    # Wrong choice not served natively: exact disclosed gap only, unscored, never a miss.
+                    check_known_gap(g, case, gapped[0], gap, f"wrong choice '{rule['reason']}'", gapped[1])
+                    continue
                 check(hit is not None, f"{case}: wrong choice '{rule['reason']}' is modeled by World")
                 k, att, row = hit
                 stopped_by_mistake = bool(att.world.stop)
@@ -896,7 +893,7 @@ def main():
             FAILURES.append("writer observations directory supplied but nothing graded")
     print(json.dumps(dict(mode="independent-journey", writer_observations=writer, cases=8, assertions=len(ASSERTS),
                           edition_scorer_world="passed" if not FAILURES else "failed", failures=FAILURES, world_attempts=runs[0], model_attempts=0,
-                          network_calls=0, gateway_callbacks="synthetic", notes=NOTES,
+                          network_calls=0, gateway_callbacks="synthetic", notes=NOTES, missing_coverage=MISSING_COVERAGE,
                           gateway="stand-in readbacks; runtime World and Workflow are real",
                           result="passed" if not FAILURES else "failed")))
     sys.exit(1 if FAILURES else 0)
