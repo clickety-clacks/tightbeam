@@ -1607,6 +1607,25 @@ deny_when = [
 target_session = {json.dumps(g.key)}
 prompt = "Sync {{decision_request_id}} {{decision_request_transition}} {{decision_request_status}} {{decision_request_resolver_session}}"
 """)
+    # A rule that sends its notice to the resolver session: with no resolver session there is no recipient,
+    # and the prompt's `none` must never become one.
+    with open(f"{g.base}/identity/rules/briefing-resolver.toml", "w") as f:
+        f.write(f"""[[rule]]
+name = "briefing-resolver"
+archetypes = ["*"]
+verb = "condition"
+edges = ["row-commit"]
+effect = "notice"
+text = "Tell the resolver session"
+deny_when = [
+  {{ fact = "condition_fact.kind", op = "eq", value = "decision-request-lifecycle" }},
+  {{ fact = "condition_fact.matches", op = "eq", value = true }},
+]
+
+[rule.notice]
+target_session = "{{decision_request_resolver_session}}"
+prompt = "Resolver {{decision_request_id}} {{decision_request_transition}}"
+""")
     g.start()
 
     def ask(question, *extra):
@@ -1666,12 +1685,15 @@ prompt = "Sync {{decision_request_id}} {{decision_request_transition}} {{decisio
     # must still arrive, with the documented `none` in its place, rather than being dropped.
     ruled_notice = f"Sync {request} ruled ruled none"
     notified = bool(g.wait(lambda: g.model_saw(ruled_notice)))
+    resolver_wakes = g.db("SELECT sessionKey FROM wakes WHERE origin='remedy:briefing-resolver' AND (prompt LIKE ? OR sessionKey='none')",
+                          (f"Resolver {request} %",))
     closed = retract(op, item)
     g.R.check("briefing.ruled", origin == "process:tightbeam" and payload["transition"] == "ruled"
               and payload["resolverPrincipal"] == "user:compat" and payload["resolverSessionKey"] is None
-              and lookup(request)["decisionRequest"]["status"] == "ruled" and notified and closed,
+              and lookup(request)["decisionRequest"]["status"] == "ruled" and notified and not resolver_wakes
+              and closed,
               f"one lifecycle fact after ruling and replay; notice {ruled_notice!r} delivered={notified}; "
-              f"recipient item retracted={closed}: {payload}")
+              f"resolver-targeted notices={resolver_wakes}; recipient item retracted={closed}: {payload}")
 
     old = ask("Use the first proposal?")
     replacement = session_call("operator-ask", "--work-item", work, "--question", "Use the second proposal?",
@@ -1709,6 +1731,9 @@ exec '{real_agent}' "$@"
         for _ in range(2):
             session_call(*withdraw)
         assert g.wait(lambda: g.model_saw(f"Sync {late} withdrawn withdrawn {g.key}")), "closing notice did not arrive"
+        # With a resolver session, the resolver-targeted rule reaches that session.
+        assert g.wait(lambda: g.db("SELECT sessionKey FROM wakes WHERE origin='remedy:briefing-resolver' AND prompt=?",
+                                   (f"Resolver {late} withdrawn",)) == [(g.key,)]), "resolver-targeted notice not sent to the resolver"
         closed_request = lookup(late, session_dir=g.session_dir)
         [(origin, payload)] = facts(late)
         rc, retry, raw = g.tb("harklight-settle", "--op-id", op)
