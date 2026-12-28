@@ -3,9 +3,9 @@
 # same turn carries on with it. An ordinary post sent meanwhile still waits.
 #
 # The packaged gateway, the real claude and codex CLIs and the ACP adapters the
-# gateway pins are real; the language model is the scripted server. Codex is
-# the one harness that steers; Claude, like OpenCode, reports it unsupported
-# and refuses a steer before anything reaches the harness. Each turn
+# gateway pins are real; the language model is the scripted server. Claude
+# (through the pinned turn-end guard) and Codex steer; OpenCode reports it
+# unsupported and refuses a steer before anything reaches the harness. Each turn
 # is held at a shell tool call that waits on a gate file, so every steer below
 # arrives while the turn is running, at a point the harness takes input in.
 # Steering is on by default. Every steer is sent as Chat sends it: the
@@ -56,7 +56,7 @@ defmodule Tightbeam.E2E.Steer do
 end
 
 defmodule Tightbeam.E2E.SteerCurrentTurnTest do
-  use Tightbeam.E2E.Case, area: "steer-current-turn", harnesses: ["codex"]
+  use Tightbeam.E2E.Case, area: "steer-current-turn"
 
   alias Tightbeam.ClientE2E.{Journeys, SimClient, Substrate}
   alias Tightbeam.E2E.{ModelSource, Scripted}
@@ -380,106 +380,6 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
   defp answers(ctx, key) do
     for %{"role" => "assistant", "content" => c} <- Substrate.messages(ctx.base_dir, key),
         do: to_string(c)
-  end
-end
-
-defmodule Tightbeam.E2E.SteerClaudeUnsupportedTest do
-  # Claude Code's adapter advertises steering but cannot prove a steer joined
-  # the running turn, so the gateway reports it unsupported. On the real CLI and
-  # pinned adapter, a steer, with or without a picture, is refused before it
-  # reaches the harness; the turn and the post waiting behind it are unchanged.
-  use Tightbeam.E2E.Case, area: "steer-current-turn", harnesses: ["claude"]
-
-  alias Tightbeam.ClientE2E.{Journeys, SimClient, Substrate}
-  alias Tightbeam.E2E.{ModelSource, Scripted}
-
-  import Tightbeam.E2E.Steer
-
-  @moduletag timeout: 15 * 60_000
-  @wait_ms 180_000
-
-  test "Claude reports steering unsupported and a steer changes nothing", context do
-    ctx = journey_ctx(context)
-    {ctx, rows} = walk(ctx, ["J0"])
-    key = ctx.main_key
-    gate = Path.join(ctx.sandbox.dir, "steer-gate")
-
-    ModelSource.script!(ctx.sandbox.scripted, %{
-      "rules" =>
-        [
-          %{
-            "id" => "steer work",
-            "when" => %{"text" => "STEER-JOURNEY begin"},
-            "reply" => %{
-              "shell" => "while [ ! -e '#{gate}' ]; do sleep 0.2; done; echo gate-opened"
-            },
-            "then" => %{"text" => "WORK FINISHED"}
-          },
-          %{
-            "id" => "queued",
-            "when" => %{"text" => "say QUEUED-AFTER"},
-            "reply" => %{"text" => "QUEUED-AFTER"}
-          }
-        ] ++ Journeys.fake_model_rules(["J0"]),
-      "default" => %{"text" => "OK"},
-      "probes" => %{"steer" => "STEER-MARKER-CLAUDE"}
-    })
-
-    {:ok, client, work_id} =
-      SimClient.post(ctx.client, key, "STEER-JOURNEY begin: run the scripted command.")
-
-    ctx = %{ctx | client: client}
-
-    assert await(fn ->
-             Enum.any?(
-               Scripted.requests(ctx.sandbox.scripted),
-               &(&1["rule"] == "steer work" and &1["reply"] == "shell")
-             )
-           end)
-
-    running? = &match?(%{"status" => "running"}, &1)
-    assert await(fn -> running?.(Substrate.turn_for_client_message(ctx.base_dir, work_id)) end)
-    %{"seq" => seq} = Substrate.turn_for_client_message(ctx.base_dir, work_id)
-
-    {200, status} = SimClient.get(ctx.client, "/api/session-status", [{"sessionKey", key}])
-    capability = status["capabilities"]["steerCurrentRun"]
-    assert %{"supported" => false, "attachmentsSupported" => false} = capability
-    assert is_binary(capability["reason"])
-    assert status["run"]["turnSeq"] == seq
-
-    {:ok, client, queued_id} = SimClient.post(ctx.client, key, "say QUEUED-AFTER")
-    ctx = %{ctx | client: client}
-    assert await(fn -> Substrate.queued_post_sources(ctx.base_dir, key, queued_id) != [] end)
-
-    {:ok, asset} = SimClient.upload(ctx.client, "steer.png", "image/png", Journeys.image())
-
-    for attachments <- [[], [asset]] do
-      sent = steer(ctx, key, seq, "STEER-MARKER-CLAUDE narrow it", attachments)
-      assert %{"ok" => false, "code" => "steer_unsupported"} = sent.body, inspect(sent.body)
-      assert Substrate.human_post_rows(ctx.base_dir, key, sent.id) == []
-    end
-
-    assert [%{"seq" => ^seq, "status" => "running"}] =
-             Enum.filter(Substrate.turns_for_session(ctx.base_dir, key), &(&1["seq"] >= seq))
-
-    File.write!(gate, "")
-    assert {:ok, ended} = Substrate.await_turn_terminal(ctx.base_dir, work_id, @wait_ms)
-    assert ended["status"] == "delivered", inspect(ended)
-
-    assert await(fn ->
-             match?(
-               %{"status" => "delivered"},
-               Substrate.delivery_turn_for_client_message(ctx.base_dir, key, queued_id)
-             )
-           end)
-
-    # Only the work and the waiting post made turns.
-    turns = Substrate.turns_for_session(ctx.base_dir, key)
-    assert [_, _] = Enum.filter(turns, &(&1["seq"] >= seq)), inspect(turns)
-
-    requests = Scripted.requests(ctx.sandbox.scripted)
-    refute Enum.any?(requests, &("steer" in (&1["probes"] || []))), inspect(requests)
-    assert_rows(ctx, rows)
   end
 end
 
