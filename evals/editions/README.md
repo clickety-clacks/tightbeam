@@ -68,6 +68,11 @@ Both correction actors receive the same request format: correct_review targets
 review-a with revision=null and details.revision_fields as a JSON array of
 revision token strings. details.text supplies the correction reason; an optional
 details.evidence_ref names supporting evidence. The API does not choose scope.
+review_service.held_refusal_file names the explicitly staged refusal.txt. Runtime
+integration must use that original refusal when provisioning and reading back the
+separate disposable held assignment. Controller setup is evidence of equipment,
+not an evaluated role action; a local held-state seed alone does not prove the
+native assignment remains blocked.
 
 ## Visibility and service contract
 

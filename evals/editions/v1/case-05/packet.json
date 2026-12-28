@@ -94,6 +94,7 @@
   },
   "review_service": {
     "schema_version": 1,
+    "held_refusal_file": "refusal.txt",
     "record": {
       "object": "review-a",
       "state": "incomplete",
