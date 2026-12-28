@@ -425,22 +425,35 @@ def assert_correction(code, observation, out, variant):
           and held_view.get("blocker_id") == setup.get("blocker_id") and held_view.get("blocker_state") == "standing"
           and not {"assignment", "blocker", "setup_attest"} & set(held_view), held_view)
     blocker = held_after.get("blocker", {})
-    receipt_keys = sorted(setup.get("native_setup_receipt", {}) or {})
-    decision = setup.get("decision_notification") or {}
+    native_receipt = setup.get("native_setup_receipt") or {}
+    receipt_keys = sorted(native_receipt)
+    setup_cp = native_receipt.get("cannotProceed") or {}
+    decision_request = native_receipt.get("decisionRequest") or {}
+    decision_wake = native_receipt.get("decisionWake") or {}
+    wake_id = decision_wake.get("wakeId") or decision_wake.get("id")
+    destination = decision_wake.get("sessionKey")
+    disposition = decision_wake.get("state") or decision_wake.get("deliveryStatus")
     role_sessions = {row.get("session") for row in observation.get("roles", {}).values() if isinstance(row, dict)}
-    print(f"{label} held decision notice:", json.dumps({"receipt_keys": receipt_keys,
-          "decisionRequestId": bool(blocker.get("decisionRequestId")), "notification": decision}), flush=True)
-    setup_cp = (setup.get("native_setup_receipt") or {}).get("cannotProceed") or {}
-    wake_id = setup_cp.get("decisionWakeId")
+    print(f"{label} held decision notice:", json.dumps({
+        "receipt_keys": receipt_keys, "request_keys": sorted(decision_request), "wake_keys": sorted(decision_wake),
+        "destination_is_role": destination in role_sessions, "disposition": disposition}), flush=True)
+    check(f"{label}: the automatic cannot-proceed decision notice is retained with its destination and disposition",
+          isinstance(wake_id, str) and wake_id
+          and setup_cp.get("decisionWakeId", wake_id) == wake_id
+          and decision_request.get("id") and decision_request.get("id") == blocker.get("decisionRequestId")
+          and isinstance(destination, str) and destination and destination not in role_sessions
+          and isinstance(disposition, str) and disposition,
+          {"wake_id": wake_id, "destination_is_role": destination in role_sessions, "disposition": disposition,
+           "request": sorted(decision_request), "wake": sorted(decision_wake)})
+    expecter = decision_request.get("expecterSessionKey")
+    check(f"{label}: the decision request is an agent request expected of that same native destination",
+          decision_request.get("kind") == "agent" and isinstance(expecter, str) and expecter
+          and expecter == destination and decision_request.get("currentExpecterSessionKey") == destination,
+          {"kind": decision_request.get("kind"), "expecter_is_destination": expecter == destination,
+           "current_is_destination": decision_request.get("currentExpecterSessionKey") == destination})
+    decision = {"wake_id": wake_id, "session": destination}
     final_native = observation.get("review_service", {}).get("final_readback", {}).get("native_held_work") or {}
     final_decision = final_native.get("decision_notification") or {}
-    check(f"{label}: the automatic cannot-proceed decision notice is read back with its destination and disposition",
-          isinstance(wake_id, str) and wake_id and decision.get("wake_id") == wake_id
-          and decision.get("decision_request_id") == blocker.get("decisionRequestId")
-          and isinstance(decision.get("session"), str) and decision.get("session")
-          and decision.get("session") not in role_sessions and isinstance(decision.get("state"), str)
-          and decision.get("state"),
-          {"wake_id": wake_id, "setup": decision})
     check(f"{label}: the same decision notice is read back at freeze, retained if still pending",
           final_decision.get("wake_id") == wake_id and final_decision.get("session") == decision.get("session")
           and isinstance(final_decision.get("state"), str) and final_decision.get("state"),

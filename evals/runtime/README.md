@@ -447,6 +447,9 @@ list row and trace entries; a missing or ambiguous state is a gap. A fired wake
 does not establish delivery, so `delivery_status` stays `unverified`. The raw
 filing is retained in `review-service/native-held-filing.json`, including when
 subsequent setup validation fails. No notification is canceled or rerouted.
+Filing validation uses the pinned CLI's camelCase wire fields (`wakeId`,
+`sessionKey`, `expecterSessionKey`, `currentExpecterSessionKey`), including the
+router's conversion of internal atom keys; raw receipts are not rewritten.
 
 Every review-service snapshot independently reads `assignment-get` and `attests`
 to confirm the same open assignment, standing blocker and setup attest. Both

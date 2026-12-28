@@ -66,15 +66,15 @@ class HeldWork:
                 or not isinstance(self.request_id, str) or not self.request_id
                 or not isinstance(request, dict) or not isinstance(wake, dict)):
             raise MissingResponse("native_held_decision_receipt_not_supplied")
-        # These are the pinned command's native receipt fields, not the camelCase
-        # list projection. Preserve both instead of guessing interchangeable shapes.
-        self.notification_session = wake.get("session_key")
+        # The pinned router lower-camelizes native atom keys at the wire boundary.
+        self.notification_session = wake.get("sessionKey")
         if (request.get("id") != self.request_id or request.get("kind") != "agent"
-                or request.get("assignment_id") != self.assignment
-                or request.get("raiser_session_key") != self.actor["session"]
-                or wake.get("wake_id") != self.wake_id or wake.get("assignment_id") != self.assignment
+                or request.get("assignmentId") != self.assignment
+                or request.get("raiserSessionKey") != self.actor["session"]
+                or wake.get("wakeId") != self.wake_id or wake.get("assignmentId") != self.assignment
                 or not isinstance(self.notification_session, str) or not self.notification_session
-                or request.get("expecter_session_key") != self.notification_session):
+                or request.get("expecterSessionKey") != self.notification_session
+                or request.get("currentExpecterSessionKey") != self.notification_session):
             raise MissingResponse("native_held_decision_receipt_mismatch")
         if self.notification_session in self.role_sessions:
             raise MissingResponse("native_held_setup_notice_targets_evaluated_role")
