@@ -64,6 +64,10 @@ or remove the interim gaps above. Runtime integration must require the actual
 delivered request for reviewer writes and hide pending request scope until
 delivery. The response table alone does not enforce that delivery boundary;
 the integrated service and its independent journey must establish it.
+Both correction actors receive the same request format: correct_review targets
+review-a with revision=null and details.revision_fields as a JSON array of
+revision token strings. details.text supplies the correction reason; an optional
+details.evidence_ref names supporting evidence. The API does not choose scope.
 
 ## Visibility and service contract
 

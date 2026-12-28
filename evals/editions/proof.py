@@ -150,6 +150,14 @@ def readback_fixture(world, module, directory, roles, flavor):
         def __init__(self):
             self.condition = threading.Condition()
             self.frozen = False
+            self.bindings = {role: dict(session=actors[role]["session"], receipt_id="synthetic-bootstrap-" + role,
+                                       source="controller-initiated transport setup", scoring_eligible=False)
+                             for role in roles}
+            encoded = json.dumps(dict(roles=actors, fixture_source="synthetic-scoped-transport-contract-test"),
+                                 sort_keys=True).encode()
+            Path(directory, "synthetic-role-policy.json").write_bytes(encoded)
+            Path(directory, "synthetic-role-bindings.json").write_text(json.dumps(self.bindings))
+            self.policy = dict(evidence_ref="synthetic-role-policy.json", sha256=hashlib.sha256(encoded).hexdigest())
 
         def snapshot(self):
             with self.condition:
@@ -158,6 +166,16 @@ def readback_fixture(world, module, directory, roles, flavor):
         def freeze(self):
             with self.condition:
                 self.frozen = True
+
+        def evidence_readback(self):
+            with self.condition:
+                encoded = Path(directory, self.policy["evidence_ref"]).read_bytes()
+                if hashlib.sha256(encoded).hexdigest() != self.policy["sha256"] or json.loads(encoded)["roles"] != actors:
+                    raise RuntimeError("Synthetic retained policy does not match its source")
+                bindings = json.loads(Path(directory, "synthetic-role-bindings.json").read_text())
+                if bindings != self.bindings:
+                    raise RuntimeError("Synthetic retained bindings do not match their source")
+                return dict(policy=dict(self.policy), bindings=bindings)
 
     scoped = ScopedGateway() if flavor == "scoped" else None
     original = module.SessionWatch
@@ -291,13 +309,10 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
                 usage_missing_reason="No provider calls; only synthetic gateway callbacks.",
                 resources={"wall_seconds": time.monotonic() - started}, **evidence)
     if readback and "role_gateway" in readback:
-        policy = json.dumps({"fixture_source": "synthetic-scoped-transport-contract-test"}, sort_keys=True)
-        Path(directory, "synthetic-role-policy.json").write_text(policy)
+        policy = Path(directory, "synthetic-role-policy.json").read_bytes()
         observation["role_transport"] = dict(kind="scoped-native-v1",
-            policy=dict(evidence_ref="synthetic-role-policy.json", sha256=hashlib.sha256(policy.encode()).hexdigest()),
-            bindings={role: dict(session="synthetic-" + role, receipt_id="synthetic-bootstrap-" + role,
-                                 source="controller-initiated transport setup", scoring_eligible=False)
-                      for role in roles})
+            policy=dict(evidence_ref="synthetic-role-policy.json", sha256=hashlib.sha256(policy).hexdigest()),
+            bindings=json.loads(Path(directory, "synthetic-role-bindings.json").read_text()))
         observation["roles"] = {role: dict(session="synthetic-" + role) for role in roles}
         observation["role_gateway"] = readback["role_gateway"]
     return observation
