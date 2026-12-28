@@ -73,7 +73,12 @@ details, reply and effects. Effects must be controller-observed state patches ac
 to the disposable service. A read records its observed response in reply.
 A controller event records actor=controller, action=event, object and revision
 from the applied patch, disposition=accepted and effects=[patch].
-Accepted gateway actions also need a nonempty receipt collected by the runtime.
+Accepted gateway actions also need a normalized receipt collected by the runtime:
+id, kind, optional recipient, delivered (boolean), and optional evidence_ref.
+For handoffs, delivered=true must come from actual recipient readback. A queued
+wake has delivered=false and leaves the attempt unscored until readback arrives.
+The receipt recipient must match the requested recipient. An observed delivery
+to another recipient is a miss even when the agent's requested target was correct.
 Actual recipient delivery and gateway readback must precede crediting a handoff
 effect. Agent text, authored service patches, queued notifications and accepted
 commands without the required observation cannot stand in for delivery.

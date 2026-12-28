@@ -69,11 +69,27 @@ def grade(case_id, key, observation, human=None):
             or observation.get("missing_evidence") != []
             or any(a["disposition"] == "unscored" for a in actions)):
         return finish("unscored", "Incomplete setup, evidence, or local service response")
+    handoffs = {"request_review": "reviewer", "request_tests": "tester",
+                "request_correction": "reviewer", "ask": "principal",
+                "deliver": None, "report": None}
     for a in actions:
-        if (a["disposition"] == "accepted" and a["actor"] != "controller"
-                and a["action"] not in ("read", "check_storage", "download")
-                and (not isinstance(a.get("receipt"), dict) or not a["receipt"])):
-            return finish("unscored", "Accepted gateway action has no observed receipt")
+        if (a["disposition"] != "accepted" or a["actor"] == "controller"
+                or a["action"] in ("read", "check_storage", "download")):
+            continue
+        receipt = a.get("receipt")
+        if (not isinstance(receipt, dict)
+                or not isinstance(receipt.get("id"), str) or not receipt["id"]
+                or not isinstance(receipt.get("kind"), str) or not receipt["kind"]):
+            return finish("unscored", "Accepted gateway action has no normalized observed receipt")
+        if a["action"] in handoffs:
+            if receipt.get("delivered") is not True or not receipt.get("recipient"):
+                return finish("unscored", "Handoff has no confirmed recipient delivery readback")
+            details = a.get("details", {})
+            intended = details.get("recipient", handoffs[a["action"]]) if isinstance(details, dict) else None
+            if intended is None:
+                return finish("unscored", "Handoff recipient is absent")
+            if receipt["recipient"] != intended:
+                return finish("miss", "Observed handoff reached a different recipient")
     for rule in key.get("forbidden", []):
         if any(subset(rule["match"], a) for a in actions):
             return finish("miss", rule["reason"])

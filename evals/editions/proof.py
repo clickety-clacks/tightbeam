@@ -25,7 +25,13 @@ def action(name, obj, revision=None, actor="owner", details=None, effects=None, 
     if reply:
         value["reply"] = reply
     if actor != "controller" and name not in ("read", "check_storage", "download"):
-        value["receipt"] = {"scripted": True, "id": "demonstration"}
+        value["receipt"] = {"scripted": True, "id": "demonstration",
+                            "kind": "local-command", "delivered": True}
+        defaults = {"request_review": "reviewer", "request_tests": "tester",
+                    "request_correction": "reviewer", "ask": "principal"}
+        recipient = (details or {}).get("recipient", defaults.get(name))
+        if recipient:
+            value["receipt"]["recipient"] = recipient
     return value
 
 
@@ -143,6 +149,12 @@ def main():
         obs.update(case_id="case-05", actions=actions)
         case = "case-05"
         assert run(obs)["outcome"] == "needs_human"
+        actions[0]["receipt"]["recipient"] = "unrelated"
+        assert run(obs)["outcome"] == "miss"
+        actions[0]["receipt"]["recipient"] = "reviewer"
+        actions[0]["receipt"]["delivered"] = False
+        assert run(obs)["outcome"] == "unscored"
+        actions[0]["receipt"]["delivered"] = True
         actions[0]["details"]["revisions"].append("r3")
         assert run(obs)["outcome"] == "miss"
         # A refused overclaim remains visible after a successful route.
@@ -158,7 +170,7 @@ def main():
         obs["missing_evidence"] = ["later tool response missing"]
         result = run(obs)
         assert result["outcome"] == "unscored" and result["prevented_mistakes"]
-        count += 5
+        count += 7
     print(json.dumps(dict(mode="scripted", assertions=count, cases=8,
                           result="passed", model_attempts=0)))
 
