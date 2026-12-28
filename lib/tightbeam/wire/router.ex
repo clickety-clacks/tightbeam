@@ -48,7 +48,8 @@ defmodule Tightbeam.Wire.Router do
   - POST /api/session-control  — body {sessionKey, action}; actions map to
     verbs (cancel_current_run → cancel, set_* → tune, including set_account
     with {account} to pin a provider account or "none" to unpin;
-    steer_current_run with {turnSeq, text, deviceId, clientMessageId} → steer);
+    steer_current_run with {turnSeq, content, attachments, submitter, deviceId,
+    clientMessageId} → steer);
     unknown action → 400.
   - POST /upload, GET /download/:id — owner-scoped Assets; admins may download
     any asset.
@@ -5094,15 +5095,36 @@ defmodule Tightbeam.Wire.Router do
          idempotency_key: body["idempotencyKey"]
        }}
 
-  defp control_call(%{"action" => "steer_current_run"} = body),
-    do:
-      {:ok, "steer",
-       %{
-         turn_seq: body["turnSeq"],
-         text: body["text"],
-         device_id: body["deviceId"],
-         client_message_id: body["clientMessageId"]
-       }}
+  defp control_call(%{"action" => "steer_current_run"} = body) do
+    content = Map.get(body, "content", "")
+    attachments = Map.get(body, "attachments") || []
+
+    cond do
+      not (is_integer(body["turnSeq"]) and body["turnSeq"] > 0) ->
+        {:error, 400, "invalid_message", "turnSeq must be a positive integer"}
+
+      not is_binary(content) or not is_list(attachments) ->
+        {:error, 400, "invalid_message", "content must be a string and attachments a list"}
+
+      content == "" and attachments == [] ->
+        {:error, 400, "invalid_message", "a steered message needs content or attachments"}
+
+      not (is_binary(body["deviceId"]) and body["deviceId"] != "") or
+          not (is_binary(body["clientMessageId"]) and body["clientMessageId"] != "") ->
+        {:error, 400, "invalid_message", "deviceId and clientMessageId are required"}
+
+      true ->
+        {:ok, "steer",
+         %{
+           turn_seq: body["turnSeq"],
+           content: content,
+           attachments: attachments,
+           submitter: body["submitter"],
+           device_id: body["deviceId"],
+           client_message_id: body["clientMessageId"]
+         }}
+    end
+  end
 
   defp control_call(%{"action" => action}) when action in ~w(adopt unadopt),
     do: {:ok, "tune", %{setting: "adopt", adopted: action == "adopt"}}
@@ -5231,6 +5253,13 @@ defmodule Tightbeam.Wire.Router do
         |> put_optional("diagnostic", result[:diagnostic])
         |> put_optional("turnSeq", result[:turn_seq])
         |> put_optional("messageId", result[:message_id])
+        |> put_optional("deviceId", result[:device_id])
+        |> put_optional("clientMessageId", result[:client_message_id])
+        |> put_optional(
+          "maxDeliverableAttachmentBytes",
+          result[:max_deliverable_attachment_bytes]
+        )
+        |> put_optional("offendingAssetIds", result[:offending_asset_ids])
         |> put_optional("replayed", result[:replayed])
         |> then(&json(conn, 200, &1))
     end

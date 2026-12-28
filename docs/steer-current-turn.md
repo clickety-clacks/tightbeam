@@ -55,11 +55,20 @@ records it in the transcript itself, once, after the adapter answers
 
 `GET /api/session-status?sessionKey=<key>` adds two fields:
 
-- `capabilities.steerCurrentRun`: `{"supported": true}`, or
-  `{"supported": false, "reason": "..."}` when the flag is off, the harness is
-  not enabled, or the session's running adapter did not advertise steering.
-  A gateway without this feature omits the field; treat that as unsupported.
+- `capabilities.steerCurrentRun`: `{"supported": true, "attachmentsSupported":
+  true}`, or `{"supported": false, "attachmentsSupported": false, "reason":
+  "..."}` when the flag is off, the harness is not enabled, or the session's
+  running adapter did not advertise steering. A gateway without this feature
+  omits the field; treat an omitted field as unavailable.
 - `run.turnSeq`: the sequence of the turn now running, or `null`.
+
+The `_session/steering` request takes the same ACP content blocks as
+`session/prompt`, and each pinned adapter converts them with its prompt
+conversion: `promptToClaude` (claude-agent-acp `v1/steering.js`),
+`buildPromptItems` into `turn/steer` input (codex-acp `CodexAcpClient.ts`) and
+`promptToPiMessage` with images (pi-acp `dist/index.js`). Every adapter that
+steers therefore carries the full message, and `attachmentsSupported` is true
+wherever `supported` is.
 
 Firehose carries the change as usual: `turn.started` and `turn.ended` for the
 running turn, and `message.created` for a steered message.
@@ -73,32 +82,56 @@ running turn, and `message.created` for a steered message.
   "sessionKey": "<key>",
   "action": "steer_current_run",
   "turnSeq": 42,
-  "text": "Use the staging database instead.",
+  "content": "Use the staging database instead.",
   "deviceId": "<device>",
-  "clientMessageId": "<client message id>"
+  "clientMessageId": "<client message id>",
+  "attachments": [{"assetId": "...", "filename": "...", "mimeType": "...", "size": 1}],
+  "submitter": {"identity": "...", "displayName": "..."}
 }
 ```
 
-The reply uses the session-control envelope (`ok`, `sessionKey`, `action`,
-`status`, and on refusal `code` and `message`):
+`attachments` and `submitter` are optional, and `content` may be empty when
+there are attachments. They are read and checked as for an ordinary post:
+attachment references are validated the same way (including
+`attachment_over_limit` with `maxDeliverableAttachmentBytes` and
+`offendingAssetIds`), images ride as image blocks, other files are staged and
+labelled, and the harness receives the same `[from ...]` sender line.
+
+A malformed request (no positive `turnSeq`, no content and no attachments, a
+missing `deviceId` or `clientMessageId`) answers HTTP 400 `invalid_message`, as
+other session-control validation does. Otherwise the reply uses the
+session-control envelope (`ok`, `sessionKey`, `action`, `status`, and on
+refusal `code` and `message`):
 
 | Outcome | `ok` | `code` | Meaning |
 |---|---|---|---|
-| Accepted | `true` | — | The running adapter answered that it injected the message. Carries `turnSeq` and the transcript `messageId`. |
-| Replay | `true` | — | The same `deviceId` and `clientMessageId` were steered before. Returns that outcome with `replayed: true`; nothing is sent again. |
+| Accepted | `true` | — | The running adapter answered that it injected the message. Carries `turnSeq`, the transcript `messageId`, `deviceId` and `clientMessageId`. |
+| Replay | `true` | — | The same `deviceId` and `clientMessageId` were accepted before with the same turn, content and attachments. Returns that receipt with `replayed: true`; nothing is sent again. |
+| Conflict | `false` | `client_message_conflict` | The IDs already name a different message. Nothing was sent. |
 | Not enabled or not supported | `false` | `steer_unsupported` | The flag is off, or the running adapter cannot steer. Nothing was sent. |
-| Turn not running | `false` | `turn_not_current` | `turnSeq` is not the running turn, the turn ended first, or the adapter found no running turn. Nothing was delivered. |
-| Refused | `false` | `steer_failed` | The adapter or provider refused the request. Nothing was delivered. A `diagnostic` names the reply. |
-| Unknown | `false` | `steer_unconfirmed` | The request was sent but no definite answer came back, for example because the adapter exited. It may have been delivered: do not send it again automatically. |
-| Not recorded | `false` | `steer_unrecorded` | The harness accepted the message but its transcript record failed. |
-| Invalid | `false` | `invalid_message` | `turnSeq`, `text`, `deviceId` or `clientMessageId` is missing, or the IDs already name a message that was not steered. |
+| Attachments not carried | `false` | `steer_attachments_unsupported` | The message has attachments and the running adapter cannot carry them. Nothing was sent; the text is not sent alone. |
+| Turn ended | `false` | `steer_turn_ended` | `turnSeq` is not the running turn, the turn ended first, or the adapter answered `promptRequired` (no running turn). Nothing was delivered. |
+| Refused | `false` | `steer_rejected` | The request was never written to the adapter, or the adapter refused it while validating it (JSON-RPC invalid request, method not found or invalid params). Nothing was delivered. A `diagnostic` names the reply. |
+| Uncertain | `false` | `steer_delivery_uncertain` | The request was written and no definite answer came back: the adapter or its connection died, or it answered anything other than `injected` or `promptRequired`. pi-acp 0.0.36 and codex-acp 2.18.0 answer `outcome: "failed"` for any exception after dispatch, so a bare `failed` is uncertain too. The message may have been delivered. Nothing is resent, queued or recorded. |
 
 A refusal never stops the turn, queues the message or sends it as a new prompt.
+Retrying an uncertain steer with the same IDs sends it again, because nothing
+was recorded for it.
+
+### Command line
+
+`tightbeam steer --session <key> --turn <turnSeq> --text <message>` sends a
+text-only steer through the same gateway path. `--device-id` and
+`--client-message-id` make a retry idempotent; without them each call is a new
+message. The caller must own the session or be an administrator, the same reach
+as the session-control route.
 
 ### Transcript
 
 A steered message is an ordinary `role: "user"` message with the sender,
-`deviceId` and `clientMessageId` of the request. Its `turnSeq` is the turn it
-joined, read through the `steered_messages` link table, in transcript reads and
-in its `message.created` notice. The harness receives the text with the same
-`[from ...]` line as a post.
+submitter, attachments, `deviceId` and `clientMessageId` of the request, and
+the `messageId` the receipt returned. Its `turnSeq` is the turn it joined, read
+through the `steered_messages` link table, in transcript reads and in its
+`message.created` notice (`op: "upsert"`). The message, its link and its
+Firehose notice are written in one ledger transaction, only after the adapter
+answered `injected`. It does not become the turn's initiating message.

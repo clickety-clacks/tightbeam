@@ -39,24 +39,38 @@ defmodule Tightbeam.Harness.SessionSteering do
   end
 
   @doc """
+  Whether a steer carries the full message an ordinary post does. The
+  extension takes the same ACP content blocks as `session/prompt`, so text,
+  inline images and the labels of staged files ride unchanged.
+  """
+  @spec attachments_supported?() :: boolean()
+  def attachments_supported?, do: true
+
+  @doc """
   Classify the adapter's answer.
 
   `:injected` is the only acceptance. `:no_running_turn` means the adapter found
   no turn to join and consumed nothing. `{:failed, detail}` is a definite
-  refusal: nothing was delivered. `{:unconfirmed, detail}` means the request
-  may have reached the harness and no definite answer came back.
+  refusal before execution: nothing was delivered. `{:unconfirmed, detail}`
+  means the request may have reached the harness and no definite answer came
+  back.
+
+  A bare `outcome: "failed"` is not a refusal: pi-acp 0.0.36 and codex-acp
+  2.18.0 answer it for every exception after dispatch, including a lost
+  downstream RPC. Only JSON-RPC errors the ACP SDK raises while validating the
+  request (method not found, invalid request, invalid params) are definite.
   """
   @spec outcome({:ok, term()} | {:error, term()}) ::
           :injected | :no_running_turn | {:failed, term()} | {:unconfirmed, term()}
   def outcome({:ok, %{"outcome" => "injected"}}), do: :injected
   def outcome({:ok, %{"outcome" => "promptRequired"}}), do: :no_running_turn
-  def outcome({:ok, %{"outcome" => "failed"} = reply}), do: {:failed, reply}
 
-  # promptRequired was requested, so any other answer (startedNewTurn included)
-  # is not an injection into the running turn, and may still have delivered it.
-  def outcome({:ok, reply}), do: {:unconfirmed, {:unexpected_steering_reply, reply}}
+  # promptRequired was requested, so any other answer (failed and
+  # startedNewTurn included) may still have delivered the message.
+  def outcome({:ok, reply}), do: {:unconfirmed, {:steering_reply, reply}}
 
-  # A JSON-RPC error object is the adapter refusing the request.
-  def outcome({:error, %{"code" => _} = error}), do: {:failed, error}
+  def outcome({:error, %{"code" => code} = error}) when code in [-32_601, -32_600, -32_602],
+    do: {:failed, error}
+
   def outcome({:error, other}), do: {:unconfirmed, other}
 end

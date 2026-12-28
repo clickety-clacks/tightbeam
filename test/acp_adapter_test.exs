@@ -803,6 +803,11 @@ defmodule Tightbeam.Acp.AdapterTest do
         if (failMode === "steering-refuse") {
           return send({ id: m.id, error: { code: -32602, message: "Invalid params" } });
         }
+        // pi-acp 0.0.36 and codex-acp 2.18.0 answer this for any exception
+        // after dispatch, including a lost downstream call.
+        if (failMode === "steering-failed") {
+          return send({ id: m.id, result: { outcome: "failed" } });
+        }
         const held = heldPrompt;
         if (failMode === "steering" && held && held.sid === m.params.sessionId) {
           heldPrompt = null;
@@ -1269,6 +1274,24 @@ defmodule Tightbeam.Acp.AdapterTest do
 
       Tightbeam.Acp.Conn.notify(Adapter.conn(refusing), "test/release", %{})
       assert {:ok, _} = Task.await(refused_turn)
+    end
+
+    test "a bare failed answer is uncertain, not a refusal" do
+      {adapter, capture_path} = start_adapter(fail_mode: "steering-failed")
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+      turn =
+        Task.async(fn ->
+          Adapter.prompt(adapter, "sess-1", "hold for steering", session_key: "s", turn_seq: 5)
+        end)
+
+      await_captured(capture_path, "session/prompt")
+
+      assert {:error, {:steer_unconfirmed, {:steering_reply, %{"outcome" => "failed"}}}} =
+               Adapter.steer(adapter, "sess-1", 5, "maybe")
+
+      Tightbeam.Acp.Conn.notify(Adapter.conn(adapter), "test/release", %{})
+      assert {:ok, _} = Task.await(turn)
     end
 
     test "an adapter that does not advertise the extension is reported unsupported" do

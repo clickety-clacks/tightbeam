@@ -126,6 +126,20 @@
       },
       "exactlyOne": [["all", "messageId", "handle"]]
     },
+    "steer": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": ["message.created"],
+      "strict": true,
+      "params": {
+        "sessionKey": {"type": "string", "flag": "session", "required": true},
+        "turnSeq": {"type": "integer", "flag": "turn", "required": true},
+        "content": {"type": "string", "flag": "text", "required": true},
+        "deviceId": {"type": "string", "flag": "device-id"},
+        "clientMessageId": {"type": "string", "flag": "client-message-id"}
+      }
+    },
     "user-accounts": {
       "surface": "cli",
       "callers": ["session", "organization"],

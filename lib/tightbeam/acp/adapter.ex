@@ -488,10 +488,11 @@ defmodule Tightbeam.Acp.Adapter do
   Returns `{:ok, :injected}` only when the adapter answered that it injected the
   message. Errors: `{:steer_unsupported, reason}`, `:turn_not_current` (nothing
   was sent, or the adapter found no running turn), `{:steer_failed, detail}` (a
-  definite refusal; nothing delivered) and `{:steer_unconfirmed, detail}` (it
-  may have been delivered).
+  definite refusal: the request was never written, or the adapter rejected it
+  while validating it) and `{:steer_unconfirmed, detail}` (it may have been
+  delivered).
   """
-  @spec steer(adapter(), String.t(), pos_integer(), String.t()) ::
+  @spec steer(adapter(), String.t(), pos_integer(), String.t() | [map()]) ::
           {:ok, :injected} | {:error, term()}
   def steer(adapter, session_id, turn_seq, text) do
     case call(adapter, {:steer, session_id, turn_seq, text}, :infinity) do
@@ -1839,9 +1840,10 @@ defmodule Tightbeam.Acp.Adapter do
         Process.exit(worker, :kill)
         {:reply, {:error, {:steer_failed, {:acp_request_not_dispatched, reason}}}, state}
 
-      {:DOWN, ^conn_monitor, :process, _pid, _reason} ->
+      # The connection died without saying whether the bytes were written.
+      {:DOWN, ^conn_monitor, :process, _pid, reason} ->
         Process.exit(worker, :kill)
-        {:reply, {:error, {:steer_failed, {:acp_request_not_dispatched, :closed}}}, state}
+        {:reply, {:error, {:steer_unconfirmed, {:connection_down, reason}}}, state}
     end
   end
 

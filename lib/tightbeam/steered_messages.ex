@@ -30,22 +30,30 @@ defmodule Tightbeam.SteeredMessages do
   end
 
   @doc """
-  The steered message an earlier request with this device and client message
-  ID recorded, as `%{message_id, turn_seq}`, or nil.
+  The message this device and client message ID already name in the session,
+  as `%{message_id, turn_seq, content, attachments}`, or nil. `turn_seq` is nil
+  when the message was not steered.
   """
   @spec find(DB.server(), String.t(), String.t(), String.t()) :: map() | nil
   def find(db, session_key, device_id, client_message_id) do
     case DB.query(
            db,
            """
-           SELECT m.id, s.turnSeq
+           SELECT m.id, s.turnSeq, m.content, m.attachments
            FROM messages AS m
            LEFT JOIN steered_messages AS s ON s.messageId = m.id
            WHERE m.sessionKey = ?1 AND m.deviceId = ?2 AND m.clientMessageId = ?3
            """,
            [session_key, device_id, client_message_id]
          ) do
-      {:ok, [[message_id, turn_seq]]} -> %{message_id: message_id, turn_seq: turn_seq}
+      {:ok, [[message_id, turn_seq, content, attachments]]} ->
+        %{
+          message_id: message_id,
+          turn_seq: turn_seq,
+          content: content,
+          attachments: if(attachments, do: JSON.decode!(attachments), else: [])
+        }
+
       {:ok, []} -> nil
       {:error, error} -> raise error
     end
@@ -60,9 +68,11 @@ defmodule Tightbeam.SteeredMessages do
     DB.transaction(db, fn txn ->
       {:appended, message} =
         Projection.append_in_txn(txn, %{
+          id: input.id,
           session_key: session_key,
           role: "user",
           content: input.content,
+          attachments: input.attachments,
           sender: input.sender,
           submitter: input[:submitter],
           device_id: input.device_id,
