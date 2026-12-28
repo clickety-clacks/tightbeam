@@ -1,9 +1,11 @@
 # Standalone regression journey for the runner's own credential lifecycle.
 # The CLI credential writer is synthetic; no provider or real sign-in is used.
 root = Path.expand("../..", __DIR__)
+
 Kernel.ParallelCompiler.compile(
   Enum.map(~w(e2e harnesses model_source sandbox), &Path.join(root, "e2e/support/#{&1}.ex"))
 )
+
 ExUnit.start()
 
 defmodule Tightbeam.E2E.ClaudeWritebackCheck do
