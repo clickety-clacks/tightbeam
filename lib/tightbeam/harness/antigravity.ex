@@ -43,6 +43,7 @@ defmodule Tightbeam.Harness.Antigravity do
     do:
       {:unsupported,
        "Antigravity ACP documents no steering acceptance reply, so steering is unverified"}
+
   @impl true
   def install_package, do: "agy"
   @impl true

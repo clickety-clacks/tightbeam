@@ -19,31 +19,8 @@ defmodule Tightbeam.SteeredMessages do
   projection reads this table's `turnSeq` as the message's `turnSeq`.
   """
 
-  alias Tightbeam.{DB, Projection}
+  alias Tightbeam.DB
   alias Tightbeam.DB.Txn
-  alias Tightbeam.Firehose.Publisher
-
-  @ddl """
-  CREATE TABLE IF NOT EXISTS steer_requests (
-    sessionKey      TEXT NOT NULL,
-    deviceId        TEXT NOT NULL,
-    clientMessageId TEXT NOT NULL,
-    turnSeq         INTEGER NOT NULL REFERENCES turns(seq),
-    messageId       TEXT NOT NULL,
-    request         TEXT NOT NULL,
-    state           TEXT NOT NULL CHECK (state IN ('dispatching', 'injected', 'recorded')),
-    createdAt       INTEGER NOT NULL CHECK (createdAt >= 0),
-    PRIMARY KEY (sessionKey, deviceId, clientMessageId)
-  );
-  CREATE UNIQUE INDEX IF NOT EXISTS steer_requests_message ON steer_requests (messageId);
-  CREATE INDEX IF NOT EXISTS steer_requests_turn ON steer_requests (turnSeq);
-  """
-
-  @spec ensure_schema(DB.server()) :: :ok
-  def ensure_schema(db) do
-    {:ok, :ok} = DB.transaction(db, fn txn -> Txn.exec(txn, @ddl) end)
-    :ok
-  end
 
   @doc "The steer request that holds this client identity, or nil."
   @spec existing(DB.server(), map()) :: map() | nil
@@ -114,39 +91,23 @@ defmodule Tightbeam.SteeredMessages do
     do: transition(db, input, "UPDATE steer_requests SET state = 'injected'")
 
   @doc """
-  Record an injected message in the transcript under its reserved message ID,
-  mark the request recorded and queue its canonical `message.created` notice,
-  all in one transaction.
+  Mark the injected request recorded once its message `message_id` is in the
+  transcript. The caller appends the message and queues its notice in the same
+  transaction.
   """
-  @spec record(DB.server(), map()) :: {:ok, String.t()} | {:error, term()}
-  def record(db, %{session_key: session_key} = input) do
-    DB.transaction(db, fn txn ->
-      {:appended, message} =
-        Projection.append_in_txn(txn, %{
-          id: input.id,
-          session_key: session_key,
-          role: "user",
-          content: input.content,
-          attachments: input.attachments,
-          sender: input.sender,
-          submitter: input[:submitter],
-          device_id: input.device_id,
-          client_message_id: input.client_message_id
-        })
+  @spec mark_recorded_in_txn(Txn.t(), map(), String.t()) :: :ok
+  def mark_recorded_in_txn(txn, input, message_id) do
+    Txn.q(
+      txn,
+      """
+      UPDATE steer_requests SET state = 'recorded'
+      WHERE sessionKey = ?1 AND deviceId = ?2 AND clientMessageId = ?3
+        AND state = 'injected' AND messageId = ?4
+      """,
+      [input.session_key, input.device_id, input.client_message_id, message_id]
+    )
 
-      Txn.q(
-        txn,
-        """
-        UPDATE steer_requests SET state = 'recorded'
-        WHERE sessionKey = ?1 AND deviceId = ?2 AND clientMessageId = ?3
-          AND state = 'injected' AND messageId = ?4
-        """,
-        [session_key, input.device_id, input.client_message_id, message.id]
-      )
-
-      :ok = Publisher.message_in_txn(txn, session_key, message)
-      message.id
-    end)
+    :ok
   end
 
   @doc "Whether a steer request holds this client identity."

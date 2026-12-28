@@ -28,6 +28,7 @@ defmodule Tightbeam.Acp.Adapter do
   # Residency calls queue behind handle_continue while ACP boots. A healthy
   # adapter can take longer than any fixed boot budget; its exit resolves calls.
   @boot_boundary_timeout :infinity
+  @steering_key {__MODULE__, :steering}
   # A prompt waits until the harness finishes it. Only a caller that passes an
   # explicit `:timeout` gets an absolute deadline; only the owning connection
   # may escalate after that cancellation fails.
@@ -465,14 +466,32 @@ defmodule Tightbeam.Acp.Adapter do
   reply by the harness plugin: `{:supported, protocol}` or
   `{:unsupported, reason}`.
   """
+  #
+  # The adapter publishes the answer in its own process dictionary when it
+  # negotiates, so reading it sends the process nothing: a status read neither
+  # waits behind the adapter's mailbox nor reaches a process that is not an
+  # adapter. A process that has published nothing has not negotiated steering.
   @spec steering(adapter()) ::
           {:supported, module()} | {:unsupported, String.t()} | {:error, term()}
   def steering(adapter) do
-    GenServer.call(adapter, :steering, @boot_boundary_timeout)
-  rescue
-    reason -> {:error, {:adapter_unavailable, unavailable_reason(reason)}}
-  catch
-    :exit, reason -> {:error, {:adapter_unavailable, unavailable_reason(reason)}}
+    pid = if is_pid(adapter), do: adapter, else: GenServer.whereis(adapter)
+
+    case is_pid(pid) and Process.info(pid, {:dictionary, @steering_key}) do
+      {{:dictionary, @steering_key}, {kind, _} = answer}
+      when kind in [:supported, :unsupported] ->
+        answer
+
+      {{:dictionary, @steering_key}, :undefined} ->
+        {:error, :steering_not_negotiated}
+
+      _ ->
+        {:error, {:adapter_unavailable, :noproc}}
+    end
+  end
+
+  defp publish_steering(answer) do
+    Process.put(@steering_key, answer)
+    answer
   end
 
   @doc """
@@ -726,7 +745,10 @@ defmodule Tightbeam.Acp.Adapter do
     end
     |> case do
       {:ok, %{"protocolVersion" => 1} = initialize} ->
-        state = %{state | steering: adapter_harness(harness).live_steering(initialize)}
+        state = %{
+          state
+          | steering: publish_steering(adapter_harness(harness).live_steering(initialize))
+        }
 
         state =
           if preserve_native_policy do
@@ -1252,8 +1274,6 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp session_call(:conn, _from, state), do: {:reply, state.conn, state}
 
-  defp session_call(:steering, _from, state), do: {:reply, state.steering, state}
-
   defp session_call({:steer, sid, turn_seq, text}, from, state) do
     case {state.steering, state.prompts[sid]} do
       {{:unsupported, reason}, _prompt} ->
@@ -1701,6 +1721,7 @@ defmodule Tightbeam.Acp.Adapter do
       request_id: nil,
       turn_seq: Keyword.get(opts, :turn_seq)
     }
+
     state = put_in(state.prompts[sid], prompt)
 
     receive do

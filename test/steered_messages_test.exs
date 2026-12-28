@@ -56,7 +56,21 @@ defmodule Tightbeam.SteeredMessagesTest do
     :ok = SteeredMessages.release(ctx.db, ctx.request)
     assert %{state: "injected"} = SteeredMessages.existing(ctx.db, ctx.request)
 
-    assert {:ok, "s_steered"} = SteeredMessages.record(ctx.db, ctx.request)
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               {:appended, message} =
+                 Projection.append_in_txn(txn, %{
+                   id: ctx.request.id,
+                   session_key: ctx.request.session_key,
+                   role: "user",
+                   content: ctx.request.content,
+                   device_id: ctx.request.device_id,
+                   client_message_id: ctx.request.client_message_id
+                 })
+
+               SteeredMessages.mark_recorded_in_txn(txn, ctx.request, message.id)
+             end)
+
     assert %{state: "recorded"} = SteeredMessages.existing(ctx.db, ctx.request)
 
     assert {:ok, [["use staging", "d1", "c1"]]} =

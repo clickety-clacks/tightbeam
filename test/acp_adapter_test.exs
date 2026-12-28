@@ -1194,7 +1194,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
   describe "steering the running turn" do
     test "a steer joins the turn its prompt was dispatched for and that turn carries on" do
-      {adapter, capture_path} = start_adapter(fail_mode: "steering")
+      {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "steering")
       assert {:supported, Tightbeam.Harness.SessionSteering} = Adapter.steering(adapter)
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
 
@@ -1223,7 +1223,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     end
 
     test "a steer for another turn, or with no turn in flight, sends nothing" do
-      {adapter, capture_path} = start_adapter(fail_mode: "steering")
+      {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "steering")
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
 
       assert {:error, :turn_not_current} = Adapter.steer(adapter, "sess-1", 7, "too early")
@@ -1246,7 +1246,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     end
 
     test "the adapter's own no-running-turn answer and its refusals are not acceptance" do
-      {idle, idle_capture} = start_adapter(fail_mode: "steering-idle")
+      {idle, idle_capture} = start_adapter(harness: :codex, fail_mode: "steering-idle")
       assert {:ok, "sess-1"} = Adapter.new_session(idle, nil, "/tmp", [], "guidance")
 
       idle_turn =
@@ -1259,7 +1259,7 @@ defmodule Tightbeam.Acp.AdapterTest do
       Tightbeam.Acp.Conn.notify(Adapter.conn(idle), "test/release", %{})
       assert {:ok, _} = Task.await(idle_turn)
 
-      {refusing, refusing_capture} = start_adapter(fail_mode: "steering-refuse")
+      {refusing, refusing_capture} = start_adapter(harness: :codex, fail_mode: "steering-refuse")
       assert {:ok, "sess-1"} = Adapter.new_session(refusing, nil, "/tmp", [], "guidance")
 
       refused_turn =
@@ -1277,7 +1277,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     end
 
     test "a bare failed answer is uncertain, not a refusal" do
-      {adapter, capture_path} = start_adapter(fail_mode: "steering-failed")
+      {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "steering-failed")
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
 
       turn =
@@ -1294,8 +1294,29 @@ defmodule Tightbeam.Acp.AdapterTest do
       assert {:ok, _} = Task.await(turn)
     end
 
+    test "Claude reports steering unsupported even where its adapter advertises it" do
+      {adapter, capture_path} = start_adapter(fail_mode: "steering")
+      assert {:unsupported, reason} = Adapter.steering(adapter)
+      assert reason =~ "already ending"
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+      turn =
+        Task.async(fn ->
+          Adapter.prompt(adapter, "sess-1", "hold for steering", session_key: "s", turn_seq: 9)
+        end)
+
+      await_captured(capture_path, "session/prompt")
+
+      assert {:error, {:steer_unsupported, _reason}} =
+               Adapter.steer(adapter, "sess-1", 9, "not sent")
+
+      refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "_session/steering"))
+      Tightbeam.Acp.Conn.notify(Adapter.conn(adapter), "test/release", %{})
+      assert {:ok, _} = Task.await(turn)
+    end
+
     test "an adapter that does not advertise the extension is reported unsupported" do
-      {adapter, capture_path} = start_adapter()
+      {adapter, capture_path} = start_adapter(harness: :codex)
       assert {:unsupported, _reason} = Adapter.steering(adapter)
 
       assert {:error, {:steer_unsupported, _reason}} =

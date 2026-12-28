@@ -59,7 +59,8 @@ records it in the transcript itself, once, after the adapter answers
 
 - `capabilities.steerCurrentRun`: `{"supported": true, "attachmentsSupported":
   true}`, or `{"supported": false, "attachmentsSupported": false, "reason":
-  "..."}` when the harness is not enabled, no adapter is running, or the
+  "..."}` when the harness is not enabled, no adapter is running or it has not
+  finished starting, or the
   session's running adapter did not advertise steering. A gateway without this feature
   omits the field; treat an omitted field as unavailable.
 - `run.turnSeq`: the sequence of the turn now running, or `null`.

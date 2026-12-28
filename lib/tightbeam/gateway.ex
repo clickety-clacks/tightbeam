@@ -5382,12 +5382,36 @@ defmodule Tightbeam.Gateway do
   # the message may have arrived.
   defp steer_accepted(db, request, replayed) do
     if not replayed, do: :ok = SteeredMessages.mark_injected(db, request)
-    {:ok, message_id} = SteeredMessages.record(db, request)
+    {:ok, message_id} = record_steered_message(db, request)
     steer_receipt(message_id, request, replayed)
   rescue
     error ->
       Logger.error("steered message is not recorded yet: #{inspect(error.__struct__)}")
       steer_refusal({:steer_unconfirmed, :delivered_not_recorded})
+  end
+
+  # The injected message enters the transcript under its reserved ID, its
+  # request is marked recorded and its message.created notice is queued, all in
+  # one transaction.
+  defp record_steered_message(db, %{session_key: session_key} = request) do
+    DB.transaction(db, fn txn ->
+      {:appended, message} =
+        Projection.append_in_txn(txn, %{
+          id: request.id,
+          session_key: session_key,
+          role: "user",
+          content: request.content,
+          attachments: request.attachments,
+          sender: request.sender,
+          submitter: request[:submitter],
+          device_id: request.device_id,
+          client_message_id: request.client_message_id
+        })
+
+      :ok = SteeredMessages.mark_recorded_in_txn(txn, request, message.id)
+      :ok = Tightbeam.Firehose.Publisher.message_in_txn(txn, session_key, message)
+      message.id
+    end)
   end
 
   # Attachments ride only where the running adapter carries the full message.
@@ -5400,6 +5424,9 @@ defmodule Tightbeam.Gateway do
 
       {:unsupported, reason} ->
         steer_refusal({:steer_unsupported, reason})
+
+      {:error, :steering_not_negotiated} ->
+        steer_refusal({:steer_unsupported, "the running adapter has not negotiated steering"})
 
       {:error, reason} ->
         steer_refusal({:steer_unconfirmed, reason})
