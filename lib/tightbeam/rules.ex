@@ -868,7 +868,7 @@ defmodule Tightbeam.Rules do
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
   def resolve_notice_in_txn(%DB.Txn{} = txn, rule, call) do
-    case RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule)) do
+    case resolve_notice(txn, call, rule) do
       {:ok, resolved} ->
         {:ok,
          Map.put(resolved, :rule_provenance, %{
@@ -1235,6 +1235,19 @@ defmodule Tightbeam.Rules do
     Enum.any?(rule.conditions, fn condition ->
       domain in RuleRuntime.predicate_row_domains(condition.fact)
     end)
+  end
+
+  defp resolve_notice(db, call, rule) do
+    bindings = notice_bindings(db, call, rule)
+
+    prompt_overrides =
+      case {row_commit_value(db, call, "condition_fact.kind"),
+            bindings.decision_request_resolver_session} do
+        {"decision-request-lifecycle", nil} -> %{decision_request_resolver_session: "none"}
+        _ -> %{}
+      end
+
+    RailRemedy.resolve_notice(db, rule.notice, bindings, prompt_overrides)
   end
 
   defp notice_bindings(db, call, rule) do
@@ -2024,7 +2037,7 @@ defmodule Tightbeam.Rules do
   end
 
   defp effect_recipient_entries(rail, "notice", db, call) do
-    case RailRemedy.resolve_notice(db, rail.notice, notice_bindings(db, call, rail)) do
+    case resolve_notice(db, call, rail) do
       {:ok, %{bound_session: key}} when is_binary(key) ->
         [{key, session_archetype(db, key)}]
 
