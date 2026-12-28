@@ -363,6 +363,7 @@ defmodule Tightbeam.StateResources do
   @item_complex_types %{
     {"wakes", "waitOn"} => :json,
     {"work items", "waiting"} => :json,
+    {"work items", "plan"} => :json,
     {"work items", "activeTurnSeqs"} => {:array, :positive_integer, :preserve},
     {"work items", "holders"} => {:array, :string, :sort},
     {"work items", "attestCounts"} => :json,
@@ -509,6 +510,7 @@ defmodule Tightbeam.StateResources do
           ]
         )
         |> Enum.map(&work_item_query_row/1)
+        |> then(&Tightbeam.WorkItemPlans.attach_many(txn, &1))
         |> then(&attach_work_item_summaries(txn, &1, selection, call))
         |> attach_active_turns(
           fn sql, params -> observed_query(txn, principal, sql, params) end,
@@ -592,6 +594,7 @@ defmodule Tightbeam.StateResources do
            rows =
              page.rows
              |> Enum.map(&work_item_query_row/1)
+        |> then(&Tightbeam.WorkItemPlans.attach_many(txn, &1))
              |> then(&WorkItemSummary.attach_many(txn, &1))
              |> attach_active_turns(query, Map.get(call, :include_active_turn, false))
 
@@ -2024,6 +2027,16 @@ defmodule Tightbeam.StateResources do
       end)
       |> then(&append_in_filter(where, params, "wi.isBug", &1))
 
+    {where, params} = Enum.reduce(Map.get(filters, "q", []), {where, params}, fn q, {where, params} ->
+      Enum.reduce(String.split(q, ~r/\s+/, trim: true), {where, params}, fn word, {where, params} ->
+        {where <> " AND (instr(lower(wi.id),lower(?)) > 0 OR instr(lower(wi.title),lower(?)) > 0 " <>
+          "OR EXISTS (SELECT 1 FROM work_item_bodies b WHERE b.workItemId=wi.id AND instr(lower(b.body),lower(?)) > 0) " <>
+          "OR EXISTS (SELECT 1 FROM work_item_plans p, json_each(p.document,'$.steps') step WHERE p.workItemId=wi.id AND instr(lower(json_extract(step.value,'$.title')),lower(?)) > 0) " <>
+          "OR EXISTS (SELECT 1 FROM assignments a JOIN memento_current m ON m.recordKind='assignment' AND m.recordId=a.id WHERE a.workItemId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0))",
+          params ++ List.duplicate(word, 5)}
+      end)
+    end)
+
     holder_keys = Map.get(filters, "holderKey", [])
 
     if holder_keys == [] do
@@ -2854,8 +2867,10 @@ defmodule Tightbeam.StateResources do
   defp conditional_fields!("wakes", fields, _item),
     do: fields ++ ["waitOn"]
 
-  defp conditional_fields!("work items", fields, %{"activeTurnSeqs" => _}),
-    do: fields ++ ["activeTurnSeqs"]
+  defp conditional_fields!("work items", fields, item) do
+    fields = if Map.has_key?(item, "plan"), do: fields, else: List.delete(fields, "plan")
+    if Map.has_key?(item, "activeTurnSeqs"), do: fields ++ ["activeTurnSeqs"], else: fields
+  end
 
   defp conditional_fields!("artifacts", fields, %{"custody" => _}),
     do: fields ++ ["custody"]

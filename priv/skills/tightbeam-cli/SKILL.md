@@ -427,3 +427,12 @@ The saved prepared send and uncertain updates retain their original operation
 IDs and values during settlement; do not restate flags for execution/retry.
 These flags require a bundled Agent and Server release that supports mementos.
 Tightbeam does not add a search command or bypass the Agent for readback.
+
+`work-item-plan <id> --file <path>` (or `--plan '<json-or-null>'`) replaces an
+ordered plan. Use `--current <stepId>` / `--clear-current`, or `--step <id>` with
+`--title`, `--status pending|done|failed`, `--reason` and `--confirm '<references>'`
+for focused edits. Confirmation references contain only sourceType/sourceId;
+source types are attest, conditionFact and decisionRequest. The gateway resolves
+independent positive evidence on the same work item. Keep step IDs when reordering;
+a changed claim clears inherited confirmations. Plan edits use the existing
+work-item-update API and appear on work-item get/list and Firehose projections.

@@ -12,6 +12,7 @@ defmodule Tightbeam.WorkItemSummary do
   def attach_many(_db, []), do: []
 
   def attach_many(db, rows) when is_list(rows) do
+    rows = Tightbeam.WorkItemPlans.attach_many(db, rows)
     summaries = fields_many(db, Enum.map(rows, & &1.id))
 
     Enum.map(rows, fn row ->
@@ -29,6 +30,7 @@ defmodule Tightbeam.WorkItemSummary do
   def attach_handler_rows(_db, []), do: []
 
   def attach_handler_rows(db, rows) when is_list(rows) do
+    rows = Tightbeam.WorkItemPlans.attach_many(db, rows)
     summaries = fields_many(db, Enum.map(rows, & &1.id))
 
     Enum.map(rows, fn row ->

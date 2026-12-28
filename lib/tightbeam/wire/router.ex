@@ -238,7 +238,7 @@ defmodule Tightbeam.Wire.Router do
     work_items: %{
       resource: "work items",
       route: "work_items.collection",
-      filters: ~w(state ownerUserId createdBySession createdByUser isBug specRefName holderKey),
+      filters: ~w(state ownerUserId createdBySession createdByUser isBug specRefName holderKey q),
       order: ~w(createdAt id)
     },
     artifacts: %{
@@ -5631,7 +5631,7 @@ defmodule Tightbeam.Wire.Router do
     "work-item-reopen" => ~w(work_item_id)a,
     "work-item-trace" => ~w(work_item_id)a,
     "work-item-update" =>
-      ~w(work_item_id title is_bug priority spec_ref_name spec_ref_sha256 delivery_owner_session_key body clear_body)a
+      ~w(work_item_id title is_bug priority spec_ref_name spec_ref_sha256 delivery_owner_session_key body clear_body plan plan_patch)a
   }
 
   @param_keys CommandContract.override(@param_keys, @described, :param_keys)

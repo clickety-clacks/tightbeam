@@ -91,7 +91,8 @@ defmodule Tightbeam.WorkItems do
   def ensure_schema(db \\ Tightbeam.DB) do
     with :ok <- DB.execute(db, @ddl),
          :ok <- DB.execute(db, @priority_ddl),
-         :ok <- Tightbeam.WorkItemWaits.ensure_schema(db) do
+         :ok <- Tightbeam.WorkItemWaits.ensure_schema(db),
+         :ok <- Tightbeam.WorkItemPlans.ensure_schema(db) do
       :ok
     end
   end
@@ -657,10 +658,15 @@ defmodule Tightbeam.WorkItems do
 
       item ->
         result =
-          if Map.has_key?(params, :body) or Map.get(params, :clear_body, false) do
-            update_body_in_txn(txn, item, params)
-          else
-            update_metadata_in_txn(txn, item, params)
+          cond do
+            Tightbeam.WorkItemPlans.editing?(params) ->
+              case Tightbeam.WorkItemPlans.update_in_txn(txn, item, params) do
+                {:plan_updated, true} -> {:updated, fetch_in_txn(txn, item.id), true}
+                result -> result
+              end
+            Map.has_key?(params, :body) or Map.get(params, :clear_body, false) ->
+              update_body_in_txn(txn, item, params)
+            true -> update_metadata_in_txn(txn, item, params)
           end
 
         case result do

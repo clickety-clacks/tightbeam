@@ -1773,6 +1773,13 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             params.push(string_field("brief", brief));
             Ok(request(identity, "work-item-handoff", vec![], params))
         }
+        Command::WorkItemPlan { identity, work_item_id, edit } => {
+            let mut params = vec![string_field("workItemId", work_item_id)];
+            for (key, value) in edit.as_object().ok_or("invalid plan edit")? {
+                params.push(format!("{}:{}", serde_json::to_string(key).unwrap(), value));
+            }
+            Ok(request(identity, "work-item-update", vec![], params))
+        }
         Command::WorkItemUpdate {
             identity,
             work_item_id,
@@ -5328,6 +5335,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::AssignmentCommitRefCorrect { identity, .. }
         | Command::WorkItemCreate { identity, .. }
         | Command::WorkItemHandoff { identity, .. }
+        | Command::WorkItemPlan { identity, .. }
         | Command::WorkItemUpdate { identity, .. }
         | Command::WorkItemGet { identity, .. }
         | Command::WorkItemWait { identity, .. }

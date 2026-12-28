@@ -521,7 +521,7 @@
           "deadlineWakeId",
           "statuteName",
           "question",
-        "conciseAsk",
+          "conciseAsk",
           "status",
           "decision",
           "rationale",
@@ -1740,7 +1740,8 @@
         "landings",
         "waiting",
         "running",
-        "rowVersion"
+        "rowVersion",
+        "plan"
       ],
       "wireCategories": {
         "strings": [
@@ -1779,7 +1780,8 @@
           "slateWakeId",
           "createdByUser",
           "createdBySession",
-          "createdInTurnSeq"
+          "createdInTurnSeq",
+          "plan"
         ]
       },
       "serializer": "work_item",

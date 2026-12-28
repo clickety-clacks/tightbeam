@@ -152,3 +152,21 @@ attest and a second notice after. When a run ends without a result or records
 host again and files the result on an open assignment you hold on that work
 item. The command checks that the approval and records exist and match; it does
 not prove them, and it does not stop a change made another way.
+
+## Work item plans
+
+A work item's optional plan records expected steps separately from assignment
+custody and evidence. Use `tightbeam work-item-plan <id> --file <json-path>` to
+replace its ordered steps and nullable `currentStepId`; each step has a stable
+`id`, `title` and `status` (`pending`, `done`, `failed`). Keep IDs across reorders.
+Use `--current <stepId>` or `--clear-current` to move progress; `--step <id>
+--status done` reports completion, and `--status failed --reason <text>` reports
+a failure. `--plan null` removes a plan. Steps and plans are freely editable.
+
+Use `--step <id> --confirm '<reference-array>'` to reference independent positive
+same-work-item sources. Each reference has only `sourceType` (`attest`,
+`conditionFact`, `decisionRequest`) and `sourceId`. The gateway derives source
+provenance. A done report, note or file is not independent confirmation. Changing
+a claim clears inherited evidence; reordering preserves it. Read `plan` from
+work-item get/list and Firehose. REST `GET /api/work-items?q=...` searches visible
+items before paging; preserve the query when using its cursor.

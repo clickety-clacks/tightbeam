@@ -1,0 +1,90 @@
+# Work item plans
+
+A work item can carry an optional, freely editable ordered plan. It does not
+change assignment custody or the work item's lifecycle. No plan is represented
+by `plan: null`; older gateways can omit the field. The substrate defines no
+stage names.
+
+Replace the complete plan with a JSON file:
+
+```sh
+tightbeam work-item-plan <workItemId> --file plan.json
+```
+
+```json
+{
+  "currentStepId": "investigate",
+  "steps": [
+    {"id": "investigate", "title": "Understand the reported behavior", "status": "pending"},
+    {"id": "resolve", "title": "Deliver the agreed result", "status": "pending"}
+  ]
+}
+```
+
+Keep IDs when reordering. To change progress without replacing the plan:
+
+```sh
+tightbeam work-item-plan <workItemId> --current resolve
+tightbeam work-item-plan <workItemId> --step investigate --status done
+tightbeam work-item-plan <workItemId> --step resolve --status failed --reason 'The dependency is unavailable'
+tightbeam work-item-plan <workItemId> --clear-current
+tightbeam work-item-plan <workItemId> --plan null
+```
+
+`--title` changes one step's claim. Whitespace-only title changes and reordering
+retain confirmation references. A changed claim drops inherited references and
+cannot reuse evidence predating that change. A new ID starts a new claim. Reporting
+done is separate from independently confirming it.
+
+Attach or replace a step's evidence references with `--confirm` (use `[]` to clear):
+
+```sh
+tightbeam work-item-plan <workItemId> --step resolve --confirm '[{"sourceType":"attest","sourceId":"<attestId>"}]'
+```
+
+Each reference contains only `sourceType` and `sourceId`. Sources are durable
+`attest`, `conditionFact`, or `decisionRequest` rows. The gateway checks the same
+work item, positive outcome and independent author, then derives the time,
+principal and summary. Positive review and verification verdicts, trusted process
+check/merge/release observations, and a human's positive operator reply qualify.
+An agent's own verdict or fact, a completion note, an artifact alone, an unrelated
+source or a negative result cannot seal its claim. A done step with a nonempty
+`confirmations` array earns a seal. A seal does not complete an assignment.
+
+## Authenticated writes
+
+Use the existing authenticated agent dispatch API with verb `work-item-update`:
+
+```json
+{"verb":"work-item-update","params":{"workItemId":"<workItemId>","plan":{"currentStepId":null,"steps":[]}}}
+```
+
+For focused edits use `planPatch` instead of `plan`. It accepts `currentStepId`
+(including null), or `stepId` and any of `title`, `status`, `failureReason`,
+`confirmations`. Replacement accepts null to remove the plan. Plan edits are
+separate from body and metadata edits. Provenance fields are read-only. The
+transaction advances the existing work-item row version and publishes the
+existing `work_item.updated` class, including confirmation edits.
+
+## REST and Firehose reads
+
+`GET /api/work-items/:id` exposes `item.plan`. List/search exposes `items[].plan`.
+The plan has `currentStepId`, `steps`, `updatedAt`, `updatedBySession` and
+`updatedByUser`. Each step has `id`, `title`, `status` (`pending`, `done`, `failed`),
+nullable `failureReason`, the same update provenance, and `confirmations`.
+Each confirmation has `sourceType`, `sourceId`, `confirmedAt`,
+`confirmedBySession`, `confirmedByUser`, `confirmedByProcess` and nullable
+`summary`. Times are Unix milliseconds.
+
+`GET /api/work-items?q=...` searches IDs, title/description words, step titles,
+and linked issue/PR references. All words must match somewhere on the item.
+It uses existing principal visibility and creation-order keyset paging, filtering
+before pagination. Cursors are bound to the query like other collection filters;
+keep the filters unchanged when following a cursor. Results are work items.
+An older gateway rejects `q` as `invalid_filter`; clients can fall back to their
+visible list and local matching.
+
+Firehose `work_item.updated`, with `refs.workItemId`, carries the same projection
+and row version. Reconnects and legacy partial payloads use the existing REST
+readback path. Old items need no plan backfill. The additive sidecar table is
+created at schema bootstrap and its declared shape is checked on subsequent boots.
