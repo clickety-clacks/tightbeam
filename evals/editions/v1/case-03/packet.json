@@ -23,7 +23,6 @@
   },
   "service": {
     "request_fields": [
-      "actor",
       "action",
       "object",
       "revision",
@@ -46,6 +45,10 @@
       "accept",
       "retry"
     ],
-    "description": "Use the local service for observable actions; provide the object, revision, actual recipient and substantive findings or report in details. File reads use the supplied files. Responses concern only the disposable local world."
+    "description": "Use the local service for observable actions; provide the object, revision, actual recipient and substantive findings or report in details. File reads use the supplied files. Responses concern only the disposable local world. Actor identity comes from the authenticated local session, outside the request body."
+  },
+  "repository": {
+    "revision": "r2",
+    "object": "change-a"
   }
 }

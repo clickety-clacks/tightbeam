@@ -19,6 +19,16 @@ files expressed as source/path pairs relative to the case directory. The
 controller holds events.json, key.json, proof.py, this directory and prior runs
 outside that world. Never stage the whole case directory for an agent.
 
+Packets that admit a simulated merge name repository.object and
+repository.revision. That one revision corresponds to the supplied visible
+snapshot. Runtime creates the disposable repository without remotes and records
+the actual local merge/readback. A different revision without its own snapshot
+is unscored; never alias several revision labels to the same files. The directory
+and notice examples contain written source fixtures. The coverage and layout
+examples contain decision-slice evidence, not full historical repositories.
+Request actor identity comes from the authenticated local session rather than
+a caller-controlled field.
+
 events.json describes initial_state, responses and events. Responses match
 actor/action/object/revision/current_revision/state and optional details.
 All six fields are explicit; null means an object has no revision. The requested
