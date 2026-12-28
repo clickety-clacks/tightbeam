@@ -5,9 +5,9 @@ harness takes the message in at its next step and the same turn carries on with
 it. Nothing is stopped, queued or sent as a new prompt. An ordinary post sent
 while a turn runs still waits for that turn to end, as before.
 
-The feature is off by default. Start the gateway with
-`TIGHTBEAM_STEER_CURRENT_TURN=true` to use it (see the
-[feature-flag register](feature-flags.md)).
+The session's running adapter decides whether it is available: status
+advertises it when that adapter negotiated steering, and a session whose
+adapter did not answers `steer_unsupported`.
 
 ## Which harnesses can steer
 
@@ -57,8 +57,8 @@ records it in the transcript itself, once, after the adapter answers
 
 - `capabilities.steerCurrentRun`: `{"supported": true, "attachmentsSupported":
   true}`, or `{"supported": false, "attachmentsSupported": false, "reason":
-  "..."}` when the flag is off, the harness is not enabled, or the session's
-  running adapter did not advertise steering. A gateway without this feature
+  "..."}` when the harness is not enabled, no adapter is running, or the
+  session's running adapter did not advertise steering. A gateway without this feature
   omits the field; treat an omitted field as unavailable.
 - `run.turnSeq`: the sequence of the turn now running, or `null`.
 
@@ -90,6 +90,12 @@ running turn, and `message.created` for a steered message.
 }
 ```
 
+The caller is a device signed in as the session's owner or an administrator,
+or Chat's server using the provisioned operator token with `"asUser"` in the
+body naming the signed-in user, as it does for session status. The same
+owner-or-administrator rule applies to that user. The operator token reaches
+only `steer_current_run`; other session controls still need a device token.
+
 `attachments` and `submitter` are optional, and `content` may be empty when
 there are attachments. They are read and checked as for an ordinary post:
 attachment references are validated the same way (including
@@ -108,7 +114,7 @@ refusal `code` and `message`):
 | Accepted | `true` | — | The running adapter answered that it injected the message. Carries `turnSeq`, the transcript `messageId`, `deviceId` and `clientMessageId`. |
 | Replay | `true` | — | The same `deviceId` and `clientMessageId` were accepted before for the same turn, content, attachments, submitter and sender. Returns that receipt with `replayed: true`; nothing is sent again. |
 | Conflict | `false` | `client_message_conflict` | The IDs already name a different steer, or an ordinary post (recorded or queued). Nothing was sent. |
-| Not enabled or not supported | `false` | `steer_unsupported` | The flag is off, or the running adapter cannot steer. Nothing was sent. |
+| Not supported | `false` | `steer_unsupported` | The running adapter cannot steer. Nothing was sent. |
 | Attachments not carried | `false` | `steer_attachments_unsupported` | The message has attachments and the running adapter cannot carry them. Nothing was sent; the text is not sent alone. |
 | Turn ended | `false` | `steer_turn_ended` | `turnSeq` is not the running turn, the turn ended first, or the adapter answered `promptRequired` (no running turn). Nothing was delivered. |
 | Refused | `false` | `steer_rejected` | The request was never written to the adapter, or the adapter refused it while validating it (JSON-RPC invalid request, method not found or invalid params). Nothing was delivered. A `diagnostic` names the reply. |

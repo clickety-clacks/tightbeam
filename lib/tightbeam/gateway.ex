@@ -3407,13 +3407,6 @@ defmodule Tightbeam.Gateway do
   # decided it from that adapter's own initialize reply.
   defp steer_capability(db, session, enabled) do
     cond do
-      FeatureFlags.read(:steer_current_turn) != true ->
-        %{
-          supported: false,
-          attachmentsSupported: false,
-          reason: "Steer Current Turn is not enabled on this gateway"
-        }
-
       not enabled ->
         %{
           supported: false,
@@ -5246,8 +5239,7 @@ defmodule Tightbeam.Gateway do
     p = call.params
     session_key = p[:session_key] || call.session_key
 
-    with :ok <- steer_enabled(),
-         {:ok, request} <- steer_request(db, config, call, p),
+    with {:ok, request} <- steer_request(db, config, call, p),
          {:ok, session} <- steer_session(db, call, session_key) do
       request =
         Map.merge(request, %{
@@ -5275,13 +5267,6 @@ defmodule Tightbeam.Gateway do
          (caller.owner_user_id == session.owner_user_id or admin_caller?(db, call)),
        do: {:ok, session},
        else: %{ok: false, code: "not_found", message: "unknown session"}
-  end
-
-  defp steer_enabled do
-    if FeatureFlags.read(:steer_current_turn) == true,
-      do: :ok,
-      else:
-        steer_refusal({:steer_unsupported, "Steer Current Turn is not enabled on this gateway"})
   end
 
   # The message carries the same content, attachment references and submitter

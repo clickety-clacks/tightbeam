@@ -39,9 +39,6 @@ config :tightbeam,
 # GET /api/work-item-indicators; off means the route answers as if it did not exist.
 config :tightbeam, :work_item_indicators_enabled, false
 
-# Steer Current Turn: session-control `steer_current_run`; off answers steer_unsupported.
-config :tightbeam, :steer_current_turn, false
-
 source = %{
   source_model: "gpt-6-sol",
   source_model_contexts: [nil],

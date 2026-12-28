@@ -56,8 +56,6 @@ defmodule Tightbeam.FeatureFlags do
   @late_startup [
     {"TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", :work_item_indicators_enabled,
      "TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", false, :none, :boolean},
-    {"TIGHTBEAM_STEER_CURRENT_TURN", :steer_current_turn, "TIGHTBEAM_STEER_CURRENT_TURN", false,
-     :none, :boolean},
     {"holder-prod-hourly-cap", :holder_prod_hourly_cap, "TIGHTBEAM_HOLDER_PROD_HOURLY_CAP", 16,
      :data, :cap},
     {nil, :holder_prod_report_only, "TIGHTBEAM_HOLDER_PROD_REPORT_ONLY", false, :data,

@@ -1171,17 +1171,18 @@ defmodule Tightbeam.Wire.Router do
   end
 
   post "/api/session-control", operation: "http.api_session_control" do
-    with {:ok, device} <- device_auth(conn) do
+    with {:ok, auth} <- session_control_auth(conn) do
       with_json(conn, fn body, conn ->
         with key = to_string(body["sessionKey"] || ""),
-             {:ok, _session} <- visible_session(key, device, conn),
+             {:ok, user} <- session_control_user(auth, body, conn),
+             {:ok, _session} <- visible_session(key, user, conn),
              {:ok, verb, params} <- control_call(body) do
           action = body["action"]
 
           call = %{
             verb: verb,
-            origin: "user:#{device.user_id}",
-            principal: {:user, device.user_id},
+            origin: "user:#{user.user_id}",
+            principal: {:user, user.user_id},
             session_key: key,
             params: params
           }
@@ -4119,6 +4120,33 @@ defmodule Tightbeam.Wire.Router do
 
   defp session_status(conn),
     do: deps(conn)[:session_status] || (&Tightbeam.Gateway.session_status/1)
+
+  # Chat's server steers with the provisioned operator bearer and names the
+  # signed-in user as body `asUser`, as it reads session status. Only
+  # steer_current_run takes that route; every other control still needs a
+  # device token.
+  defp session_control_auth(conn) do
+    if Tightbeam.Wire.OperatorSession.operator_token?(bearer_token(conn), deps(conn)),
+      do: {:ok, :operator},
+      else: device_auth(conn)
+  end
+
+  defp session_control_user(:operator, %{"action" => "steer_current_run"} = body, conn) do
+    case Tightbeam.Wire.OperatorSession.resolve_user(db(conn), body["asUser"]) do
+      {:ok, user} ->
+        Tightbeam.RequestContext.resolve_principal("user", user.user_id)
+        {:ok, user}
+
+      {:error, "not_found"} ->
+        {:error, 404, "not_found", nil}
+
+      {:error, "invalid_message"} ->
+        {:error, 400, "invalid_message", "asUser is required"}
+    end
+  end
+
+  defp session_control_user(:operator, _body, _conn), do: {:error, 401, "auth_failed", nil}
+  defp session_control_user(device, _body, _conn), do: {:ok, device}
 
   defp session_status_session(key, conn) do
     if Tightbeam.Wire.OperatorSession.operator_token?(bearer_token(conn), deps(conn)) do
