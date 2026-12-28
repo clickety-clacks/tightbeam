@@ -309,7 +309,11 @@ defmodule Tightbeam.E2E.Sandbox do
         try do
           result = packaged_stop(sandbox)
           ModelSource.stop(sandbox.scripted)
-          File.write!(Path.join(sandbox.dir, "teardown.txt"), "packaged stop: #{inspect(result)}\n")
+
+          File.write!(
+            Path.join(sandbox.dir, "teardown.txt"),
+            "packaged stop: #{inspect(result)}\n"
+          )
         after
           return_credential(sandbox)
         end
@@ -449,7 +453,11 @@ defmodule Tightbeam.E2E.Sandbox do
   defp place_credential!(%{harness: %{name: "antigravity"}} = sandbox, source_file, _kind) do
     native = antigravity_home(sandbox)
 
-    for dir <- [native, Path.join(native, ".gemini"), Path.join(native, ".gemini/antigravity-cli")] do
+    for dir <- [
+          native,
+          Path.join(native, ".gemini"),
+          Path.join(native, ".gemini/antigravity-cli")
+        ] do
       File.mkdir_p!(dir)
       File.chmod!(dir, 0o700)
     end
