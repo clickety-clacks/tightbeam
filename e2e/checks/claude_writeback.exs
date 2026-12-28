@@ -50,7 +50,7 @@ defmodule Tightbeam.E2E.ClaudeWritebackCheck do
       if exit == 0, do: assert(result == {:ok, "subscription"}), else: assert(match?({:not_run, _}, result))
       assert String.trim(File.read!(c.stored)) == credential(renewed)
       assert File.read!(link) == old
-      assert File.stat!(c.stored).mode &&& 0o777 == 0o600
+      assert (File.stat!(c.stored).mode &&& 0o777) == 0o600
       refute File.exists?(Path.join(c.root, "probe-claude"))
       assert Path.wildcard(c.stored <> ".*.tmp") == []
     end
@@ -99,7 +99,7 @@ defmodule Tightbeam.E2E.ClaudeWritebackCheck do
     assert :ok = Sandbox.stop(:fixture)
     assert_receive {:released, bytes}
     assert bytes == credential("teardown")
-    assert File.stat!(c.stored).mode &&& 0o777 == 0o600
+    assert (File.stat!(c.stored).mode &&& 0o777) == 0o600
   end
 
   defp credential(token, expiry \\ System.system_time(:millisecond) + 600_000) do
