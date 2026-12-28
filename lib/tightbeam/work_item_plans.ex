@@ -510,7 +510,8 @@ defmodule Tightbeam.WorkItemPlans do
       query(
         db,
         """
-        SELECT 1 FROM memento_current m WHERE json_extract(m.valueJson,'$')=?2
+        SELECT 1 FROM memento_current m, json_each(m.valueJson) link
+        WHERE link.type='text' AND link.value=?2
           AND ((m.recordKind='work_item' AND m.recordId=?1) OR
             (m.recordKind='assignment' AND EXISTS(SELECT 1 FROM assignments a WHERE a.id=m.recordId AND a.workItemId=?1)))
         """,
