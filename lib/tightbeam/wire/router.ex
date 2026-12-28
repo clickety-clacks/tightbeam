@@ -5652,7 +5652,7 @@ defmodule Tightbeam.Wire.Router do
   defp unknown_params(_verb, _params, _auth, _conn), do: :ok
 
   # A short assignment or work item id is the first eight hex digits of the
-  # id, as the CLI prints it (asg_073dc84f for asg_073dc84f-d7d2-...). Only a
+  # id, as the CLI prints it (asg_0123abcd for asg_0123abcd-0000-...). Only a
   # parameter the verb declares as an assignment or work item reference is
   # expanded: a single reference and the id inside a memento `record` selector.
   # Notes, prompts, titles, paths, memento values and every other id stay
