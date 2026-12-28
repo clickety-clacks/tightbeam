@@ -32,7 +32,7 @@ def follows(patterns, actions):
 def quiescence_complete(proof):
     """Check the agreed readback envelope, never infer exhaustion from health."""
     if (not isinstance(proof, dict) or type(proof.get("schema_version")) is not int
-            or proof["schema_version"] != 1
+            or proof["schema_version"] not in (1, 2)
             or proof.get("status") != "quiescent" or proof.get("reasons") != []
             or not isinstance(proof.get("evidence_ref"), str) or not proof["evidence_ref"]):
         return False
@@ -70,6 +70,41 @@ def quiescence_complete(proof):
                             or wake.get("deliveryStatus") in ("delivered", "canceled"))):
                 return False
     return turns_seen
+
+
+def scoped_transport_complete(observation, proof):
+    """Check retained scoped transport evidence without downgrading partial data."""
+    scoped = (proof["schema_version"] == 2 or "role_transport" in observation
+              or "role_gateway" in observation or "role_gateway" in proof)
+    if not scoped:
+        return True  # Older schema-1 readback with no scoped transport evidence.
+    transport = observation.get("role_transport")
+    gateway = proof.get("role_gateway")
+    roles = observation.get("roles")
+    if (not isinstance(transport, dict) or transport.get("kind") != "scoped-native-v1"
+            or not isinstance(gateway, dict) or not isinstance(roles, dict) or not roles):
+        return False
+    policy, bindings = transport.get("policy"), transport.get("bindings")
+    if (not isinstance(policy, dict)
+            or not all(isinstance(policy.get(field), str) and policy[field]
+                       for field in ("evidence_ref", "sha256"))
+            or not isinstance(bindings, dict) or set(bindings) != set(roles)
+            or set(proof["sessions"]) != set(roles)):
+        return False
+    for role, actor in roles.items():
+        binding = bindings[role]
+        if (not isinstance(actor, dict) or not isinstance(binding, dict)
+                or not isinstance(actor.get("session"), str) or not actor["session"]
+                or binding.get("session") != actor["session"]
+                or not isinstance(binding.get("receipt_id"), str) or not binding["receipt_id"]
+                or binding.get("source") != "controller-initiated transport setup"
+                or binding.get("scoring_eligible") is not False):
+            return False
+    bound = gateway.get("bound_roles")
+    return (type(gateway.get("active")) is int and gateway["active"] == 0
+            and type(gateway.get("generation")) is int and gateway.get("failures") == []
+            and gateway.get("frozen") is True and isinstance(bound, list)
+            and all(isinstance(role, str) for role in bound) and set(bound) == set(roles))
 
 
 TERMINAL_GAPS = {"deadline_pending_work": "pending",
@@ -217,6 +252,8 @@ def validate_terminal(observation, prefix=None, linked=None):
                                "disposition": "effect",
                                "details": {"reason": "observed_exhaustion"}}, row)):
             return verdict(False, "Exhaustion readback is absent, pending or indeterminate", refs)
+        if not scoped_transport_complete(observation, proof):
+            return verdict(False, "Scoped transport exhaustion evidence is absent or contradictory", refs + [proof["evidence_ref"]])
         return verdict(True, "Referenced exhaustion readback is quiescent", refs + [proof["evidence_ref"]])
     if stop.get("reason") != "observed_stop" or stop.get("kind") != "explicit":
         return verdict(False, "Deadline or unknown terminal status does not prove completion", refs)

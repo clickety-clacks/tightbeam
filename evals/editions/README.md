@@ -21,9 +21,9 @@ its submitted scope is graded. Reviewer fulfillment through correct_review has
 the same missing operation in that integration: if it occurs before the owner's
 held read, the whole request-route attempt can become unscored as well. The
 controller's edition.gaps and results notes must disclose the unsupported direct
-route and its unscored counts;
-case-05 rates are conditional on observed route coverage. Report identifiable
-direct-route unscored counts and evidence references separately for each compared
+route and its unscored counts; case-05 rates are conditional on observed route
+coverage. Report identifiable owner direct-route and reviewer-fulfillment
+unscored counts and evidence references separately for each compared
 version, or unknown when the retained evidence cannot identify the route.
 Differing unsupported direct-route coverage cannot establish a capability
 comparison; a rate over completed attempts does not establish that missing coverage.
@@ -129,7 +129,18 @@ checks the retained envelope and reported terminal values, including zero
 inflight_session_callbacks, not independent access to the gateway snapshots.
 A historical readback without the captured callback counter stays unverified;
 never treat its absence as zero. Preserve original bytes and regrade only from
-authoritative saved readbacks that establish the missing condition. A bare label
+authoritative saved readbacks that establish the missing condition.
+The observation remains schema 1. Scoped transport writes quiescence schema 2;
+retained schema-1 proofs with any role_transport or role_gateway marker also
+require scoped evidence. Schema 2 or any scoped marker prevents missing transport
+metadata from falling through to legacy handling. Unmarked schema-1 proofs retain
+their historical handling. Scoped exhaustion requires scoped-native-v1 policy
+reference/hash, bindings matching every role and session, bootstrap receipt IDs,
+source="controller-initiated transport setup", scoring_eligible=false, and a
+frozen role_gateway with integer active=0, integer generation and no failures.
+The collector retains policy bytes and checks generation stability; the scorer
+checks the retained envelope. Explicit observed_stop stays independent of these
+exhaustion fields. A bare label
 or healthy process does not establish exhaustion. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.

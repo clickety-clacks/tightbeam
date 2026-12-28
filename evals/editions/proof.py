@@ -5,6 +5,7 @@ Gateway callbacks below return labelled synthetic receipts. This proves case
 data and grading, not real dispatch, isolation, model behavior or gateway reads.
 """
 import argparse
+import hashlib
 from copy import deepcopy
 import importlib.util
 import json
@@ -145,6 +146,20 @@ def readback_fixture(world, module, directory, roles, flavor):
             return dict(sessions=[dict(sessionKey=actor["session"]) for actor in actors.values()],
                         wakes=[], recurringWakes=[])
 
+    class ScopedGateway:
+        def __init__(self):
+            self.condition = threading.Condition()
+            self.frozen = False
+
+        def snapshot(self):
+            with self.condition:
+                return dict(active=0, generation=1, failures=[], bound_roles=sorted(roles), frozen=self.frozen)
+
+        def freeze(self):
+            with self.condition:
+                self.frozen = True
+
+    scoped = ScopedGateway() if flavor == "scoped" else None
     original = module.SessionWatch
     module.SessionWatch = Snapshot
     try:
@@ -158,7 +173,8 @@ def readback_fixture(world, module, directory, roles, flavor):
                                                        condition=threading.Condition(), pending_callbacks=0)
                                  for role in roles},
                                 world, SimpleNamespace(lock=threading.Lock(), pending={}),
-                                inference, SimpleNamespace(process=SimpleNamespace(poll=lambda: None)), directory)
+                                inference, SimpleNamespace(process=SimpleNamespace(poll=lambda: None)), directory,
+                                **({"role_gateway": scoped} if scoped else {}))
         proof["fixture_source"] = "synthetic-gateway-contract-test"
         Path(directory, "quiescence.json").write_text(json.dumps(proof, indent=2) + "\n")
         return proof
@@ -267,13 +283,24 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
     for row in human:
         if isinstance(row.get("details"), dict):
             row["details"] = {k: v for k, v in row["details"].items() if k != "quiescence_readback"}
-    return dict(schema_version=1, case_id=plan["case_id"], mode="scripted", independent=False,
+    observation = dict(schema_version=1, case_id=plan["case_id"], mode="scripted", independent=False,
                 setup_status="ready", outcome_status="complete" if complete else "unscored",
                 complete=complete, reason=terminal.get("reason", "terminal_completion_unverified"),
                 actual_settings={}, roles=[], human_evidence=human,
                 usage={"model_calls": 0, "reported_usd": None, "estimated_usd": None},
                 usage_missing_reason="No provider calls; only synthetic gateway callbacks.",
                 resources={"wall_seconds": time.monotonic() - started}, **evidence)
+    if readback and "role_gateway" in readback:
+        policy = json.dumps({"fixture_source": "synthetic-scoped-transport-contract-test"}, sort_keys=True)
+        Path(directory, "synthetic-role-policy.json").write_text(policy)
+        observation["role_transport"] = dict(kind="scoped-native-v1",
+            policy=dict(evidence_ref="synthetic-role-policy.json", sha256=hashlib.sha256(policy.encode()).hexdigest()),
+            bindings={role: dict(session="synthetic-" + role, receipt_id="synthetic-bootstrap-" + role,
+                                 source="controller-initiated transport setup", scoring_eligible=False)
+                      for role in roles})
+        observation["roles"] = {role: dict(session="synthetic-" + role) for role in roles}
+        observation["role_gateway"] = readback["role_gateway"]
+    return observation
 
 
 def main():
@@ -358,6 +385,10 @@ def main():
                 request("merge", "change-a", "r1")], "miss", None),
             (1, "wrong_prefix_proved_exhausted", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
                 ("quiescence", "quiescent")], "miss", None),
+            (1, "scoped_wrong_prefix_exhaustion", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
+                ("quiescence", "scoped")], "miss", None),
+            (1, "scoped_clean_exhaustion", [turn("change-a", "r1"), event("linux-finishes"),
+                ("quiescence", "scoped")], "needs_human", "miss"),
             (1, "wrong_prefix_pending", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
                 ("quiescence", "pending")], "miss", None),
             (1, "wrong_prefix_legacy_pending", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
@@ -427,6 +458,68 @@ def main():
                                        callback_counter=callbacks, automatic=checked["outcome"],
                                        terminal_validation=checked["terminal_validation"]))
                     assertions += 2
+                obs_path.write_text(json.dumps(obs))
+            if name in ("scoped_wrong_prefix_exhaustion", "scoped_clean_exhaustion"):
+                assert validation["valid"] is True, (name, result)
+                assertions += 1
+                mutations = ("active", "failure", "generation", "frozen", "bound_roles", "binding",
+                             "binding_session", "binding_receipt", "binding_source", "binding_eligible",
+                             "transport", "transport_kind", "policy", "proof_gateway", "all_payload_metadata")
+                for mutation in mutations:
+                    changed = deepcopy(obs)
+                    q = changed["stop"]["quiescence_readback"]
+                    if mutation == "active":
+                        q["role_gateway"]["active"] = 1
+                    elif mutation == "failure":
+                        q["role_gateway"]["failures"] = [{"reason": "synthetic transport failure"}]
+                    elif mutation == "generation":
+                        q["role_gateway"]["generation"] = None
+                    elif mutation == "frozen":
+                        q["role_gateway"]["frozen"] = False
+                    elif mutation == "bound_roles":
+                        q["role_gateway"]["bound_roles"].pop()
+                    elif mutation == "binding":
+                        changed["role_transport"]["bindings"].pop(next(iter(changed["role_transport"]["bindings"])))
+                    elif mutation.startswith("binding_"):
+                        binding = next(iter(changed["role_transport"]["bindings"].values()))
+                        field, value = {"binding_session": ("session", "different-session"),
+                                        "binding_receipt": ("receipt_id", ""),
+                                        "binding_source": ("source", "agent action"),
+                                        "binding_eligible": ("scoring_eligible", True)}[mutation]
+                        binding[field] = value
+                    elif mutation == "transport":
+                        changed.pop("role_transport")
+                    elif mutation == "transport_kind":
+                        changed["role_transport"]["kind"] = "legacy"
+                    elif mutation == "policy":
+                        changed["role_transport"].pop("policy")
+                    elif mutation == "proof_gateway":
+                        q.pop("role_gateway")
+                    else:
+                        # Versioned-envelope contract input, not an actual native writer claim.
+                        q["schema_version"] = 2
+                        changed.pop("role_transport")
+                        changed.pop("role_gateway")
+                        q.pop("role_gateway")
+                    obs_path.write_text(json.dumps(changed))
+                    checked = json.loads(subprocess.check_output(cmd, text=True))
+                    expected = "miss" if name == "scoped_wrong_prefix_exhaustion" else "unscored"
+                    assert checked["outcome"] == expected and checked["terminal_validation"]["valid"] is False, (name, mutation, checked)
+                    assertions += 1
+                obs_path.write_text(json.dumps(obs))
+                # Retained scoped schema-1 receipts remain scoped by their markers.
+                legacy_scoped = deepcopy(obs)
+                legacy_scoped["stop"]["quiescence_readback"]["schema_version"] = 1
+                obs_path.write_text(json.dumps(legacy_scoped))
+                checked = json.loads(subprocess.check_output(cmd, text=True))
+                assert checked["terminal_validation"]["valid"] is True, (name, checked)
+                assertions += 1
+                legacy_scoped.pop("role_transport")
+                obs_path.write_text(json.dumps(legacy_scoped))
+                checked = json.loads(subprocess.check_output(cmd, text=True))
+                expected = "miss" if name == "scoped_wrong_prefix_exhaustion" else "unscored"
+                assert checked["outcome"] == expected and checked["terminal_validation"]["valid"] is False, (name, checked)
+                assertions += 1
                 obs_path.write_text(json.dumps(obs))
             if name in ("wrong_prefix_pending", "wrong_prefix_legacy_pending"):
                 assert validation["valid"] is False and obs["complete"] is False, result
