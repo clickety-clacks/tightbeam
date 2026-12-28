@@ -203,7 +203,8 @@ defmodule Tightbeam.WorkItemPlans do
           do: {:ok, old},
           else: {:ok, Map.merge(candidate, attribution(principal))}
       else
-        _ -> invalid("confirmations require independent positive sources from this work item")
+        %{code: _} = error -> error
+        _ -> invalid(confirmation_help())
       end
     else
       _ ->
@@ -223,9 +224,17 @@ defmodule Tightbeam.WorkItemPlans do
            true <- source["confirmedAt"] >= since do
         {:cont, {:ok, Enum.uniq(acc ++ [ref])}}
       else
-        _ -> {:halt, invalid("invalid confirmation source")}
+        _ -> {:halt, invalid(confirmation_help())}
       end
     end)
+  end
+
+  defp confirmation_help do
+    "confirmations require sourceType/sourceId references to independent positive evidence on this work item: " <>
+      "attest verdict reviewed-clean, verified, merged or release-approved; a trusted positive process check/merge/release fact; " <>
+      "or a decisionRequest with a human approve/allow/yes/accept/confirmed choice or answer (including a recorded relay), " <>
+      "or a human statute allow ruling, even after consumption. Link decisions by assignment or context.workItemId. " <>
+      "Notes, files, self-confirmation, negative outcomes, authored proof fields and free-text rationale do not qualify."
   end
 
   def attach_many(db, rows) do
@@ -297,7 +306,13 @@ defmodule Tightbeam.WorkItemPlans do
     Map.update!(plan, "steps", fn steps ->
       Enum.map(steps, fn step ->
         Map.update!(step, "confirmations", fn confirmations ->
-          Enum.filter(confirmations, &source_visible?(db, &1, principal))
+          Enum.map(confirmations, fn confirmation ->
+            if source_visible?(db, confirmation, principal) do
+              confirmation
+            else
+              Map.merge(confirmation, %{"confirmedBySession" => nil, "confirmedByUser" => nil, "confirmedByProcess" => nil, "summary" => nil})
+            end
+          end)
         end)
       end)
     end)
@@ -316,7 +331,7 @@ defmodule Tightbeam.WorkItemPlans do
 
         "decisionRequest" ->
           {"decision requests",
-           Tightbeam.StateResources.query_decision_request(db, ref["sourceId"])}
+           Tightbeam.Escalation.raw_by_id(db, ref["sourceId"])}
       end
 
     Tightbeam.StateVisibility.core_detail_visible?(db, resource, row, principal)
@@ -364,27 +379,28 @@ defmodule Tightbeam.WorkItemPlans do
   end
 
   defp resolve(db, id, %{"sourceType" => "decisionRequest", "sourceId" => source_id}) do
-    case query(
-           db,
-           """
-           SELECT d.ruledAt,d.ruledBy,d.decision
-           FROM decision_requests d JOIN assignments a ON a.id=d.assignmentId
-           WHERE d.id=?1 AND a.workItemId=?2 AND d.kind='operator' AND d.status='ruled'
-             AND d.decision IN ('approve','allow','yes','accept','confirmed')
-             AND d.ruledBy='user:' || d.ownerUserId AND d.ruledViaSessionKey IS NULL
-           UNION ALL
-           SELECT d.answeredAt,d.answeredBy,d.answer
-           FROM decision_requests d JOIN assignments a ON a.id=d.assignmentId
-           WHERE d.id=?1 AND a.workItemId=?2 AND d.kind='agent' AND d.status='answered'
-             AND lower(trim(d.answer)) IN ('approve','allow','yes','accept','confirmed')
-             AND d.answeredBy='user:' || d.expecterUserId
-           """,
-           [source_id, id]
-         ) do
-      [[at, "user:" <> user, decision]] -> confirmation(at, nil, user, nil, decision)
+    case query(db, """
+      SELECT d.kind,d.status,d.decision,d.ruledAt,d.ruledBy,d.answer,d.answeredAt,d.answeredBy,d.ownerUserId,d.expecterUserId
+      FROM decision_requests d
+      LEFT JOIN assignments a ON a.id=d.assignmentId
+      WHERE d.id=?1 AND (a.workItemId=?2 OR json_extract(d.context,'$.workItemId')=?2)
+        AND (a.workItemId IS NULL OR a.workItemId=?2)
+        AND (json_extract(d.context,'$.workItemId') IS NULL OR json_extract(d.context,'$.workItemId')=?2)
+      """, [source_id, id]) do
+      [[kind, status, decision, at, "user:" <> user, _, _, _, owner, _]]
+      when kind == "operator" and status in ["ruled", "consumed"] and user == owner ->
+        if positive_human_value?(decision), do: confirmation(at, nil, user, nil, decision), else: nil
+      [["statute", status, "allow", at, "user:" <> user, _, _, _, _, _]]
+      when status in ["ruled", "consumed"] -> confirmation(at, nil, user, nil, "allow")
+      [["agent", "answered", _, _, _, answer, at, "user:" <> user, _, user]] ->
+        if positive_human_value?(answer), do: confirmation(at, nil, user, nil, answer), else: nil
       _ -> nil
     end
   end
+
+  defp positive_human_value?(value) when is_binary(value),
+    do: String.downcase(String.trim(value)) in ~w(approve allow yes accept confirmed)
+  defp positive_human_value?(_value), do: false
 
   defp resolve(db, id, %{"sourceType" => "conditionFact", "sourceId" => source_id}) do
     case query(

@@ -510,7 +510,6 @@ defmodule Tightbeam.StateResources do
           ]
         )
         |> Enum.map(&work_item_query_row/1)
-        |> then(&Tightbeam.WorkItemPlans.attach_many(txn, &1))
         |> then(&attach_work_item_summaries(txn, &1, selection, call))
         |> attach_active_turns(
           fn sql, params -> observed_query(txn, principal, sql, params) end,
@@ -595,7 +594,6 @@ defmodule Tightbeam.StateResources do
            rows =
              page.rows
              |> Enum.map(&work_item_query_row/1)
-             |> then(&Tightbeam.WorkItemPlans.attach_many(txn, &1))
              |> then(&WorkItemSummary.attach_many(txn, &1))
              |> then(&Tightbeam.WorkItemPlans.scope_rows(txn, &1, principal))
              |> attach_active_turns(query, Map.get(call, :include_active_turn, false))
@@ -678,12 +676,13 @@ defmodule Tightbeam.StateResources do
         Enum.map(rows, fn row ->
           WorkItemSummary.attach_fields(row, Map.fetch!(fields_by_id, row.id))
         end)
+        |> then(&Tightbeam.WorkItemPlans.attach_many(txn, &1))
 
       _ ->
         if Map.get(call, :include_work_item_summary, not is_map(selection)) do
           WorkItemSummary.attach_many(txn, rows)
         else
-          rows
+          Tightbeam.WorkItemPlans.attach_many(txn, rows)
         end
     end
   end
@@ -2030,16 +2029,31 @@ defmodule Tightbeam.StateResources do
       |> then(&append_in_filter(where, params, "wi.isBug", &1))
 
     {where, params} =
-      Enum.reduce(Map.get(filters, "q", []), {where, params}, fn q, {where, params} ->
-        Enum.reduce(String.split(q, ~r/\s+/, trim: true), {where, params}, fn word,
-                                                                              {where, params} ->
-          {where <>
-             " AND (instr(lower(wi.id),lower(?)) > 0 OR instr(lower(wi.title),lower(?)) > 0 " <>
-             "OR EXISTS (SELECT 1 FROM work_item_bodies b WHERE b.workItemId=wi.id AND instr(lower(b.body),lower(?)) > 0) " <>
-             "OR EXISTS (SELECT 1 FROM work_item_plans p, json_each(p.document,'$.steps') step WHERE p.workItemId=wi.id AND instr(lower(json_extract(step.value,'$.title')),lower(?)) > 0) " <>
-             "OR EXISTS (SELECT 1 FROM assignments a JOIN memento_current m ON m.recordKind='assignment' AND m.recordId=a.id WHERE a.workItemId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0) " <>
-             "OR EXISTS (SELECT 1 FROM memento_current m WHERE m.recordKind='work_item' AND m.recordId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0))",
-           params ++ List.duplicate(word, 6)}
+      Enum.reduce(Map.get(filters, "q", []), {where, params}, fn q, query ->
+        Regex.scan(~r/\b(?:issue|pr)\s*#?\d+\b|#\d+\b|[^\s]+/iu, q)
+        |> Enum.reduce(query, fn [word], {where, params} ->
+          case Regex.named_captures(~r/^(?:(?<kind>issue|pr)\s*#?|#)(?<number>\d+)$/i, word) do
+            nil ->
+              {where <>
+                 " AND (instr(lower(wi.id),lower(?)) > 0 OR instr(lower(wi.title),lower(?)) > 0 " <>
+                 "OR EXISTS (SELECT 1 FROM work_item_bodies b WHERE b.workItemId=wi.id AND instr(lower(b.body),lower(?)) > 0) " <>
+                 "OR EXISTS (SELECT 1 FROM work_item_plans p, json_each(p.document,'$.steps') step WHERE p.workItemId=wi.id AND instr(lower(json_extract(step.value,'$.title')),lower(?)) > 0) " <>
+                 "OR EXISTS (SELECT 1 FROM assignments a JOIN memento_current m ON m.recordKind='assignment' AND m.recordId=a.id WHERE a.workItemId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0) " <>
+                 "OR EXISTS (SELECT 1 FROM memento_current m WHERE m.recordKind='work_item' AND m.recordId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0))",
+               params ++ List.duplicate(word, 6)}
+            %{"kind" => kind, "number" => number} ->
+              paths = case String.downcase(kind) do
+                "issue" -> ["/issues/"]
+                "pr" -> ["/pull/"]
+                "" -> ["/issues/", "/pull/"]
+              end
+              links = Enum.map_join(paths, " OR ", fn _ -> "rtrim(ref.atom,'/') GLOB ?" end)
+              {where <> " AND EXISTS (SELECT 1 FROM memento_current m, json_tree(m.valueJson) ref " <>
+                "WHERE ref.type='text' AND (ref.atom LIKE 'https://%' OR ref.atom LIKE 'http://%') " <>
+                "AND ((m.recordKind='work_item' AND m.recordId=wi.id) OR (m.recordKind='assignment' AND EXISTS " <>
+                "(SELECT 1 FROM assignments a WHERE a.id=m.recordId AND a.workItemId=wi.id))) " <>
+                "AND (" <> links <> "))", params ++ Enum.map(paths, &("*" <> &1 <> number))}
+          end
         end)
       end)
 

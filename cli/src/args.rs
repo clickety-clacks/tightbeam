@@ -1559,7 +1559,10 @@ COMMANDS:
   work-item-plan <workItemId> --step <id> [--title <text>] [--status pending|done|failed]
     [--reason <text>] [--confirm '<source-reference-array>']
     Confirmation references contain only sourceType (attest/conditionFact/decisionRequest)
-    and sourceId. The gateway resolves independent positive evidence; a note is no seal.
+    and sourceId. Positive attest kinds: reviewed-clean, verified, merged, release-approved.
+    Human choice/answer values: approve, allow, yes, accept, confirmed; statute allow also
+    qualifies after consumption. Decisions link by assignment or context.workItemId.
+    Trusted positive process facts qualify; notes, self-confirmation and rationale do not.
     Changing a claim clears inherited confirmations; preserve ids when reordering.
   work-item-update <workItemId> [--title "<title>"] [--spec-ref <name>]
                    [--spec-sha256 <hex>] [--clear-spec-ref] [--delivery-owner <sessionKey> | --clear-delivery-owner] [--priority <0..8>]

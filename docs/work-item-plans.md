@@ -48,7 +48,7 @@ work item, positive outcome and independent author, then derives the time,
 principal and summary. Positive review and verification verdicts, trusted process
 check/merge/release observations, and a human's positive operator reply qualify.
 An agent's own verdict or fact, a completion note, an artifact alone, an unrelated
-source or a negative result cannot seal its claim. Confirmation details are
+source or a negative result cannot seal its claim. Descriptive confirmation details are
 projected only when the reader can read the referenced source. A done step with a nonempty
 `confirmations` array earns a seal. A seal does not complete an assignment.
 
@@ -78,7 +78,9 @@ Each confirmation has `sourceType`, `sourceId`, `confirmedAt`,
 `summary`. Times are Unix milliseconds.
 
 `GET /api/work-items?q=...` searches IDs, title/description words, step titles,
-and linked issue/PR references. All words must match somewhere on the item.
+and linked issue/PR references. `#1745`, `issue 1745` and `PR 1745` match
+actual linked issue or pull-request URLs; typed tokens distinguish the two.
+Other words must all match somewhere on the item.
 It uses existing principal visibility and creation-order keyset paging, filtering
 before pagination. Cursors are bound to the query like other collection filters;
 keep the filters unchanged when following a cursor. Results are work items.
@@ -91,3 +93,18 @@ matched subscriptions; the added plan field is omitted for other subscribers.
 The payload retains the existing row version. Reconnects and legacy partial payloads use the existing REST
 readback path. Old items need no plan backfill. The additive sidecar table is
 created at schema bootstrap and its declared shape is checked on subsequent boots.
+
+Positive confirmation sources use these recorded signals: an independent `attest`
+verdict of `reviewed-clean`, `verified`, `merged` or `release-approved`; a process
+condition fact with a positive check outcome, merged state or published release;
+or a human `decisionRequest` choice/answer of `approve`, `allow`, `yes`, `accept`
+or `confirmed` (case-insensitive). A human statute `allow` ruling also qualifies,
+including after consumption. Decisions must name this work item through their
+assignment or `context.workItemId`; conflicting associations do not qualify.
+A legitimate relay qualifies when the durable decision records the human as its
+author. Relay identity alone and agent-written rationale are not human approval.
+Free-form replies have no inferred positive meaning: record a positive choice or
+exact affirmative answer through the existing authenticated decision path.
+The source reference and confirmation time preserve the seal on readback; when
+source detail is outside the reader's existing scope, nullable author/summary
+fields are null. This does not grant access to the underlying source.

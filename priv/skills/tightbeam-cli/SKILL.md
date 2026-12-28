@@ -436,3 +436,18 @@ source types are attest, conditionFact and decisionRequest. The gateway resolves
 independent positive evidence on the same work item. Keep step IDs when reordering;
 a changed claim clears inherited confirmations. Plan edits use the existing
 work-item-update API and appear on work-item get/list and Firehose projections.
+
+Positive confirmation sources use these recorded signals: an independent `attest`
+verdict of `reviewed-clean`, `verified`, `merged` or `release-approved`; a process
+condition fact with a positive check outcome, merged state or published release;
+or a human `decisionRequest` choice/answer of `approve`, `allow`, `yes`, `accept`
+or `confirmed` (case-insensitive). A human statute `allow` ruling also qualifies,
+including after consumption. Decisions must name this work item through their
+assignment or `context.workItemId`; conflicting associations do not qualify.
+A legitimate relay qualifies when the durable decision records the human as its
+author. Relay identity alone and agent-written rationale are not human approval.
+Free-form replies have no inferred positive meaning: record a positive choice or
+exact affirmative answer through the existing authenticated decision path.
+The source reference and confirmation time preserve the seal on readback; when
+source detail is outside the reader's existing scope, nullable author/summary
+fields are null. This does not grant access to the underlying source.
