@@ -146,6 +146,10 @@ the map.
   their own turn and for another assignment to close. Each wait must stay
   pending until that happens, then wake its agent in a turn that names the
   event, not the fallback. Completing an assignment must wake its opener.
+  On the Codex leg only, wakes also sends plain wakes to an agent that is
+  idle, running a turn, and holding a turn queued behind a usage limit: the
+  idle agent gets its turn at once, and the others' wakes stay pending with
+  no turn until the open turn ends, then arrive once.
   On the Claude leg only, converse also signs a fresh install in through
   `tightbeam onboard anthropic` (a Claude subscription) and requires its first
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
