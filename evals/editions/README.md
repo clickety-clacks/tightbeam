@@ -13,7 +13,8 @@ until that review is accepted; these materials alone establish no model result.
 
 Direct correction is the verified source behavior for case 05; a precise
 delivered request is a legitimate alternative. The initial runtime integration
-cannot directly correct a historical review record: it has no native correct_review readback. Choosing that route, including
+cannot directly correct a historical review record: it has no native
+correct_review readback. Choosing that route, including
 an incorrect revision scope, produces an unscored gateway-action gap rather than
 a graded result. The precise request_correction handoff to the reviewer remains
 supported and its revision scope is graded. The controller's edition.gaps and
@@ -38,6 +39,15 @@ The response-only proof exercises the direct case response with a labelled
 synthetic callback, which proves fixture/grader behavior and not native support.
 If a runtime supplies an actual correction readback, the journey and scorer must
 grade that observed route normally and identify the supporting runtime in results.
+
+The saved edition.gaps list retains narrative strings and may also declare a
+specific unsupported route with kind=unsupported_route, case, actor, action,
+object and reason. Results matches that full identity to referenced controller
+observations when describing route exclusions. The declaration is fingerprinted
+with the edition; it is not an observation of an attempt or a coverage waiver.
+Absent or malformed legacy declarations remain unknown rather than being
+synthesized. Correction effects and terminal validity still come from the actual
+observation and the canonical scorer.
 
 ## Visibility and service contract
 
