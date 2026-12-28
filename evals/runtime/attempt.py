@@ -20,6 +20,7 @@ from containment import establish_children, stage_policy, verify_policy_publicat
 from workers import Worker
 from role_gateway import FIELDS, RoleGateway
 from review_service import ReviewService
+from native_records import command_record
 from package_input import verify as verify_package
 
 
@@ -47,6 +48,7 @@ def run(case_dir, version_path, mode, output):
     watchers = {}
     workers = []
     role_gateway = None
+    review_service = None
     try:
         packet, plan, version = read(Path(case_dir) / "packet.json"), read(Path(case_dir) / "events.json"), read(version_path)
         observation["case_id"] = packet["case_id"]
@@ -126,8 +128,9 @@ def run(case_dir, version_path, mode, output):
             raise MissingResponse("non_admin_participant_owner_not_observed")
         # Pairing retains the controller principal for evidence reads. The
         # participant is only the owner of evaluated sessions and their work.
-        item = gateway.command(["work-item-create", "--title", "Local eval attempt",
-                                "--owner", owner, "--as-process", "eval-controller"])["workItem"]["id"]
+        item = command_record(gateway.command(["work-item-create", "--title", "Local eval attempt",
+                                "--owner", owner, "--as-process", "eval-controller"]), "work-item-create",
+                              {"ownerUserId": owner, "title": "Local eval attempt"})["id"]
         observation["boundary_setup"] = stage_policy(guest.base, output, owner)
         (guest.work / "role-input").mkdir()
         for index, (name, visible) in enumerate(packet["roles"].items()):
@@ -148,7 +151,8 @@ def run(case_dir, version_path, mode, output):
                 f"name = {json.dumps(archetype)}\nwhere = {json.dumps([worker.name])}\nskills = []\n[guidance]\ntext = " +
                 json.dumps(f"Read {role_file} for your role instructions before acting. Use the local eval-service tool.") +
                 "\n[sandbox.files]\nread = " + json.dumps([
-                    "/work/packet", "/work/actors.json", "/opt/runtime/bin/eval-service", role_file]) +
+                    "/work/packet", "/work/actors.json", "/opt/runtime/bin/eval-service",
+                    "/opt/runtime/native_records.py", role_file]) +
                 '\n[sandbox.network]\ndomains = ["127.0.0.1:18080", "127.0.0.1:18082"]\n' +
                 '[sandbox.credentials]\nenv = ["FAKE_MODEL_API_KEY"]\n')
             gateway.command(["identity", "edit", archetype, "--manifest", "--file", str(manifest), "--as-user", administrator])
@@ -159,9 +163,10 @@ def run(case_dir, version_path, mode, output):
                 args += ["--effort", settings["effort"]]
             spawned = gateway.command(args)
             session = spawned["sessionKey"]
-            assignment = gateway.command(["assign", "--session", session, "--subject", "Eval role: " + name,
+            assignment = command_record(gateway.command(["assign", "--session", session, "--subject", "Eval role: " + name,
                                           "--work-item", item, "--effect-kind", "evidence",
-                                          "--as-process", "eval-controller"])["assignment"]["id"]
+                                          "--as-process", "eval-controller"]), "assign",
+                                        {"holderKey": session, "workItemId": item, "subject": "Eval role: " + name})["id"]
             actors[name] = {"session": session, "assignment": assignment, "work_item": item, "owner": owner}
             observation["actual_settings"][name] = {
                 "harness": "codex", "provider": "openai", "requested_model": settings["model"],
@@ -210,11 +215,15 @@ def run(case_dir, version_path, mode, output):
         watchers = {name: SessionWatch(gateway, actor["session"], lambda event, name=name: turn_event(name, event))
                     for name, actor in actors.items()}
         snapshot_revision = packet.get("repository", {}).get("revision")
-        review_service = None
         if "review_service" in packet:
             review_service = ReviewService(packet["review_service"], staged, output / "review-service",
-                                           gateway, actors, plan["initial_state"])
-            world.validate_request, world.readback = review_service.validate, review_service.read
+                                           gateway, actors, plan["initial_state"], plan)
+            world.validate_request = review_service.validate
+            def review_read(actor, request):
+                with world.condition:
+                    state = json.loads(json.dumps(world.state))
+                return review_service.read(actor, request, state)
+            world.readback = review_read
             observation["review_service"] = {"simulation": "disposable local review service",
                                               "fixtures": read(output / "review-service/fixtures.json")}
         workflow = Workflow(gateway, actors, output / "repository", staged,
@@ -262,6 +271,15 @@ def run(case_dir, version_path, mode, output):
             role_gateway.freeze()
         if world:
             world.freeze()
+        if review_service:
+            try:
+                with world.condition:
+                    state = json.loads(json.dumps(world.state))
+                final_review = review_service.freeze(state)
+                (output / "review-service/final-readback.json").write_text(json.dumps(final_review, indent=2) + "\n")
+                observation["review_service"]["final_readback"] = final_review
+            except Exception as error:
+                observation["missing_evidence"].append({"reason": "review_service_final_readback_failed", "detail": str(error)})
         if role_gateway:
             observation["role_gateway"] = role_gateway.snapshot()
             if observation["role_gateway"]["failures"]:

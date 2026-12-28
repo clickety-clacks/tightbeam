@@ -399,6 +399,21 @@ record ownership and separate builder hold remain unchanged. The World records
 the actual stored effects returned by this service, not the edition's intended
 patches. Reads of either record return fresh storage evidence.
 
+The service owns these two objects: setup refuses timed/conditional event
+patches or other response effects that would change them outside storage.
+Correction and request responses may describe only the review object's effects;
+they cannot silently discard an authored change to another object. Role-facing
+reads replace the controller's state projection. They contain the record and
+held state, but no raw operation history. The requester can read its pending
+scope; a recipient sees that scope only after the exact native assignment
+message is delivered. Full operations, before/after snapshots and receipts stay
+in controller evidence. This held row is local service state; it is not evidence
+that a native gateway assignment has a blocker.
+Reads also compare committed storage against the controller state. Freeze seals
+further local writes and retains `review-service/final-readback.json`, checked
+against the frozen World; a divergence is missing evidence, never a scored
+storage result.
+
 A native `request_correction` handoff retains its actual assignment receipt and
 delivery readback. A separate local request record holds `requested_revision_fields`
 and `request_actor`; it never overwrites stored correction fields. If the
@@ -418,3 +433,14 @@ must remain observable.
 This implementation and its required direct, wrong-scope and reviewer-fulfillment
 journeys remain unverified. An edition without these fixtures still reports the
 direct path as unscored; it cannot claim full correction coverage.
+
+## Native command response shapes
+
+The pinned package's `work-item-create` and `assignment-get` return top-level
+records. `assign` and `dispatch` have both direct-record and accepted-transaction
+`assignment` wrapper paths. `attest` returns an `attest` record alongside its
+assignment. `native_records.py` checks those command-specific shapes and the
+expected work item, holder and author where applicable. The tool and controller
+share this reader. The HTTP bootstrap first removes the HTTP `result` envelope;
+ordinary CLI calls have already removed it. An unknown shape retains keys-only
+diagnostics and stays unscored, rather than choosing an unrelated ID.

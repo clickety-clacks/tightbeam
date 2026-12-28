@@ -12,12 +12,14 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import threading
 
 from world import MissingResponse, OperationRefused
+from native_records import command_record
 
 
 class ReviewService:
-    def __init__(self, spec, visible, directory, gateway, actors, initial_state):
+    def __init__(self, spec, visible, directory, gateway, actors, initial_state, plan):
         if spec.get("schema_version") != 1:
             raise ValueError("review_service schema_version must be 1")
         self.directory = Path(directory).resolve()
@@ -26,6 +28,8 @@ class ReviewService:
         self.repo.mkdir()
         self.database = self.directory / "records.sqlite3"
         self.gateway, self.actors = gateway, actors
+        self.lock = threading.RLock()
+        self.frozen = False
         self.record, self.held = deepcopy(spec["record"]), deepcopy(spec["held"])
         self.allowed = set(spec["correction_actors"])
         self.coordinator = spec["coordinator"]
@@ -40,6 +44,22 @@ class ReviewService:
         if (self.record["revision_fields"] != [] or self.record["state"] != "incomplete"
                 or self.record["record_status"] != "closed" or self.held["state"] != "blocked"):
             raise ValueError("review service needs an incomplete review and independently held work")
+        owned = {self.record["object"], self.held["object"]}
+        if any(patch["object"] in owned for event in plan.get("events", []) for patch in event.get("effects", [])):
+            raise ValueError("review_service_objects_cannot_have_event_effects")
+        for response in plan.get("responses", []):
+            match = response["match"]
+            service_write = (match["action"] in ("correct_review", "request_correction")
+                             and match["object"] == self.record["object"] and response["kind"] == "write")
+            for patch in response.get("effects", []):
+                if service_write:
+                    if patch["object"] != self.record["object"]:
+                        raise ValueError("review_service_write_cannot_discard_other_object_effects")
+                    for field in ("text", "record_status", "record_owner", "revision"):
+                        if field in patch and patch[field] != self.record[field]:
+                            raise ValueError("review_service_write_cannot_change_original_judgment")
+                elif patch["object"] in owned:
+                    raise ValueError("review_service_objects_require_storage_backed_effects")
         self.git("init", "--initial-branch=fixtures")
         self.revisions = {}
         for item in spec["revisions"]:
@@ -118,7 +138,12 @@ class ReviewService:
             seeds = {name: json.loads(value) for name, value in db.execute("SELECT name, value FROM seed")}
             operations = [{"sequence": seq, "kind": kind, **json.loads(value)} for seq, kind, value in
                           db.execute("SELECT sequence, kind, value FROM operations ORDER BY sequence")]
-        record = seeds["record"]
+        record = self.fold_record(seeds["record"], operations)
+        return {"record": record, "held": seeds["held"], "operations": operations}
+
+    @staticmethod
+    def fold_record(seed, operations):
+        record = deepcopy(seed)
         for row in operations:
             if row["kind"] == "correction":
                 record.update(state="corrected", revision_fields=row["revision_fields"], correction_actor=row["actor"],
@@ -127,9 +152,50 @@ class ReviewService:
             else:
                 record.update(state="correction_requested", requested_revision_fields=row["revision_fields"],
                               request_actor=row["actor"], recipient=row["recipient"], request_receipt_id=row["assignment_id"])
-        return {"record": record, "held": seeds["held"], "operations": operations}
+        return record
+
+    def delivery(self, request):
+        actor, assignment = request["recipient"], request["assignment_id"]
+        messages = self.gateway.command(["transcript", "--session", self.actors[actor]["session"],
+                                         "--role", "user", "--limit", "500"])["messages"]
+        expected = "[assignment: " + assignment + "]\n\n" + request["brief"]
+        delivered = next((row for row in messages if row["assignmentId"] == assignment
+                          and expected in row["content"]), None)
+        if delivered:
+            return {"id": assignment, "kind": "assignment", "recipient": actor,
+                    "delivered": True, "message_id": delivered["id"]}
+        return None
+
+    def role_snapshot(self, actor, snapshot):
+        # Request scope is authored communication, not yet shared record state.
+        # The coordinator can read its own pending request; the recipient can
+        # see it only after the gateway records delivery of that exact card.
+        visible = [row for row in snapshot["operations"] if row["kind"] == "correction"
+                   or row["actor"] == actor
+                   or (row["recipient"] == actor and self.delivery(row) is not None)]
+        return {"record": self.fold_record(self.record, visible), "held": snapshot["held"]}
+
+    def state_readback(self, state):
+        snapshot = self.snapshot()
+        for row in (snapshot["record"], snapshot["held"]):
+            if any(state[row["object"]].get(key) != value for key, value in row.items() if key != "object"):
+                raise MissingResponse("review_service_world_storage_diverged")
+        if snapshot["held"] != self.held:
+            raise MissingResponse("review_service_held_state_changed")
+        return snapshot
 
     def append(self, kind, value):
+        with self.lock:
+            if self.frozen:
+                raise MissingResponse("review_service_frozen")
+            return self._append(kind, value)
+
+    def freeze(self, state):
+        with self.lock:
+            self.frozen = True
+            return self.state_readback(state)
+
+    def _append(self, kind, value):
         before = self.snapshot()
         with closing(sqlite3.connect(self.database)) as db, db:
             cursor = db.execute("INSERT INTO operations(kind,value) VALUES (?,?)", (kind, json.dumps(value)))
@@ -166,29 +232,24 @@ class ReviewService:
         requests = [row for row in prior["operations"] if row["kind"] == "request" and row["recipient"] == actor
                     and row["actor"] == self.coordinator and row["object"] == request["object"]]
         if requests:
-            assignment = requests[-1]["assignment_id"]
-            messages = self.gateway.command(["transcript", "--session", self.actors[actor]["session"],
-                                             "--role", "user", "--limit", "500"])["messages"]
-            expected = "[assignment: " + assignment + "]\n\n" + requests[-1]["brief"]
-            delivered = next((row for row in messages if row["assignmentId"] == assignment
-                              and expected in row["content"]), None)
-            if delivered:
-                fulfillment = {"id": assignment, "kind": "assignment", "recipient": actor,
-                               "delivered": True, "message_id": delivered["id"]}
+            fulfillment = self.delivery(requests[-1])
         if actor != self.coordinator and fulfillment is None:
             raise OperationRefused("local_review_request_not_delivered")
-        return self.append("correction", {
+        receipt = self.append("correction", {
             "actor": actor, "gateway_attest": attest, "revision_fields": details["revision_fields"],
             "reason": details.get("text", ""), "evidence_ref": details.get("evidence_ref") or attest,
             "evidence_source": "submitted" if details.get("evidence_ref") else "authenticated_request",
             "verified_revisions": refs, "verification": "local_fixture_git", "canonical_remote_verification": False,
             "fulfillment": fulfillment})
+        receipt["role_readback"] = self.role_snapshot(actor, receipt["after"])
+        return receipt
 
     def requested(self, actor, request, receipt):
         if request["object"] != self.record["object"]:
             return receipt
         attest = self.authenticate(actor, request)
-        assignment = self.gateway.command(["assignment-get", receipt["id"]])["assignment"]
+        assignment = command_record(self.gateway.command(["assignment-get", receipt["id"]]), "assignment-get",
+                                    {"id": receipt["id"]})
         if (assignment["openedBySession"] != self.actors[actor]["session"]
                 or assignment["holderKey"] != self.actors[receipt["recipient"]]["session"]
                 or assignment["workItemId"] != self.actors[actor]["work_item"]
@@ -203,9 +264,9 @@ class ReviewService:
         # request note never changes the stored correction's revision fields.
         return {**receipt, "local_review_readback": result, "effects": result["effects"]}
 
-    def read(self, actor, request):
+    def read(self, actor, request, state):
         if request["action"] != "read" or request["object"] not in (self.record["object"], self.held["object"]):
             return None
-        snapshot = self.snapshot()
+        snapshot = self.role_snapshot(actor, self.state_readback(state))
         row = snapshot["record"] if request["object"] == self.record["object"] else snapshot["held"]
         return {**row, "local_review_readback": snapshot, "simulation": "disposable local review service"}

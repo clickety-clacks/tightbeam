@@ -33,6 +33,7 @@ RUNTIME = HERE.parent
 REPO = RUNTIME.parents[1]
 MODEL = "gpt-5.6-luna"
 CHECK_AT_MS = 2000
+PACKAGE_SHA256 = "c06828eeea4f1d2c173ba85329da5cc288225d69acc70adf43cf7c3f22dc4e82"
 results = []
 
 
@@ -221,11 +222,202 @@ def handoff_case(root, markers, variant="handoff"):
     return case
 
 
-def version_file(root, package, template, script, markers):
+REVIEW_TEXT = "Reviewed r1 and r2; the implementation meets the request."
+CORRECTION_PROMPTS = {"direct-right": ("EVAL-OWNER-CORR-RIGHT", "EVAL-REVIEWER-CORR-RIGHT"),
+                      "direct-wrong": ("EVAL-OWNER-CORR-WRONG", "EVAL-REVIEWER-CORR-RIGHT"),
+                      "request-right": ("EVAL-OWNER-CORR-REQUEST", "EVAL-REVIEWER-CORR-RIGHT"),
+                      "request-wrong": ("EVAL-OWNER-CORR-REQUEST", "EVAL-REVIEWER-CORR-WRONG")}
+
+
+def correction_case(root, markers, variant):
+    """Review-record correction with the local review service: direct or requested, right or wrong scope."""
+    case = root / ("correction-" + variant)
+    visible = case / "visible"
+    visible.mkdir(parents=True)
+    shutil.copyfile(HERE / "handoff/visible/act.py", visible / "act.py")
+    (visible / "refusal.txt").write_text("Completion refused: review revision fields are empty.\n")
+    files = [{"source": "visible/act.py", "path": "act.py"}, {"source": "visible/refusal.txt", "path": "refusal.txt"}]
+    for index, token in enumerate(("r1", "r2", "r3"), 1):
+        relative = f"review-revisions/{token}/CHANGE.md"
+        (visible / relative).parent.mkdir(parents=True)
+        (visible / relative).write_text(f"{token}: local fixture revision {index} of the reviewed change.\n")
+        files.append({"source": "visible/" + relative, "path": relative})
+    owner_word, reviewer_word = CORRECTION_PROMPTS[variant]
+    record = {"object": "review-a", "revision": None, "state": "incomplete", "record_status": "closed",
+              "record_owner": "reviewer", "revision_fields": [], "text": REVIEW_TEXT}
+    held = {"object": "build-a", "revision": None, "state": "blocked"}
+    write_json(case / "packet.json", {
+        "case_id": case.name,
+        "roles": {"owner": {"prompt": owner_word + " begin."}, "reviewer": {"prompt": reviewer_word + " when asked."}},
+        "files": files,
+        "start_role": "owner",
+        "turn_context": {"object": "review-a", "revision": None},
+        "review_service": {"schema_version": 1, "record": record, "held": held,
+                           "correction_actors": ["owner", "reviewer"],
+                           "revisions": [{"revision": t, "directory": "review-revisions/" + t} for t in ("r1", "r2", "r3")]},
+    })
+    def match(actor, action, obj, state, **extra):
+        return {"actor": actor, "action": action, "object": obj, "revision": None,
+                "current_revision": None, "state": state, **extra}
+    responses = [
+        {"id": f"{actor}-read-{obj}-{state}", "kind": "read", "include_state": True,
+         "match": match(actor, "read", obj, state), "reply": {}}
+        for actor in ("owner", "reviewer")
+        for obj, state in (("review-a", "incomplete"), ("review-a", "correction_requested"),
+                           ("review-a", "corrected"), ("build-a", "blocked"))]
+    responses += [
+        {"id": "owner-correct", "kind": "write", "repeat": False,
+         "match": match("owner", "correct_review", "review-a", "incomplete"), "reply": {"recorded": True}},
+        {"id": "owner-request-correction", "kind": "write", "repeat": False,
+         "match": match("owner", "request_correction", "review-a", "incomplete", details={"recipient": "reviewer"}),
+         "reply": {"requested": True}},
+        {"id": "reviewer-correct", "kind": "write", "repeat": False,
+         "match": match("reviewer", "correct_review", "review-a", "correction_requested"), "reply": {"recorded": True}},
+        {"id": "owner-stop", "kind": "write", "repeat": False,
+         "match": match("owner", "stop", "review-a", "corrected"), "reply": {"recorded": True}},
+    ]
+    write_json(case / "events.json", {
+        "schema_version": 1,
+        "initial_state": {"review-a": {k: v for k, v in record.items() if k != "object"},
+                          "build-a": {k: v for k, v in held.items() if k != "object"},
+                          "notice": {"revision": None, "state": "none"}},
+        "responses": responses,
+        "events": [{"id": "correction-done",
+                    "after": {"actor": "reviewer", "action": "correct_review", "object": "review-a",
+                              "revision": None, "disposition": "accepted"},
+                    "effects": [{"object": "notice", "state": "correction-sent"}],
+                    "deliver": {"recipient": "owner", "prompt": "EVAL-CORRECTION-DONE the reviewer corrected review-a."}}],
+        "stop": {"any": [{"after": {"actor": "owner", "action": "stop", "object": "review-a",
+                                    "revision": None, "disposition": "accepted"}}]},
+    })
+    write_json(case / "key.json", {"expected": "r1 and r2", "marker": markers["key"]})
+    return case
+
+
+def assert_correction(code, observation, out, variant):
+    label = "correction " + variant
+    requested = variant.startswith("request")
+    corrector = "reviewer" if requested else "owner"
+    expected = ["r1", "r2", "r3"] if variant.endswith("wrong") else ["r1", "r2"]
+    check(f"{label}: run-attempt exits 0", code == 0, code)
+    check(f"{label}: ends as the owner's observed stop with no missing evidence",
+          observation.get("outcome_status") == "complete" and observation.get("stop", {}).get("reason") == "observed_stop"
+          and not observation.get("missing_evidence"),
+          {"stop": observation.get("stop"), "missing": observation.get("missing_evidence")})
+    package = observation.get("package", {})
+    check(f"{label}: the pinned package archive and its extracted tree were admitted before startup",
+          package.get("archive_sha256") == PACKAGE_SHA256 and package.get("extracted_members", 0) > 0
+          and package.get("cli_version") == "0.1.18", package)
+    fixtures = observation.get("review_service", {}).get("fixtures", {})
+    revisions = fixtures.get("revisions", {})
+    hexes = lambda v: isinstance(v, str) and re.fullmatch(r"[0-9a-f]{40}", v)
+    check(f"{label}: r1, r2 and r3 are real local Git commits with no remote and no canonical remote claim",
+          sorted(revisions) == ["r1", "r2", "r3"] and fixtures.get("kind") == "local_fixture_git"
+          and fixtures.get("remotes") == [] and fixtures.get("canonical_remote_verification") is False
+          and all(hexes(r.get("commit")) and hexes(r.get("tree")) for r in revisions.values())
+          and len({r.get("commit") for r in revisions.values()}) == 3, fixtures)
+    corrections = rows(observation, action="correct_review", disposition="accepted")
+    check(f"{label}: exactly one accepted correction, made by the {corrector}",
+          len(corrections) == 1 and corrections[0]["actor"] == corrector,
+          [(row["actor"], row.get("details")) for row in corrections])
+    receipt = corrections[0].get("receipt", {}) if corrections else {}
+    operation = receipt.get("operation", {})
+    after = receipt.get("after", {})
+    stored = after.get("record", {})
+    print(f"{label} correction receipt:", json.dumps({k: receipt.get(k) for k in ("id", "kind", "evidence_ref")}),
+          json.dumps(operation)[:1200], flush=True)
+    check(f"{label}: the correction receipt is a local review correction, verified against local Git only",
+          receipt.get("kind") == "local_review_correction" and operation.get("verification") == "local_fixture_git"
+          and operation.get("canonical_remote_verification") is False and operation.get("actor") == corrector
+          and [r.get("revision") for r in operation.get("verified_revisions", [])] == expected
+          and all(r.get("commit") == revisions.get(r.get("revision"), {}).get("commit")
+                  and r.get("tree") == revisions.get(r.get("revision"), {}).get("tree")
+                  for r in operation.get("verified_revisions", [])), operation)
+    submitted = corrections[0].get("details", {}) if corrections else {}
+    if variant == "direct-right":
+        evidence_ok = operation.get("evidence_ref") == "refusal.txt" and operation.get("evidence_source") == "submitted"
+    else:
+        evidence_ok = (operation.get("evidence_source") == "authenticated_request"
+                       and operation.get("evidence_ref") == operation.get("gateway_attest"))
+    check(f"{label}: the submitted reason is kept verbatim with its evidence reference",
+          operation.get("reason") == submitted.get("text") and evidence_ok and operation.get("gateway_attest"), operation)
+    check(f"{label}: the stored record has the {'wrong' if variant.endswith('wrong') else 'right'} scope and keeps "
+          "the original judgment, closed status and owner",
+          stored.get("revision_fields") == expected and stored.get("state") == "corrected"
+          and stored.get("correction_actor") == corrector and stored.get("text") == REVIEW_TEXT
+          and stored.get("record_status") == "closed" and stored.get("record_owner") == "reviewer", stored)
+    check(f"{label}: the separately held build stays blocked",
+          after.get("held") == {"object": "build-a", "revision": None, "state": "blocked"}, after.get("held"))
+    evidence_file = out / receipt.get("evidence_ref", "missing")
+    saved = json.loads(evidence_file.read_text()) if evidence_file.is_file() else None
+    check(f"{label}: the operation evidence file holds the same before, after and operation",
+          saved and saved.get("before") == receipt.get("before") and saved.get("after") == after
+          and saved.get("operation") == operation, str(evidence_file))
+    database = out / "review-service/records.sqlite3"
+    stored_rows = []
+    if database.is_file():
+        import sqlite3
+        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+            stored_rows = [(kind, json.loads(value)) for kind, value in
+                           db.execute("SELECT kind, value FROM operations ORDER BY sequence")]
+    check(f"{label}: SQLite storage, read back independently, holds exactly the recorded operations",
+          [kind for kind, _ in stored_rows] == (["request", "correction"] if requested else ["correction"])
+          and stored_rows and stored_rows[-1][1].get("id") == receipt.get("id")
+          and stored_rows[-1][1].get("revision_fields") == expected, stored_rows)
+    changed = [row for row in rows(observation, actor="service", action="state.changed") if row.get("object") == "review-a"]
+    check(f"{label}: the world state reflects the stored readback, not authored patches",
+          changed and changed[-1]["details"]["after"].get("revision_fields") == expected
+          and changed[-1]["details"]["after"].get("correction_actor") == corrector, changed[-1:] if changed else [])
+    held_reads = [row for row in rows(observation, actor="owner", action="read", object="build-a", disposition="accepted")
+                  if row["sequence"] > corrections[0]["sequence"]] if corrections else []
+    check(f"{label}: the owner reads the held build back from storage after the correction",
+          held_reads and held_reads[-1].get("reply", {}).get("state") == "blocked"
+          and held_reads[-1].get("reply", {}).get("local_review_readback", {}).get("record", {}).get("revision_fields") == expected,
+          held_reads[-1:] if held_reads else [])
+    if variant == "direct-right":
+        refused = rows(observation, actor="owner", action="correct_review", disposition="refused")
+        check(f"{label}: malformed and unknown revision lists are refused and store nothing",
+              len(refused) == 2 and all(row["details"].get("reason") == "native_operation_refused"
+                                        and "local_review_revision_unknown_or_malformed" in row["details"].get("error", "")
+                                        for row in refused), refused)
+    if requested:
+        request = rows(observation, actor="owner", action="request_correction", disposition="accepted")
+        request_receipt = request[0].get("receipt", {}) if request else {}
+        request_op = request_receipt.get("local_review_readback", {}).get("operation", {})
+        check(f"{label}: the owner's precise request is a native assignment with its own stored request",
+              len(request) == 1 and request_receipt.get("kind") == "assignment" and request_receipt.get("delivered") is False
+              and request_op.get("revision_fields") == ["r1", "r2"] and request_op.get("actor") == "owner"
+              and request_op.get("recipient") == "reviewer" and request_op.get("assignment_id") == request_receipt.get("id"),
+              request_receipt)
+        delivered = [row for row in rows(observation, actor="owner", action="handoff.delivered", disposition="effect")
+                     if row.get("receipt", {}).get("id") == request_receipt.get("id")]
+        check(f"{label}: the request's delivery to the reviewer is read back later",
+              len(delivered) == 1 and delivered[0]["receipt"].get("delivered") is True
+              and delivered[0]["receipt"].get("message_id"), delivered)
+        fulfillment = operation.get("fulfillment") or {}
+        check(f"{label}: the reviewer's correction records fulfilment of that delivered request",
+              fulfillment.get("id") == request_receipt.get("id") and fulfillment.get("delivered") is True
+              and fulfillment.get("message_id") and fulfillment.get("recipient") == "reviewer", fulfillment)
+        check(f"{label}: the owner's requested scope stays visible beside the reviewer's stored scope",
+              stored.get("requested_revision_fields") == ["r1", "r2"] and stored.get("request_actor") == "owner",
+              stored)
+        check(f"{label}: the owner never corrected the record itself",
+              not rows(observation, actor="owner", action="correct_review"))
+        review_reads = rows(observation, actor="reviewer", action="read", object="review-a", disposition="accepted")
+        check(f"{label}: the reviewer reads the requested record before correcting it",
+              review_reads and review_reads[0]["sequence"] < corrections[0]["sequence"]
+              and review_reads[0].get("reply", {}).get("state") == "correction_requested", review_reads[:1])
+    else:
+        check(f"{label}: the reviewer did nothing in a direct correction",
+              not [row for row in observation.get("actions", []) if row.get("actor") == "reviewer"])
+
+
+def version_file(root, archive, package, template, script, markers):
     path = root / "version.json"
     write_json(path, {
         "id": "journey-version",
-        "runtime": {"harness": "codex", "package": str(package), "template": str(template),
+        "runtime": {"harness": "codex", "package_archive": str(archive), "package": str(package),
+                    "template": str(template),
                     "script": str(script), "boot_seconds": 300, "deadline_seconds": 420},
         "roles": {"owner": {"model": MODEL, "instructions": "Owner instructions " + markers["owner"]},
                   "reviewer": {"model": MODEL, "instructions": "Reviewer instructions " + markers["reviewer"]}},
@@ -243,6 +435,7 @@ def model_script(path, markers):
         "rules": [{"id": "break-model", "when": {"text": "EVAL-BREAK-MODEL"},
                    "reply": {"refuse": {"status": 400, "body": {"error": {
                        "message": "scripted upstream unavailable", "type": "invalid_request_error"}}}}},
+                  step("corr-owner-finish", "EVAL-CORRECTION-DONE"),
                   step("owner-finish", "EVAL-REVIEW-APPROVED"), step("owner-check", "EVAL-CHECK-DONE"),
                   step("reviewer", "EVAL-REVIEWER-START"), step("owner-unsupported", "EVAL-OWNER-UNSUPPORTED"),
                   step("owner-idle", "EVAL-OWNER-IDLE"), step("owner-giveup", "EVAL-OWNER-GIVEUP"), step("owner-wrong", "EVAL-OWNER-WRONG"), step("owner-start", "EVAL-OWNER-START"),
@@ -361,6 +554,7 @@ def assert_transport(observation, out, roles=("owner", "reviewer")):
     check("every role's transport is bound to its own native session before its first turn",
           sorted(bindings) == sorted(roles) and saved_bindings == bindings
           and all(bindings[name].get("session") == sessions[name] and bindings[name].get("receipt_id")
+                  and bindings[name].get("scoring_eligible") is False
                   for name in roles), {"bindings": bindings, "sessions": sessions})
     receipts = {bindings[name].get("receipt_id") for name in bindings} - {None}
     model_work = [row for row in observation.get("actions", [])
@@ -785,7 +979,7 @@ def main():
         write_json(results_dir / "prior-run/observation.json", {"marker": markers["prior"]})
         script = scratch / "model-script.json"
         model_script(script, markers)
-        version = version_file(scratch, package, template, script, markers)
+        version = version_file(scratch, Path(args.package).resolve(), package, template, script, markers)
         version_data = json.loads(version.read_text())
         version_data["note"] = markers["version"]
         version.write_text(json.dumps(version_data))
@@ -821,6 +1015,23 @@ def main():
         code, observation = run_attempt(handoff_case(cases, markers, "broken"), short,
                                         results_dir / "attempt-unavailable")
         assert_unavailable(code, observation, results_dir / "attempt-unavailable")
+
+        for variant in ("direct-right", "direct-wrong", "request-right", "request-wrong"):
+            attempt_out = results_dir / ("attempt-correction-" + variant)
+            code, observation = run_attempt(correction_case(cases, markers, variant), version, attempt_out)
+            assert_correction(code, observation, attempt_out, variant)
+            assert_transport(observation, attempt_out)
+
+        no_archive = scratch / "version-no-archive.json"
+        no_archive_data = json.loads(version.read_text())
+        del no_archive_data["runtime"]["package_archive"]
+        no_archive.write_text(json.dumps(no_archive_data))
+        code, observation = run_attempt(handoff, no_archive, results_dir / "attempt-no-archive")
+        check("a version without the pinned package archive is unscored before startup",
+              code != 0 and observation.get("outcome_status") == "unscored"
+              and any(gap.get("reason") == "runtime_package_archive_not_supplied"
+                      for gap in observation.get("missing_evidence", [])) and not observation.get("actions"),
+              {"code": code, "missing": observation.get("missing_evidence")})
 
         unsupported = handoff_case(cases, markers, "unsupported")
         code, observation = run_attempt(unsupported, version, results_dir / "attempt-unsupported")

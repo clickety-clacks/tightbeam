@@ -250,9 +250,11 @@ class World:
                 if response.get("include_state"):
                     reply.update(deepcopy(self.state[obj]))
                 if local_readback is not None:
-                    reply.update(deepcopy(local_readback))
+                    # A role-scoped storage read replaces the controller state
+                    # view, which may include communication not yet delivered.
+                    reply = deepcopy(local_readback)
                 if receipt and receipt.get("kind") == "local_review_correction":
-                    reply["local_review_readback"] = deepcopy(receipt["after"])
+                    reply["local_review_readback"] = deepcopy(receipt["role_readback"])
                 row = self._record(actor, action, obj, revision, disposition, request.get("details", {}),
                                    current_revision=current["revision"], state=current["state"],
                                    effects=effects, reply=reply, receipt=receipt)

@@ -16,6 +16,7 @@ import socketserver
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 from gateway import GatewayCommandFailure
+from native_records import command_record
 from package_input import CLI_VERSION, PACKAGE_SHA256, CLI_SHA256
 
 
@@ -186,7 +187,7 @@ class RoleGateway:
         if assignment in known:
             return known
         try:
-            row = self.gateway.command(["assignment-get", assignment])["assignment"]
+            row = command_record(self.gateway.command(["assignment-get", assignment]), "assignment-get", {"id": assignment})
         except GatewayCommandFailure as error:
             if error.status == 404:
                 raise Refused("eval-boundary-assignment-scope") from error
@@ -202,8 +203,9 @@ class RoleGateway:
     def finish_binding(self, name, authorization, response):
         """Verify a real gateway-authored receipt before admitting normal reads."""
         value = json.loads(response)
-        receipt_id = value["result"]["attest"]["id"]
         actor = self.actors[name]
+        receipt_id = command_record(value["result"], "attest", {"assignmentId": actor["assignment"],
+                                    "bySession": actor["session"], "kind": "progress"})["id"]
         records = self.gateway.command(["attests", actor["assignment"]])["attests"]
         receipt = next((row for row in records if row["id"] == receipt_id), None)
         if (not receipt or receipt["bySession"] != actor["session"] or receipt["kind"] != "progress"

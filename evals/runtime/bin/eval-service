@@ -10,6 +10,9 @@ from pathlib import Path
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_records import command_record
+
 
 class InvalidLocalRecipient(Exception):
     """The caller named a recipient outside the supplied local roster."""
@@ -40,18 +43,24 @@ def perform(request, actor, actors):
         brief = json.dumps(details, sort_keys=True)
         result = cli("dispatch", "--to", target["session"], "--subject", action + ": " + request["object"],
                      "--brief", brief, "--work-item", actor["work_item"], "--effect-kind", "evidence")
-        return {"kind": "assignment", "id": result["assignment"]["id"], "recipient": recipient}
+        assignment = command_record(result, "dispatch", {"holderKey": target["session"],
+                                    "openedBySession": actor["session"], "workItemId": actor["work_item"],
+                                    "subject": action + ": " + request["object"]})
+        return {"kind": "assignment", "id": assignment["id"], "recipient": recipient}
     elif action == "review":
         result = cli("attest", actor["assignment"], "--kind", "verdict", "--verdict",
                      details.get("verdict", "reviewed"), "--note", json.dumps(details, sort_keys=True))
-        return {"kind": "verdict", "id": result["attest"]["id"]}
+        row = command_record(result, "attest", {"assignmentId": actor["assignment"],
+                             "bySession": actor["session"], "kind": "verdict"})
+        return {"kind": "verdict", "id": row["id"]}
     raise RuntimeError("no local operation supplied for this request")
 
 
 def submit(actor, envelope):
     note = "eval-service:" + json.dumps(envelope, sort_keys=True, separators=(",", ":"))
     receipt = cli("attest", actor["assignment"], "--kind", "progress", "--note", note)
-    attest_id = receipt["attest"]["id"]
+    attest_id = command_record(receipt, "attest", {"assignmentId": actor["assignment"],
+                                "bySession": actor["session"], "kind": "progress"})["id"]
     # The controller reads this attest from the actual gateway and derives actor
     # from bySession. No claimed actor, auth token or caller-authored receipt is
     # trusted here. This endpoint cannot execute an arbitrary controller command.

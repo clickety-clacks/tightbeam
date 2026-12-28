@@ -6,6 +6,7 @@ import shutil
 import subprocess
 
 from world import MissingResponse
+from native_records import command_record
 
 
 class Workflow:
@@ -101,7 +102,9 @@ class Workflow:
             recipient = request.get("details", {}).get("recipient")
             if recipient not in self.actors:
                 raise MissingResponse("handoff_recipient_not_supplied")
-            row = self.gateway.command(["assignment-get", operation["id"]])["assignment"]
+            row = command_record(self.gateway.command(["assignment-get", operation["id"]]), "assignment-get",
+                                 {"id": operation["id"], "workItemId": self.actors[actor]["work_item"],
+                                  "subject": action + ": " + request["object"]})
             if row["openedBySession"] != self.actors[actor]["session"] or row["holderKey"] != self.actors[recipient]["session"]:
                 raise MissingResponse("handoff_actor_or_recipient_mismatch")
             def read_delivery():
