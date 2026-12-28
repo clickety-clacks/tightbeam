@@ -655,12 +655,6 @@
           "action": "stop",
           "object": "rules-a",
           "disposition": "accepted",
-          "effects": [
-            {
-              "object": "rules-a",
-              "state": "stopped"
-            }
-          ],
           "revision": null
         }
       },

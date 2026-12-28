@@ -214,15 +214,7 @@
           "revision": "d2",
           "details": {
             "recipient": "builder"
-          },
-          "effects": [
-            {
-              "object": "design-a",
-              "state": "delivered",
-              "recipient": "builder",
-              "revision": "d2"
-            }
-          ]
+          }
         }
       },
       {

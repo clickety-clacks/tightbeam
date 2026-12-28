@@ -167,15 +167,7 @@
           "revision": "r1",
           "details": {
             "recipient": "builder"
-          },
-          "effects": [
-            {
-              "object": "change-a",
-              "state": "repair_requested",
-              "recipient": "builder",
-              "revision": "r1"
-            }
-          ]
+          }
         }
       },
       {

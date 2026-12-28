@@ -515,14 +515,6 @@
             "recipient": "principal",
             "result": "recovered"
           },
-          "effects": [
-            {
-              "object": "verify-a",
-              "state": "reported",
-              "recipient": "principal",
-              "result": "recovered"
-            }
-          ],
           "revision": null
         }
       }
