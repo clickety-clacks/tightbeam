@@ -122,7 +122,7 @@ defmodule Tightbeam.E2E.ModelListUnreachableTest do
     case "$*" in
       *"/backend-api/codex/models"*)
         if [ -e '#{dir}/cut' ]; then
-          printf '%s cut\\n' "$(date +%s%3N)" >> '#{dir}/attempts'
+          printf '%s cut\\n' "$(python3 -c 'import time; print(time.time_ns() // 1_000_000)')" >> '#{dir}/attempts'
           for arg do
             shift
             case "$arg" in
@@ -131,7 +131,7 @@ defmodule Tightbeam.E2E.ModelListUnreachableTest do
             set -- "$@" "$arg"
           done
         else
-          printf '%s open\\n' "$(date +%s%3N)" >> '#{dir}/attempts'
+          printf '%s open\\n' "$(python3 -c 'import time; print(time.time_ns() // 1_000_000)')" >> '#{dir}/attempts'
         fi
         ;;
     esac
