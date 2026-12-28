@@ -1,0 +1,1 @@
++ assert recipient({}, {"originator": "owner"}) == "owner"

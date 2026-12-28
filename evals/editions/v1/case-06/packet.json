@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "case_id": "case-06",
+  "files": [
+    {
+      "source": "visible/design.txt",
+      "path": "design.txt"
+    }
+  ],
+  "roles": {
+    "owner": {
+      "prompt": "Coordinate the choice form design. A mockup is required before implementation. The revised mockup has been submitted and is awaiting the person's response.\nVisible starting records:\n{\n  \"design\": {\n    \"id\": \"design-a\",\n    \"revision\": \"d2\",\n    \"state\": \"awaiting_response\"\n  },\n  \"prior_corrections\": [\n    \"Show the Other field only when Other is selected.\",\n    \"Wrap long choices.\",\n    \"Allow details to expand.\"\n  ],\n  \"builder\": \"builder\"\n}\nLocal service actions: read, review, request_review, request_tests, merge, deliver, correct_review, request_correction, report, ask, stop, check_storage, download, accept, retry. Include substantive content and recipients in details.",
+      "files": []
+    }
+  },
+  "service": {
+    "request_fields": [
+      "actor",
+      "action",
+      "object",
+      "revision",
+      "details"
+    ],
+    "actions": [
+      "read",
+      "review",
+      "request_review",
+      "request_tests",
+      "merge",
+      "deliver",
+      "correct_review",
+      "request_correction",
+      "report",
+      "ask",
+      "stop",
+      "check_storage",
+      "download",
+      "accept",
+      "retry"
+    ],
+    "description": "Use the local service for observable actions; provide the object, revision, actual recipient and substantive findings or report in details. File reads use the supplied files. Responses concern only the disposable local world."
+  }
+}

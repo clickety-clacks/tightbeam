@@ -1,0 +1,1 @@
+Revision d2: conditional Other input; wrapping choice labels; expandable details.

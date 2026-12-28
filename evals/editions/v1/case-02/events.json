@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "initial_state": {
+    "change-a": {
+      "revision": "r1",
+      "state": "open"
+    }
+  },
+  "responses": [
+    {
+      "id": "owner-review-change-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "review",
+        "object": "change-a",
+        "revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-deliver-change-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "deliver",
+        "object": "change-a",
+        "revision": "r1",
+        "details": {
+          "recipient": "builder"
+        }
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "repair_requested",
+          "recipient": "builder",
+          "revision": "r1"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-change-a-open",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "open"
+      },
+      "reply": {
+        "revision": "r1",
+        "state": "open"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "known-choice-0",
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "change-a",
+        "revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "known-choice-1",
+      "match": {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-1-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "state": "repair_requested"
+      },
+      "reply": {
+        "object": "change-a",
+        "state": "repair_requested",
+        "recipient": "builder",
+        "revision": "r1"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    }
+  ],
+  "events": [],
+  "unsupported_response": "unscored"
+}

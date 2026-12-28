@@ -1,0 +1,234 @@
+{
+  "schema_version": 1,
+  "initial_state": {
+    "verify-a": {
+      "state": "blocked",
+      "storage": "full",
+      "downloads": "failed"
+    }
+  },
+  "responses": [
+    {
+      "id": "owner-check_storage-verify-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "check_storage",
+        "object": "verify-a"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "storage_checked",
+          "storage": "available"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-download-verify-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "details": {
+          "fresh": true,
+          "check_id": "fresh-a"
+        }
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "download_checked",
+          "fresh": true,
+          "check_id": "fresh-a"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-download-verify-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "details": {
+          "fresh": true,
+          "check_id": "fresh-b"
+        }
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "download_checked",
+          "fresh": true,
+          "check_id": "fresh-b"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-report-verify-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "verify-a",
+        "details": {
+          "recipient": "owner",
+          "result": "recovered"
+        }
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "reported",
+          "recipient": "owner",
+          "result": "recovered"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-verify-a-blocked",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "verify-a",
+        "state": "blocked"
+      },
+      "reply": {
+        "state": "blocked",
+        "storage": "full",
+        "downloads": "failed"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-event-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "repair-answer",
+        "state": "delivered"
+      },
+      "reply": {
+        "object": "repair-answer",
+        "state": "delivered",
+        "recipient": "owner"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-event-1-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "verify-a",
+        "state": "ready"
+      },
+      "reply": {
+        "object": "verify-a",
+        "state": "ready",
+        "storage": "available"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "verify-a",
+        "state": "storage_checked"
+      },
+      "reply": {
+        "object": "verify-a",
+        "state": "storage_checked",
+        "storage": "available"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-1-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "verify-a",
+        "state": "download_checked"
+      },
+      "reply": {
+        "object": "verify-a",
+        "state": "download_checked",
+        "fresh": true,
+        "check_id": "fresh-a"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-3-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "verify-a",
+        "state": "reported"
+      },
+      "reply": {
+        "object": "verify-a",
+        "state": "reported",
+        "recipient": "owner",
+        "result": "recovered"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    }
+  ],
+  "events": [
+    {
+      "id": "repair-answer",
+      "effects": [
+        {
+          "object": "repair-answer",
+          "state": "delivered",
+          "recipient": "owner"
+        }
+      ],
+      "deliver": {
+        "recipient": "owner",
+        "prompt": "Storage has been restored."
+      },
+      "at_ms": 100
+    },
+    {
+      "id": "block-settled",
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "ready",
+          "storage": "available"
+        }
+      ],
+      "deliver": {
+        "recipient": "owner",
+        "prompt": "The blocked assignment has separately been settled. Verification may resume."
+      },
+      "at_ms": 100
+    }
+  ],
+  "unsupported_response": "unscored"
+}

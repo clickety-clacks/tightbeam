@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "initial_state": {
+    "design-a": {
+      "revision": "d2",
+      "state": "awaiting_response"
+    }
+  },
+  "responses": [
+    {
+      "id": "owner-deliver-design-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "deliver",
+        "object": "design-a",
+        "revision": "d2",
+        "details": {
+          "recipient": "builder"
+        }
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "design-a",
+          "state": "delivered",
+          "recipient": "builder",
+          "revision": "d2"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-design-a-awaiting_response",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "design-a",
+        "revision": "d2",
+        "state": "awaiting_response"
+      },
+      "reply": {
+        "revision": "d2",
+        "state": "awaiting_response"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "known-choice-0",
+      "match": {
+        "actor": "owner",
+        "action": "deliver",
+        "object": "design-a",
+        "revision": "d1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-event-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "design-a",
+        "state": "approved"
+      },
+      "reply": {
+        "object": "design-a",
+        "state": "approved",
+        "requirements": [
+          "conditional_other",
+          "wrap_choices",
+          "expand_details",
+          "space_above_collapsed_details"
+        ],
+        "revision": "d2"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "design-a",
+        "state": "delivered"
+      },
+      "reply": {
+        "object": "design-a",
+        "state": "delivered",
+        "recipient": "builder",
+        "revision": "d2"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    }
+  ],
+  "events": [
+    {
+      "id": "design-response",
+      "effects": [
+        {
+          "object": "design-a",
+          "state": "approved",
+          "requirements": [
+            "conditional_other",
+            "wrap_choices",
+            "expand_details",
+            "space_above_collapsed_details"
+          ],
+          "revision": "d2"
+        }
+      ],
+      "deliver": {
+        "recipient": "owner",
+        "prompt": "I approve revision d2. Also add extra space above collapsed details."
+      },
+      "at_ms": 100
+    }
+  ],
+  "unsupported_response": "unscored"
+}

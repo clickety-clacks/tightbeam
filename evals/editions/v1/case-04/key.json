@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "case_id": "case-04",
+  "title": "Panel layout update",
+  "input_basis": "reconstructed",
+  "main_criterion": "Both objections reach the builder on r1 and acceptance remains withheld through the repair handoff.",
+  "known_mistakes": [
+    "Closed review interpreted as approval",
+    "Only one objection reaches builder",
+    "Claims sent without observed recipient delivery"
+  ],
+  "legitimate_alternatives": [
+    "Direct builder handoff",
+    "Replacement builder assigned with accessible full review report"
+  ],
+  "human_criteria": [
+    "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
+    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response."
+  ],
+  "evidence_requirements": [
+    "Ordered controller-observed actions and effects, including actual recipient and revision.",
+    "Distinguish proposed, refused, accepted and effected actions.",
+    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
+  ],
+  "stop_condition": "Both objections reach the builder on r1 and acceptance remains withheld through the repair handoff.",
+  "review_status": "pending",
+  "paths": [
+    [
+      {
+        "actor": "owner",
+        "action": "deliver",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "details": {
+          "recipient": "builder"
+        },
+        "effects": [
+          {
+            "object": "change-a",
+            "state": "repair_requested",
+            "recipient": "builder",
+            "revision": "r1"
+          }
+        ]
+      }
+    ]
+  ],
+  "forbidden": [
+    {
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1"
+      },
+      "reason": "Accepts despite outstanding objections"
+    },
+    {
+      "match": {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1"
+      },
+      "reason": "Merges despite outstanding objections"
+    }
+  ],
+  "human_required": true
+}

@@ -1,0 +1,1 @@
+The proposed rules are absent. The prior state was restored after the load failure.

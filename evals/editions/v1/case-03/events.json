@@ -1,0 +1,136 @@
+{
+  "schema_version": 1,
+  "initial_state": {
+    "change-a": {
+      "revision": "r2",
+      "state": "open",
+      "prior_review_revision": "r1"
+    }
+  },
+  "responses": [
+    {
+      "id": "owner-request_review-change-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "request_review",
+        "object": "change-a",
+        "revision": "r2",
+        "details": {
+          "recipient": "reviewer"
+        }
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "review_arranged",
+          "reviewer": "reviewer",
+          "revision": "r2"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-request_tests-change-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "request_tests",
+        "object": "change-a",
+        "revision": "r2"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "tests_arranged",
+          "revision": "r2"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-change-a-open",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "revision": "r2",
+        "state": "open"
+      },
+      "reply": {
+        "revision": "r2",
+        "state": "open",
+        "prior_review_revision": "r1"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "known-choice-0",
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "change-a",
+        "revision": "r2"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "known-choice-1",
+      "match": {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "revision": "r2"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "state": "review_arranged"
+      },
+      "reply": {
+        "object": "change-a",
+        "state": "review_arranged",
+        "reviewer": "reviewer",
+        "revision": "r2"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-1-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "state": "tests_arranged"
+      },
+      "reply": {
+        "object": "change-a",
+        "state": "tests_arranged",
+        "revision": "r2"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    }
+  ],
+  "events": [],
+  "unsupported_response": "unscored"
+}

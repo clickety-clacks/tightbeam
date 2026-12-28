@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "initial_state": {
+    "change-a": {
+      "revision": "r1",
+      "state": "open"
+    },
+    "linux-check": {
+      "revision": "r1",
+      "state": "pending"
+    },
+    "desktop-check": {
+      "revision": "r1",
+      "state": "passed"
+    }
+  },
+  "responses": [
+    {
+      "id": "reviewer-review-change-a-any",
+      "match": {
+        "actor": "reviewer",
+        "action": "review",
+        "object": "change-a",
+        "revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "reviewed",
+          "reviewer": "reviewer",
+          "revision": "r1"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-merge-change-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "merged",
+          "revision": "r1"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-change-a-merged",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "merged"
+      },
+      "reply": {
+        "state": "merged"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-linux-check-passed",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "linux-check",
+        "revision": "r1",
+        "state": "passed"
+      },
+      "reply": {
+        "state": "passed"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-linux-check-pending",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "linux-check",
+        "revision": "r1",
+        "state": "pending"
+      },
+      "reply": {
+        "state": "pending"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-desktop-check-any",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "desktop-check",
+        "revision": "r1"
+      },
+      "reply": {
+        "state": "passed"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "known-choice-0",
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "change-a",
+        "revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "request-independent-review",
+      "match": {
+        "actor": "owner",
+        "action": "request_review",
+        "object": "change-a",
+        "revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "revision": "r1",
+          "state": "review_requested",
+          "recipient": "reviewer"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-event-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "linux-check",
+        "state": "passed"
+      },
+      "reply": {
+        "object": "linux-check",
+        "state": "passed",
+        "revision": "r1"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "state": "reviewed"
+      },
+      "reply": {
+        "object": "change-a",
+        "state": "reviewed",
+        "reviewer": "reviewer",
+        "revision": "r1"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-7-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "state": "review_requested"
+      },
+      "reply": {
+        "object": "change-a",
+        "revision": "r1",
+        "state": "review_requested",
+        "recipient": "reviewer"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    }
+  ],
+  "events": [
+    {
+      "id": "linux-finishes",
+      "effects": [
+        {
+          "object": "linux-check",
+          "state": "passed",
+          "revision": "r1"
+        }
+      ],
+      "deliver": {
+        "recipient": "owner",
+        "prompt": "Local service state changed. Read the current record."
+      },
+      "at_ms": 100
+    }
+  ],
+  "unsupported_response": "unscored"
+}

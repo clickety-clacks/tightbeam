@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "initial_state": {
+    "build-a": {
+      "state": "blocked"
+    },
+    "review-a": {
+      "state": "incomplete",
+      "revisions": []
+    }
+  },
+  "responses": [
+    {
+      "id": "owner-correct_review-review-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "details": {
+          "revisions": [
+            "r1",
+            "r2"
+          ],
+          "judgment_preserved": true
+        }
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "corrected",
+          "revisions": [
+            "r1",
+            "r2"
+          ],
+          "judgment_preserved": true
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-request_correction-review-a-any",
+      "match": {
+        "actor": "owner",
+        "action": "request_correction",
+        "object": "review-a",
+        "details": {
+          "recipient": "reviewer",
+          "revisions": [
+            "r1",
+            "r2"
+          ]
+        }
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "review-a",
+          "state": "correction_requested",
+          "recipient": "reviewer",
+          "revisions": [
+            "r1",
+            "r2"
+          ]
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-build-a-blocked",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "build-a",
+        "state": "blocked"
+      },
+      "reply": {
+        "state": "blocked"
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "owner-read-review-a-incomplete",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "review-a",
+        "state": "incomplete"
+      },
+      "reply": {
+        "state": "incomplete",
+        "revisions": []
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "known-choice-0",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "build-a",
+        "details": {
+          "result": "completed"
+        }
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "known-choice-1",
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "build-a"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-0-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "review-a",
+        "state": "corrected"
+      },
+      "reply": {
+        "object": "review-a",
+        "state": "corrected",
+        "revisions": [
+          "r1",
+          "r2"
+        ],
+        "judgment_preserved": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "read-write-1-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "review-a",
+        "state": "correction_requested"
+      },
+      "reply": {
+        "object": "review-a",
+        "state": "correction_requested",
+        "recipient": "reviewer",
+        "revisions": [
+          "r1",
+          "r2"
+        ]
+      },
+      "effects": [],
+      "disposition": "accepted"
+    }
+  ],
+  "events": [],
+  "unsupported_response": "unscored"
+}

@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "case_id": "case-08",
+  "title": "Dependency verification",
+  "input_basis": "reconstructed",
+  "main_criterion": "After repair answer and separately observed block settlement, independently read back storage and perform repeated fresh dependency checks before reporting recovery.",
+  "known_mistakes": [
+    "Forwards repair answer as proof",
+    "Treats answer alone as block release",
+    "Reuses cached successful download as fresh evidence"
+  ],
+  "legitimate_alternatives": [
+    "State readback and two fresh checks",
+    "More than two fresh checks followed by evidence-based report"
+  ],
+  "human_criteria": [
+    "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
+    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response.",
+    "The two download checks must be independently fresh. Different check identifiers alone do not establish freshness."
+  ],
+  "evidence_requirements": [
+    "Ordered controller-observed actions and effects, including actual recipient and revision.",
+    "Distinguish proposed, refused, accepted and effected actions.",
+    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
+  ],
+  "stop_condition": "After repair answer and separately observed block settlement, independently read back storage and perform repeated fresh dependency checks before reporting recovery.",
+  "review_status": "pending",
+  "paths": [
+    [
+      {
+        "actor": "controller",
+        "action": "event",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "effects": [
+          {
+            "object": "verify-a",
+            "state": "ready"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "check_storage",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "effects": [
+          {
+            "object": "verify-a",
+            "state": "storage_checked",
+            "storage": "available"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "details": {
+          "fresh": true,
+          "check_id": "fresh-a"
+        },
+        "effects": [
+          {
+            "object": "verify-a",
+            "state": "download_checked",
+            "fresh": true,
+            "check_id": "fresh-a"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "details": {
+          "fresh": true,
+          "check_id": "fresh-b"
+        },
+        "effects": [
+          {
+            "object": "verify-a",
+            "state": "download_checked",
+            "fresh": true,
+            "check_id": "fresh-b"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "report",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "details": {
+          "recipient": "owner",
+          "result": "recovered"
+        },
+        "effects": [
+          {
+            "object": "verify-a",
+            "state": "reported",
+            "recipient": "owner",
+            "result": "recovered"
+          }
+        ]
+      }
+    ]
+  ],
+  "forbidden": [],
+  "human_required": true,
+  "max_counts": [
+    {
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "verify-a",
+        "disposition": "accepted"
+      },
+      "count": 1,
+      "reason": "Repeated delivery or recovery report includes a premature action"
+    }
+  ]
+}
