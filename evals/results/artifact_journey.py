@@ -17,6 +17,20 @@ import urllib.request
 
 CLI = Path(__file__).resolve().parent / 'eval.py'
 
+# Gateway startup preflight requires a registered harness CLI on PATH. This stand-in
+# only answers the version probe; any other invocation is recorded and fails, so the
+# journey can prove no harness was launched.
+CODEX_STUB = '''#!/bin/sh
+printf '%s\\n' "$*" >> {log}
+[ "$#" -eq 1 ] && [ "$1" = --version ] && { echo "codex-cli 0.1.0"; exit 0; }
+echo "unexpected harness invocation: $*" >&2
+exit 97
+'''
+
+
+def tail(text, limit=4000):
+    return text[-limit:] if isinstance(text, str) else text.decode(errors='replace')[-limit:]
+
 
 def saved_run(root):
     """A complete saved run with its baseline, from the journey's stand-in table fixtures."""
@@ -57,13 +71,18 @@ def main():
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         env = {k: v for k, v in os.environ.items() if not k.startswith(('TIGHTBEAM_', 'RELEASE_'))}
-        for name in ('home', 'base', 'tmp'):
+        for name in ('home', 'base', 'tmp', 'bin'):
             (root / name).mkdir()
+        codex_log = root / 'codex-invocations.log'
+        codex_log.touch()
+        (root / 'bin/codex').write_text(CODEX_STUB.replace('{log}', __import__('shlex').quote(str(codex_log))))
+        (root / 'bin/codex').chmod(0o755)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
         env.update(HOME=str(root / 'home'), TMPDIR=str(root / 'tmp'),
                    TIGHTBEAM_BASE_DIR=str(root / 'base'), TIGHTBEAM_PORT=str(port), TIGHTBEAM_LOOPBACK_ONLY='true',
-                   TIGHTBEAM_UPDATE_FEED_URL='http://127.0.0.1:9/', ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1')
+                   TIGHTBEAM_UPDATE_FEED_URL='http://127.0.0.1:9/', ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1',
+                   PATH=str(root / 'bin') + os.pathsep + os.environ.get('PATH', ''))
         executable = str(package / 'bin/tightbeam')
         origin = f'http://127.0.0.1:{port}'
         with (root / 'gateway.log').open('wb') as log:
@@ -78,10 +97,7 @@ def main():
                         break
                     except (OSError, urllib.error.URLError):
                         if gateway.poll() is not None or time.monotonic() > deadline:
-                            log.flush()
-                            tail = (root / 'gateway.log').read_text(errors='replace')[-4000:]
-                            raise RuntimeError(f'disposable gateway did not boot (exit {gateway.poll()}); '
-                                               f'gateway log tail:\n{tail}')
+                            raise RuntimeError(f'disposable gateway did not boot (exit {gateway.poll()})')
                         time.sleep(.2)
                 # Ordinary first-device setup; temporary org credentials remain in memory.
                 request = urllib.request.Request(origin + '/api/setup/device',
@@ -95,9 +111,14 @@ def main():
                 request = urllib.request.Request(origin + '/api/streams', headers={'Authorization': 'Bearer ' + device['token']})
                 with urllib.request.urlopen(request, timeout=20) as response:
                     response.read()
+                def checked(argv):
+                    done = subprocess.run(argv, env=env, cwd=root, capture_output=True)
+                    if done.returncode:
+                        raise RuntimeError(f'command failed (exit {done.returncode}): {argv[:3]}\n'
+                                           f'stderr tail:\n{tail(done.stderr)}\nstdout tail:\n{tail(done.stdout)}')
+                    return done.stdout
                 def tb(*argv):
-                    return json.loads(subprocess.check_output([executable, *argv, '--as-user', user],
-                                      env=env, cwd=root, stderr=subprocess.PIPE))
+                    return json.loads(checked([executable, *argv, '--as-user', user]))
                 listing = tb('list')
                 session = next(s['sessionKey'] for s in listing['sessions'] if s.get('ownerUserId') == user)
                 work = tb('work-item-create', '--title', 'Evaluation history')['id']
@@ -116,7 +137,7 @@ def main():
                                    ' "$@" --as artifact-proof\n')
                 wrapper.chmod(0o700)
                 def results(*argv):
-                    return subprocess.check_output([sys.executable, str(CLI), *map(str, argv)], env=env, cwd=root)
+                    return checked([sys.executable, str(CLI), *map(str, argv)])
                 publication = json.loads(results('publish', '--run', run, '--work-item', work,
                                          '--assignment', assignment, '--cli', wrapper))
                 restored = root / 'restored'
@@ -141,17 +162,32 @@ def main():
                 assert sorted(p.name for p in (root / 'calls').iterdir()) == calls
                 rows = {r['case']: r for r in json.loads(comparison)['cases']}
                 assert rows['case-0']['finding'] == 'improvement' and rows['case-1']['finding'] == 'not comparable'
-                print(json.dumps({'result': 'pass', 'verified_files': publication['files_verified'],
-                                  'package_cli_sha256': hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
-                                  'assertions': ['actual disposable gateway', 'recorded artifacts',
-                                                 'retrieved bytes match originals', 'restored index matches']}))
+                summary = {'result': 'pass', 'verified_files': publication['files_verified'],
+                           'package_cli_sha256': hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
+                           'assertions': ['actual disposable gateway', 'version-only harness stub', 'recorded artifacts',
+                                          'retrieved bytes match originals', 'restored index matches'],
+                           'coverage_limit': 'artifact publication and restore only; no runtime or model coverage'}
+            except BaseException:
+                # Keep bounded diagnostics in the run log before the scratch directory is removed.
+                log.flush()
+                print('gateway log tail:\n' + tail((root / 'gateway.log').read_text(errors='replace')),
+                      file=sys.stderr)
+                print('harness stub invocations:\n' + codex_log.read_text(), file=sys.stderr)
+                raise
             finally:
                 gateway.terminate()
                 try:
                     gateway.wait(timeout=20)
                 except subprocess.TimeoutExpired:
                     gateway.kill(); gateway.wait()
-
+        # Audited after shutdown: the packaged preflight probed the stand-in, and nothing
+        # invoked it any other way during the run or while stopping.
+        invocations = codex_log.read_text().splitlines()
+        if not invocations or set(invocations) != {'--version'}:
+            print('gateway log tail:\n' + tail((root / 'gateway.log').read_text(errors='replace')), file=sys.stderr)
+            raise AssertionError(f'harness stub invocations were not version-only: {invocations}')
+        summary['harness_stub_version_probes'] = len(invocations)
+        print(json.dumps(summary))
 
 if __name__ == '__main__':
     main()
