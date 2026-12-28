@@ -603,6 +603,10 @@ credentials leave the stored file untouched. Replacement uses an atomic rename
 and mode 0600, as for Codex and Antigravity. Real Claude subscription legs run
 one at a time within a run so copies do not renew the same token concurrently.
 Use test accounts only.
+The runner's synthetic Claude write-back regression journey can also run without
+provider access: `elixir e2e/checks/claude_writeback.exs`. Run it in an isolated
+test environment. It supplies its own credential writer and temporary sign-ins,
+exercises probe cleanup and sandbox teardown, and never loads runner credentials.
 Before a run with real legs, each harness makes one minimal request through
 its own CLI, from a scratch home with a scratch copy of the credential. A real
 leg whose credential is missing, rejected or out of quota is reported **not
