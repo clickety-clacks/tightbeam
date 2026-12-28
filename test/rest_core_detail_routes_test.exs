@@ -32,7 +32,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
   @r7_fields %{
     "work items" =>
-      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason closeReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings waiting running rowVersion),
+      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason closeReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings waiting running rowVersion plan),
     "assignments" =>
       ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus fyi rowVersion),
     "wakes" =>
@@ -52,7 +52,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
 
   @nullable_fields %{
     "work items" =>
-      ~w(specRefName specRefSha256 ownerUserId failReason closeReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq),
+      ~w(specRefName specRefSha256 ownerUserId failReason closeReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq plan),
     "assignments" =>
       ~w(holderRole openedByUser openedBySession outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider),
     "wakes" =>
@@ -4267,6 +4267,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   end
 
   defp assert_populated_contract("work items", item) do
+    assert is_nil(item["plan"])
     assert item["specRefSha256"] == String.duplicate("a", 64)
     assert item["isBug"] and item["createdContextKnown"]
     assert is_list(item["holders"])
