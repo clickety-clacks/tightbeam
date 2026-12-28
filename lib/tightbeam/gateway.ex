@@ -5274,6 +5274,7 @@ defmodule Tightbeam.Gateway do
   defp steer_request(db, config, call, p) do
     with true <- is_integer(p[:turn_seq]) and p[:turn_seq] > 0,
          {:ok, attachments} <- canonical_post_attachments(Map.get(p, :attachments)),
+         :ok <- steer_has_message(p[:content], attachments),
          {:ok, submitter} <- canonical_submitter(Map.get(p, :submitter)),
          :ok <- validate_post_attachments(db, config, call, attachments) do
       {:ok,
@@ -5305,6 +5306,13 @@ defmodule Tightbeam.Gateway do
           message: "submitter must contain nullable identity and displayName strings"
         }
 
+      {:error, :empty} ->
+        %{
+          ok: false,
+          code: "invalid_message",
+          message: "a steered message needs content or attachments"
+        }
+
       {:error, :invalid_asset} ->
         %{ok: false, code: "invalid_message", message: "attachment asset is unavailable"}
 
@@ -5318,6 +5326,16 @@ defmodule Tightbeam.Gateway do
         }
     end
   end
+
+  # The same rule as the session-control route: content, attachments or both.
+  defp steer_has_message(content, attachments)
+       when is_binary(content) and (content != "" or attachments != []),
+       do: :ok
+
+  defp steer_has_message(nil, [_ | _]), do: :ok
+
+  defp steer_has_message(_content, _attachments),
+    do: {:error, :empty}
 
   defp steer_submitter(db, %{origin: "user:" <> _} = call, submitter),
     do: post_submitter(db, call, submitter)
