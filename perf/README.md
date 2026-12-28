@@ -46,8 +46,58 @@ across rounds. Each stream rotates through immediate wake, conditional wake
 followed by a scoped fact, and assignment dispatch. The fake model returns a
 fixed reply. Allow the gateway to batch notices and drain to persisted terminal
 turns. A stimulus refusal, missing source, or duplicate delivery fails the
-leg. Distinct sources can share one delivering notice turn. Latency, memory,
-SQL counts and timeout counts have no performance pass thresholds.
+leg. Distinct sources can share one delivering notice turn. The regression
+bounds below gate gross changes in boot, latency, memory and observed write
+failures. SQL counts and other diagnostic observations remain informational.
+
+## Regression bounds
+
+After measurement and before generating the shared report, run:
+
+```sh
+python3 perf/bounds.py /scratch/artifacts/tightbeam
+```
+
+The nightly workflow runs this even if measurement failed, under the step
+`Check Tightbeam performance regression bounds`. The gate adds
+`regression_bounds` (observations, inclusive limits and per-check status) to
+`result.json`. Breaches and unavailable required observations append concise
+errors and mark the result failed. A breach exits 1; unavailable observations
+exit 2 with a distinct workflow annotation (and `unavailable` bounds status).
+The shared report includes
+these errors in `report.json` and `summary.md`. Existing measurement errors,
+metrics, samples and diagnostics stay intact. If measurement already failed,
+bounds are `not_evaluated`, no bounds errors are added, and the gate exits 0;
+the measurement step and result stay failed with their original errors. A
+missing result is left missing and exits 2.
+Redaction still must succeed before publishing any summary or artifacts.
+
+| Observation | Inclusive limit | Calibration / slack |
+| --- | ---: | --- |
+| Maximum sampled gateway RSS | 1 GiB | Published runs peaked at 540.2 / 536.1 MiB; about 484 MiB headroom above the larger peak. |
+| Median last four minus median first four ordered round RSS samples | 256 MiB | Both published runs peaked early then settled lower. This permits substantial allocator drift while detecting sustained growth; at least eight samples are needed for disjoint windows. |
+| Populated boot | 30 s | 5.072 / 6.537 s observed; over 4.5 times the slower boot. |
+| Each wake, fact, condition-fact and dispatch delivery p95 | 10 s | Largest delivery p95 was 2.280 / 1.725 s; over 4.3 times the larger value. |
+| Each wake, fact and dispatch turn-end p95 | 10 s | All p95 values were at most 3.230 s (max individual sample 5.593 s); over three times the largest p95. |
+| Combined observed write deadline expirations and ordinary caller abandons | 1 per burst | Both runs observed zero. Two or more fail as repeated write failures; one isolated event remains visible without failing. |
+
+Calibration uses the published artifacts and ordered `samples.tsv` from
+[December 23](https://github.com/clickety-clacks/tightbeam/actions/runs/51330978073)
+and [December 27](https://github.com/clickety-clacks/tightbeam/actions/runs/52104103724).
+December 24–26 failed before measurement with `ENOSPC` in adapter diagnostics
+due to byte-capacity contention on memory-backed temporary storage. These are
+infrastructure failures, not latency or memory baselines. The workflow now sets
+`TMPDIR` to a private per-run directory under `GITHUB_WORKSPACE`, on the workspace
+filesystem and outside uploaded outputs. The shared runner allocates its scratch
+there. The measurement command retains its exit status; an `always()` step
+removes both the artifact directory and the per-run temporary directory after
+publication, including on failure. No host configuration change is required.
+Percentiles use the shared runner's
+nearest-rank definition. RSS growth uses TSV order, never sorted RSS values.
+These are sampled burst bounds, not a continuous peak or long-duration leak
+test. Write counts retain the diagnostic coverage limitations below; unavailable
+observations never imply zero failures. No new limits apply to file descriptors,
+SQL counts, queue latency or individual latency maxima.
 
 ## Samples and limits
 

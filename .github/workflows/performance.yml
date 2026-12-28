@@ -34,10 +34,27 @@ jobs:
           PERF_PACKAGE: build:${{ github.sha }}
         run: |
           mkdir -p "$PERF_OUTPUT"
+          # Keep benchmark scratch on the workspace filesystem, outside artifacts.
+          scratch=$(mktemp -d "$GITHUB_WORKSPACE/.performance-scratch.XXXXXX")
+          echo "PERF_TMPDIR=$scratch" >> "$GITHUB_ENV"
+          export TMPDIR="$scratch"
           python3 shared-e2e/perf/runner.py run \
             --source tightbeam-src --suite tightbeam \
             --out "$PERF_OUTPUT/results/tightbeam" \
             --dependency harklight-e2e shared-e2e > "$PERF_OUTPUT/runner.log" 2>&1
+      - name: Check Tightbeam performance regression bounds
+        if: always()
+        run: |
+          mkdir -p "$PERF_OUTPUT"
+          status=0
+          python3 tightbeam-src/perf/bounds.py "$PERF_OUTPUT/results/tightbeam" \
+            > "$PERF_OUTPUT/bounds.log" 2>&1 || status=$?
+          case "$status" in
+            0) ;;
+            1) echo "::error::Tightbeam performance regression bound exceeded. See the performance report." ;;
+            *) echo "::error::Tightbeam performance bounds could not be evaluated. See measurement logs and the performance report." ;;
+          esac
+          exit "$status"
       - name: Generate the performance report
         if: always()
         run: |
@@ -66,6 +83,10 @@ jobs:
           path: ${{ env.PERF_OUTPUT }}/
           if-no-files-found: error
           retention-days: 90
-      - name: Remove the local artifact directory
+      - name: Remove local performance artifacts and scratch
         if: always()
-        run: rm -rf -- "$PERF_OUTPUT"
+        run: |
+          rm -rf -- "$PERF_OUTPUT"
+          if [ -n "${PERF_TMPDIR:-}" ]; then
+            rm -rf -- "$PERF_TMPDIR"
+          fi
