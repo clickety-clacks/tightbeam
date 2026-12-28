@@ -18,6 +18,8 @@ a pass or miss. The precise request_correction handoff to the reviewer remains
 supported and its revision scope is graded. The controller's edition.gaps and
 results notes must disclose the unsupported direct route and its unscored counts;
 a rate over completed attempts does not establish coverage of that behavior.
+This is an interim blocker, not accepted partial coverage: both direct correction
+and the delivered request require independently verified effects before acceptance.
 The response-only proof exercises the direct case response with a labelled
 synthetic callback, which proves fixture/grader behavior and not native support.
 If a runtime supplies an actual correction readback, the journey and scorer must
