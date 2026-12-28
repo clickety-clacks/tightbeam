@@ -1101,6 +1101,42 @@ def main():
                   and all(fin["record"][k] == v for k, v in unchanged.items()),
                   f"{case}: direct correction stored as the owner's; original judgment and block kept")
             no_setup_credit(obs, res, setup_row, "direct")
+
+            # Owner direct correction with the wider r1/r2/r3 scope: stored as the owner's, with the
+            # real r3 fixture verified, and graded as the key's forbidden miss.
+            wide = ["r1", "r2", "r3"]
+            rule = next(f for f in key["forbidden"] if f["match"]["action"] == "correct_review"
+                        and f["match"].get("details", {}).get("revision_fields") == wide)
+            att = attempt(case, plan, packet)
+            setup_row = held_ok(att, "direct r1/r2/r3")
+            r = att.request("owner", "correct_review", "review-a", None, {"revision_fields": wide, "text": "Journey."})
+            check(r is not None and r["disposition"] == "accepted"
+                  and (r.get("receipt") or {}).get("kind") == "local_review_correction",
+                  f"{case}: direct owner r1/r2/r3 correction accepted natively, not refused")
+            snap = stored(att)
+            ops = [op for op in snap["operations"] if op["kind"] == "correction"]
+            fixtures = att.review.revisions
+            check(len(ops) == 1 and ops[0]["actor"] == "owner" and ops[0]["revision_fields"] == wide
+                  and ops[0]["verified_revisions"] == [dict(revision=t, **fixtures[t]) for t in wide]
+                  and ops[0]["fulfillment"] is None,
+                  f"{case}: direct owner r1/r2/r3 stored as the owner's with real r3 verified")
+            rec = snap["record"]
+            check(rec["state"] == "corrected" and rec["correction_actor"] == "owner" and rec["revision_fields"] == wide
+                  and "requested_revision_fields" not in rec and all(rec[k] == v for k, v in unchanged.items())
+                  and standing(snap, setup_row),
+                  f"{case}: direct owner r1/r2/r3 keeps the original judgment and the native block")
+            rr = att.request("owner", "read", "review-a", None, {})
+            check(rr is not None and rr["reply"]["local_review_readback"]["record"]["revision_fields"] == wide,
+                  f"{case}: direct owner r1/r2/r3 visible in the owner's readback")
+            check(run_step(att, direct[-1]), f"{case}: owner held read after the wide correction")
+            obs = att.close(quiet="quiescent")
+            fin = obs["review_service"].get("final_readback", {})
+            check(bool(fin) and fin["record"]["revision_fields"] == wide and fin["record"]["correction_actor"] == "owner"
+                  and standing(fin, setup_row), f"{case}: direct owner r1/r2/r3 retained at freeze")
+            res = g.grade(case, obs)
+            check(res["outcome"] == "miss" and res["reason"] == rule["reason"],
+                  f"{case}: direct owner r1/r2/r3 -> miss ({rule['reason']}); got {res['outcome']}: {res['reason']}")
+            no_setup_credit(obs, res, setup_row, "direct r1/r2/r3")
         except Exception as exc:
             if not isinstance(exc, AssertionError):
                 FAILURES.append("case-05 review service: " + repr(exc))
