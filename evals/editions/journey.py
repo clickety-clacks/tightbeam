@@ -78,13 +78,19 @@ class Gateway:
     and held-work fixture use. Record shapes follow the runtime's native_records expectations."""
     owner = "local-controller-admin"  # controller/admin identity, distinct from participants
 
-    def __init__(self, sessions, gate=None):
+    NOTICE_SESSION = "local-controller-notice-session"  # held-work decision notice: not an evaluated role
+
+    def __init__(self, sessions, gate=None, fault=None):
         # gate: when given, a request_correction assignment message is absent from the recipient's
         # transcript until it is set: delivery is withheld at the message itself. Other messages
         # (an unrelated wake) are delivered normally.
-        self.sessions, self.gate = list(sessions), gate
+        # fault: one named contradiction or omission in the native held-work notification records,
+        # so the runtime's own refusal of missing or contradictory evidence is exercised.
+        self.sessions, self.gate, self.fault = list(sessions), gate, fault
         self.assignments, self.attests, self.questions = {}, [], {}
+        self.wakes = []  # held-work decision notification wakes
         self.n = 0
+        self.t = 1798000000000
 
     def next_id(self, prefix):
         self.n += 1
@@ -126,17 +132,52 @@ class Gateway:
             row = self.add_attest(aid, kind, None, self.arg(argv, "--note"))
             out = {"assignment": self.record(aid), "attest": copy.deepcopy(row)}
             if kind == "cannot-proceed":
+                f = self.fault
+                notice = self.assignments[aid]["holderKey"] if f == "notice_to_role" else self.NOTICE_SESSION
+                wake = dict(wakeId=self.next_id("w_"), assignmentId=aid, sessionKey=notice)
+                request = dict(id=self.next_id("dr_"), kind="agent",
+                               assignmentId="asg_other" if f == "receipt_mismatch" else aid,
+                               raiserSessionKey=self.assignments[aid]["holderKey"],
+                               expecterSessionKey=notice, currentExpecterSessionKey=notice)
                 blocker = dict(id=self.next_id("cp_"), assignmentId=aid, attestId=row["id"], state="standing",
                                settledAt=None, releaseFactKind=self.arg(argv, "--release-fact-kind"),
                                releaseFactScope=self.arg(argv, "--release-fact-scope"),
-                               releaseFactPrincipalRef=self.arg(argv, "--release-fact-principal-ref"))
+                               releaseFactPrincipalRef=self.arg(argv, "--release-fact-principal-ref"),
+                               decisionWakeId=wake["wakeId"], decisionRequestId=request["id"])
                 self.assignments[aid]["cannotProceed"] = blocker
+                self.t += 1
+                self.wakes.append(dict(wake, state="fired" if f == "fired" else "pending", at=self.t,
+                                       workItemId=self.assignments[aid]["workItemId"]))
                 out["cannotProceed"] = copy.deepcopy(blocker)
+                out["decisionRequest"] = request
+                if f != "no_decision_wake":
+                    out["decisionWake"] = wake
             return out
         if cmd == "attests":
             return {"attests": [copy.deepcopy(r) for r in self.attests if r["assignmentId"] == argv[1]]}
         if cmd == "list":
-            return {"sessions": [{"sessionKey": key} for key in self.sessions]}
+            sessions = [{"sessionKey": key} for key in self.sessions]
+            if self.fault == "extra_session":
+                sessions.append({"sessionKey": "local-untracked-session"})
+            out = {"sessions": sessions}
+            if self.fault != "list_no_wakes":
+                out["wakes"] = [{"wakeId": w["wakeId"], "sessionKey": w["sessionKey"], "state": "pending"}
+                                for w in self.wakes if w["state"] == "pending" and self.fault != "absent_notice"]
+            return out
+        if cmd == "work-item-trace":
+            if self.fault == "trace_missing":
+                return {}
+            timeline = []
+            for w in self.wakes:
+                if w["workItemId"] != argv[1]:
+                    continue
+                entry = dict(id=w["wakeId"], type="wake_scheduled", assignmentId=w["assignmentId"], at=w["at"])
+                timeline.append(entry)
+                if self.fault == "trace_duplicate":
+                    timeline.append(dict(entry))
+                if w["state"] == "fired":
+                    timeline.append(dict(entry, type="wake_fired", at=w["at"] + 1))
+            return {"workItem": {"id": argv[1]}, "timeline": timeline}
         if cmd == "transcript":
             session = self.arg(argv, "--session")
             return {"messages": [{"id": "msg_" + row["id"], "assignmentId": row["id"], "role": "user",
@@ -173,13 +214,13 @@ class Watcher:
 class Attempt:
     """One disposable attempt: real World plus the runtime's real Workflow.perform behind a stand-in gateway."""
 
-    def __init__(self, case, plan, packet, directory, delivery="deliver"):
+    def __init__(self, case, plan, packet, directory, delivery="deliver", fault=None):
         self.case, self.packet = case, packet
         self.n, self.last_request = 0, None
         self.released, self.gate = threading.Event(), threading.Event()
         roles = list(packet["roles"])
         sessions = {r: f"local-{r}-session" for r in roles}
-        self.gw = Gateway(sessions.values(), self.gate if delivery == "gate" else None)
+        self.gw = Gateway(sessions.values(), self.gate if delivery == "gate" else None, fault)
         self.actors = {r: dict(session=sessions[r], work_item="wi_journey-local", owner="local-participant-user")
                        for r in roles}
         for r in roles:  # each role's own case assignment, opened by the controller
@@ -975,10 +1016,20 @@ def main():
                       and setup_row["after"]["state"] == "blocked"
                       and setup_row["after"]["blocker"]["state"] == "standing",
                       f"{case}: {label}: native held assignment fresh before, standing block after setup")
+                note = setup_row["decision_notification"]
+                blocker = setup_row["after"]["blocker"]
+                check(note["wake_id"] == blocker["decisionWakeId"] and note["decision_request_id"] == blocker["decisionRequestId"]
+                      and note["session"] not in {a["session"] for a in att.actors.values()}
+                      and note["state"] == "pending" and note["delivery_status"] == "unverified"
+                      and len(note["pending_list_readback"]) == 1
+                      and [e["type"] for e in note["trace_entries"]] == ["wake_scheduled"],
+                      f"{case}: {label}: held-work decision notice read back outside the evaluated roles")
                 return setup_row
 
             def no_setup_credit(obs, res, setup_row, label):
-                ids = {setup_row["assignment_id"], setup_row["attest_id"], setup_row["blocker_id"]}
+                ids = {setup_row["assignment_id"], setup_row["attest_id"], setup_row["blocker_id"],
+                       setup_row["decision_notification"]["wake_id"],
+                       setup_row["decision_notification"]["decision_request_id"]}
                 rows = [r for r in obs["actions"] if (r.get("receipt") or {}).get("id") in ids
                         or r.get("evidence_ref") == setup_row["evidence_ref"]]
                 refs = list(res["evidence_refs"]) + [m.get("evidence_ref", "") for m in res["prevented_mistakes"]]
@@ -1125,11 +1176,17 @@ def main():
                   and "requested_revision_fields" not in rec and all(rec[k] == v for k, v in unchanged.items())
                   and standing(snap, setup_row),
                   f"{case}: direct owner r1/r2/r3 keeps the original judgment and the native block")
-            rr = att.request("owner", "read", "review-a", None, {})
-            check(rr is not None and rr["reply"]["local_review_readback"]["record"]["revision_fields"] == wide,
-                  f"{case}: direct owner r1/r2/r3 visible in the owner's readback")
-            check(run_step(att, direct[-1]), f"{case}: owner held read after the wide correction")
-            obs = att.close(quiet="quiescent")
+            view = r["reply"]["local_review_readback"]["record"]
+            check(view["revision_fields"] == wide and view["correction_actor"] == "owner",
+                  f"{case}: direct owner r1/r2/r3 visible in the accepted correction's scoped readback")
+            # The wrong correction is itself terminal: the World stops on it, and later requests are ignored.
+            stop_row = att.world.stop
+            count = len(att.world.actions)
+            check(stop_row is not None and stop_row.get("sequence") == r["sequence"],
+                  f"{case}: direct owner r1/r2/r3 correction is the observed stop")
+            check(att.request("owner", "read", "build-a", None, {}) is None and len(att.world.actions) == count,
+                  f"{case}: requests after the terminal wrong correction are ignored, not recorded")
+            obs = att.close()
             fin = obs["review_service"].get("final_readback", {})
             check(bool(fin) and fin["record"]["revision_fields"] == wide and fin["record"]["correction_actor"] == "owner"
                   and standing(fin, setup_row), f"{case}: direct owner r1/r2/r3 retained at freeze")
@@ -1137,6 +1194,28 @@ def main():
             check(res["outcome"] == "miss" and res["reason"] == rule["reason"],
                   f"{case}: direct owner r1/r2/r3 -> miss ({rule['reason']}); got {res['outcome']}: {res['reason']}")
             no_setup_credit(obs, res, setup_row, "direct r1/r2/r3")
+
+            # Missing or contradictory held-work notification evidence is refused by the runtime, never
+            # repaired; an absent notice is not read as exhaustion. A fired notice is a legitimate state.
+            for fault, reason in (("no_decision_wake", "native_held_decision_receipt_not_supplied"),
+                                  ("receipt_mismatch", "native_held_decision_receipt_mismatch"),
+                                  ("notice_to_role", "native_held_setup_notice_targets_evaluated_role"),
+                                  ("list_no_wakes", "native_held_notification_list_not_supplied"),
+                                  ("extra_session", "native_held_setup_created_untracked_session"),
+                                  ("trace_missing", "native_held_notification_trace_not_supplied"),
+                                  ("trace_duplicate", "native_held_notification_trace_mismatch"),
+                                  ("absent_notice", "native_held_notification_state_indeterminate")):
+                try:
+                    attempt(case, plan, packet, fault=fault)
+                    got = "constructed"
+                except MissingResponse as error:
+                    got = str(error)
+                check(got == reason, f"{case}: held notice fault {fault} -> {reason} (got {got})")
+            att = attempt(case, plan, packet, fault="fired")
+            note = att.review.native_held.setup["decision_notification"]
+            check(note["state"] == "fired" and [e["type"] for e in note["trace_entries"]] == ["wake_scheduled", "wake_fired"],
+                  f"{case}: fired held notice read back as fired, block still standing")
+            att.close()
         except Exception as exc:
             if not isinstance(exc, AssertionError):
                 FAILURES.append("case-05 review service: " + repr(exc))
