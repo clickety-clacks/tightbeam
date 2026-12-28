@@ -371,6 +371,12 @@ defmodule Tightbeam.WorkItemPlans do
            WHERE d.id=?1 AND a.workItemId=?2 AND d.kind='operator' AND d.status='ruled'
              AND d.decision IN ('approve','allow','yes','accept','confirmed')
              AND d.ruledBy='user:' || d.ownerUserId AND d.ruledViaSessionKey IS NULL
+           UNION ALL
+           SELECT d.answeredAt,d.answeredBy,d.answer
+           FROM decision_requests d JOIN assignments a ON a.id=d.assignmentId
+           WHERE d.id=?1 AND a.workItemId=?2 AND d.kind='agent' AND d.status='answered'
+             AND lower(trim(d.answer)) IN ('approve','allow','yes','accept','confirmed')
+             AND d.answeredBy='user:' || d.expecterUserId
            """,
            [source_id, id]
          ) do
@@ -420,7 +426,11 @@ defmodule Tightbeam.WorkItemPlans do
     checks = observation["checks"] || observation["attempts"]
     requirements = observation["requirements"]
 
-    observation["state"] in ~w(merged published) or
+    negative = Enum.any?(~w(state conclusion result), fn field ->
+      observation[field] in ~w(failed failure error cancelled canceled rejected denied closed-unmerged)
+    end)
+
+    not negative and (observation["state"] in ~w(merged published) or
       observation["conclusion"] in ~w(success passed) or
       observation["result"] in ~w(success passed) or
       (is_list(checks) and checks != [] and
@@ -437,7 +447,7 @@ defmodule Tightbeam.WorkItemPlans do
 
            _ ->
              false
-         end))
+         end)))
   end
 
   defp linked_observation?(db, id, scope, payload) do
