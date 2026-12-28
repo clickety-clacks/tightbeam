@@ -352,7 +352,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
       cli!(
         ctx,
         ctx.sandbox.dir,
-        ["fact-get", "--kind", event, "--scope", link] ++ observer
+        ["fact-get", "--kind", event, "--scope", link] ++ user
       )["fact"]
 
     assert is_integer(fact["id"])
