@@ -13,6 +13,7 @@ defmodule Tightbeam.E2E.Select do
   - `targeted` — only the areas the change touches, plus any `--area`.
   - `real:codex:steer-current-turn` — only the real-provider Steer Current
     Turn journey, on the Codex leg alone, with its test credential.
+  - `real:claude:smoke` — the default Haiku readiness check and signed-in turn.
   - `real:claude:first-run` — the live Tour Guide journeys.
   - `real:claude:current-models` — exact premium model acceptance.
   - `real:opencode-anthropic:restart` — API-key command and restart recall.
@@ -23,6 +24,7 @@ defmodule Tightbeam.E2E.Select do
 
   @real_areas %{
     "real:codex:steer-current-turn" => "steer-current-turn",
+    "real:claude:smoke" => "core",
     "real:claude:first-run" => "first-run",
     "real:claude:current-models" => "core",
     "real:opencode-anthropic:restart" => "opencode"

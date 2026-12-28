@@ -40,7 +40,7 @@ Each harness leg gets its model replies from one of two sources:
   `e2e/fake_model/`; until it is present, and on macOS for now, scripted
   legs are reported **not run**.
 - **real**: the harness uses its test credential against the provider. `full` runs the short signed-in readiness/turn on Claude Haiku using the
-  existing Max subscription credential path, plus the Codex, Antigravity and
+  existing subscription credential path (Max enrollment is required), plus the Codex, Antigravity and
   OpenCode OpenAI legs, with the
   provider's real catalog and credential check. Antigravity has a real leg
   only (no scripted one): the pinned `agy` release, downloaded and checked
@@ -90,7 +90,7 @@ Options:
   `candidate:` and `tag:` packages are release evidence; the result says so
   for the others.
 - `--select` — `full`, `major`, `flag:<name>`, `targeted` or
-  `real:codex:steer-current-turn`, `real:claude:first-run`,
+  `real:codex:steer-current-turn`, `real:claude:smoke`, `real:claude:first-run`,
   `real:claude:current-models` or `real:opencode-anthropic:restart`. Each
   `real:` selection prepares only its named harness and runs only its tagged
   journeys. The Claude selections preserve live Tour Guide semantics and
@@ -595,6 +595,32 @@ $TB_E2E_KEYS/antigravity/antigravity-oauth-token
 $TB_E2E_KEYS/opencode/anthropic-api-key Anthropic API key for OpenCode
 $TB_E2E_KEYS/opencode/openai-api-key    OpenAI API key for OpenCode
 ```
+
+The selections require these credentials (only the listed legs are prepared):
+
+| Selection | Live legs | Credential |
+| --- | --- | --- |
+| `full` | Claude Haiku, Codex, Antigravity, OpenCode OpenAI | Claude subscription (Max intended; API key also supported), Codex sign-in, Google sign-in, OpenAI API key respectively |
+| `real:claude:smoke` | Claude default Haiku preflight and one gateway turn | Claude subscription; Max must first be enrolled by the operator |
+| `real:claude:first-run` | Claude Tour Guide and Main | Claude subscription with access to the journey's models |
+| `real:claude:current-models` | Claude exact Opus/Sonnet acceptance | Claude subscription with access to those exact models |
+| `real:codex:steer-current-turn` | Codex steer journey | Codex sign-in |
+| `real:opencode-anthropic:restart` | OpenCode Anthropic command/restart recall | Anthropic API key with credit; explicit paid API selection |
+
+For a short sign-in check after operator enrollment, dispatch:
+
+```sh
+gh workflow run e2e.yml --ref <branch> -f package=build:<full-sha> -f select=real:claude:smoke -f platforms=linux
+```
+
+This prepares only Claude's default Haiku credential preflight and the core
+signed-in gateway turn. It does not run the full suite, Tour Guide or premium
+model tests. Missing or rejected credentials leave an explicit selection
+incomplete; they do not prove sign-in works. Credential enrollment and runner
+availability must be arranged before dispatch. This change does not enroll,
+copy or refresh credentials. In particular, Claude subscription refresh
+write-back is not implemented here; continued use requires a separately
+approved credential lifecycle plan.
 
 Each OpenCode file holds the bare key. Without one, that leg uses the `claude`
 or `codex` credential if its `kind` is `api_key`.
