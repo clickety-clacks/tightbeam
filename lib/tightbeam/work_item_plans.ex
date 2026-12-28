@@ -427,9 +427,10 @@ defmodule Tightbeam.WorkItemPlans do
     checks = observation["checks"] || observation["attempts"]
     requirements = observation["requirements"]
 
-    negative = Enum.any?(~w(state conclusion result), fn field ->
-      observation[field] in ~w(failed failure error cancelled canceled rejected denied closed-unmerged)
-    end)
+    negative =
+      Enum.any?(~w(state conclusion result), fn field ->
+        observation[field] in ~w(failed failure error cancelled canceled rejected denied closed-unmerged)
+      end)
 
     positive =
       observation["state"] in ~w(merged published) or
@@ -446,7 +447,7 @@ defmodule Tightbeam.WorkItemPlans do
                  [_source, _id, _app, conclusion] -> conclusion in ~w(success SUCCESS passed)
                  _ -> false
                end)
-  
+
              _ ->
                false
            end))
