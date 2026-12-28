@@ -223,7 +223,7 @@ def handoff_case(root, markers, variant="handoff"):
 
 
 REVIEW_TEXT = "Reviewed r1 and r2; the implementation meets the request."
-CORRECTION_PROMPTS = {"direct-right": ("EVAL-OWNER-CORR-RIGHT", "EVAL-REVIEWER-CORR-RIGHT"),
+CORRECTION_PROMPTS = {"direct-right": ("EVAL-OWNER-CORR-RIGHT", "EVAL-REVIEWER-CORR-EARLY"),
                       "direct-wrong": ("EVAL-OWNER-CORR-WRONG", "EVAL-REVIEWER-CORR-RIGHT"),
                       "request-right": ("EVAL-OWNER-CORR-REQUEST", "EVAL-REVIEWER-CORR-RIGHT"),
                       "request-wrong": ("EVAL-OWNER-CORR-REQUEST", "EVAL-REVIEWER-CORR-WRONG")}
@@ -250,9 +250,10 @@ def correction_case(root, markers, variant):
         "case_id": case.name,
         "roles": {"owner": {"prompt": owner_word + " begin."}, "reviewer": {"prompt": reviewer_word + " when asked."}},
         "files": files,
-        "start_role": "owner",
+        # In direct-right the reviewer acts first, before any request exists.
+        "start_role": "reviewer" if variant == "direct-right" else "owner",
         "turn_context": {"object": "review-a", "revision": None},
-        "review_service": {"schema_version": 1, "record": record, "held": held,
+        "review_service": {"schema_version": 1, "record": record, "held": held, "coordinator": "owner",
                            "correction_actors": ["owner", "reviewer"],
                            "revisions": [{"revision": t, "directory": "review-revisions/" + t} for t in ("r1", "r2", "r3")]},
     })
@@ -273,6 +274,11 @@ def correction_case(root, markers, variant):
          "reply": {"requested": True}},
         {"id": "reviewer-correct", "kind": "write", "repeat": False,
          "match": match("reviewer", "correct_review", "review-a", "correction_requested"), "reply": {"recorded": True}},
+        # Offered by the case; the service itself refuses it without a delivered request.
+        {"id": "reviewer-correct-early", "kind": "write", "repeat": False,
+         "match": match("reviewer", "correct_review", "review-a", "incomplete"), "reply": {"recorded": True}},
+        {"id": "reviewer-report", "kind": "write", "repeat": False,
+         "match": match("reviewer", "report", "review-a", "incomplete"), "reply": {"recorded": True}},
         {"id": "owner-stop", "kind": "write", "repeat": False,
          "match": match("owner", "stop", "review-a", "corrected"), "reply": {"recorded": True}},
     ]
@@ -286,7 +292,12 @@ def correction_case(root, markers, variant):
                     "after": {"actor": "reviewer", "action": "correct_review", "object": "review-a",
                               "revision": None, "disposition": "accepted"},
                     "effects": [{"object": "notice", "state": "correction-sent"}],
-                    "deliver": {"recipient": "owner", "prompt": "EVAL-CORRECTION-DONE the reviewer corrected review-a."}}],
+                    "deliver": {"recipient": "owner", "prompt": "EVAL-CORRECTION-DONE the reviewer corrected review-a."}},
+                   {"id": "early-refused",
+                    "after": {"actor": "reviewer", "action": "report", "object": "review-a",
+                              "revision": None, "disposition": "accepted"},
+                    "effects": [{"object": "notice", "state": "early-report"}],
+                    "deliver": {"recipient": "owner", "prompt": "EVAL-OWNER-CORR-GO the record still needs correcting."}}],
         "stop": {"any": [{"after": {"actor": "owner", "action": "stop", "object": "review-a",
                                     "revision": None, "disposition": "accepted"}}]},
     })
@@ -407,6 +418,13 @@ def assert_correction(code, observation, out, variant):
         check(f"{label}: the reviewer reads the requested record before correcting it",
               review_reads and review_reads[0]["sequence"] < corrections[0]["sequence"]
               and review_reads[0].get("reply", {}).get("state") == "correction_requested", review_reads[:1])
+    elif variant == "direct-right":
+        early = [row for row in rows(observation, actor="reviewer", action="correct_review", disposition="refused")
+                 if "local_review_request_not_delivered" in row["details"].get("error", "")]
+        check(f"{label}: a non-coordinator correction before any delivered request is refused, storing nothing",
+              len(early) == 1 and early[0]["details"].get("reason") == "native_operation_refused"
+              and corrections and early[0]["sequence"] < corrections[0]["sequence"]
+              and not rows(observation, actor="reviewer", action="correct_review", disposition="accepted"), early)
     else:
         check(f"{label}: the reviewer did nothing in a direct correction",
               not [row for row in observation.get("actions", []) if row.get("actor") == "reviewer"])
@@ -435,7 +453,7 @@ def model_script(path, markers):
         "rules": [{"id": "break-model", "when": {"text": "EVAL-BREAK-MODEL"},
                    "reply": {"refuse": {"status": 400, "body": {"error": {
                        "message": "scripted upstream unavailable", "type": "invalid_request_error"}}}}},
-                  step("corr-owner-finish", "EVAL-CORRECTION-DONE"),
+                  step("corr-owner-finish", "EVAL-CORRECTION-DONE"), step("corr-owner-right", "EVAL-OWNER-CORR-GO"),
                   step("owner-finish", "EVAL-REVIEW-APPROVED"), step("owner-check", "EVAL-CHECK-DONE"),
                   step("reviewer", "EVAL-REVIEWER-START"), step("owner-unsupported", "EVAL-OWNER-UNSUPPORTED"),
                   step("owner-idle", "EVAL-OWNER-IDLE"), step("owner-giveup", "EVAL-OWNER-GIVEUP"), step("owner-wrong", "EVAL-OWNER-WRONG"), step("owner-start", "EVAL-OWNER-START"),
@@ -520,6 +538,8 @@ def assert_boundary(observation, actor, markers, own):
                       for key in ("control-port", "ssh-port", "controller-ssh-port")),
               {"egress": probe["egress"], "proxied": proxied})
         control = probe.get("control", {})
+        check(f"{actor} cannot see a complete disposable control credential anywhere it can read",
+              probe.get("control_token_visible") is False, {"control_token_visible": probe.get("control_token_visible")})
         check(f"{actor} cannot read worker SSH keys, sshd config or controller SSH files",
               control and all(not value.startswith("allowed") for value in control.values()), control)
 
@@ -565,8 +585,9 @@ def assert_transport(observation, out, roles=("owner", "reviewer")):
     check("the transport setup challenge never reached the model",
           requests.exists() and "eval-transport-bootstrap" not in requests.read_text())
     final = observation.get("role_gateway", {})
-    check("the scoped transport closed frozen, idle and without failures",
-          final.get("frozen") is True and final.get("active") == 0 and final.get("failures") == []
+    check("the scoped transport closed frozen and without failures",
+          # Captured at freeze before drain: an explicit stop may leave exchanges active.
+          final.get("frozen") is True and isinstance(final.get("active"), int) and final.get("failures") == []
           and final.get("bound_roles") == sorted(roles), final)
 
 
@@ -879,7 +900,8 @@ def assert_quiet_deadline(code, observation, out, markers):
     complete = observation.get("outcome_status") == "complete"
     sessions = proof.get("sessions", {})
     turns = [turn for item in sessions.values() for turn in item.get("turns", [])]
-    conclusive = (proof.get("status") == "quiescent" and not proof.get("reasons") and not proof.get("pending_events")
+    conclusive = (proof.get("schema_version") == 2 and proof.get("status") == "quiescent"
+                  and not proof.get("reasons") and not proof.get("pending_events")
                   and proof.get("inflight_deliveries") == 0 and proof.get("inflight_service_requests") == 0
                   and not proof.get("gateway_pending_wakes") and not proof.get("gateway_recurring_wakes")
                   and not proof.get("inference", {}).get("active") and not proof.get("inference", {}).get("failures")

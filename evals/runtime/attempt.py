@@ -193,8 +193,7 @@ def run(case_dir, version_path, mode, output):
         transport = role_gateway.snapshot()
         if transport["bound_roles"] != sorted(actors) or transport["failures"]:
             raise MissingResponse("role_gateway_admission_unverified")
-        observation["role_transport"] = {"kind": "scoped-native-v1", "policy": role_gateway.policy,
-                                         "bindings": read(output / "role-gateway-bindings.json")}
+        observation["role_transport"] = {"kind": "scoped-native-v1", **role_gateway.evidence_readback()}
         def turn_event(name, event):
             if event.get("refs", {}).get("sessionKey") != actors[name]["session"]:
                 return
@@ -282,6 +281,12 @@ def run(case_dir, version_path, mode, output):
                 observation["missing_evidence"].append({"reason": "review_service_final_readback_failed", "detail": str(error)})
         if role_gateway:
             observation["role_gateway"] = role_gateway.snapshot()
+            try:
+                retained = role_gateway.evidence_readback()
+                if observation.get("role_transport") != {"kind": "scoped-native-v1", **retained}:
+                    raise MissingResponse("role_transport_evidence_changed")
+            except Exception as error:
+                observation["missing_evidence"].append({"reason": "role_transport_evidence_unverified", "detail": str(error)})
             if observation["role_gateway"]["failures"]:
                 observation["missing_evidence"].extend(observation["role_gateway"]["failures"])
         for watcher in watchers.values():

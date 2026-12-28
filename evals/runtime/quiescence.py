@@ -88,6 +88,7 @@ def readback(gateway, actors, watchers, world, service, inference, guest, eviden
                 fences.enter_context(watcher.condition)
             if role_gateway:
                 fences.enter_context(role_gateway.condition)
+                role_gateway.evidence_readback()
                 proof["role_gateway"] = role_gateway.snapshot()
                 if proof["role_gateway"]["generation"] != transport_before["generation"]:
                     uncertain.append("role_gateway_changed_during_readback")

@@ -429,12 +429,22 @@ by that assignment's delivered transcript message. A missing delivery is an
 observed refusal without a stored correction; an unavailable gateway readback is
 unscored. The corrected fields need not equal the request: a valid but wrong scope
 must remain observable.
+If a transcript message names the assignment but its content does not contain
+the expected native brief rendering, the path is unscored with
+`local_review_delivery_rendering_not_supplied`. It is not scored as a reviewer
+refusal. The complete native transcript remains in controller evidence.
 
 This implementation and its required direct, wrong-scope and reviewer-fulfillment
 journeys remain unverified. An edition without these fixtures still reports the
 direct path as unscored; it cannot claim full correction coverage.
 
 ## Native command response shapes
+
+The collector rereads `role-gateway-policy.json` and checks its bytes against the
+recorded SHA-256 before the first wake, during exhaustion readback and at freeze.
+It also compares the retained binding file with the actual gateway-authenticated
+bindings and provisioned role sessions. A mismatch is unscored. The scoring layer
+validates the observation envelope; it does not replace these collector checks.
 
 The pinned package's `work-item-create` and `assignment-get` return top-level
 records. `assign` and `dispatch` have both direct-record and accepted-transaction

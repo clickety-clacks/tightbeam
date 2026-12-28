@@ -379,6 +379,22 @@ class RoleGateway:
             return {"active": self.active, "generation": self.generation,
                     "failures": list(self.failures), "bound_roles": sorted(self.bindings), "frozen": self.frozen}
 
+    def evidence_readback(self):
+        """Validate retained bytes against the policy and native role bindings."""
+        with self.condition:
+            encoded = (self.evidence / self.policy["evidence_ref"]).read_bytes()
+            if hashlib.sha256(encoded).hexdigest() != self.policy["sha256"]:
+                raise RuntimeError("role_gateway_policy_evidence_mismatch")
+            if json.loads(encoded)["roles"] != self.actors:
+                raise RuntimeError("role_gateway_policy_roles_mismatch")
+            bindings = json.loads((self.evidence / "role-gateway-bindings.json").read_bytes())
+            expected = {role: {"session": self.actors[role]["session"], "receipt_id": bound["receipt_id"],
+                               "source": "controller-initiated transport setup", "scoring_eligible": False}
+                        for role, bound in self.bindings.items()}
+            if set(expected) != set(self.actors) or bindings != expected:
+                raise RuntimeError("role_gateway_binding_evidence_mismatch")
+            return {"policy": dict(self.policy), "bindings": bindings}
+
     def freeze(self):
         with self.condition:
             self.frozen = True

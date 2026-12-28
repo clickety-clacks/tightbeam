@@ -159,12 +159,17 @@ class ReviewService:
         messages = self.gateway.command(["transcript", "--session", self.actors[actor]["session"],
                                          "--role", "user", "--limit", "500"])["messages"]
         expected = "[assignment: " + assignment + "]\n\n" + request["brief"]
-        delivered = next((row for row in messages if row["assignmentId"] == assignment
+        matching = [row for row in messages if row.get("assignmentId") == assignment]
+        if not matching:
+            return None
+        delivered = next((row for row in matching if isinstance(row.get("content"), str)
                           and expected in row["content"]), None)
-        if delivered:
-            return {"id": assignment, "kind": "assignment", "recipient": actor,
-                    "delivered": True, "message_id": delivered["id"]}
-        return None
+        if delivered is None:
+            # Delivery exists, but this runtime cannot reconstruct the supplied
+            # brief. A gateway rendering difference is not an agent refusal.
+            raise MissingResponse("local_review_delivery_rendering_not_supplied")
+        return {"id": assignment, "kind": "assignment", "recipient": actor,
+                "delivered": True, "message_id": delivered["id"]}
 
     def role_snapshot(self, actor, snapshot):
         # Request scope is authored communication, not yet shared record state.
