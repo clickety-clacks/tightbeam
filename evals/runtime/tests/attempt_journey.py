@@ -589,6 +589,10 @@ def edition_scoring(results_dir, scratch, edition_archive, writer_keys):
               and hashlib.sha256(policy_file.read_bytes()).hexdigest() == transport.get("policy", {}).get("sha256")
               and bindings_file.is_file() and json.loads(bindings_file.read_text()) == transport.get("bindings"),
               {"kind": transport.get("kind"), "policy_file": policy_file.is_file(), "bindings_file": bindings_file.is_file()})
+        print(f"edition writer {name} source:", json.dumps({
+            "case_id": original.get("case_id"), "observation_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "policy_sha256": hashlib.sha256(policy_file.read_bytes()).hexdigest() if policy_file.is_file() else None,
+            "mutated": bool(spec.get("mutation"))}), flush=True)
         target = writer / (name + ".observation.json")
         if spec.get("mutation"):
             value = json.loads(source.read_text())
@@ -616,6 +620,10 @@ def edition_scoring(results_dir, scratch, edition_archive, writer_keys):
                 break
             except ValueError:
                 continue
+    if result is not None and not summary:
+        # No summary line: keep the scorer's own output tails for diagnosis (private run log only).
+        print("edition scorer stdout tail:", result.stdout[-4000:], flush=True)
+        print("edition scorer stderr tail:", result.stderr[-4000:], flush=True)
     graded = summary.get("writer_observations", [])
     print("edition scorer on actual observations:", json.dumps({
         "exit": result.returncode if result else None, "result": summary.get("result"),
