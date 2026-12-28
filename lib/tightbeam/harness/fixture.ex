@@ -56,6 +56,10 @@ defmodule Tightbeam.Harness.Fixture do
   @impl true
   def default_model, do: Tightbeam.Model.new("fixture-model", effort: "medium")
 
+  # The test fixture steers exactly when its adapter advertises the extension.
+  @impl true
+  def live_steering(initialize), do: Tightbeam.Harness.SessionSteering.negotiate(initialize)
+
   @impl true
   def install_package, do: "@tightbeam/fixture-acp"
 

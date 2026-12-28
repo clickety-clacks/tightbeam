@@ -437,3 +437,15 @@ paths = [
   "lib/tightbeam/toplines/schema.ex",
   "e2e/toplines_unicode_test.exs",
 ]
+
+[area.steer-current-turn]
+# Steer Current Turn (e2e/steer_current_turn_test.exs): a message steered into
+# the running turn through session-control on the Claude and Codex legs, and
+# OpenCode reporting steering unsupported.
+paths = [
+  "e2e/steer_current_turn_test.exs",
+  "lib/tightbeam/steered_messages.ex",
+  "lib/tightbeam/harness/session_steering.ex",
+  "lib/tightbeam/acp/adapter.ex",
+  "lib/tightbeam/gateway.ex",
+]

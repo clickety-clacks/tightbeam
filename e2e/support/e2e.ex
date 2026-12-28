@@ -37,6 +37,17 @@ defmodule Tightbeam.E2E do
     end
   end
 
+  @doc """
+  ExUnit `parameterize` value for a real-provider module that runs only under
+  its own `--select real:<name>` selection (never in `full`): the real legs of
+  `harnesses` then, otherwise none.
+  """
+  def real_selection_parameters(name, harnesses) do
+    if Map.get(config().selection, :real) == "real:" <> name,
+      do: leg_parameters("real", harnesses),
+      else: []
+  end
+
   @doc "The resolved harness record for `name`."
   def harness!(name),
     do: Enum.find(config().harnesses, &(&1.name == name)) || raise("no harness #{name}")

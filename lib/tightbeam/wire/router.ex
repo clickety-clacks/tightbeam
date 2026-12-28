@@ -47,8 +47,10 @@ defmodule Tightbeam.Wire.Router do
     (owner or admin; picker surface).
   - POST /api/session-control  — body {sessionKey, action}; actions map to
     verbs (cancel_current_run → cancel, set_* → tune, including set_account
-    with {account} to pin a provider account or "none" to unpin); unknown
-    action → 400.
+    with {account} to pin a provider account or "none" to unpin;
+    steer_current_run with {turnSeq, content, attachments, submitter, deviceId,
+    clientMessageId} → steer);
+    unknown action → 400.
   - POST /upload, GET /download/:id — owner-scoped Assets; admins may download
     any asset.
 
@@ -1169,17 +1171,18 @@ defmodule Tightbeam.Wire.Router do
   end
 
   post "/api/session-control", operation: "http.api_session_control" do
-    with {:ok, device} <- device_auth(conn) do
+    with {:ok, auth} <- session_control_auth(conn) do
       with_json(conn, fn body, conn ->
         with key = to_string(body["sessionKey"] || ""),
-             {:ok, _session} <- visible_session(key, device, conn),
+             {:ok, user} <- session_control_user(auth, body, conn),
+             {:ok, _session} <- visible_session(key, user, conn),
              {:ok, verb, params} <- control_call(body) do
           action = body["action"]
 
           call = %{
             verb: verb,
-            origin: "user:#{device.user_id}",
-            principal: {:user, device.user_id},
+            origin: "user:#{user.user_id}",
+            principal: {:user, user.user_id},
             session_key: key,
             params: params
           }
@@ -4118,6 +4121,33 @@ defmodule Tightbeam.Wire.Router do
   defp session_status(conn),
     do: deps(conn)[:session_status] || (&Tightbeam.Gateway.session_status/1)
 
+  # Chat's server steers with the provisioned operator bearer and names the
+  # signed-in user as body `asUser`, as it reads session status. Only
+  # steer_current_run takes that route; every other control still needs a
+  # device token.
+  defp session_control_auth(conn) do
+    if Tightbeam.Wire.OperatorSession.operator_token?(bearer_token(conn), deps(conn)),
+      do: {:ok, :operator},
+      else: device_auth(conn)
+  end
+
+  defp session_control_user(:operator, %{"action" => "steer_current_run"} = body, conn) do
+    case Tightbeam.Wire.OperatorSession.resolve_user(db(conn), body["asUser"]) do
+      {:ok, user} ->
+        Tightbeam.RequestContext.resolve_principal("user", user.user_id)
+        {:ok, user}
+
+      {:error, "not_found"} ->
+        {:error, 404, "not_found", nil}
+
+      {:error, "invalid_message"} ->
+        {:error, 400, "invalid_message", "asUser is required"}
+    end
+  end
+
+  defp session_control_user(:operator, _body, _conn), do: {:error, 401, "auth_failed", nil}
+  defp session_control_user(device, _body, _conn), do: {:ok, device}
+
   defp session_status_session(key, conn) do
     if Tightbeam.Wire.OperatorSession.operator_token?(bearer_token(conn), deps(conn)) do
       case Tightbeam.Wire.OperatorSession.resolve_user(db(conn), conn.query_params["asUser"]) do
@@ -5093,6 +5123,37 @@ defmodule Tightbeam.Wire.Router do
          idempotency_key: body["idempotencyKey"]
        }}
 
+  defp control_call(%{"action" => "steer_current_run"} = body) do
+    content = Map.get(body, "content", "")
+    attachments = Map.get(body, "attachments") || []
+
+    cond do
+      not (is_integer(body["turnSeq"]) and body["turnSeq"] > 0) ->
+        {:error, 400, "invalid_message", "turnSeq must be a positive integer"}
+
+      not is_binary(content) or not is_list(attachments) ->
+        {:error, 400, "invalid_message", "content must be a string and attachments a list"}
+
+      content == "" and attachments == [] ->
+        {:error, 400, "invalid_message", "a steered message needs content or attachments"}
+
+      not (is_binary(body["deviceId"]) and body["deviceId"] != "") or
+          not (is_binary(body["clientMessageId"]) and body["clientMessageId"] != "") ->
+        {:error, 400, "invalid_message", "deviceId and clientMessageId are required"}
+
+      true ->
+        {:ok, "steer",
+         %{
+           turn_seq: body["turnSeq"],
+           content: content,
+           attachments: attachments,
+           submitter: body["submitter"],
+           device_id: body["deviceId"],
+           client_message_id: body["clientMessageId"]
+         }}
+    end
+  end
+
   defp control_call(%{"action" => action}) when action in ~w(adopt unadopt),
     do: {:ok, "tune", %{setting: "adopt", adopted: action == "adopt"}}
 
@@ -5219,6 +5280,14 @@ defmodule Tightbeam.Wire.Router do
         # (cancel's harness notification). A successful tune carries none.
         |> put_optional("diagnostic", result[:diagnostic])
         |> put_optional("turnSeq", result[:turn_seq])
+        |> put_optional("messageId", result[:message_id])
+        |> put_optional("deviceId", result[:device_id])
+        |> put_optional("clientMessageId", result[:client_message_id])
+        |> put_optional(
+          "maxDeliverableAttachmentBytes",
+          result[:max_deliverable_attachment_bytes]
+        )
+        |> put_optional("offendingAssetIds", result[:offending_asset_ids])
         |> put_optional("replayed", result[:replayed])
         |> then(&json(conn, 200, &1))
     end

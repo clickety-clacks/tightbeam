@@ -32,6 +32,19 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def running_model_tuning_supported?, do: true
 
+  # claude-agent-acp 0.120.1 advertises `_session/steering`, but its steer joins
+  # any queued turn not yet `settled` (v1/acp-agent.js:1984). A turn whose
+  # result is fixed stays unsettled while settleActive and its callers await
+  # tool-call closing and the file-change report (:3062-3137), so a steer in
+  # that window answers `injected` and the turn ends with its earlier result.
+  # Until that boundary is proved closed on the pinned adapter, Claude does not
+  # steer.
+  @impl true
+  def live_steering(_initialize),
+    do:
+      {:unsupported,
+       "claude-agent-acp 0.120.1 can answer injected for a turn that is already ending"}
+
   @claude_renewal_diagnostics [
     "Claude renewal: invalid writer descriptor",
     "Claude renewal: invalid writer descriptor encoding",

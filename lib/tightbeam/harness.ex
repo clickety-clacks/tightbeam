@@ -508,6 +508,16 @@ defmodule Tightbeam.Harness do
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
 
+  @doc """
+  Whether this harness's adapter can steer its running turn, decided from the
+  adapter's own `initialize` reply. A supporting harness answers
+  `{:supported, protocol}`, where `protocol` builds the request (`request/2`)
+  and classifies the reply (`outcome/1`), as `Tightbeam.Harness.SessionSteering`
+  does. Any other harness answers `{:unsupported, reason}`, naming the version
+  and evidence. Cancel, re-prompt and next-turn delivery are not steering.
+  """
+  @callback live_steering(map()) :: {:supported, module()} | {:unsupported, String.t()}
+
   @typedoc """
   What capacity tracking hands an adapter to read one account's usage.
 
@@ -922,6 +932,10 @@ defmodule Tightbeam.Harness do
           module.running_model_tuning_supported?()
     end
   end
+
+  @doc "The harness's steering answer for an adapter's `initialize` reply."
+  @spec live_steering(atom(), map()) :: {:supported, module()} | {:unsupported, String.t()}
+  def live_steering(harness, initialize), do: module!(harness).live_steering(initialize)
 
   @callback conformance_vectors() :: %{
               required(String.t()) => [

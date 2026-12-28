@@ -28,6 +28,7 @@ defmodule Tightbeam.Acp.Adapter do
   # Residency calls queue behind handle_continue while ACP boots. A healthy
   # adapter can take longer than any fixed boot budget; its exit resolves calls.
   @boot_boundary_timeout :infinity
+  @steering_key {__MODULE__, :steering}
   # A prompt waits until the harness finishes it. Only a caller that passes an
   # explicit `:timeout` gets an absolute deadline; only the owning connection
   # may escalate after that cancellation fails.
@@ -71,6 +72,7 @@ defmodule Tightbeam.Acp.Adapter do
     permission_origins: %{},
     reopen_method: {:ok, "session/load"},
     close_supported: true,
+    steering: {:unsupported, "the adapter has not initialized"},
     preserve_native_policy: false,
     stderr_offset: 0,
     chunks: %{},
@@ -459,6 +461,65 @@ defmodule Tightbeam.Acp.Adapter do
     :exit, reason -> {:error, {:adapter_unavailable, unavailable_reason(reason)}}
   end
 
+  @doc """
+  This adapter process's steering answer, negotiated from its own `initialize`
+  reply by the harness plugin: `{:supported, protocol}` or
+  `{:unsupported, reason}`.
+  """
+  #
+  # The adapter publishes the answer in its own process dictionary when it
+  # negotiates, so reading it sends the process nothing: a status read neither
+  # waits behind the adapter's mailbox nor reaches a process that is not an
+  # adapter. A process that has published nothing has not negotiated steering.
+  @spec steering(adapter()) ::
+          {:supported, module()} | {:unsupported, String.t()} | {:error, term()}
+  def steering(adapter) do
+    pid = if is_pid(adapter), do: adapter, else: GenServer.whereis(adapter)
+
+    case is_pid(pid) and Process.info(pid, {:dictionary, @steering_key}) do
+      {{:dictionary, @steering_key}, {kind, _} = answer}
+      when kind in [:supported, :unsupported] ->
+        answer
+
+      {{:dictionary, @steering_key}, :undefined} ->
+        {:error, :steering_not_negotiated}
+
+      _ ->
+        {:error, {:adapter_unavailable, :noproc}}
+    end
+  end
+
+  defp publish_steering(answer) do
+    Process.put(@steering_key, answer)
+    answer
+  end
+
+  @doc """
+  Add `text` to the running turn `turn_seq` of harness session `session_id`, so
+  that same turn carries on with it.
+
+  The adapter checks, in its own process, that its in-flight prompt for the
+  session was dispatched for `turn_seq` and is not being cancelled, then writes
+  the steering request before it handles anything else. A later prompt for the
+  session is therefore written after the steer, and the adapter's idle guard
+  refuses a steer that finds the turn already over.
+
+  Returns `{:ok, :injected}` only when the adapter answered that it injected the
+  message. Errors: `{:steer_unsupported, reason}`, `:turn_not_current` (nothing
+  was sent, or the adapter found no running turn), `{:steer_failed, detail}` (a
+  definite refusal: the request was never written, or the adapter rejected it
+  while validating it) and `{:steer_unconfirmed, detail}` (it may have been
+  delivered).
+  """
+  @spec steer(adapter(), String.t(), pos_integer(), String.t() | [map()]) ::
+          {:ok, :injected} | {:error, term()}
+  def steer(adapter, session_id, turn_seq, text) do
+    case call(adapter, {:steer, session_id, turn_seq, text}, :infinity) do
+      {:error, {:adapter_unavailable, reason}} -> {:error, {:steer_unconfirmed, reason}}
+      reply -> reply
+    end
+  end
+
   def knows_session_for_turn?(adapter, session_id),
     do: call(adapter, {:knows_session?, session_id}, :infinity)
 
@@ -684,6 +745,11 @@ defmodule Tightbeam.Acp.Adapter do
     end
     |> case do
       {:ok, %{"protocolVersion" => 1} = initialize} ->
+        state = %{
+          state
+          | steering: publish_steering(adapter_harness(harness).live_steering(initialize))
+        }
+
         state =
           if preserve_native_policy do
             capabilities = Tightbeam.Harness.Antigravity.capabilities(initialize)
@@ -1208,6 +1274,22 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp session_call(:conn, _from, state), do: {:reply, state.conn, state}
 
+  defp session_call({:steer, sid, turn_seq, text}, from, state) do
+    case {state.steering, state.prompts[sid]} do
+      {{:unsupported, reason}, _prompt} ->
+        {:reply, {:error, {:steer_unsupported, reason}}, state}
+
+      {{:supported, protocol}, %{request_id: request_id, turn_seq: ^turn_seq} = prompt}
+      when not is_nil(request_id) ->
+        if Map.has_key?(prompt, :cancel_reason) or Map.has_key?(prompt, :failure),
+          do: {:reply, {:error, :turn_not_current}, state},
+          else: dispatch_steer(state, protocol, sid, text, from)
+
+      _ ->
+        {:reply, {:error, :turn_not_current}, state}
+    end
+  end
+
   defp session_call(:launch_identity_status, _from, state),
     do: {:reply, state.launch_identity_status, state}
 
@@ -1632,7 +1714,14 @@ defmodule Tightbeam.Acp.Adapter do
         end
       end)
 
-    prompt = %{from: from, worker: prompt_worker, monitor: worker_monitor, request_id: nil}
+    prompt = %{
+      from: from,
+      worker: prompt_worker,
+      monitor: worker_monitor,
+      request_id: nil,
+      turn_seq: Keyword.get(opts, :turn_seq)
+    }
+
     state = put_in(state.prompts[sid], prompt)
 
     receive do
@@ -1726,6 +1815,58 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp submission_harness(:antigravity), do: nil
   defp submission_harness(harness), do: harness
+
+  # The worker owns the reply; this process waits only until the request bytes
+  # reach the port, so no later prompt for the session can be written first.
+  defp dispatch_steer(state, protocol, sid, text, from) do
+    {method, params} = protocol.request(sid, acp_prompt_content(text))
+    parent = self()
+    dispatched = make_ref()
+    conn_monitor = Process.monitor(state.conn)
+
+    worker =
+      spawn(fn ->
+        adapter_monitor = Process.monitor(parent)
+
+        result =
+          try do
+            Conn.request(state.conn, method, params, notify_dispatched: {parent, dispatched})
+          catch
+            :exit, reason -> {:error, {:exit, unavailable_reason(reason)}}
+          end
+
+        reply =
+          case protocol.outcome(result) do
+            :injected -> {:ok, :injected}
+            :no_running_turn -> {:error, :turn_not_current}
+            {:failed, detail} -> {:error, {:steer_failed, detail}}
+            {:unconfirmed, detail} -> {:error, {:steer_unconfirmed, detail}}
+          end
+
+        # Only a request this process saw reach the port is answered here.
+        receive do
+          {:steer_dispatched, ^dispatched} -> GenServer.reply(from, reply)
+          {:DOWN, ^adapter_monitor, :process, ^parent, _reason} -> :ok
+        end
+      end)
+
+    receive do
+      {:acp_request_dispatched, ^dispatched, _request_id} ->
+        Process.demonitor(conn_monitor, [:flush])
+        send(worker, {:steer_dispatched, dispatched})
+        {:noreply, state}
+
+      {:acp_request_not_dispatched, ^dispatched, reason} ->
+        Process.demonitor(conn_monitor, [:flush])
+        Process.exit(worker, :kill)
+        {:reply, {:error, {:steer_failed, {:acp_request_not_dispatched, reason}}}, state}
+
+      # The connection died without saying whether the bytes were written.
+      {:DOWN, ^conn_monitor, :process, _pid, reason} ->
+        Process.exit(worker, :kill)
+        {:reply, {:error, {:steer_unconfirmed, {:connection_down, reason}}}, state}
+    end
+  end
 
   defp acp_prompt_content(text) when is_binary(text),
     do: [%{type: "text", text: text}]

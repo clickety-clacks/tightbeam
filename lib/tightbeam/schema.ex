@@ -3472,6 +3472,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.Org.ensure_running_model_columns(db)
     :ok = Tightbeam.Schema.RouteIdentifiers.upgrade(db)
     :ok = Tightbeam.RecordEvents.ensure_schema(db)
+    :ok = ensure_steer_requests(db)
     # After ToolCalls.ensure_schema, whose rebuild of messages drops its indexes.
     :ok = Tightbeam.Projection.ensure_missing_sender_index(db)
     :ok = Tightbeam.HolderProd.ensure_schema(db)
@@ -3898,6 +3899,29 @@ defmodule Tightbeam.Schema do
       {:ok, :ok} -> :ok
       {:error, error} -> raise error
     end
+  end
+
+  # Steer requests reserved under their client identity, and the turn each
+  # steered message joined. Tightbeam.SteeredMessages owns the rows.
+  @steer_requests_ddl """
+  CREATE TABLE IF NOT EXISTS steer_requests (
+    sessionKey      TEXT NOT NULL,
+    deviceId        TEXT NOT NULL,
+    clientMessageId TEXT NOT NULL,
+    turnSeq         INTEGER NOT NULL REFERENCES turns(seq),
+    messageId       TEXT NOT NULL,
+    request         TEXT NOT NULL,
+    state           TEXT NOT NULL CHECK (state IN ('dispatching', 'injected', 'recorded')),
+    createdAt       INTEGER NOT NULL CHECK (createdAt >= 0),
+    PRIMARY KEY (sessionKey, deviceId, clientMessageId)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS steer_requests_message ON steer_requests (messageId);
+  CREATE INDEX IF NOT EXISTS steer_requests_turn ON steer_requests (turnSeq);
+  """
+
+  defp ensure_steer_requests(db) do
+    {:ok, :ok} = DB.transaction(db, fn txn -> Txn.exec(txn, @steer_requests_ddl) end)
+    :ok
   end
 
   defp ensure_wake_assignment_index(db) do

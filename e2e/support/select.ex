@@ -11,6 +11,9 @@ defmodule Tightbeam.E2E.Select do
   - `flag:NAME` — the areas listed for that flag in the "E2e areas" column of
     `docs/feature-flags.md`, run with the flag on.
   - `targeted` — only the areas the change touches, plus any `--area`.
+  - `real:codex:steer-current-turn` — only the real-provider Steer Current
+    Turn journey, on the Codex leg alone, with its test credential. No other
+    `real:` selection exists.
 
   The change-to-area map is read from the BASE commit's `e2e/areas.toml`, like
   `scripts/ci_pr_mac_scope.py`, so a change cannot rewrite its own judge.
@@ -58,9 +61,12 @@ defmodule Tightbeam.E2E.Select do
         "flag:" <> name when name != "" ->
           {"flag", name}
 
+        "real:codex:steer-current-turn" ->
+          {"real", nil}
+
         other ->
           raise ArgumentError,
-                "--select must be full, major, flag:NAME or targeted (got #{inspect(other)})"
+                "--select must be full, major, flag:NAME, targeted or real:codex:steer-current-turn (got #{inspect(other)})"
       end
 
     if kind in ["major", "targeted"] and is_nil(change) and extra == [] do
@@ -104,6 +110,7 @@ defmodule Tightbeam.E2E.Select do
         "major" -> {Enum.uniq(["core" | changed_tested ++ extra]), %{}}
         "targeted" -> {Enum.uniq(if(change, do: changed_tested, else: []) ++ extra), %{}}
         "flag" -> flag_areas!(repo_root, flag, extra)
+        "real" -> {["steer-current-turn"], %{}}
       end
 
     # A flag may list an area that has no tests yet: what exists runs, and the
@@ -138,6 +145,8 @@ defmodule Tightbeam.E2E.Select do
     %{
       kind: kind,
       flag: flag,
+      real: if(kind == "real", do: select),
+      real_harness: if(kind == "real", do: select |> String.split(":") |> Enum.at(1)),
       flag_env: flag_env,
       change: change,
       manual_range: range,

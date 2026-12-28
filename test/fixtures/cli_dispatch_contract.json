@@ -115,6 +115,7 @@
   "session-reparent": ["session-reparent", "--session", "agent:fixture", "--parent", "agent:parent", "--key", "fixture"],
   "settle-turn": ["settle-turn", "--session", "agent:fixture", "--seq", "1", "--outcome", "cancel", "--reason", "fixture", "--key", "fixture"],
   "spawn": ["spawn", "--display", "fixture"],
+  "steer": ["steer", "--session", "agent:fixture", "--turn", "1", "--text", "fixture"],
   "subtree-guidance-set": ["subtree-guidance", "set", "fixture", "--archetype", "fixture", "--file", "Cargo.toml"],
   "subtree-guidance-show": ["subtree-guidance", "show"],
   "subtree-guidance-withdraw": ["subtree-guidance", "withdraw", "fixture"],

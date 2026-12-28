@@ -70,6 +70,11 @@ defmodule Tightbeam.Harness.Cursor do
   @impl true
   def default_model, do: Model.new("auto")
 
+  # No public or captured evidence that `cursor-agent acp` can steer a turn.
+  @impl true
+  def live_steering(_initialize),
+    do: {:unsupported, "no evidence that Cursor's ACP server can steer a running turn"}
+
   @impl true
   def install_package, do: "cursor-agent"
 

@@ -72,6 +72,7 @@ defmodule Tightbeam.Gateway do
   alias Tightbeam.Acp.Adapter
   alias Tightbeam.DB.Txn
   alias Tightbeam.FeatureFlags
+  alias Tightbeam.SteeredMessages
   alias Tightbeam.Harness.Route
   alias Tightbeam.Wire.Payloads
   require Logger
@@ -2161,6 +2162,9 @@ defmodule Tightbeam.Gateway do
           cancel_result(db, call)
         end
       end,
+      {"steer", ["message.created"]} => fn call ->
+        steer_result(config, db, call)
+      end,
       {"resume-claim", []} => fn call -> resume_claim_result(db, call) end,
       {"settle-turn", ["turn.ended", "session.updated"]} => fn call ->
         settle_turn_result(db, call)
@@ -3197,6 +3201,16 @@ defmodule Tightbeam.Gateway do
             [session_key]
           )
 
+        running_turn_seq =
+          case DB.query(
+                 db,
+                 "SELECT seq FROM turns WHERE sessionKey = ?1 AND status = 'running' ORDER BY seq LIMIT 1",
+                 [session_key]
+               ) do
+            {:ok, [[seq]]} -> seq
+            {:ok, []} -> nil
+          end
+
         {last_turn_error, last_turn_seq} =
           case DB.query(
                  db,
@@ -3325,12 +3339,14 @@ defmodule Tightbeam.Gateway do
             runId: nil,
             messageId: nil,
             startedAt: nil,
-            queueDepth: depth
+            queueDepth: depth,
+            turnSeq: running_turn_seq
           },
           context: nil,
           approval: nil,
           capabilities: %{
             cancelCurrentRun: %{supported: true},
+            steerCurrentRun: steer_capability(db, session, enabled),
             setModel:
               if enabled do
                 %{
@@ -3403,6 +3419,35 @@ defmodule Tightbeam.Gateway do
 
           _kind ->
             payload
+        end
+    end
+  end
+
+  # Steering is a property of the running adapter process: its harness plugin
+  # decided it from that adapter's own initialize reply.
+  defp steer_capability(db, session, enabled) do
+    cond do
+      not enabled ->
+        %{
+          supported: false,
+          attachmentsSupported: false,
+          reason: "resident harness is not enabled"
+        }
+
+      true ->
+        with {:ok, adapter, _generation} <- resident_adapter(db, session),
+             {:supported, protocol} <- Adapter.steering(adapter) do
+          %{supported: true, attachmentsSupported: protocol.attachments_supported?()}
+        else
+          {:unsupported, reason} ->
+            %{supported: false, attachmentsSupported: false, reason: reason}
+
+          _ ->
+            %{
+              supported: false,
+              attachmentsSupported: false,
+              reason: "no running adapter reports steering"
+            }
         end
     end
   end
@@ -5203,6 +5248,333 @@ defmodule Tightbeam.Gateway do
       _ ->
         %{ok: false, code: "not_running", message: "no turn in flight"}
     end
+  end
+
+  # Steer Current Turn. The steered message joins the running turn `turnSeq`
+  # through the adapter running it; nothing is queued, stopped or sent as a new
+  # prompt. The request is reserved under its client identity before dispatch,
+  # so a retry with the same device and client message ID never reaches the
+  # harness again (see `Tightbeam.SteeredMessages`).
+  defp steer_result(config, db, call) do
+    p = call.params
+    session_key = p[:session_key] || call.session_key
+
+    with {:ok, request} <- steer_request(db, config, call, p),
+         {:ok, session} <- steer_session(db, call, session_key) do
+      request =
+        Map.merge(request, %{
+          id: "s_" <> Tightbeam.Id.uuid4(),
+          session_key: session.session_key,
+          sender: call.origin
+        })
+
+      :global.trans({{__MODULE__, :steer, session.session_key}, self()}, fn ->
+        case SteeredMessages.existing(db, request) do
+          nil -> steer_running_turn(config, db, call, session, request)
+          prior -> steer_retry(db, prior, request)
+        end
+      end)
+    end
+  end
+
+  # The same reach as the session-control route: the session's owner or an
+  # admin. Anything else reads as an unknown session.
+  defp steer_session(db, call, session_key) do
+    session = is_binary(session_key) && Org.get(db, session_key)
+    caller = principal_caller(db, call)
+
+    if session && caller &&
+         (caller.owner_user_id == session.owner_user_id or admin_caller?(db, call)),
+       do: {:ok, session},
+       else: %{ok: false, code: "not_found", message: "unknown session"}
+  end
+
+  # The message carries the same content, attachment references and submitter
+  # as an ordinary post, checked the same way.
+  defp steer_request(db, config, call, p) do
+    with true <- is_integer(p[:turn_seq]) and p[:turn_seq] > 0,
+         {:ok, attachments} <- canonical_post_attachments(Map.get(p, :attachments)),
+         :ok <- steer_has_message(p[:content], attachments),
+         {:ok, submitter} <- canonical_submitter(Map.get(p, :submitter)),
+         :ok <- validate_post_attachments(db, config, call, attachments) do
+      {:ok,
+       %{
+         turn_seq: p[:turn_seq],
+         content: p[:content] || "",
+         attachments: attachments,
+         submitter: steer_submitter(db, call, submitter),
+         # `tightbeam steer` may leave the message identity to the gateway; each
+         # such call is then a new message.
+         device_id: p[:device_id] || "tightbeam-cli",
+         client_message_id: p[:client_message_id] || "c_" <> Tightbeam.Id.uuid4()
+       }}
+    else
+      false ->
+        %{ok: false, code: "invalid_message", message: "turnSeq must be a positive integer"}
+
+      :error ->
+        %{
+          ok: false,
+          code: "invalid_message",
+          message: "attachments must be canonical attachment references"
+        }
+
+      {:error, :submitter} ->
+        %{
+          ok: false,
+          code: "invalid_message",
+          message: "submitter must contain nullable identity and displayName strings"
+        }
+
+      {:error, :empty} ->
+        %{
+          ok: false,
+          code: "invalid_message",
+          message: "a steered message needs content or attachments"
+        }
+
+      {:error, :invalid_asset} ->
+        %{ok: false, code: "invalid_message", message: "attachment asset is unavailable"}
+
+      {:over_limit, offending_asset_ids} ->
+        %{
+          ok: false,
+          code: "attachment_over_limit",
+          message: "This file exceeds the delivery limit.",
+          max_deliverable_attachment_bytes: AttachmentDelivery.max_deliverable_bytes(),
+          offending_asset_ids: offending_asset_ids
+        }
+    end
+  end
+
+  # The same rule as the session-control route: content, attachments or both.
+  defp steer_has_message(content, attachments)
+       when is_binary(content) and (content != "" or attachments != []),
+       do: :ok
+
+  defp steer_has_message(nil, [_ | _]), do: :ok
+
+  defp steer_has_message(_content, _attachments),
+    do: {:error, :empty}
+
+  defp steer_submitter(db, %{origin: "user:" <> _} = call, submitter),
+    do: post_submitter(db, call, submitter)
+
+  defp steer_submitter(_db, _call, submitter), do: submitter
+
+  defp steer_running_turn(config, db, call, session, request) do
+    with :ok <- steer_turn_running(db, session.session_key, request.turn_seq),
+         %{harness_session_id: sid} <-
+           Org.current_pointer(db, session.session_key) || steer_refusal(:turn_not_current),
+         {:ok, adapter, _generation} <- steer_adapter(resident_adapter(db, session)),
+         :ok <- steer_protocol(adapter, request) do
+      prepared = steer_content(config, db, call, session, request, request.id)
+
+      case SteeredMessages.reserve(db, request) do
+        :reserved -> steer_dispatch(db, adapter, sid, request, prepared)
+        :taken -> steer_refusal(:client_message_conflict)
+        {:existing, prior} -> steer_retry(db, prior, request)
+      end
+    end
+  end
+
+  defp steer_dispatch(db, adapter, sid, request, prepared) do
+    case Adapter.steer(adapter, sid, request.turn_seq, prepared.content) do
+      {:ok, :injected} ->
+        with %{ok: true} = receipt <- steer_accepted(db, request, false) do
+          persist_attachment_attempts(db, prepared.attempts, :accepted)
+          receipt
+        end
+
+      # The adapter may have delivered it: keep the reservation.
+      {:error, {:steer_unconfirmed, _detail} = reason} ->
+        steer_refusal(reason)
+
+      # Definitely not delivered: the identity is free for another try.
+      {:error, reason} ->
+        :ok = SteeredMessages.release(db, request)
+        steer_refusal(reason)
+    end
+  end
+
+  # The harness has the message. A record that fails here is written by the
+  # next retry with the same identity; until then the client is told only that
+  # the message may have arrived.
+  defp steer_accepted(db, request, replayed) do
+    if not replayed, do: :ok = SteeredMessages.mark_injected(db, request)
+    {:ok, message_id} = record_steered_message(db, request)
+    steer_receipt(message_id, request, replayed)
+  rescue
+    error ->
+      Logger.error("steered message is not recorded yet: #{inspect(error.__struct__)}")
+      steer_refusal({:steer_unconfirmed, :delivered_not_recorded})
+  end
+
+  # The injected message enters the transcript under its reserved ID, its
+  # request is marked recorded and its message.created notice is queued, all in
+  # one transaction.
+  defp record_steered_message(db, %{session_key: session_key} = request) do
+    DB.transaction(db, fn txn ->
+      {:appended, message} =
+        Projection.append_in_txn(txn, %{
+          id: request.id,
+          session_key: session_key,
+          role: "user",
+          content: request.content,
+          attachments: request.attachments,
+          sender: request.sender,
+          submitter: request[:submitter],
+          device_id: request.device_id,
+          client_message_id: request.client_message_id
+        })
+
+      :ok = SteeredMessages.mark_recorded_in_txn(txn, request, message.id)
+      :ok = Tightbeam.Firehose.Publisher.message_in_txn(txn, session_key, message)
+      message.id
+    end)
+  end
+
+  # Attachments ride only where the running adapter carries the full message.
+  defp steer_protocol(adapter, request) do
+    case Adapter.steering(adapter) do
+      {:supported, protocol} ->
+        if request.attachments == [] or protocol.attachments_supported?(),
+          do: :ok,
+          else: steer_refusal(:attachments_unsupported)
+
+      {:unsupported, reason} ->
+        steer_refusal({:steer_unsupported, reason})
+
+      {:error, :steering_not_negotiated} ->
+        steer_refusal({:steer_unsupported, "the running adapter has not negotiated steering"})
+
+      {:error, reason} ->
+        steer_refusal({:steer_unconfirmed, reason})
+    end
+  end
+
+  # The same prompt an ordinary post becomes: the sender line, then each
+  # attachment's label with its inline image or staged original file.
+  defp steer_content(config, db, call, session, request, message_id) do
+    text =
+      case call.origin do
+        "user:" <> _ -> decorate_human_prompt(request.content, request.submitter)
+        origin -> decorate_delivery_prompt(request.content, origin)
+      end
+
+    message = %{
+      id: message_id,
+      seq: "steered",
+      session_key: session.session_key,
+      client_message_id: request.client_message_id
+    }
+
+    prepared =
+      request.attachments
+      |> Enum.with_index(1)
+      |> Enum.map(fn {attachment, index} ->
+        prepare_turn_attachment(db, config, session, message, attachment, index)
+      end)
+
+    entries = Enum.map(prepared, &{&1.label, &1.block})
+
+    %{
+      content: if(entries == [], do: text, else: append_turn_attachment_labels(text, entries)),
+      attempts: prepared |> Enum.map(& &1.attempt) |> Enum.reject(&is_nil/1)
+    }
+  end
+
+  defp steer_receipt(message_id, request, replayed) do
+    %{
+      ok: true,
+      turn_seq: request.turn_seq,
+      message_id: message_id,
+      device_id: request.device_id,
+      client_message_id: request.client_message_id
+    }
+    |> then(&if(replayed, do: Map.put(&1, :replayed, true), else: &1))
+  end
+
+  defp steer_turn_running(db, session_key, turn_seq) do
+    case DB.query(
+           db,
+           "SELECT 1 FROM turns WHERE seq = ?1 AND sessionKey = ?2 AND status = 'running'",
+           [turn_seq, session_key]
+         ) do
+      {:ok, [[1]]} -> :ok
+      {:ok, []} -> steer_refusal(:turn_not_current)
+      {:error, error} -> raise error
+    end
+  end
+
+  defp steer_adapter({:ok, _adapter, _generation} = resident), do: resident
+  defp steer_adapter(_unavailable), do: steer_refusal(:turn_not_current)
+
+  # A retry of the same request answers from its reservation and never reaches
+  # the harness; any other reuse of the identity is refused.
+  defp steer_retry(db, prior, request) do
+    request = %{request | id: prior.message_id}
+
+    cond do
+      not SteeredMessages.same_request?(prior, request) ->
+        steer_refusal(:client_message_conflict)
+
+      prior.state == "recorded" ->
+        steer_receipt(prior.message_id, request, true)
+
+      prior.state == "injected" ->
+        steer_accepted(db, request, true)
+
+      true ->
+        steer_refusal({:steer_unconfirmed, :earlier_request_unresolved})
+    end
+  end
+
+  defp steer_refusal(:turn_not_current),
+    do: %{
+      ok: false,
+      code: "steer_turn_ended",
+      message: "that turn is not running; nothing was delivered"
+    }
+
+  defp steer_refusal(:attachments_unsupported),
+    do: %{
+      ok: false,
+      code: "steer_attachments_unsupported",
+      message: "the running adapter cannot steer a message with attachments; nothing was sent"
+    }
+
+  defp steer_refusal(:client_message_conflict),
+    do: %{
+      ok: false,
+      code: "client_message_conflict",
+      message: "this clientMessageId already names a different message"
+    }
+
+  defp steer_refusal({:steer_unsupported, reason}),
+    do: %{ok: false, code: "steer_unsupported", message: reason}
+
+  defp steer_refusal({:steer_failed, detail}) do
+    %{
+      ok: false,
+      code: "steer_rejected",
+      message: "the running harness refused the message; nothing was delivered"
+    }
+    |> ErrorDiagnostic.put(
+      ErrorDiagnostic.new("steer_rejected", origin: "acp_steering", reason: detail)
+    )
+  end
+
+  defp steer_refusal({:steer_unconfirmed, detail}) do
+    %{
+      ok: false,
+      code: "steer_delivery_uncertain",
+      message:
+        "the message was sent but the harness gave no definite answer; it may have been delivered"
+    }
+    |> ErrorDiagnostic.put(
+      ErrorDiagnostic.new("steer_delivery_uncertain", origin: "acp_steering", reason: detail)
+    )
   end
 
   # The durable receipt describes the present recovery action, not a claim

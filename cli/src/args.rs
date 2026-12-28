@@ -1745,6 +1745,15 @@ COMMANDS:
               --reason <text> --key <idempotencyKey>
       Settle one proven-stale running turn. This command never
       interrupts a live task; use cancel-turn for a live task.
+  steer --session <key> --turn <turnSeq> --text <message>
+        [--device-id <id> --client-message-id <id>]
+      Add a message to the running turn <turnSeq> without stopping it, where
+      the session's running harness supports it. --text must not be empty. A
+      refusal sends nothing: steer_turn_ended (that turn is over),
+      steer_unsupported, steer_rejected, client_message_conflict.
+      steer_delivery_uncertain means the message may have arrived: a retry with
+      the same --device-id and --client-message-id is never sent again and
+      answers the same way, or with the receipt once it is recorded.
 
   kungfu list
       List the kungfu bundles shipped with this Tightbeam build and each

@@ -43,7 +43,7 @@ defmodule Tightbeam.E2E.Runner do
     if rest != [] or invalid != [] or is_nil(opts[:package]) or is_nil(opts[:select]) do
       usage(
         "usage: scripts/e2e.sh --package <candidate:RUN_ID|tag:vX.Y.Z+N|file:PATH.tgz|build:GIT_SHA> " <>
-          "--select <full|major|flag:NAME|targeted> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
+          "--select <full|major|flag:NAME|targeted|real:codex:steer-current-turn> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
           if(invalid != [] or rest != [],
             do: " (unrecognized: #{inspect(invalid ++ rest)})",
             else: ""
@@ -119,13 +119,19 @@ defmodule Tightbeam.E2E.Runner do
 
     IO.puts("e2e: selection #{selection.kind} areas #{Enum.join(selection.areas, ",")}")
 
-    harnesses = Harnesses.resolve()
+    # A real-provider steer selection prepares and runs its one harness's leg alone.
+    harnesses =
+      if selection.kind == "real",
+        do: Enum.filter(Harnesses.resolve(), &(&1.name == selection.real_harness)),
+        else: Harnesses.resolve()
 
     # Scripted legs are the default for every area. Real signed-in legs run
     # only in `full`: one real turn per harness with its test credential.
     # Antigravity has only the real leg.
     scripted_names =
-      for h <- harnesses, h.available == :ok, Harnesses.scripted?(h.name), do: h.name
+      if selection.kind == "real",
+        do: [],
+        else: for(h <- harnesses, h.available == :ok, Harnesses.scripted?(h.name), do: h.name)
 
     scripted =
       if scripted_names != [],
@@ -145,8 +151,8 @@ defmodule Tightbeam.E2E.Runner do
     legs =
       for h <- harnesses,
           source <- ["scripted", "real"],
-          (source == "scripted" and Harnesses.scripted?(h.name)) or
-            (source == "real" and selection.kind == "full") do
+          (source == "scripted" and Harnesses.scripted?(h.name) and selection.kind != "real") or
+            (source == "real" and selection.kind in ["full", "real"]) do
         status =
           with :ok <- h.available,
                :ok <- leg_ready(source, h, scripted, run_root) do
@@ -227,7 +233,7 @@ defmodule Tightbeam.E2E.Runner do
     # not any harness leg can.
     runnable? =
       Enum.any?(legs, &(&1.status == :run)) or
-        Enum.any?(selection.areas, &(&1 in leg_free_areas))
+        (selection.kind != "real" and Enum.any?(selection.areas, &(&1 in leg_free_areas)))
 
     if runnable? and selection.areas != [] do
       jobs = opts[:jobs] || max(1, div(System.schedulers_online(), 4))
@@ -237,7 +243,12 @@ defmodule Tightbeam.E2E.Runner do
         max_cases: jobs,
         timeout: 45 * 60_000,
         exclude: [:test],
-        include: Enum.map(selection.areas, &{:area, &1}),
+        # The real-provider selection runs only the modules tagged for it.
+        include:
+          if(selection.kind == "real",
+            do: [real_selection: selection.real],
+            else: Enum.map(selection.areas, &{:area, &1})
+          ),
         formatters: [ExUnit.CLIFormatter, Recorder]
       )
 

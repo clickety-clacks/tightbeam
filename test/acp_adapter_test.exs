@@ -351,6 +351,8 @@ defmodule Tightbeam.Acp.AdapterTest do
   ].filter((option) => !(failMode === "no-model-option" && option.id === "model")) });
   const capture = (m) => fs.appendFileSync(capturePath, JSON.stringify({ method: m.method, clientCapabilities: m.params.clientCapabilities, mcpServers: m.params.mcpServers, modeId: m.params.modeId, configId: m.params.configId, value: m.params.value, cwd: m.params.cwd, sessionId: m.params.sessionId, prompt: m.params.prompt, meta: m.params._meta }) + "\n");
   let pendingPrompt = null;
+  // A prompt held open so a steer can join it (the "steering*" modes).
+  let heldPrompt = null;
   let permissionSession = null;
   const stalledPrompts = new Map();
   rl.on("line", (line) => {
@@ -368,6 +370,12 @@ defmodule Tightbeam.Acp.AdapterTest do
     switch (m.method) {
       case "initialize":
         capture(m);
+        // Recorded from claude-agent-acp 0.120.1 (v1/acp-agent.js), codex-acp
+        // 2.18.0 (CodexAcpServer.ts) and pi-acp 0.0.36 (dist/index.js): the
+        // initialize reply's top-level _meta advertises _session/steering.
+        if (failMode.startsWith("steering")) {
+          return send({ id: m.id, result: { protocolVersion: 1, _meta: { steering: { supported: true } } } });
+        }
         if (["close-registry", "close-cli"].includes(failMode)) {
           const sessionCapabilities = { resume: {} };
           if (failMode === "close-cli") sessionCapabilities.close = {};
@@ -637,6 +645,10 @@ defmodule Tightbeam.Acp.AdapterTest do
         capture(m);
         const text = m.params.prompt?.[0]?.text;
         if (unloadedFork(sid)) return sessionNotFound(m.id);
+        if (failMode.startsWith("steering") && text === "hold for steering") {
+          heldPrompt = { id: m.id, sid };
+          return;
+        }
         if (failMode === "strict-resume-permissions") {
           if (text === "request permission") {
             pendingPrompt = m.id;
@@ -780,6 +792,38 @@ defmodule Tightbeam.Acp.AdapterTest do
             send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "obsolete success" } } } });
             send({ id, result: { stopReason: "end_turn" } });
           } else send({ id, error: { code: -32800, message: "canceled" } });
+        }
+        return;
+      }
+      // The shared steering replies (steering.d.ts in claude-agent-acp 0.120.1,
+      // AcpExtensions.ts in codex-acp 2.18.0): injected while a turn runs;
+      // with idleBehavior promptRequired and no running turn, promptRequired.
+      case "_session/steering": {
+        capture(m);
+        if (failMode === "steering-refuse") {
+          return send({ id: m.id, error: { code: -32602, message: "Invalid params" } });
+        }
+        // pi-acp 0.0.36 and codex-acp 2.18.0 answer this for any exception
+        // after dispatch, including a lost downstream call.
+        if (failMode === "steering-failed") {
+          return send({ id: m.id, result: { outcome: "failed" } });
+        }
+        const held = heldPrompt;
+        if (failMode === "steering" && held && held.sid === m.params.sessionId) {
+          heldPrompt = null;
+          send({ id: m.id, result: { outcome: "injected" } });
+          send({ method: "session/update", params: { sessionId: held.sid, update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "steered: " + m.params.prompt[0].text }
+          } } });
+          return send({ id: held.id, result: { stopReason: "end_turn" } });
+        }
+        return send({ id: m.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } });
+      }
+      case "test/release": {
+        if (heldPrompt) {
+          send({ id: heldPrompt.id, result: { stopReason: "end_turn" } });
+          heldPrompt = null;
         }
         return;
       }
@@ -1146,6 +1190,191 @@ defmodule Tightbeam.Acp.AdapterTest do
              Adapter.load_session(adapter, "prior-session", nil, "/tmp", [], "fixture guidance")
 
     assert Enum.map(captured_requests(capture), & &1["method"]) == ["initialize"]
+  end
+
+  describe "steering the running turn" do
+    test "a steer joins the turn its prompt was dispatched for and that turn carries on" do
+      # The steered answer is persisted as an assistant segment of the ledger
+      # turn, so the adapter gets its own database holding that turn.
+      base_dir =
+        Path.join(System.tmp_dir!(), "tightbeam-steer-turn-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(base_dir)
+      on_exit(fn -> File.rm_rf!(base_dir) end)
+      :initialized = Identity.init!(base_dir)
+      Archetypes.load!(base_dir)
+
+      db = String.to_atom("steer_turn_db_#{System.unique_integer([:positive])}")
+      start_supervised!({DB, path: ":memory:", name: db})
+      start_supervised!({Hub, name: Hub})
+      :ok = ensure_all_schemas(db)
+      session = ensure_main_session(db, "steer-owner")
+
+      {:appended, prompt_message} =
+        Projection.append(db, %{
+          session_key: session.session_key,
+          role: "user",
+          content: "hold for steering"
+        })
+
+      {:ok, turn_seq} =
+        Ledger.enqueue(db, %{
+          session_key: session.session_key,
+          message_id: prompt_message.id,
+          origin: "user:steer-owner",
+          prompt: prompt_message.content
+        })
+
+      {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "steering", db: db)
+      # The answer is published once initialize completes; a call waits for it.
+      false = Adapter.knows_session?(adapter, "not-yet")
+      assert {:supported, Tightbeam.Harness.SessionSteering} = Adapter.steering(adapter)
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+      turn =
+        Task.async(fn ->
+          Adapter.prompt(adapter, "sess-1", "hold for steering",
+            session_key: session.session_key,
+            turn_seq: turn_seq
+          )
+        end)
+
+      await_captured(capture_path, "session/prompt")
+
+      assert {:ok, :injected} = Adapter.steer(adapter, "sess-1", turn_seq, "change course")
+      assert {:ok, %{stop_reason: "end_turn", text: text}} = Task.await(turn)
+      assert text =~ "steered: change course"
+
+      assert [steer] =
+               capture_path
+               |> captured_requests()
+               |> Enum.filter(&(&1["method"] == "_session/steering"))
+
+      assert steer["sessionId"] == "sess-1"
+      assert steer["prompt"] == [%{"type" => "text", "text" => "change course"}]
+      assert steer["meta"] == %{"steering" => %{"idleBehavior" => "promptRequired"}}
+    end
+
+    test "a steer for another turn, or with no turn in flight, sends nothing" do
+      {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "steering")
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+      assert {:error, :turn_not_current} = Adapter.steer(adapter, "sess-1", 7, "too early")
+
+      turn =
+        Task.async(fn ->
+          Adapter.prompt(adapter, "sess-1", "hold for steering",
+            session_key: "steer-session",
+            turn_seq: 8
+          )
+        end)
+
+      await_captured(capture_path, "session/prompt")
+      assert {:error, :turn_not_current} = Adapter.steer(adapter, "sess-1", 7, "stale turn")
+
+      refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "_session/steering"))
+
+      Tightbeam.Acp.Conn.notify(Adapter.conn(adapter), "test/release", %{})
+      assert {:ok, %{stop_reason: "end_turn"}} = Task.await(turn)
+    end
+
+    test "the adapter's own no-running-turn answer and its refusals are not acceptance" do
+      {idle, idle_capture} = start_adapter(harness: :codex, fail_mode: "steering-idle")
+      assert {:ok, "sess-1"} = Adapter.new_session(idle, nil, "/tmp", [], "guidance")
+
+      idle_turn =
+        Task.async(fn ->
+          Adapter.prompt(idle, "sess-1", "hold for steering", session_key: "s", turn_seq: 3)
+        end)
+
+      await_captured(idle_capture, "session/prompt")
+      assert {:error, :turn_not_current} = Adapter.steer(idle, "sess-1", 3, "late")
+      Tightbeam.Acp.Conn.notify(Adapter.conn(idle), "test/release", %{})
+      assert {:ok, _} = Task.await(idle_turn)
+
+      {refusing, refusing_capture} = start_adapter(harness: :codex, fail_mode: "steering-refuse")
+      assert {:ok, "sess-1"} = Adapter.new_session(refusing, nil, "/tmp", [], "guidance")
+
+      refused_turn =
+        Task.async(fn ->
+          Adapter.prompt(refusing, "sess-1", "hold for steering", session_key: "s", turn_seq: 4)
+        end)
+
+      await_captured(refusing_capture, "session/prompt")
+
+      assert {:error, {:steer_failed, %{"code" => -32602}}} =
+               Adapter.steer(refusing, "sess-1", 4, "refused")
+
+      Tightbeam.Acp.Conn.notify(Adapter.conn(refusing), "test/release", %{})
+      assert {:ok, _} = Task.await(refused_turn)
+    end
+
+    test "a bare failed answer is uncertain, not a refusal" do
+      {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "steering-failed")
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+      turn =
+        Task.async(fn ->
+          Adapter.prompt(adapter, "sess-1", "hold for steering", session_key: "s", turn_seq: 5)
+        end)
+
+      await_captured(capture_path, "session/prompt")
+
+      assert {:error, {:steer_unconfirmed, {:steering_reply, %{"outcome" => "failed"}}}} =
+               Adapter.steer(adapter, "sess-1", 5, "maybe")
+
+      Tightbeam.Acp.Conn.notify(Adapter.conn(adapter), "test/release", %{})
+      assert {:ok, _} = Task.await(turn)
+    end
+
+    test "Claude reports steering unsupported even where its adapter advertises it" do
+      {adapter, capture_path} = start_adapter(fail_mode: "steering")
+      # The answer is published once initialize completes; a call waits for it.
+      false = Adapter.knows_session?(adapter, "not-yet")
+      assert {:unsupported, reason} = Adapter.steering(adapter)
+      assert reason =~ "already ending"
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
+      turn =
+        Task.async(fn ->
+          Adapter.prompt(adapter, "sess-1", "hold for steering", session_key: "s", turn_seq: 9)
+        end)
+
+      await_captured(capture_path, "session/prompt")
+
+      assert {:error, {:steer_unsupported, _reason}} =
+               Adapter.steer(adapter, "sess-1", 9, "not sent")
+
+      refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "_session/steering"))
+      Tightbeam.Acp.Conn.notify(Adapter.conn(adapter), "test/release", %{})
+      assert {:ok, _} = Task.await(turn)
+    end
+
+    test "an adapter that does not advertise the extension is reported unsupported" do
+      {adapter, capture_path} = start_adapter(harness: :codex)
+      # The answer is published once initialize completes; a call waits for it.
+      false = Adapter.knows_session?(adapter, "not-yet")
+      assert {:unsupported, _reason} = Adapter.steering(adapter)
+
+      assert {:error, {:steer_unsupported, _reason}} =
+               Adapter.steer(adapter, "sess-1", 1, "anything")
+
+      refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "_session/steering"))
+    end
+  end
+
+  defp await_captured(path, method, attempts \\ 500) do
+    cond do
+      Enum.any?(captured_requests(path), &(&1["method"] == method)) ->
+        :ok
+
+      attempts == 0 ->
+        flunk("#{method} was never sent")
+
+      true ->
+        Process.sleep(10)
+        await_captured(path, method, attempts - 1)
+    end
   end
 
   defp start_adapter(opts \\ []) do

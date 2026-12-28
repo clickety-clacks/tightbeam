@@ -375,6 +375,18 @@ defmodule Tightbeam.Harness.Pi do
   @impl true
   def default_model, do: @probe_model
 
+  # pi-acp 0.0.36 advertises `_session/steering`, but decides a turn is running
+  # from its own pendingTurn flag (dist/index.js:1025-1029), which stays set
+  # after pi has marked the run inactive and before `agent_settled` arrives.
+  # pi's `steer` RPC queues without checking for an active run, and the adapter
+  # answers `injected` (:2717-2722) for a message pi then delivers with the next
+  # prompt. Pi does not steer until acceptance is tied to the running run.
+  @impl true
+  def live_steering(_initialize),
+    do:
+      {:unsupported,
+       "pi-acp 0.0.36 can answer injected for a message pi delivers with the next prompt"}
+
   @impl true
   def install_package, do: @adapter_package
 

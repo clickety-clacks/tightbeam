@@ -6076,6 +6076,75 @@ defmodule Tightbeam.Wire.RouterTest do
            }
   end
 
+  test "Chat's server steers with the operator bearer for the signed-in asUser", ctx do
+    key = "steer-operator"
+    create_session(ctx.db, key, ctx.device.user_id)
+    opts = with_handler(ctx.opts, "steer", fn call -> send_call(call) end)
+
+    steer = fn body ->
+      conn(
+        :post,
+        "/api/session-control",
+        JSON.encode!(
+          Map.merge(
+            %{
+              "sessionKey" => key,
+              "action" => "steer_current_run",
+              "turnSeq" => 7,
+              "content" => "use staging",
+              "deviceId" => "chat-device",
+              "clientMessageId" => "c-1"
+            },
+            body
+          )
+        )
+      )
+      |> put_req_header("authorization", "Bearer tbc_test")
+      |> Router.call(Router.init(opts))
+    end
+
+    response = steer.(%{"asUser" => ctx.device.user_id})
+    assert response.status == 200
+    assert %{"action" => "steer_current_run", "sessionKey" => ^key} =
+             JSON.decode!(response.resp_body)
+
+    assert_received {:call,
+                     %{
+                       verb: "steer",
+                       origin: origin,
+                       principal: principal,
+                       session_key: ^key,
+                       params: %{turn_seq: 7, content: "use staging", client_message_id: "c-1"}
+                     }}
+
+    assert origin == "user:#{ctx.device.user_id}"
+    assert principal == {:user, ctx.device.user_id}
+
+    # The operator bearer names a user; it is not a user of its own.
+    assert steer.(%{}).status == 400
+    assert steer.(%{"asUser" => "nobody"}).status == 404
+
+    stranger = approved_device(ctx.db, "steer-stranger", "Stranger")
+    assert steer.(%{"asUser" => stranger.user_id}).status == 404
+
+    # Other controls still need a device token.
+    response =
+      conn(
+        :post,
+        "/api/session-control",
+        JSON.encode!(%{
+          "sessionKey" => key,
+          "action" => "adopt",
+          "asUser" => ctx.device.user_id
+        })
+      )
+      |> put_req_header("authorization", "Bearer tbc_test")
+      |> Router.call(Router.init(opts))
+
+    assert response.status == 401
+    refute_received {:call, _}
+  end
+
   test "session-control adopt and unadopt reach tune, and a foreign session is refused", ctx do
     key = "adopt-control"
     create_session(ctx.db, key, ctx.device.user_id)
