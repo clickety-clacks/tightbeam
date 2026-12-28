@@ -38,8 +38,10 @@ class HeldWork:
             "--release-fact-principal-ref", "process:eval-controller", "--as-process", "eval-controller"])
         attest = command_record(result, "attest", {"assignmentId": self.assignment,
                                 "kind": "cannot-proceed", "note": self.reason, "bySession": None, "byUser": None})
-        blocker = result["cannotProceed"]
-        if blocker["assignmentId"] != self.assignment or blocker["attestId"] != attest["id"]:
+        blocker = result.get("cannotProceed")
+        if not isinstance(blocker, dict) or not isinstance(blocker.get("id"), str) or not blocker["id"]:
+            raise MissingResponse("native_held_setup_blocker_not_supplied")
+        if blocker.get("assignmentId") != self.assignment or blocker.get("attestId") != attest["id"]:
             raise MissingResponse("native_held_setup_receipt_mismatch")
         self.attest_id, self.blocker_id = attest["id"], blocker["id"]
         after = self.read()

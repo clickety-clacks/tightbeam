@@ -425,6 +425,15 @@ assignment readbacks before and after are retained in
 `review-service/native-held-setup.json` and `review_service.native_held_setup`,
 with `scoring_eligible: false`. Native notification side effects remain visible
 to the ordinary pending-work readback; they are not declared exhausted.
+The process identity does not imply that notifications target a process mailbox:
+the pinned gateway resolves process-opened assignment notifications through its
+native coordination-parent or work-item-owner routing. The raw setup receipt
+retains `decisionRequest` and `decisionWake` so the isolated journey can verify
+the actual destination and any pre-wake turn or message. A standing block alone
+is not pending executable work, but a pending native notification still prevents
+an exhaustion claim. This runtime does not cancel or exempt that notification.
+Missing or malformed blocker output is retained as
+`native_held_setup_blocker_not_supplied`, not an inferred standing block.
 
 Every review-service snapshot independently reads `assignment-get` and `attests`
 to confirm the same open assignment, standing blocker and setup attest. Both
