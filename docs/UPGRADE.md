@@ -440,8 +440,7 @@ separate. For example, `v0.1.18+8926` publishes
 It publishes neither darwin-x86_64 nor linux-aarch64. A needed update for either
 missing target fails explicitly rather than silently keeping an old CLI.
 
-For host onboarding or changes to its registered settings, use re-assimilation:
-
+For host onboarding or changes to its registered settings, use re-assimilation.
 For every registered satellite that received `<base_dir>/bin/tightbeam` from
 `assimilate`, record its SSH destination, host name, base directory, and harness
 selection. Once the new gateway is healthy and affected remote sessions are

@@ -2403,7 +2403,7 @@ fn fetch_verified_target_cli(
         ));
     }
 
-    let archive = TemporaryFile::create("tightbeam-darwin-release", ".tgz", &archive_bytes)?;
+    let archive = TemporaryFile::create("tightbeam-target-release", ".tgz", &archive_bytes)?;
     validate_archive_listing(&archive.path)?;
     let package_manifest = archive_member(&archive.path, "tightbeam/package.json")?;
     validate_target_package_manifest(&package_manifest, identity, os, cpu)?;
@@ -2417,10 +2417,10 @@ fn fetch_verified_target_cli(
         return Err("release package contains an empty CLI executable".to_owned());
     }
     let sha256 = sha256_hex(&executable_bytes);
-    let executable = TemporaryFile::create("tightbeam-darwin-cli", "", &executable_bytes)?;
+    let executable = TemporaryFile::create("tightbeam-target-cli", "", &executable_bytes)?;
     let harklight_agent = if crate::harklight_agent::BUNDLED {
         let bytes = archive_member(&archive.path, "tightbeam/libexec/harklight-agent")?;
-        Some(TemporaryFile::create("tightbeam-darwin-agent", "", &bytes)?)
+        Some(TemporaryFile::create("tightbeam-target-agent", "", &bytes)?)
     } else {
         None
     };
@@ -2969,23 +2969,13 @@ fn update_cross_target_cli(
             let bytes = fetcher
                 .fetch(&tag, "release-provenance.json")
                 .map_err(exec_failure)?;
-            let value: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(|error| exec_failure(error.to_string()))?;
-            let commit = value
-                .get("commit")
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| {
-                    value.len() == 40
-                        && value
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                })
-                .ok_or_else(|| exec_failure("published release has no full Git commit"))?;
-            ReleaseIdentity {
-                version: release_version(&tag).map_err(exec_failure)?.to_owned(),
-                tag,
-                commit: commit.to_owned(),
+            let identity = parse_local_release_identity(&bytes).map_err(exec_failure)?;
+            if identity.tag != tag {
+                return Err(exec_failure(
+                    "published release tag differs from this CLI's build marker",
+                ));
             }
+            identity
         }
     };
     let artifact = fetch_verified_target_cli(fetcher, &identity, target).map_err(exec_failure)?;
@@ -3000,9 +2990,6 @@ fn update_cross_target_cli(
     ));
     let destination = format!("{cli_bin}/tightbeam");
     let snapshot = remote_cli_snapshot(io, ssh_dest, &destination)?;
-    if let Some(agent) = &artifact.harklight_agent {
-        ship_harklight_agent(io, false, ssh_dest, cli_bin, &agent.path)?;
-    }
     // The archive provenance pins the build; the staged hash and executable version
     // must match before the existing atomic promotion runs.
     ship_cli_binary(
@@ -3034,6 +3021,9 @@ fn update_cross_target_cli(
         return Err(exec_failure(
             "installed CLI version/build/hash readback differs from the selected release",
         ));
+    }
+    if let Some(agent) = &artifact.harklight_agent {
+        ship_harklight_agent(io, false, ssh_dest, cli_bin, &agent.path)?;
     }
     Ok(())
 }
@@ -4168,13 +4158,13 @@ fn promotion_script(
             shell_quote(sha256)
         ),
     };
-    // The destination is Darwin. Keep a persistent lock inode and acquire its
+    // Keep a persistent lock inode and acquire its
     // kernel lock through a descriptor opened by this shell. The descriptor is
     // inherited by child commands, so an interrupted shell cannot release the
     // lock while a surviving promotion child can still mutate the destination.
     let locked_promotion = format!("{state_check}; mv -f {staged} {destination}");
     format!(
-        "set -eu; lock={lock}; if [ -L \"$lock\" ] || {{ [ -e \"$lock\" ] && [ ! -f \"$lock\" ]; }}; then echo 'satellite CLI refresh lock is not a regular file' >&2; exit 73; fi; exec 9>>\"$lock\"; /usr/bin/lockf -s -t 0 9; {locked_promotion}"
+        "set -eu; lock={lock}; if [ -L \"$lock\" ] || {{ [ -e \"$lock\" ] && [ ! -f \"$lock\" ]; }}; then echo 'satellite CLI refresh lock is not a regular file' >&2; exit 73; fi; exec 9>>\"$lock\"; case \"$(uname -s)\" in Darwin) /usr/bin/lockf -s -t 0 9 ;; Linux) flock -n 9 ;; *) echo 'unsupported satellite lock platform' >&2; exit 73 ;; esac; {locked_promotion}"
     )
 }
 
