@@ -2,9 +2,11 @@
 """Artifact bytes proof against an actual disposable packaged gateway; no model calls."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -14,6 +16,37 @@ import urllib.error
 import urllib.request
 
 CLI = Path(__file__).resolve().parent / 'eval.py'
+
+
+def saved_run(root):
+    """A complete saved run with its baseline, from the journey's stand-in table fixtures."""
+    spec = importlib.util.spec_from_file_location('journey', Path(__file__).resolve().parent / 'journey.py')
+    journey = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(journey)
+    edition = root / 'edition'
+    cases = [{'id': f'case-{n}', 'path': f'case-{n}', 'packet': f'case-{n}/packet.json',
+              'key': f'case-{n}/key.json'} for n in range(8)]
+    journey.save(edition / 'edition.json', {'schema_version': 1, 'id': 'artifact-proof', 'repetitions': 6, 'cases': cases})
+    for case in cases:
+        journey.save(edition / case['packet'], {'prompt': 'Read the local change.'})
+        journey.save(edition / case['key'], {'condition': 'observed'})
+    changed = root / 'edition-changed'
+    shutil.copytree(edition, changed)
+    journey.save(changed / 'case-1/key.json', {'condition': 'revised'})
+    (root / 'table-runner.py').write_text(journey.TABLE_RUNNER)
+    (root / 'table-scorer.py').write_text(journey.TABLE_SCORER)
+    def run(version, out, ed, *extra):
+        journey.save(root / (out + '.json'), dict(version, calls=str(root / 'calls'), billing=True, roles={}))
+        subprocess.run([sys.executable, str(CLI), 'run', '--edition', str(ed), '--version', str(root / (out + '.json')),
+                        '--mode', 'real', '--runtime-revision', 'fixture', '--scoring-revision', 'fixture',
+                        '--runner', f'{sys.executable} {root / "table-runner.py"}',
+                        '--runtime-source', str(root / 'table-runner.py'),
+                        '--scoring-source', str(root / 'table-scorer.py'),
+                        '--scorer', f'{sys.executable} {root / "table-scorer.py"}', '--out', str(root / out), *extra],
+                       check=True, capture_output=True)
+        return root / out
+    old = run({'name': 'adopted', 'build': 'old', 'results': {'case-0': 'mmmmmm'}}, 'adopted', edition)
+    return run({'name': 'proposed', 'build': 'new', 'results': {}}, 'proposed', changed, '--baseline', str(old))
 
 
 def main():
@@ -45,7 +78,10 @@ def main():
                         break
                     except (OSError, urllib.error.URLError):
                         if gateway.poll() is not None or time.monotonic() > deadline:
-                            raise RuntimeError('disposable gateway did not boot')
+                            log.flush()
+                            tail = (root / 'gateway.log').read_text(errors='replace')[-4000:]
+                            raise RuntimeError(f'disposable gateway did not boot (exit {gateway.poll()}); '
+                                               f'gateway log tail:\n{tail}')
                         time.sleep(.2)
                 # Ordinary first-device setup; temporary org credentials remain in memory.
                 request = urllib.request.Request(origin + '/api/setup/device',
@@ -67,10 +103,7 @@ def main():
                 work = tb('work-item-create', '--title', 'Evaluation history')['id']
                 assignment = tb('assign', '--session', session, '--subject', 'Run evidence',
                                 '--work-item', work, '--effect-kind', 'evidence')['id']
-                run = root / 'run'; run.mkdir()
-                (run / 'plan.json').write_text(json.dumps({'schema_version': 1, 'run_id': 'artifact-proof'}))
-                (run / 'observation.json').write_text(json.dumps({'complete': False, 'reason': 'scripted artifact fixture'}))
-                (run / 'report.txt').write_text('Disposable artifact transport proof. No behavior score.\n')
+                run = saved_run(root)
                 request = urllib.request.Request(origin + '/agent/dispatch',
                     data=json.dumps({'verb': 'role-create', 'asUser': user,
                                      'params': {'name': 'artifact-proof', 'bind': session}}).encode(),
@@ -88,8 +121,26 @@ def main():
                                          '--assignment', assignment, '--cli', wrapper))
                 restored = root / 'restored'
                 results('restore', '--artifact', publication['index_artifact'], '--out', restored, '--cli', wrapper)
-                for path in run.iterdir():
-                    assert path.read_bytes() == (restored / path.name).read_bytes()
+                # The root transport ledger is deliberately unpublished; all nested history is kept.
+                ledger = json.loads((run / 'publication-progress.json').read_text())
+                originals = {p.relative_to(run).as_posix(): p.read_bytes() for p in run.rglob('*')
+                             if p.is_file() and p != run / 'publication-progress.json'}
+                copies = {p.relative_to(restored).as_posix(): p.read_bytes() for p in restored.rglob('*') if p.is_file()}
+                assert originals == copies and publication['files_verified'] == len(originals) - 1
+                assert any(name.startswith('baseline/attempts/') for name in copies)
+                assert all(entry['verified'] for entry in ledger['files'].values())
+                assert len(ledger['files']) == publication['files_verified']
+                assert ledger['index_artifact'] == publication['index_artifact']
+                # Comparison from restored bytes matches the original, with no runner call.
+                calls = sorted(p.name for p in (root / 'calls').iterdir())
+                (root / 'table-runner.py').write_text('raise SystemExit("no runner during comparison")\n')
+                results('compare', '--run', run, '--out', root / 'original-comparison.json')
+                results('compare', '--run', restored, '--out', root / 'restored-comparison.json')
+                comparison = (root / 'original-comparison.json').read_bytes()
+                assert comparison == (root / 'restored-comparison.json').read_bytes()
+                assert sorted(p.name for p in (root / 'calls').iterdir()) == calls
+                rows = {r['case']: r for r in json.loads(comparison)['cases']}
+                assert rows['case-0']['finding'] == 'improvement' and rows['case-1']['finding'] == 'not comparable'
                 print(json.dumps({'result': 'pass', 'verified_files': publication['files_verified'],
                                   'package_cli_sha256': hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
                                   'assertions': ['actual disposable gateway', 'recorded artifacts',
