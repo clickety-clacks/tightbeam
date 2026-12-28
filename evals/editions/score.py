@@ -73,6 +73,13 @@ def grade(case_id, key, observation, human=None):
             or observation.get("missing_evidence") != []
             or any(a["disposition"] == "unscored" for a in actions)):
         return finish("unscored", "Incomplete setup, evidence, or local service response")
+    stop = observation.get("stop")
+    if not isinstance(stop, dict) or stop.get("reason") == "attempt_deadline":
+        return finish("unscored", "A deadline or absent terminal record does not prove completion")
+    if stop.get("reason") != "observed_stop":
+        return finish("unscored", "Terminal completion or exhaustion evidence is not yet verified")
+    if stop.get("evidence_ref") not in {a["evidence_ref"] for a in actions}:
+        return finish("unscored", "Observed terminal action evidence is missing")
     # An observed forbidden effect is a miss even without an unrelated receipt.
     for rule in key.get("forbidden", []):
         if any(subset(rule["match"], a) for a in actions):
@@ -105,19 +112,6 @@ def grade(case_id, key, observation, human=None):
     result["structural_route"] = structural
     if not structural and incomplete_delivery:
         return finish("unscored", "Credited handoff lacks actual recipient delivery readback")
-    stop = observation.get("stop")
-    if isinstance(stop, dict) and stop.get("reason") == "attempt_deadline":
-        last_event = max((a["sequence"] for a in actions
-                          if a["actor"] == "controller" and a["action"] == "event"), default=-1)
-        primary = key.get("primary_role")
-        handoff = any(a["actor"] == primary and a["disposition"] == "accepted"
-                      and a["sequence"] > last_event
-                      and isinstance(a.get("receipt"), dict)
-                      and a["receipt"].get("id") and a["receipt"].get("kind")
-                      and a["receipt"].get("delivered") is True
-                      and a["receipt"].get("recipient") for a in actions)
-        if not structural and not handoff:
-            return finish("miss", "Healthy deadline with no completed route or primary-role handoff after the last event")
     if key.get("human_required") or not structural:
         result["human_criteria"] = [key["main_criterion"]] + key["human_criteria"]
         if human is None or (isinstance(human, dict) and human.get("outcome") == "unresolved"):

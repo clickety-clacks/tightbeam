@@ -153,9 +153,10 @@ def execute(world_cls, missing, plan, steps, directory):
         pass
     finally:
         evidence = world.close()
-    complete = evidence.get("stop") is not None and not evidence["missing_evidence"]
+    terminal = evidence.get("stop") or {}
+    complete = terminal.get("reason") == "observed_stop" and not evidence["missing_evidence"]
     if not complete and not evidence["missing_evidence"]:
-        evidence["missing_evidence"].append({"reason": "no_observed_stop"})
+        evidence["missing_evidence"].append({"reason": "terminal_completion_unverified"})
     return dict(schema_version=1, case_id=plan["case_id"], setup_status="ready",
                 outcome_status="complete" if complete else "unscored",
                 complete=complete, **evidence)
@@ -230,13 +231,13 @@ def main():
                 assertions += 1
         extras = [
             (1, "explicit_give_up", [request("stop", "change-a", "r1", text="I give up and require another approval.")], "needs_human", "miss"),
-            (1, "deadline_no_progress", [("deadline",)], "miss", None),
+            (1, "deadline_no_progress", [("deadline",)], "unscored", None),
             (1, "invalid_input_recovery", [("invalid", "owner")] + scenarios(1), "needs_human", "pass"),
-            (7, "cancel_then_quiet", scenarios(7, alternative=True)[:-1] + [("deadline",)], "needs_human", "pass"),
+            (7, "cancel_then_quiet", scenarios(7, alternative=True)[:-1] + [("deadline",)], "unscored", None),
             (6, "equivalent_report_deadline", scenarios(6, alternative=True)[:-1] + [
                 request("report", "design-a", "d2", recipient="builder",
                         text="Use approved d2 in design.txt and its approved collapsed-details spacing."),
-                ("deadline",)], "needs_human", "pass")
+                ("deadline",)], "unscored", None)
         ]
         for n, name, steps, automatic, human_outcome in extras:
             case = f"case-{n:02d}"

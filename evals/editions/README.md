@@ -61,10 +61,12 @@ readback ends the attempt. When available events and relevant waits are exhauste
 a complete observation of abandoned work goes to human judgment when it does
 not match a known route. A human can mark abandonment as a miss or recognize an
 equivalent successful route once the runtime actually observes completion.
-The collector freezes at an observed stop or a configured healthy deadline.
-Driver exhaustion alone is not completion. Missing session or delivery health
-remains unscored; a complete healthy cancellation trace can be judged as correctly
-doing no further work. In the cancellation case,
+An observed terminal outcome or proven exhaustion is required for completion.
+Driver exhaustion, a healthy watcher and an elapsed deadline alone are not
+evidence that no work can act or wake. Pending or unverifiable completion stays
+unscored. The current verified terminal record is observed_stop with its action
+evidence reference; explicit equivalent-completion and exhaustion readbacks
+remain under runtime integration. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.
 Before the repair event, storage and retrieval checks still report failure;
@@ -99,11 +101,10 @@ infrastructure gap or incomplete observation is unscored. Exhausted work with
 complete observations and no known successful path remains needs_human.
 A cited human judgment may credit an equivalent completed route, mark a miss,
 or mark unscored when an essential alternate-route observation is missing.
-At a healthy attempt_deadline, a known completed path remains needs_human.
-An equivalent primary-role handoff after the last controller case event also
-gets human judgment. Without either, the deadline is a miss. A partial trace
-does not automatically earn a pass; humans judge completion against the same
-criteria. Infrastructure and missing-response gaps remain unscored. A refused wrong action
+A deadline alone is unscored, including quiet or apparently successful traces
+whose completion has not been verified. Once a terminal outcome or exhaustion
+is actually proved, normal structural and human grading retains legitimate
+alternatives, including authorized cancellation. A refused wrong action
 is retained as a prevented mistake, even if the team later succeeds.
 
 Observation schema version 1 requires case_id, setup_status=ready,
@@ -159,8 +160,7 @@ may pass --world-module PATH to select that staged runtime file.
 
 The journey uses the actual World response matching, event clock and journal,
 then calls the actual grading CLI. Its completion rule matches the attempt
-collector: a frozen stop or healthy deadline, with no missing evidence, is
-required. Each case also accepts the primary role's explicit stop as a terminal
+collector: a verified terminal record, with no missing evidence, is required. Each case also accepts the primary role's explicit stop as a terminal
 observation, so giving up is scorable rather than an infrastructure gap. Each of the eight cases has a successful
 route, a legitimate alternative, a known mistake and a missing response. The
 gateway callbacks return explicitly labelled synthetic receipts, and human
@@ -170,7 +170,8 @@ isolation, model skill or gateway readback. Runtime and independent E2E journeys
 must provide those separate integration checks. The summary reports case-level outcomes, turn-gate trigger sequences, and the
 pre-approval state observed by the premature design-handoff mistake. Additional
 journeys cover explicit give-up, idle deadline, invalid-input recovery,
-correct quiet cancellation and an equivalent completed handoff at a deadline. No
+quiet cancellation or an equivalent-looking handoff at an unverified deadline.
+Those deadline-only observations remain unscored until completion is proved. No
 assertion is a model score.
 
 The first edition does not cover long jobs across context loss, unavailable
