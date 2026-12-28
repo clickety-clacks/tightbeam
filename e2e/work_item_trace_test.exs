@@ -324,20 +324,27 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     # An ordinary check observer links its positive observation through the
     # ticket's recorded URL array and the verified revision.
+    cli!(ctx, ctx.sandbox.dir, ["learn", "uncle-enzo"] ++ user)
     observer = ["--as-process", "fixture-check", "--owner", ctx.client.user_id]
     link = "https://example.org/pull/1745"
+    event = "uncle-enzo/github-watch/pr.checks-completed"
 
     cli!(
       ctx,
       ctx.sandbox.dir,
       [
-        "condition",
-        "--kind",
-        "fixture.check-passed",
-        "--scope",
-        link,
-        "--payload",
-        JSON.encode!(%{"revision" => String.duplicate("a", 40), "conclusion" => "success"})
+        "sentinel",
+        "post",
+        "--event",
+        event,
+        "--key",
+        "fixture-passed-check",
+        "--detail",
+        "scope=#{link}",
+        "--detail",
+        "revision=#{String.duplicate("a", 40)}",
+        "--detail",
+        "observation=#{JSON.encode!(%{"conclusion" => "success"})}"
       ] ++ observer
     )
 
@@ -345,7 +352,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
       cli!(
         ctx,
         ctx.sandbox.dir,
-        ["fact-get", "--kind", "fixture.check-passed", "--scope", link] ++ observer
+        ["fact-get", "--kind", event, "--scope", link] ++ observer
       )["fact"]
 
     assert is_integer(fact["id"])
