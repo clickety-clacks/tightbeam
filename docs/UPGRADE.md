@@ -416,8 +416,11 @@ uses that CLI's exact release tag and commit from release provenance (or its
 hash-bound build marker), never `latest`. It checks the published provenance,
 `SHA256SUMS`, archive provenance, package OS/CPU and native executable target,
 then checks the staged executable's exact version and hash before atomic
-replacement. It records the release build marker and reads back the installed
-version, hash and build. A missing asset, failed verification or readback makes
+replacement. It reads back the promoted CLI version/hash, installs the verified
+companion agent when present, then records the release build marker and reads
+back the final installed version, hash and build. A failed companion install
+leaves the build marker uncommitted so the next update can retry; a stale marker
+is ignored when its hash differs from the installed CLI. A missing asset, failed verification or readback makes
 the command fail with a per-host outcome; do not count that host as upgraded.
 Source builds without a release identity cannot perform cross-target updates.
 Existing version/build decisions remain: current or newer builds of the same

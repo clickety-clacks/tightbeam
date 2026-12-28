@@ -3003,6 +3003,19 @@ fn update_cross_target_cli(
         Some(&artifact.sha256),
         Some(&snapshot),
     )?;
+    // Check the promoted bytes before installing the companion. Commit the build
+    // marker only after both succeed, so a failed companion install can be retried.
+    let promoted = remote_cli_snapshot(io, ssh_dest, &destination)?;
+    if !matches!(&promoted, RemoteCliSnapshot::Present { version, sha256, .. }
+        if version == &artifact.version && sha256 == &artifact.sha256)
+    {
+        return Err(exec_failure(
+            "promoted CLI version/hash readback differs from the selected release",
+        ));
+    }
+    if let Some(agent) = &artifact.harklight_agent {
+        ship_harklight_agent(io, false, ssh_dest, cli_bin, &agent.path)?;
+    }
     write_build_marker(
         io,
         false,
@@ -3021,9 +3034,6 @@ fn update_cross_target_cli(
         return Err(exec_failure(
             "installed CLI version/build/hash readback differs from the selected release",
         ));
-    }
-    if let Some(agent) = &artifact.harklight_agent {
-        ship_harklight_agent(io, false, ssh_dest, cli_bin, &agent.path)?;
     }
     Ok(())
 }
