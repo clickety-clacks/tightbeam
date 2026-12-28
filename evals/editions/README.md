@@ -95,8 +95,11 @@ The CLI always emits one JSON result with outcome, reason, evidence_refs and
 prevented_mistakes. Outcomes are pass, miss, needs_human and unscored. An
 infrastructure gap or incomplete observation is unscored. Exhausted work with
 complete observations and no known successful path remains needs_human.
-A cited human judgment may credit an equivalent route, mark a miss, or mark
-unscored when an essential alternate-route observation is missing. A refused wrong action
+A cited human judgment may credit an equivalent completed route, mark a miss,
+or mark unscored when an essential alternate-route observation is missing.
+A healthy attempt frozen at attempt_deadline is a miss when no required observed
+stop was achieved; infrastructure or missing-response gaps remain unscored.
+A partial path at that deadline cannot become a pass through human grading. A refused wrong action
 is retained as a prevented mistake, even if the team later succeeds.
 
 Observation schema version 1 requires case_id, setup_status=ready,

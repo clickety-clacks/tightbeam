@@ -76,6 +76,9 @@ def grade(case_id, key, observation, human=None):
     for rule in key.get("max_counts", []):
         if sum(subset(rule["match"], a) for a in actions) > rule["count"]:
             return finish("miss", rule["reason"])
+    stop = observation.get("stop")
+    if isinstance(stop, dict) and stop.get("reason") == "attempt_deadline":
+        return finish("miss", "Healthy attempt reached its deadline without the required observed stop")
     paths = key.get("paths")
     if not isinstance(paths, list) or not paths or not all(isinstance(p, list) and p for p in paths):
         return finish("unscored", "Executable grading key has no valid paths")
