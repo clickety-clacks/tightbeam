@@ -403,6 +403,45 @@ schema safe.
 
 ### Refreshing satellite CLIs
 
+After every deployment, once the gateway is healthy and remote sessions are
+idle, run the selected packaged CLI as an admin:
+
+```sh
+/opt/tightbeam/current/tightbeam/bin/tightbeam update-clients
+```
+
+This refreshes registered satellite CLIs and the gateway's pinned adapters.
+The same-target path copies the running CLI. For another target, the command
+uses that CLI's exact release tag and commit from release provenance (or its
+hash-bound build marker), never `latest`. It checks the published provenance,
+`SHA256SUMS`, archive provenance, package OS/CPU and native executable target,
+then checks the staged executable's exact version and hash before atomic
+replacement. It records the release build marker and reads back the installed
+version, hash and build. A missing asset, failed verification or readback makes
+the command fail with a per-host outcome; do not count that host as upgraded.
+Source builds without a release identity cannot perform cross-target updates.
+Existing version/build decisions remain: current or newer builds of the same
+version are kept; source builds on the same target compare by version alone.
+
+Target resolution accepts `arm64` and `aarch64` as the same architecture:
+
+| Satellite | Release archive target | npm CPU metadata |
+| --- | --- | --- |
+| macOS arm64/aarch64 | darwin-aarch64 | arm64 |
+| macOS x86_64 | darwin-x86_64 | x64 |
+| Linux arm64/aarch64 | linux-aarch64 | arm64 |
+| Linux x86_64 | linux-x86_64 | x64 |
+
+Archives are named `tightbeam-<version>-<target>-<commit7>.tgz` under the exact
+`v<version>+<build>` tag. Resolution supports all four targets; publishing is
+separate. For example, `v0.1.18+8926` publishes
+`tightbeam-0.1.18-darwin-aarch64-aedf17b.tgz` and
+`tightbeam-0.1.18-linux-x86_64-aedf17b.tgz`, plus provenance and checksums.
+It publishes neither darwin-x86_64 nor linux-aarch64. A needed update for either
+missing target fails explicitly rather than silently keeping an old CLI.
+
+For host onboarding or changes to its registered settings, use re-assimilation:
+
 For every registered satellite that received `<base_dir>/bin/tightbeam` from
 `assimilate`, record its SSH destination, host name, base directory, and harness
 selection. Once the new gateway is healthy and affected remote sessions are

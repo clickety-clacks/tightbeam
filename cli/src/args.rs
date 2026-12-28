@@ -2025,8 +2025,13 @@ COMMANDS:
       tells the work item's owner. Run `tightbeam deploy --help` for details.
 
   update-clients
-      As an admin, check registered satellite CLI versions and copy this CLI
-      to compatible satellites whose versions differ.
+      As an admin, refresh registered satellite CLIs and pinned adapters.
+      Same-target satellites receive this CLI; Linux/macOS arm64 and x86_64
+      satellites on another target receive the matching archive from this exact
+      release tag, verified with SHA256SUMS, target metadata and staged version.
+      Replacement is atomic and the installed version/build is read back.
+      Missing exact-release assets or an untagged cross-target build fail loudly;
+      current or newer builds of the same version are kept.
 
   assimilate <ssh-dest> [--name n] [--base-dir p] [--harness {{HARNESSES_CSV}}]
              [--dry-run]

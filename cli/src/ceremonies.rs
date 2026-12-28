@@ -1611,8 +1611,8 @@ fn invalid_api_key_format(provider: &str, host: &str) -> String {
 /// back, such as a redirect location.
 fn transport_error(error: ureq::Transport, provider: &str, host: &str) -> String {
     let mut reason = error.kind().to_string();
-    if let Some(io_error) = std::error::Error::source(&error)
-        .and_then(|source| source.downcast_ref::<io::Error>())
+    if let Some(io_error) =
+        std::error::Error::source(&error).and_then(|source| source.downcast_ref::<io::Error>())
     {
         reason = format!("{reason}, {}", io_diagnostic(io_error));
     }
@@ -2330,7 +2330,7 @@ impl Drop for TemporaryFile {
 }
 
 #[derive(Debug)]
-struct VerifiedDarwinCli {
+struct VerifiedReleaseCli {
     executable: TemporaryFile,
     harklight_agent: Option<TemporaryFile>,
     version: String,
@@ -2340,6 +2340,7 @@ struct VerifiedDarwinCli {
     sha256: String,
 }
 
+#[cfg(test)]
 fn release_package_name(identity: &ReleaseIdentity) -> String {
     format!(
         "tightbeam-{}-darwin-aarch64-{}.tgz",
@@ -2360,8 +2361,31 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn fetch_verified_darwin_cli(
     fetcher: &mut dyn ReleaseAssetFetcher,
     identity: &ReleaseIdentity,
-) -> Result<VerifiedDarwinCli, String> {
-    let package_name = release_package_name(identity);
+) -> Result<VerifiedReleaseCli, String> {
+    fetch_verified_target_cli(fetcher, identity, DARWIN_AARCH64_TARGET)
+}
+
+fn release_target(target: &str) -> Result<(&str, &str, &str), String> {
+    match target {
+        "aarch64-apple-darwin" => Ok(("darwin", "aarch64", "arm64")),
+        "x86_64-apple-darwin" => Ok(("darwin", "x86_64", "x64")),
+        "aarch64-unknown-linux-gnu" => Ok(("linux", "aarch64", "arm64")),
+        "x86_64-unknown-linux-gnu" => Ok(("linux", "x86_64", "x64")),
+        _ => Err(format!("unsupported satellite release target: {target}")),
+    }
+}
+
+fn fetch_verified_target_cli(
+    fetcher: &mut dyn ReleaseAssetFetcher,
+    identity: &ReleaseIdentity,
+    target: &str,
+) -> Result<VerifiedReleaseCli, String> {
+    let (os, arch, cpu) = release_target(target)?;
+    let package_name = format!(
+        "tightbeam-{}-{os}-{arch}-{}.tgz",
+        identity.version,
+        &identity.commit[..7]
+    );
     let provenance_bytes = fetcher.fetch(&identity.tag, "release-provenance.json")?;
     validate_published_release(&provenance_bytes, identity, &package_name)?;
     let checksums = fetcher.fetch(&identity.tag, "SHA256SUMS")?;
@@ -2375,22 +2399,22 @@ fn fetch_verified_darwin_cli(
     let archive_sha = sha256_hex(&archive_bytes);
     if archive_sha != expected_package_sha {
         return Err(format!(
-            "Darwin package SHA-256 mismatch for {package_name}: expected {expected_package_sha}, got {archive_sha}"
+            "release package SHA-256 mismatch for {package_name}: expected {expected_package_sha}, got {archive_sha}"
         ));
     }
 
     let archive = TemporaryFile::create("tightbeam-darwin-release", ".tgz", &archive_bytes)?;
     validate_archive_listing(&archive.path)?;
     let package_manifest = archive_member(&archive.path, "tightbeam/package.json")?;
-    validate_darwin_package_manifest(&package_manifest, identity)?;
+    validate_target_package_manifest(&package_manifest, identity, os, cpu)?;
     let embedded_provenance = archive_member(&archive.path, "tightbeam/release-provenance.json")?;
     let embedded_identity = parse_local_release_identity(&embedded_provenance)?;
     if &embedded_identity != identity {
-        return Err("Darwin package provenance does not match the selected release".to_owned());
+        return Err("release package provenance does not match the selected release".to_owned());
     }
     let executable_bytes = archive_member(&archive.path, "tightbeam/bin/tightbeam")?;
     if executable_bytes.is_empty() {
-        return Err("Darwin package contains an empty CLI executable".to_owned());
+        return Err("release package contains an empty CLI executable".to_owned());
     }
     let sha256 = sha256_hex(&executable_bytes);
     let executable = TemporaryFile::create("tightbeam-darwin-cli", "", &executable_bytes)?;
@@ -2400,7 +2424,7 @@ fn fetch_verified_darwin_cli(
     } else {
         None
     };
-    Ok(VerifiedDarwinCli {
+    Ok(VerifiedReleaseCli {
         executable,
         harklight_agent,
         version: identity.version.clone(),
@@ -2487,12 +2511,14 @@ fn checksum_for_asset(checksums: &[u8], asset_name: &str) -> Result<String, Stri
     Ok(matching.remove(0))
 }
 
-fn validate_darwin_package_manifest(
+fn validate_target_package_manifest(
     bytes: &[u8],
     identity: &ReleaseIdentity,
+    os: &str,
+    cpu: &str,
 ) -> Result<(), String> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|error| format!("Darwin package manifest is invalid JSON: {error}"))?;
+        .map_err(|error| format!("release package manifest is invalid JSON: {error}"))?;
     let is_listed = |field: &str, expected: &str| {
         value
             .get(field)
@@ -2502,12 +2528,12 @@ fn validate_darwin_package_manifest(
     if value.get("name").and_then(serde_json::Value::as_str) != Some("tightbeam")
         || value.get("version").and_then(serde_json::Value::as_str)
             != Some(identity.version.as_str())
-        || !is_listed("os", "darwin")
-        || !is_listed("cpu", "arm64")
+        || !is_listed("os", os)
+        || !is_listed("cpu", cpu)
     {
-        return Err(
-            "selected package is not the matching Darwin arm64 Tightbeam release".to_owned(),
-        );
+        return Err(format!(
+            "selected package is not the matching {os} {cpu} Tightbeam release"
+        ));
     }
     Ok(())
 }
@@ -2516,15 +2542,15 @@ fn validate_archive_listing(archive: &Path) -> Result<(), String> {
     let output = ProcessCommand::new("tar")
         .args(["-tzf", archive.to_str().unwrap_or_default()])
         .output()
-        .map_err(|error| format!("cannot inspect Darwin package archive: {error}"))?;
+        .map_err(|error| format!("cannot inspect release package archive: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "cannot inspect Darwin package archive: {}",
+            "cannot inspect release package archive: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     let listing = std::str::from_utf8(&output.stdout)
-        .map_err(|error| format!("Darwin package listing is not UTF-8: {error}"))?;
+        .map_err(|error| format!("release package listing is not UTF-8: {error}"))?;
     let mut seen = std::collections::HashSet::new();
     for listed in listing.lines() {
         let path = listed.trim_end_matches('/');
@@ -2536,11 +2562,11 @@ fn validate_archive_listing(archive: &Path) -> Result<(), String> {
                 .iter()
                 .any(|part| part.is_empty() || *part == "." || *part == "..")
         {
-            return Err(format!("Darwin package contains an unsafe path: {listed}"));
+            return Err(format!("release package contains an unsafe path: {listed}"));
         }
         if !seen.insert(path.to_owned()) {
             return Err(format!(
-                "Darwin package contains a duplicate path: {listed}"
+                "release package contains a duplicate path: {listed}"
             ));
         }
     }
@@ -2550,7 +2576,7 @@ fn validate_archive_listing(archive: &Path) -> Result<(), String> {
         "tightbeam/bin/tightbeam",
     ] {
         if !seen.contains(required) {
-            return Err(format!("Darwin package is missing {required}"));
+            return Err(format!("release package is missing {required}"));
         }
     }
     Ok(())
@@ -2560,15 +2586,15 @@ fn archive_member(archive: &Path, member: &str) -> Result<Vec<u8>, String> {
     let output = ProcessCommand::new("tar")
         .args(["-xOzf", archive.to_str().unwrap_or_default(), "--", member])
         .output()
-        .map_err(|error| format!("cannot read {member} from Darwin package: {error}"))?;
+        .map_err(|error| format!("cannot read {member} from release package: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "cannot read {member} from Darwin package: {}",
+            "cannot read {member} from release package: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     if output.stdout.len() > MAX_RELEASE_ASSET_BYTES {
-        return Err(format!("Darwin package member is too large: {member}"));
+        return Err(format!("release package member is too large: {member}"));
     }
     Ok(output.stdout)
 }
@@ -2764,6 +2790,15 @@ pub fn update_clients(identity: &Identity) -> Result<(), String> {
 }
 
 fn update_clients_with(io: &mut dyn CeremonyIo, identity: &Identity) -> Result<(), String> {
+    let mut fetcher = HttpReleaseAssetFetcher::github();
+    update_clients_with_fetcher(io, identity, &mut fetcher)
+}
+
+fn update_clients_with_fetcher(
+    io: &mut dyn CeremonyIo,
+    identity: &Identity,
+    fetcher: &mut dyn ReleaseAssetFetcher,
+) -> Result<(), String> {
     let request = dispatch::build_update_clients_request(identity);
     let response = io.dispatch(&request)?;
     let pins = adapter_pins(response.as_ref())?;
@@ -2772,7 +2807,7 @@ fn update_clients_with(io: &mut dyn CeremonyIo, identity: &Identity) -> Result<(
     let mut failed = 0;
 
     for host in hosts {
-        let cli = update_client_cli(io, &host, current_version);
+        let cli = update_client_cli(io, &host, current_version, fetcher);
         if cli.failed {
             failed += 1;
         }
@@ -2805,6 +2840,7 @@ fn update_client_cli(
     io: &mut dyn CeremonyIo,
     host: &ClientUpdateHost,
     current_version: &str,
+    fetcher: &mut dyn ReleaseAssetFetcher,
 ) -> ClientCliOutcome {
     let failure = |reachable| ClientCliOutcome {
         failed: true,
@@ -2878,15 +2914,12 @@ fn update_client_cli(
                     ));
                     return failure(true);
                 };
-                if remote_target != local_target_triple() {
-                    io.log(&format!(
-                        "[update-clients] {}: incompatible — local target {} differs from satellite target {remote_target}",
-                        host.name,
-                        local_target_triple()
-                    ));
-                    return failure(true);
-                }
-                match ship_current_cli(io, false, &host.ssh, cli_bin) {
+                let shipped = if remote_target == local_target_triple() {
+                    ship_current_cli(io, false, &host.ssh, cli_bin)
+                } else {
+                    update_cross_target_cli(io, fetcher, &host.ssh, cli_bin, &remote_target)
+                };
+                match shipped {
                     Ok(()) => {
                         let build = match local_release_build(io) {
                             Ok(Some((tag, _, _))) => format!(" as {tag}"),
@@ -2913,6 +2946,125 @@ fn update_client_cli(
                 }
             }
         },
+    }
+}
+
+/// Resolve only the running release: never latest, and never a source build.
+fn update_cross_target_cli(
+    io: &mut dyn CeremonyIo,
+    fetcher: &mut dyn ReleaseAssetFetcher,
+    ssh_dest: &str,
+    cli_bin: &str,
+    target: &str,
+) -> Result<(), ExecFailure> {
+    let identity = match current_release_identity(io) {
+        Ok(identity) => identity,
+        Err(packaged_error) => {
+            let Some((tag, _, _)) = local_release_build(io).map_err(exec_failure)? else {
+                return Err(exec_failure(format!(
+                    "cross-target update requires an exact tagged release; {packaged_error}"
+                )));
+            };
+            // Copied release CLIs carry a hash-bound build marker, rather than a package root.
+            let bytes = fetcher
+                .fetch(&tag, "release-provenance.json")
+                .map_err(exec_failure)?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|error| exec_failure(error.to_string()))?;
+            let commit = value
+                .get("commit")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| {
+                    value.len() == 40
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                .ok_or_else(|| exec_failure("published release has no full Git commit"))?;
+            ReleaseIdentity {
+                version: release_version(&tag).map_err(exec_failure)?.to_owned(),
+                tag,
+                commit: commit.to_owned(),
+            }
+        }
+    };
+    let artifact = fetch_verified_target_cli(fetcher, &identity, target).map_err(exec_failure)?;
+    validate_cli_target(
+        &fs::read(&artifact.executable.path).map_err(|e| exec_failure(e.to_string()))?,
+        target,
+    )
+    .map_err(exec_failure)?;
+    io.log(&format!(
+        "[update-clients] selected {} from {} for {target}",
+        artifact.package_name, artifact.tag
+    ));
+    let destination = format!("{cli_bin}/tightbeam");
+    let snapshot = remote_cli_snapshot(io, ssh_dest, &destination)?;
+    if let Some(agent) = &artifact.harklight_agent {
+        ship_harklight_agent(io, false, ssh_dest, cli_bin, &agent.path)?;
+    }
+    // The archive provenance pins the build; the staged hash and executable version
+    // must match before the existing atomic promotion runs.
+    ship_cli_binary(
+        io,
+        false,
+        ssh_dest,
+        cli_bin,
+        false,
+        &artifact.executable.path,
+        &artifact.version,
+        Some(&artifact.sha256),
+        Some(&snapshot),
+    )?;
+    write_build_marker(
+        io,
+        false,
+        ssh_dest,
+        cli_bin,
+        &artifact.tag,
+        &artifact.sha256,
+    )?;
+    let installed = remote_cli_snapshot(io, ssh_dest, &destination)?;
+    let expected = RemoteCliSnapshot::Present {
+        version: artifact.version,
+        sha256: artifact.sha256,
+        build: tag_build(&artifact.tag).map_err(exec_failure)?,
+    };
+    if installed != expected {
+        return Err(exec_failure(
+            "installed CLI version/build/hash readback differs from the selected release",
+        ));
+    }
+    Ok(())
+}
+
+/// Check the executable's native header as well as its package's os/cpu metadata.
+fn validate_cli_target(bytes: &[u8], target: &str) -> Result<(), String> {
+    let valid = match target {
+        "aarch64-apple-darwin" | "x86_64-apple-darwin" => {
+            let cpu = if target.starts_with("aarch64") {
+                0x0100000cu32
+            } else {
+                0x01000007u32
+            };
+            bytes.get(..4) == Some(&[0xcf, 0xfa, 0xed, 0xfe])
+                && bytes.get(4..8) == Some(cpu.to_le_bytes().as_slice())
+        }
+        "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu" => {
+            let machine = if target.starts_with("aarch64") {
+                183u16
+            } else {
+                62u16
+            };
+            bytes.get(..6) == Some(&[0x7f, b'E', b'L', b'F', 2, 1])
+                && bytes.get(18..20) == Some(machine.to_le_bytes().as_slice())
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("release CLI executable does not target {target}"))
     }
 }
 
@@ -3580,7 +3732,10 @@ fn ship_cli_binary(
                 io,
                 dry_run,
                 ssh_dest,
-                &format!("shasum -a 256 {}", remote_path(&staged_cli)),
+                &format!(
+                    "shasum -a 256 {path} 2>/dev/null || sha256sum {path}",
+                    path = remote_path(&staged_cli)
+                ),
             )?;
             if !dry_run && sha256_from_shasum(&answer) != Some(expected) {
                 let message = format!(
@@ -3768,7 +3923,11 @@ fn marked_release_build(executable: &Path) -> Result<Option<(String, u64, String
     let Some(build) = marker_build(Some(&line), &sha256)? else {
         return Ok(None);
     };
-    let tag = line.split_whitespace().next().unwrap_or_default().to_owned();
+    let tag = line
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
     Ok(Some((tag, build, sha256)))
 }
 
@@ -4005,7 +4164,7 @@ fn promotion_script(
             "if [ -L {destination} ] || [ -e {destination} ]; then echo 'satellite CLI appeared during refresh' >&2; exit 73; fi"
         ),
         RemoteCliSnapshot::Present { sha256, .. } => format!(
-            "if [ -L {destination} ] || [ ! -f {destination} ] || [ ! -x {destination} ]; then echo 'satellite CLI changed during refresh' >&2; exit 73; fi; actual=$(shasum -a 256 {destination} | awk '{{print $1}}'); if [ \"$actual\" != {} ]; then echo 'satellite CLI changed during refresh' >&2; exit 73; fi",
+            "if [ -L {destination} ] || [ ! -f {destination} ] || [ ! -x {destination} ]; then echo 'satellite CLI changed during refresh' >&2; exit 73; fi; actual=$({{ shasum -a 256 {destination} 2>/dev/null || sha256sum {destination}; }} | awk '{{print $1}}'); if [ \"$actual\" != {} ]; then echo 'satellite CLI changed during refresh' >&2; exit 73; fi",
             shell_quote(sha256)
         ),
     };
@@ -5804,7 +5963,7 @@ mod tests {
         assert!(
             fetch_verified_darwin_cli(&mut wrong_platform_fetcher, &wrong_platform.identity)
                 .unwrap_err()
-                .contains("not the matching Darwin arm64")
+                .contains("not the matching darwin arm64")
         );
 
         let mut corrupt = FakeReleaseAssetFetcher {
@@ -6658,7 +6817,7 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_target_does_not_ship() {
+    fn untagged_cross_target_update_does_not_ship() {
         let remote = if local_target_triple().contains("apple") {
             "Linux x86_64"
         } else {
@@ -6675,7 +6834,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["ssh", "ssh"]
         );
-        assert!(io.logs[0].contains("incompatible"));
+        assert!(io.logs[0].contains("exact tagged release"));
         assert!(error.contains("failed for 1 host"));
     }
 
