@@ -99,6 +99,22 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
             "id" => "queued",
             "when" => %{"text" => "say QUEUED-AFTER"},
             "reply" => %{"text" => "QUEUED-AFTER"}
+          },
+          # A last step with no tool call: the final answer, streamed slowly.
+          %{
+            "id" => "terminal",
+            "when" => %{"text" => "TERMINAL-BOUNDARY"},
+            "reply" => %{"text" => Enum.map_join(1..8, "\n", &"line #{&1}"), "slow" => 8}
+          },
+          %{
+            "id" => "terminal steered",
+            "when" => %{"text" => "STEER-MARKER-TERMINAL"},
+            "reply" => %{"text" => "TERMINAL STEERED"}
+          },
+          %{
+            "id" => "after terminal",
+            "when" => %{"text" => "say AFTER-TERMINAL"},
+            "reply" => %{"text" => "AFTER-TERMINAL"}
           }
         ] ++ Journeys.fake_model_rules(["J0"]),
       "default" => %{"text" => "OK"},
@@ -106,7 +122,8 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
       "probes" => %{
         "steer" => @steer,
         "image" => Base.encode64(image),
-        "never" => "STEER-MARKER-NEVER"
+        "never" => "STEER-MARKER-NEVER",
+        "terminal" => "STEER-MARKER-TERMINAL"
       }
     })
 
@@ -296,6 +313,57 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
     requests = Scripted.requests(ctx.sandbox.scripted)
     refute Enum.any?(requests, &("never" in (&1["probes"] || []))), inspect(requests)
     refute Enum.any?(settled, &((&1["prompt"] || "") =~ @steer)), inspect(settled)
+
+    # A steer at the turn's last step, while the model streams its final answer
+    # and no tool call follows. Whichever way the harness settles it, the steer
+    # never reaches the next turn: either the model is given it before this
+    # turn ends, or it is refused and never given to the model at all.
+    {:ok, client, final_id} = SimClient.post(ctx.client, key, "TERMINAL-BOUNDARY answer slowly")
+    ctx = %{ctx | client: client}
+    assert await(fn -> requests(ctx, "terminal", "text") != [] end)
+    assert await(fn -> match?(%{"status" => "running"}, turn(ctx, final_id)) end)
+    %{"seq" => final_seq} = turn(ctx, final_id)
+    Process.sleep(2_000)
+    late = steer(ctx, key, final_seq, "STEER-MARKER-TERMINAL one more thing")
+    assert {:ok, final_ended} = Substrate.await_turn_terminal(ctx.base_dir, final_id, @wait_ms)
+    assert final_ended["status"] == "delivered", inspect(final_ended)
+
+    {:ok, client, next_id} = SimClient.post(ctx.client, key, "say AFTER-TERMINAL")
+    ctx = %{ctx | client: client}
+    assert {:ok, next} = Substrate.await_turn_terminal(ctx.base_dir, next_id, @wait_ms)
+    assert next["status"] == "delivered", inspect(next)
+
+    # Only the two posts made turns; the steer made none.
+    after_queued =
+      for t <- Substrate.turns_for_session(ctx.base_dir, key), t["seq"] > queued_seq, do: t["seq"]
+
+    assert after_queued == [final_seq, next["seq"]], inspect(after_queued)
+
+    carried =
+      for r <- Scripted.requests(ctx.sandbox.scripted),
+          "terminal" in (r["probes"] || []),
+          do: round(r["t"] * 1000)
+
+    case late.body do
+      %{"ok" => true} = body ->
+        assert body["turnSeq"] == final_seq
+        {:ok, history} = SimClient.history(ctx.client, key)
+        assert [row] = Enum.filter(history, &(&1["clientMessageId"] == late.id))
+        assert row["turnSeq"] == final_seq
+
+        assert carried != [] and Enum.min(carried) <= final_ended["endedAt"],
+               "accepted at the last step, but first given to the model at #{inspect(carried)}, " <>
+                 "after its turn ended at #{final_ended["endedAt"]}"
+
+      %{"ok" => false, "code" => "steer_turn_ended"} ->
+        assert carried == [], "a refused steer reached the model: #{inspect(carried)}"
+        assert Substrate.human_post_rows(ctx.base_dir, key, late.id) == []
+
+      other ->
+        flunk("a steer at the last step answered #{inspect(other)}")
+    end
+
+    IO.puts("e2e: last-step steer on #{ctx.leg.harness}: #{inspect(late.body)}")
 
     assert_rows(ctx, rows)
   end
