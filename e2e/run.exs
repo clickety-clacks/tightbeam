@@ -43,7 +43,7 @@ defmodule Tightbeam.E2E.Runner do
     if rest != [] or invalid != [] or is_nil(opts[:package]) or is_nil(opts[:select]) do
       usage(
         "usage: scripts/e2e.sh --package <candidate:RUN_ID|tag:vX.Y.Z+N|file:PATH.tgz|build:GIT_SHA> " <>
-          "--select <full|major|flag:NAME|targeted|real:codex:steer-current-turn|real:claude:steer-last-step> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
+          "--select <full|major|flag:NAME|targeted|real:codex:steer-current-turn> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
           if(invalid != [] or rest != [],
             do: " (unrecognized: #{inspect(invalid ++ rest)})",
             else: ""
