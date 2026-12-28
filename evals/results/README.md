@@ -185,3 +185,10 @@ Run it only in the approved isolated test allocation. It uses ordinary first-dev
 setup and an evidence assignment, performs no model calls, and removes the scratch
 organization after checking the restored bytes. Supply a verified package archive
 as a test input; this fixture neither downloads one nor reads host credentials.
+
+Human judgments go back through the edition scorer with `--human`, so its original
+structural checks and evidence-reference checks remain authoritative. The raw
+judgment and scorer response are retained separately. A rejected or unresolved
+judgment remains open according to the scorer. Custom fixture scorers must accept
+this flag too. After a shared regrade, human judgments use that assessment's
+snapshotted criteria and scorer command.

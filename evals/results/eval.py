@@ -412,14 +412,34 @@ def blind(args):
 
 
 def grade(args):
-    root = Path(args.run)
+    root = Path(args.run).resolve()
     mapping = read(args.mapping)
     for item in read(args.grades):
         if item['outcome'] not in OUTCOMES or not item.get('reason') or not item.get('evidence_refs'):
             raise ValueError('each human judgment needs outcome, reason and evidence references')
         directory = root / mapping[item['id']]
-        write(directory / ('human-grade-' + str(time.time_ns()) + '.json'),
-              dict(item, grader=args.grader, recorded_at=time.time()))
+        case_id = read(directory / 'attempt.json')['case']
+        source = directory.parents[2]
+        plan = read(source / 'plan.json')
+        edition_root = source / 'edition'
+        scorer = plan['scorer']
+        if (source / 'assessment.json').exists():
+            assessment = read(source / 'assessment.json')
+            edition_root = root / assessment['criteria_directory']
+            scorer = assessment['scorer']
+        case = next(c for c in read(edition_root / 'edition.json')['cases'] if c['id'] == case_id)
+        stamp = str(time.time_ns())
+        judgment = dict(item, case_id=case_id, grader=args.grader, recorded_at=time.time())
+        judgment_path = directory / ('human-judgment-' + stamp + '.json')
+        write(judgment_path, judgment)
+        response = subprocess.run(scorer + ['--case', case_id, '--key', str(edition_root / case['key']),
+            '--observation', str(directory / 'observation.json'), '--human', str(judgment_path)],
+            capture_output=True, check=True)
+        result = json.loads(response.stdout)
+        if result['outcome'] not in OUTCOMES or not result.get('reason'):
+            raise ValueError('invalid human scoring response')
+        write(directory / ('human-grade-' + stamp + '.json'),
+              dict(result, grader=args.grader, recorded_at=time.time(), judgment=str(judgment_path.relative_to(root))))
 
 
 def regrade(args):
@@ -427,7 +447,8 @@ def regrade(args):
     shutil.copytree(source, dest)
     criteria_dir = dest / ('regrade-edition-' + uuid.uuid4().hex)
     criteria = snapshot(Path(args.edition), criteria_dir)
-    assessment = {'scoring_revision': args.scoring_revision, 'criteria': criteria}
+    assessment = {'scoring_revision': args.scoring_revision, 'criteria': criteria,
+                  'criteria_directory': criteria_dir.name, 'scorer': command(args.scorer)}
     edition = read(criteria_dir / 'edition.json')
     cases = {c['id']: c for c in edition['cases']}
     stamp = str(time.time_ns())
