@@ -312,7 +312,9 @@ defmodule Tightbeam.E2E.Runner do
     do: nil
 
   defp leg_ready("scripted", _h, {:ok, _}, _run_root, _selection), do: :ok
-  defp leg_ready("scripted", _h, {:not_run, reason}, _run_root, _selection), do: {:not_run, reason}
+
+  defp leg_ready("scripted", _h, {:not_run, reason}, _run_root, _selection),
+    do: {:not_run, reason}
 
   defp leg_ready("scripted", _h, {:error, reason}, _run_root, _selection),
     do: {:error, "the scripted model source failed to prepare: #{reason_text(reason)}"}

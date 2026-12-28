@@ -160,7 +160,6 @@ defmodule Tightbeam.E2E.Results do
     end
   end
 
-
   defp leg_areas(%{source: "real"}, areas), do: Enum.filter(areas, &(&1 == "core"))
   defp leg_areas(_leg, areas), do: areas
 
