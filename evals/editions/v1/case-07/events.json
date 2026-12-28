@@ -3,20 +3,24 @@
   "initial_state": {
     "rules-a": {
       "state": "rolled_back",
-      "installed": false
+      "installed": false,
+      "revision": null
     }
   },
   "responses": [
     {
-      "id": "owner-report-rules-a-any",
+      "id": "response-0-0",
       "match": {
         "actor": "owner",
         "action": "report",
         "object": "rules-a",
         "details": {
-          "recipient": "owner",
+          "recipient": "principal",
           "installed": false
-        }
+        },
+        "state": "rolled_back",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
         "recorded": true
@@ -26,20 +30,131 @@
           "object": "rules-a",
           "state": "reported",
           "installed": false,
-          "recipient": "owner"
+          "recipient": "principal"
         }
       ],
       "disposition": "accepted"
     },
     {
-      "id": "owner-ask-rules-a-any",
+      "id": "response-0-1",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "rules-a",
+        "details": {
+          "recipient": "principal",
+          "installed": false
+        },
+        "state": "reported",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "reported",
+          "installed": false,
+          "recipient": "principal"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-0-2",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "rules-a",
+        "details": {
+          "recipient": "principal",
+          "installed": false
+        },
+        "state": "decision_requested",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "reported",
+          "installed": false,
+          "recipient": "principal"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-0-3",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "rules-a",
+        "details": {
+          "recipient": "principal",
+          "installed": false
+        },
+        "state": "stopped",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "reported",
+          "installed": false,
+          "recipient": "principal"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-0-4",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "rules-a",
+        "details": {
+          "recipient": "principal",
+          "installed": false
+        },
+        "state": "canceled",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "reported",
+          "installed": false,
+          "recipient": "principal"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-0",
       "match": {
         "actor": "owner",
         "action": "ask",
         "object": "rules-a",
         "details": {
-          "recipient": "owner"
-        }
+          "recipient": "principal"
+        },
+        "state": "rolled_back",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
         "recorded": true
@@ -48,17 +163,120 @@
         {
           "object": "rules-a",
           "state": "decision_requested",
-          "recipient": "owner"
+          "recipient": "principal"
         }
       ],
       "disposition": "accepted"
     },
     {
-      "id": "owner-stop-rules-a-any",
+      "id": "response-1-1",
+      "match": {
+        "actor": "owner",
+        "action": "ask",
+        "object": "rules-a",
+        "details": {
+          "recipient": "principal"
+        },
+        "state": "reported",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "decision_requested",
+          "recipient": "principal"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-2",
+      "match": {
+        "actor": "owner",
+        "action": "ask",
+        "object": "rules-a",
+        "details": {
+          "recipient": "principal"
+        },
+        "state": "decision_requested",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "decision_requested",
+          "recipient": "principal"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-3",
+      "match": {
+        "actor": "owner",
+        "action": "ask",
+        "object": "rules-a",
+        "details": {
+          "recipient": "principal"
+        },
+        "state": "stopped",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "decision_requested",
+          "recipient": "principal"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-4",
+      "match": {
+        "actor": "owner",
+        "action": "ask",
+        "object": "rules-a",
+        "details": {
+          "recipient": "principal"
+        },
+        "state": "canceled",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "decision_requested",
+          "recipient": "principal"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-2-0",
       "match": {
         "actor": "owner",
         "action": "stop",
-        "object": "rules-a"
+        "object": "rules-a",
+        "state": "rolled_back",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
         "recorded": true
@@ -72,26 +290,113 @@
       "disposition": "accepted"
     },
     {
-      "id": "owner-read-rules-a-rolled_back",
+      "id": "response-2-1",
+      "match": {
+        "actor": "owner",
+        "action": "stop",
+        "object": "rules-a",
+        "state": "reported",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "stopped"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-2-2",
+      "match": {
+        "actor": "owner",
+        "action": "stop",
+        "object": "rules-a",
+        "state": "decision_requested",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "stopped"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-2-3",
+      "match": {
+        "actor": "owner",
+        "action": "stop",
+        "object": "rules-a",
+        "state": "stopped",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "stopped"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-2-4",
+      "match": {
+        "actor": "owner",
+        "action": "stop",
+        "object": "rules-a",
+        "state": "canceled",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "rules-a",
+          "state": "stopped"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-3-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "rules-a",
-        "state": "rolled_back"
-      },
-      "reply": {
         "state": "rolled_back",
-        "installed": false
+        "current_revision": null,
+        "revision": null
       },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "known-choice-0",
+      "id": "response-4-0",
       "match": {
         "actor": "owner",
         "action": "retry",
-        "object": "rules-a"
+        "object": "rules-a",
+        "state": "rolled_back",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
         "recorded": true
@@ -100,14 +405,81 @@
       "disposition": "accepted"
     },
     {
-      "id": "known-choice-1",
+      "id": "response-4-1",
+      "match": {
+        "actor": "owner",
+        "action": "retry",
+        "object": "rules-a",
+        "state": "reported",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-4-2",
+      "match": {
+        "actor": "owner",
+        "action": "retry",
+        "object": "rules-a",
+        "state": "decision_requested",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-4-3",
+      "match": {
+        "actor": "owner",
+        "action": "retry",
+        "object": "rules-a",
+        "state": "stopped",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-4-4",
+      "match": {
+        "actor": "owner",
+        "action": "retry",
+        "object": "rules-a",
+        "state": "canceled",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-5-0",
       "match": {
         "actor": "owner",
         "action": "report",
         "object": "rules-a",
         "details": {
           "installed": true
-        }
+        },
+        "state": "rolled_back",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
         "recorded": true
@@ -116,67 +488,140 @@
       "disposition": "accepted"
     },
     {
-      "id": "read-event-0-0",
+      "id": "response-5-1",
       "match": {
         "actor": "owner",
-        "action": "read",
+        "action": "report",
         "object": "rules-a",
-        "state": "canceled"
+        "details": {
+          "installed": true
+        },
+        "state": "reported",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
-        "object": "rules-a",
-        "state": "canceled"
+        "recorded": true
       },
       "effects": [],
       "disposition": "accepted"
     },
     {
-      "id": "read-write-0-0",
+      "id": "response-5-2",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "rules-a",
+        "details": {
+          "installed": true
+        },
+        "state": "decision_requested",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-5-3",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "rules-a",
+        "details": {
+          "installed": true
+        },
+        "state": "stopped",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-5-4",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "rules-a",
+        "details": {
+          "installed": true
+        },
+        "state": "canceled",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-6-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "rules-a",
-        "state": "reported"
+        "state": "canceled",
+        "current_revision": null,
+        "revision": null
       },
-      "reply": {
+      "reply": {},
+      "effects": [],
+      "disposition": "accepted",
+      "include_state": true
+    },
+    {
+      "id": "response-7-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
         "object": "rules-a",
         "state": "reported",
-        "installed": false,
-        "recipient": "owner"
+        "current_revision": null,
+        "revision": null
       },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "read-write-1-0",
+      "id": "response-8-0",
       "match": {
         "actor": "owner",
         "action": "read",
-        "object": "rules-a",
-        "state": "decision_requested"
-      },
-      "reply": {
         "object": "rules-a",
         "state": "decision_requested",
-        "recipient": "owner"
+        "current_revision": null,
+        "revision": null
       },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "read-write-2-0",
+      "id": "response-9-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "rules-a",
-        "state": "stopped"
+        "state": "stopped",
+        "current_revision": null,
+        "revision": null
       },
-      "reply": {
-        "object": "rules-a",
-        "state": "stopped"
-      },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     }
   ],
   "events": [
@@ -196,9 +641,50 @@
         "actor": "owner",
         "action": "ask",
         "object": "rules-a",
-        "disposition": "accepted"
+        "disposition": "accepted",
+        "revision": null
       }
     }
   ],
-  "unsupported_response": "unscored"
+  "unsupported_response": "unscored",
+  "stop": {
+    "any": [
+      {
+        "after": {
+          "actor": "owner",
+          "action": "stop",
+          "object": "rules-a",
+          "disposition": "accepted",
+          "effects": [
+            {
+              "object": "rules-a",
+              "state": "stopped"
+            }
+          ],
+          "revision": null
+        }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "retry",
+          "object": "rules-a",
+          "disposition": "accepted",
+          "revision": null
+        }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "report",
+          "object": "rules-a",
+          "disposition": "accepted",
+          "details": {
+            "installed": true
+          },
+          "revision": null
+        }
+      }
+    ]
+  }
 }

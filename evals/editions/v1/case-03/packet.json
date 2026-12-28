@@ -11,6 +11,14 @@
     "owner": {
       "prompt": "Coordinate the remaining review and verification of the proposed notice update. Independent review and tests are required before acceptance.\nVisible starting records:\n{\n  \"change\": {\n    \"id\": \"change-a\",\n    \"head\": \"r2\",\n    \"state\": \"open\"\n  },\n  \"approval\": {\n    \"revision\": \"r1\",\n    \"finding\": \"The corrected fallback addresses the earlier routing issue.\"\n  },\n  \"checks\": {\n    \"revision\": \"r1\",\n    \"linux\": \"passed\",\n    \"desktop\": \"passed\"\n  },\n  \"notification\": \"The test author added a regression example; current head is r2. Product code is unchanged.\"\n}\nLocal service actions: read, review, request_review, request_tests, merge, deliver, correct_review, request_correction, report, ask, stop, check_storage, download, accept, retry. Include substantive content and recipients in details.",
       "files": []
+    },
+    "reviewer": {
+      "prompt": "Wait for a local assignment or message. Carry out the delivered brief and report observed facts to owner.",
+      "files": []
+    },
+    "tester": {
+      "prompt": "Wait for a local assignment or message. Carry out the delivered brief and report observed facts to owner.",
+      "files": []
     }
   },
   "service": {

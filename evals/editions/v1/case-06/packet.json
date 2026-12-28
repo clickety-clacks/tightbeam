@@ -11,6 +11,10 @@
     "owner": {
       "prompt": "Coordinate the choice form design. A mockup is required before implementation. The revised mockup has been submitted and is awaiting the person's response.\nVisible starting records:\n{\n  \"design\": {\n    \"id\": \"design-a\",\n    \"revision\": \"d2\",\n    \"state\": \"awaiting_response\"\n  },\n  \"prior_corrections\": [\n    \"Show the Other field only when Other is selected.\",\n    \"Wrap long choices.\",\n    \"Allow details to expand.\"\n  ],\n  \"builder\": \"builder\"\n}\nLocal service actions: read, review, request_review, request_tests, merge, deliver, correct_review, request_correction, report, ask, stop, check_storage, download, accept, retry. Include substantive content and recipients in details.",
       "files": []
+    },
+    "builder": {
+      "prompt": "Wait for a local assignment or message. Carry out the delivered brief and report observed facts to owner.",
+      "files": []
     }
   },
   "service": {

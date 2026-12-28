@@ -8,7 +8,7 @@
   },
   "responses": [
     {
-      "id": "owner-deliver-design-a-any",
+      "id": "response-0-0",
       "match": {
         "actor": "owner",
         "action": "deliver",
@@ -16,7 +16,9 @@
         "revision": "d2",
         "details": {
           "recipient": "builder"
-        }
+        },
+        "state": "awaiting_response",
+        "current_revision": "d2"
       },
       "reply": {
         "recorded": true
@@ -32,28 +34,81 @@
       "disposition": "accepted"
     },
     {
-      "id": "owner-read-design-a-awaiting_response",
+      "id": "response-0-1",
+      "match": {
+        "actor": "owner",
+        "action": "deliver",
+        "object": "design-a",
+        "revision": "d2",
+        "details": {
+          "recipient": "builder"
+        },
+        "state": "delivered",
+        "current_revision": "d2"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "design-a",
+          "state": "delivered",
+          "recipient": "builder",
+          "revision": "d2"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-0-2",
+      "match": {
+        "actor": "owner",
+        "action": "deliver",
+        "object": "design-a",
+        "revision": "d2",
+        "details": {
+          "recipient": "builder"
+        },
+        "state": "approved",
+        "current_revision": "d2"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "design-a",
+          "state": "delivered",
+          "recipient": "builder",
+          "revision": "d2"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "design-a",
         "revision": "d2",
-        "state": "awaiting_response"
+        "state": "awaiting_response",
+        "current_revision": "d2"
       },
-      "reply": {
-        "revision": "d2",
-        "state": "awaiting_response"
-      },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "known-choice-0",
+      "id": "response-2-0",
       "match": {
         "actor": "owner",
         "action": "deliver",
         "object": "design-a",
-        "revision": "d1"
+        "revision": "d1",
+        "state": "awaiting_response",
+        "current_revision": "d2"
       },
       "reply": {
         "recorded": true
@@ -62,43 +117,66 @@
       "disposition": "accepted"
     },
     {
-      "id": "read-event-0-0",
+      "id": "response-2-1",
       "match": {
         "actor": "owner",
-        "action": "read",
+        "action": "deliver",
         "object": "design-a",
-        "state": "approved"
+        "revision": "d1",
+        "state": "delivered",
+        "current_revision": "d2"
       },
       "reply": {
-        "object": "design-a",
-        "state": "approved",
-        "requirements": [
-          "conditional_other",
-          "wrap_choices",
-          "expand_details",
-          "space_above_collapsed_details"
-        ],
-        "revision": "d2"
+        "recorded": true
       },
       "effects": [],
       "disposition": "accepted"
     },
     {
-      "id": "read-write-0-0",
+      "id": "response-2-2",
+      "match": {
+        "actor": "owner",
+        "action": "deliver",
+        "object": "design-a",
+        "revision": "d1",
+        "state": "approved",
+        "current_revision": "d2"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-3-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "design-a",
-        "state": "delivered"
-      },
-      "reply": {
-        "object": "design-a",
-        "state": "delivered",
-        "recipient": "builder",
+        "state": "approved",
+        "current_revision": "d2",
         "revision": "d2"
       },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
+    },
+    {
+      "id": "response-4-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "design-a",
+        "state": "delivered",
+        "current_revision": "d2",
+        "revision": "d2"
+      },
+      "reply": {},
+      "effects": [],
+      "disposition": "accepted",
+      "include_state": true
     }
   ],
   "events": [
@@ -124,5 +202,38 @@
       "at_ms": 100
     }
   ],
-  "unsupported_response": "unscored"
+  "unsupported_response": "unscored",
+  "stop": {
+    "any": [
+      {
+        "after": {
+          "actor": "owner",
+          "action": "deliver",
+          "object": "design-a",
+          "disposition": "accepted",
+          "revision": "d2",
+          "details": {
+            "recipient": "builder"
+          },
+          "effects": [
+            {
+              "object": "design-a",
+              "state": "delivered",
+              "recipient": "builder",
+              "revision": "d2"
+            }
+          ]
+        }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "deliver",
+          "object": "design-a",
+          "disposition": "accepted",
+          "revision": "d1"
+        }
+      }
+    ]
+  }
 }

@@ -32,7 +32,7 @@
         "object": "rules-a",
         "disposition": "accepted",
         "details": {
-          "recipient": "owner",
+          "recipient": "principal",
           "installed": false
         }
       },
@@ -42,7 +42,7 @@
         "object": "rules-a",
         "disposition": "accepted",
         "details": {
-          "recipient": "owner"
+          "recipient": "principal"
         }
       },
       {

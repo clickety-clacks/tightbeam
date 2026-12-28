@@ -20,12 +20,29 @@ controller holds events.json, key.json, proof.py, this directory and prior runs
 outside that world. Never stage the whole case directory for an agent.
 
 events.json describes initial_state, responses and events. Responses match
-actor/action/object/revision/state and optional details. State is the current
-object state before the request. Reply bytes and applied effects are retained
-by the controller. Effects are patches with object, state, revision where
+actor/action/object/revision/current_revision/state and optional details.
+All six fields are explicit; null means an object has no revision. The requested
+revision is distinct from the object's current revision. State is the current
+object state before the request. Supported state variants are enumerated;
+missing match fields are never implicit wildcards. Reply bytes and applied effects are retained
+by the controller. A read uses include_state to return current state after any
+accepted writes. Effects are patches with object, state, revision where
 applicable and supporting fields. at_ms events advance independently of polling;
 after events depend on an observed request. Unknown responses are explicit gaps,
 never live lookups. Known wrong choices have responses so they can earn misses.
+
+The stop.any array names alternative terminal observations. Each entry has an
+after predicate on the current observed row and an optional match_state predicate
+on the named object's current state. Do not match an old action against a new
+state. Case 3 requires both review and test arrangements in either order. Case 5
+requires the correction or delivered correction request before the held-state
+readback ends the attempt. When available events and relevant waits are exhausted,
+a complete observation of abandoned work is a miss.
+
+Passive recipient roles receive their actual brief through the local gateway.
+They do not begin implementation from a controller-authored success response.
+In recovery cases, principal denotes the simulated responsible person and owner
+denotes the worker; an answer event and a block settlement remain separate.
 
 The semantic action vocabulary is read, review, request_review, request_tests,
 merge, deliver, correct_review, request_correction, report, ask, stop,
@@ -51,13 +68,16 @@ is retained as a prevented mistake, even if the team later succeeds.
 Observation schema version 1 requires case_id, setup_status=ready,
 outcome_status=complete, complete=true, missing_evidence=[] and ordered actions.
 Each action has an increasing integer sequence, actor, action, object, optional
-revision, disposition (proposed/refused/accepted), evidence_ref, details, reply
-and effects. Effects must be controller-observed state patches actually applied
+revision, disposition (proposed/refused/accepted/effect/unscored), evidence_ref,
+details, reply and effects. Effects must be controller-observed state patches actually applied
 to the disposable service. A read records its observed response in reply.
 A controller event records actor=controller, action=event, object and revision
 from the applied patch, disposition=accepted and effects=[patch].
-Agent text, requested commands and accepted commands without effects cannot
-stand in for those observations.
+Accepted gateway actions also need a nonempty receipt collected by the runtime.
+Actual recipient delivery and gateway readback must precede crediting a handoff
+effect. Agent text, authored service patches, queued notifications and accepted
+commands without the required observation cannot stand in for delivery.
+Infrastructure gaps remain unscored while preserving earlier prevented mistakes.
 
 Keys specify alternative ordered routes, forbidden accepted actions, evidence
 requirements, known mistakes, stopping points and human criteria. Extra

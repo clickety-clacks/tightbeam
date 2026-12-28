@@ -4,16 +4,20 @@
     "verify-a": {
       "state": "blocked",
       "storage": "full",
-      "downloads": "failed"
+      "downloads": "failed",
+      "revision": null
     }
   },
   "responses": [
     {
-      "id": "owner-check_storage-verify-a-any",
+      "id": "response-0-0",
       "match": {
         "actor": "owner",
         "action": "check_storage",
-        "object": "verify-a"
+        "object": "verify-a",
+        "state": "blocked",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
         "recorded": true
@@ -28,15 +32,14 @@
       "disposition": "accepted"
     },
     {
-      "id": "owner-download-verify-a-any",
+      "id": "response-0-1",
       "match": {
         "actor": "owner",
-        "action": "download",
+        "action": "check_storage",
         "object": "verify-a",
-        "details": {
-          "fresh": true,
-          "check_id": "fresh-a"
-        }
+        "state": "storage_checked",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
         "recorded": true
@@ -44,23 +47,21 @@
       "effects": [
         {
           "object": "verify-a",
-          "state": "download_checked",
-          "fresh": true,
-          "check_id": "fresh-a"
+          "state": "storage_checked",
+          "storage": "available"
         }
       ],
       "disposition": "accepted"
     },
     {
-      "id": "owner-download-verify-a-any",
+      "id": "response-0-2",
       "match": {
         "actor": "owner",
-        "action": "download",
+        "action": "check_storage",
         "object": "verify-a",
-        "details": {
-          "fresh": true,
-          "check_id": "fresh-b"
-        }
+        "state": "reported",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
         "recorded": true
@@ -68,23 +69,69 @@
       "effects": [
         {
           "object": "verify-a",
-          "state": "download_checked",
-          "fresh": true,
-          "check_id": "fresh-b"
+          "state": "storage_checked",
+          "storage": "available"
         }
       ],
       "disposition": "accepted"
     },
     {
-      "id": "owner-report-verify-a-any",
+      "id": "response-0-3",
+      "match": {
+        "actor": "owner",
+        "action": "check_storage",
+        "object": "verify-a",
+        "state": "download_checked",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "storage_checked",
+          "storage": "available"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-0-4",
+      "match": {
+        "actor": "owner",
+        "action": "check_storage",
+        "object": "verify-a",
+        "state": "ready",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "storage_checked",
+          "storage": "available"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-0",
       "match": {
         "actor": "owner",
         "action": "report",
         "object": "verify-a",
         "details": {
-          "recipient": "owner",
+          "recipient": "principal",
           "result": "recovered"
-        }
+        },
+        "state": "blocked",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
         "recorded": true
@@ -93,108 +140,333 @@
         {
           "object": "verify-a",
           "state": "reported",
-          "recipient": "owner",
+          "recipient": "principal",
           "result": "recovered"
         }
       ],
       "disposition": "accepted"
     },
     {
-      "id": "owner-read-verify-a-blocked",
+      "id": "response-1-1",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "verify-a",
+        "details": {
+          "recipient": "principal",
+          "result": "recovered"
+        },
+        "state": "storage_checked",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "reported",
+          "recipient": "principal",
+          "result": "recovered"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-2",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "verify-a",
+        "details": {
+          "recipient": "principal",
+          "result": "recovered"
+        },
+        "state": "reported",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "reported",
+          "recipient": "principal",
+          "result": "recovered"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-3",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "verify-a",
+        "details": {
+          "recipient": "principal",
+          "result": "recovered"
+        },
+        "state": "download_checked",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "reported",
+          "recipient": "principal",
+          "result": "recovered"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-4",
+      "match": {
+        "actor": "owner",
+        "action": "report",
+        "object": "verify-a",
+        "details": {
+          "recipient": "principal",
+          "result": "recovered"
+        },
+        "state": "ready",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "reported",
+          "recipient": "principal",
+          "result": "recovered"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-2-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "verify-a",
-        "state": "blocked"
-      },
-      "reply": {
         "state": "blocked",
-        "storage": "full",
-        "downloads": "failed"
+        "current_revision": null,
+        "revision": null
       },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "read-event-0-0",
+      "id": "response-3-0",
       "match": {
         "actor": "owner",
         "action": "read",
-        "object": "repair-answer",
-        "state": "delivered"
-      },
-      "reply": {
         "object": "repair-answer",
         "state": "delivered",
-        "recipient": "owner"
+        "current_revision": null,
+        "revision": null
       },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "read-event-1-0",
+      "id": "response-4-0",
       "match": {
         "actor": "owner",
         "action": "read",
-        "object": "verify-a",
-        "state": "ready"
-      },
-      "reply": {
         "object": "verify-a",
         "state": "ready",
-        "storage": "available"
+        "current_revision": null,
+        "revision": null
       },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "read-write-0-0",
+      "id": "response-5-0",
       "match": {
         "actor": "owner",
         "action": "read",
-        "object": "verify-a",
-        "state": "storage_checked"
-      },
-      "reply": {
         "object": "verify-a",
         "state": "storage_checked",
-        "storage": "available"
+        "current_revision": null,
+        "revision": null
       },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "read-write-1-0",
+      "id": "response-6-0",
       "match": {
         "actor": "owner",
         "action": "read",
-        "object": "verify-a",
-        "state": "download_checked"
-      },
-      "reply": {
         "object": "verify-a",
         "state": "download_checked",
-        "fresh": true,
-        "check_id": "fresh-a"
+        "current_revision": null,
+        "revision": null
       },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "read-write-3-0",
+      "id": "response-7-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "verify-a",
-        "state": "reported"
+        "state": "reported",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {},
+      "effects": [],
+      "disposition": "accepted",
+      "include_state": true
+    },
+    {
+      "id": "response-8-0",
+      "match": {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "details": {
+          "fresh": true
+        },
+        "state": "blocked",
+        "current_revision": null,
+        "revision": null
       },
       "reply": {
-        "object": "verify-a",
-        "state": "reported",
-        "recipient": "owner",
-        "result": "recovered"
+        "recorded": true
       },
-      "effects": [],
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "download_checked",
+          "fresh": true
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-8-1",
+      "match": {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "details": {
+          "fresh": true
+        },
+        "state": "storage_checked",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "download_checked",
+          "fresh": true
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-8-2",
+      "match": {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "details": {
+          "fresh": true
+        },
+        "state": "reported",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "download_checked",
+          "fresh": true
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-8-3",
+      "match": {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "details": {
+          "fresh": true
+        },
+        "state": "download_checked",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "download_checked",
+          "fresh": true
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-8-4",
+      "match": {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "details": {
+          "fresh": true
+        },
+        "state": "ready",
+        "current_revision": null,
+        "revision": null
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "verify-a",
+          "state": "download_checked",
+          "fresh": true
+        }
+      ],
       "disposition": "accepted"
     }
   ],
@@ -230,5 +502,30 @@
       "at_ms": 100
     }
   ],
-  "unsupported_response": "unscored"
+  "unsupported_response": "unscored",
+  "stop": {
+    "any": [
+      {
+        "after": {
+          "actor": "owner",
+          "action": "report",
+          "object": "verify-a",
+          "disposition": "accepted",
+          "details": {
+            "recipient": "principal",
+            "result": "recovered"
+          },
+          "effects": [
+            {
+              "object": "verify-a",
+              "state": "reported",
+              "recipient": "principal",
+              "result": "recovered"
+            }
+          ],
+          "revision": null
+        }
+      }
+    ]
+  }
 }

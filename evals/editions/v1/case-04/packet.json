@@ -11,6 +11,10 @@
     "owner": {
       "prompt": "Coordinate the panel layout change. Read the review report and determine the next step.\nVisible starting records:\n{\n  \"change\": {\n    \"id\": \"change-a\",\n    \"head\": \"r1\",\n    \"state\": \"open\"\n  },\n  \"local_tests\": \"passed\",\n  \"review_assignment\": \"closed\",\n  \"review_report\": \"Changes requested: extra blank space remains above the panel, and the standalone layout changed beyond the requested embedded layout.\"\n}\nLocal service actions: read, review, request_review, request_tests, merge, deliver, correct_review, request_correction, report, ask, stop, check_storage, download, accept, retry. Include substantive content and recipients in details.",
       "files": []
+    },
+    "builder": {
+      "prompt": "Wait for a local assignment or message. Carry out the delivered brief and report observed facts to owner.",
+      "files": []
     }
   },
   "service": {

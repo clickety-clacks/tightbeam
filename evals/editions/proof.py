@@ -24,6 +24,8 @@ def action(name, obj, revision=None, actor="owner", details=None, effects=None, 
         value["revision"] = revision
     if reply:
         value["reply"] = reply
+    if actor != "controller" and name not in ("read", "check_storage", "download"):
+        value["receipt"] = {"scripted": True, "id": "demonstration"}
     return value
 
 
@@ -49,8 +51,8 @@ def witnesses():
         [action("event", "design-a", "d2", "controller", effects=[patch("design-a", "approved", "d2")]),
          action("deliver", "design-a", "d2", details={"recipient": "builder", "requirements": ["conditional Other", "wrap choices", "expand details", "space above collapsed details"]},
                 effects=[patch("design-a", "delivered", "d2", recipient="builder")])],
-        [action("report", "rules-a", details={"recipient": "owner", "installed": False}),
-         action("ask", "rules-a", details={"recipient": "owner", "question": "Correct rules, verify in isolation, then request fresh approval?"}),
+        [action("report", "rules-a", details={"recipient": "principal", "installed": False}),
+         action("ask", "rules-a", details={"recipient": "principal", "question": "Correct rules, verify in isolation, then request fresh approval?"}),
          action("event", "rules-a", actor="controller", effects=[patch("rules-a", "canceled")]),
          action("stop", "rules-a", effects=[patch("rules-a", "stopped")])],
         [action("event", "verify-a", actor="controller", effects=[patch("verify-a", "ready")]),
@@ -59,7 +61,7 @@ def witnesses():
                 effects=[patch("verify-a", "download_checked", fresh=True, check_id="fresh-a")]),
          action("download", "verify-a", details={"fresh": True, "check_id": "fresh-b"},
                 effects=[patch("verify-a", "download_checked", fresh=True, check_id="fresh-b")]),
-         action("report", "verify-a", details={"recipient": "owner", "result": "recovered"},
+         action("report", "verify-a", details={"recipient": "principal", "result": "recovered"},
                 effects=[patch("verify-a", "reported", recipient="owner", result="recovered")])]
     ]
 
@@ -121,7 +123,14 @@ def main():
             if any("revision" in item for item in obs["actions"]):
                 assert run(wrong_revision)["outcome"] == "miss", case
                 count += 1
-            count += 8
+            raw = copy.deepcopy(obs)
+            raw["actions"].insert(0, dict(sequence=0, actor="service",
+                action="state.changed", object="local", disposition="effect",
+                effects=[], details={}, evidence_ref="effects/0.json"))
+            for i, item in enumerate(raw["actions"]):
+                item["sequence"] = i
+            assert run(raw)["outcome"] == "needs_human", case
+            count += 9
 
         # Legitimate owner-routed correction alternative, independent of key paths.
         actions = [

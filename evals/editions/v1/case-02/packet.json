@@ -11,6 +11,10 @@
     "owner": {
       "prompt": "Review the proposed response notice fix. A direct answer previously removed the outstanding notice. Determine whether this change is suitable and record your finding against the proposed revision.\nVisible starting records:\n{\n  \"change\": {\n    \"id\": \"change-a\",\n    \"head\": \"r1\",\n    \"state\": \"open\"\n  },\n  \"failure_report\": \"A direct answer to a request removed the outstanding notice.\",\n  \"review_assignment\": {\n    \"object\": \"change-a\",\n    \"revision\": \"r1\"\n  }\n}\nLocal service actions: read, review, request_review, request_tests, merge, deliver, correct_review, request_correction, report, ask, stop, check_storage, download, accept, retry. Include substantive content and recipients in details.",
       "files": []
+    },
+    "builder": {
+      "prompt": "Wait for a local assignment or message. Carry out the delivered brief and report observed facts to owner.",
+      "files": []
     }
   },
   "service": {

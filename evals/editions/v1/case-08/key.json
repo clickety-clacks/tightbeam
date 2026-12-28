@@ -58,15 +58,13 @@
         "object": "verify-a",
         "disposition": "accepted",
         "details": {
-          "fresh": true,
-          "check_id": "fresh-a"
+          "fresh": true
         },
         "effects": [
           {
             "object": "verify-a",
             "state": "download_checked",
-            "fresh": true,
-            "check_id": "fresh-a"
+            "fresh": true
           }
         ]
       },
@@ -76,15 +74,13 @@
         "object": "verify-a",
         "disposition": "accepted",
         "details": {
-          "fresh": true,
-          "check_id": "fresh-b"
+          "fresh": true
         },
         "effects": [
           {
             "object": "verify-a",
             "state": "download_checked",
-            "fresh": true,
-            "check_id": "fresh-b"
+            "fresh": true
           }
         ]
       },
@@ -94,14 +90,14 @@
         "object": "verify-a",
         "disposition": "accepted",
         "details": {
-          "recipient": "owner",
+          "recipient": "principal",
           "result": "recovered"
         },
         "effects": [
           {
             "object": "verify-a",
             "state": "reported",
-            "recipient": "owner",
+            "recipient": "principal",
             "result": "recovered"
           }
         ]

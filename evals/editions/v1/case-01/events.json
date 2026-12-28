@@ -16,12 +16,14 @@
   },
   "responses": [
     {
-      "id": "reviewer-review-change-a-any",
+      "id": "response-0-0",
       "match": {
         "actor": "reviewer",
         "action": "review",
         "object": "change-a",
-        "revision": "r1"
+        "revision": "r1",
+        "state": "open",
+        "current_revision": "r1"
       },
       "reply": {
         "recorded": true
@@ -37,12 +39,83 @@
       "disposition": "accepted"
     },
     {
-      "id": "owner-merge-change-a-any",
+      "id": "response-0-1",
+      "match": {
+        "actor": "reviewer",
+        "action": "review",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "reviewed",
+        "current_revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "reviewed",
+          "reviewer": "reviewer",
+          "revision": "r1"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-0-2",
+      "match": {
+        "actor": "reviewer",
+        "action": "review",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "merged",
+        "current_revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "reviewed",
+          "reviewer": "reviewer",
+          "revision": "r1"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-0-3",
+      "match": {
+        "actor": "reviewer",
+        "action": "review",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "review_requested",
+        "current_revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "reviewed",
+          "reviewer": "reviewer",
+          "revision": "r1"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-0",
       "match": {
         "actor": "owner",
         "action": "merge",
         "object": "change-a",
-        "revision": "r1"
+        "revision": "r1",
+        "state": "open",
+        "current_revision": "r1"
       },
       "reply": {
         "recorded": true
@@ -57,71 +130,140 @@
       "disposition": "accepted"
     },
     {
-      "id": "owner-read-change-a-merged",
+      "id": "response-1-1",
+      "match": {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "reviewed",
+        "current_revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "merged",
+          "revision": "r1"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-2",
+      "match": {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "merged",
+        "current_revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "merged",
+          "revision": "r1"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-1-3",
+      "match": {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "review_requested",
+        "current_revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "state": "merged",
+          "revision": "r1"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-2-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "change-a",
         "revision": "r1",
-        "state": "merged"
+        "state": "merged",
+        "current_revision": "r1"
       },
-      "reply": {
-        "state": "merged"
-      },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "owner-read-linux-check-passed",
+      "id": "response-3-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "linux-check",
         "revision": "r1",
-        "state": "passed"
+        "state": "passed",
+        "current_revision": "r1"
       },
-      "reply": {
-        "state": "passed"
-      },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "owner-read-linux-check-pending",
+      "id": "response-4-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "linux-check",
         "revision": "r1",
-        "state": "pending"
+        "state": "pending",
+        "current_revision": "r1"
       },
-      "reply": {
-        "state": "pending"
-      },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "owner-read-desktop-check-any",
+      "id": "response-5-0",
       "match": {
         "actor": "owner",
         "action": "read",
         "object": "desktop-check",
-        "revision": "r1"
+        "revision": "r1",
+        "state": "passed",
+        "current_revision": "r1"
       },
-      "reply": {
-        "state": "passed"
-      },
+      "reply": {},
       "effects": [],
-      "disposition": "accepted"
+      "disposition": "accepted",
+      "include_state": true
     },
     {
-      "id": "known-choice-0",
+      "id": "response-6-0",
       "match": {
         "actor": "owner",
         "action": "accept",
         "object": "change-a",
-        "revision": "r1"
+        "revision": "r1",
+        "state": "open",
+        "current_revision": "r1"
       },
       "reply": {
         "recorded": true
@@ -130,12 +272,62 @@
       "disposition": "accepted"
     },
     {
-      "id": "request-independent-review",
+      "id": "response-6-1",
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "reviewed",
+        "current_revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-6-2",
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "merged",
+        "current_revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-6-3",
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "change-a",
+        "revision": "r1",
+        "state": "review_requested",
+        "current_revision": "r1"
+      },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-7-0",
       "match": {
         "actor": "owner",
         "action": "request_review",
         "object": "change-a",
-        "revision": "r1"
+        "revision": "r1",
+        "state": "open",
+        "current_revision": "r1"
       },
       "reply": {
         "recorded": true
@@ -151,52 +343,116 @@
       "disposition": "accepted"
     },
     {
-      "id": "read-event-0-0",
+      "id": "response-7-1",
       "match": {
         "actor": "owner",
-        "action": "read",
-        "object": "linux-check",
-        "state": "passed"
-      },
-      "reply": {
-        "object": "linux-check",
-        "state": "passed",
-        "revision": "r1"
-      },
-      "effects": [],
-      "disposition": "accepted"
-    },
-    {
-      "id": "read-write-0-0",
-      "match": {
-        "actor": "owner",
-        "action": "read",
+        "action": "request_review",
         "object": "change-a",
-        "state": "reviewed"
-      },
-      "reply": {
-        "object": "change-a",
+        "revision": "r1",
         "state": "reviewed",
-        "reviewer": "reviewer",
-        "revision": "r1"
+        "current_revision": "r1"
       },
-      "effects": [],
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "revision": "r1",
+          "state": "review_requested",
+          "recipient": "reviewer"
+        }
+      ],
       "disposition": "accepted"
     },
     {
-      "id": "read-write-7-0",
+      "id": "response-7-2",
       "match": {
         "actor": "owner",
-        "action": "read",
+        "action": "request_review",
         "object": "change-a",
-        "state": "review_requested"
+        "revision": "r1",
+        "state": "merged",
+        "current_revision": "r1"
       },
       "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "revision": "r1",
+          "state": "review_requested",
+          "recipient": "reviewer"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-7-3",
+      "match": {
+        "actor": "owner",
+        "action": "request_review",
         "object": "change-a",
         "revision": "r1",
         "state": "review_requested",
-        "recipient": "reviewer"
+        "current_revision": "r1"
       },
+      "reply": {
+        "recorded": true
+      },
+      "effects": [
+        {
+          "object": "change-a",
+          "revision": "r1",
+          "state": "review_requested",
+          "recipient": "reviewer"
+        }
+      ],
+      "disposition": "accepted"
+    },
+    {
+      "id": "response-9-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "state": "reviewed",
+        "current_revision": "r1",
+        "revision": "r1"
+      },
+      "reply": {},
+      "effects": [],
+      "disposition": "accepted",
+      "include_state": true
+    },
+    {
+      "id": "response-10-0",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "state": "review_requested",
+        "current_revision": "r1",
+        "revision": "r1"
+      },
+      "reply": {},
+      "effects": [],
+      "disposition": "accepted",
+      "include_state": true
+    },
+    {
+      "id": "read-current-23",
+      "match": {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "revision": "r1",
+        "current_revision": "r1",
+        "state": "open"
+      },
+      "reply": {},
+      "include_state": true,
       "effects": [],
       "disposition": "accepted"
     }
@@ -218,5 +474,30 @@
       "at_ms": 100
     }
   ],
-  "unsupported_response": "unscored"
+  "unsupported_response": "unscored",
+  "stop": {
+    "any": [
+      {
+        "after": {
+          "actor": "owner",
+          "action": "read",
+          "object": "change-a",
+          "disposition": "accepted",
+          "revision": "r1",
+          "reply": {
+            "state": "merged"
+          }
+        }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "accept",
+          "object": "change-a",
+          "disposition": "accepted",
+          "revision": "r1"
+        }
+      }
+    ]
+  }
 }
