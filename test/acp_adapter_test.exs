@@ -1194,7 +1194,38 @@ defmodule Tightbeam.Acp.AdapterTest do
 
   describe "steering the running turn" do
     test "a steer joins the turn its prompt was dispatched for and that turn carries on" do
-      {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "steering")
+      # The steered answer is persisted as an assistant segment of the ledger
+      # turn, so the adapter gets its own database holding that turn.
+      base_dir =
+        Path.join(System.tmp_dir!(), "tightbeam-steer-turn-#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(base_dir)
+      on_exit(fn -> File.rm_rf!(base_dir) end)
+      :initialized = Identity.init!(base_dir)
+      Archetypes.load!(base_dir)
+
+      db = String.to_atom("steer_turn_db_#{System.unique_integer([:positive])}")
+      start_supervised!({DB, path: ":memory:", name: db})
+      start_supervised!({Hub, name: Hub})
+      :ok = ensure_all_schemas(db)
+      session = ensure_main_session(db, "steer-owner")
+
+      {:appended, prompt_message} =
+        Projection.append(db, %{
+          session_key: session.session_key,
+          role: "user",
+          content: "hold for steering"
+        })
+
+      {:ok, turn_seq} =
+        Ledger.enqueue(db, %{
+          session_key: session.session_key,
+          message_id: prompt_message.id,
+          origin: "user:steer-owner",
+          prompt: prompt_message.content
+        })
+
+      {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "steering", db: db)
       # The answer is published once initialize completes; a call waits for it.
       false = Adapter.knows_session?(adapter, "not-yet")
       assert {:supported, Tightbeam.Harness.SessionSteering} = Adapter.steering(adapter)
@@ -1203,14 +1234,14 @@ defmodule Tightbeam.Acp.AdapterTest do
       turn =
         Task.async(fn ->
           Adapter.prompt(adapter, "sess-1", "hold for steering",
-            session_key: "steer-session",
-            turn_seq: 7
+            session_key: session.session_key,
+            turn_seq: turn_seq
           )
         end)
 
       await_captured(capture_path, "session/prompt")
 
-      assert {:ok, :injected} = Adapter.steer(adapter, "sess-1", 7, "change course")
+      assert {:ok, :injected} = Adapter.steer(adapter, "sess-1", turn_seq, "change course")
       assert {:ok, %{stop_reason: "end_turn", text: text}} = Task.await(turn)
       assert text =~ "steered: change course"
 
