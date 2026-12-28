@@ -86,10 +86,15 @@ defmodule Tightbeam.AssignmentOpenerAcceptance do
       [assignment_id, "session:" <> to, "session:" <> from]
     )
 
-    moved_decisions = Txn.q(txn, """
-      SELECT id FROM decision_requests WHERE assignmentId=?1 AND status='open'
-        AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?2
-      """, [assignment_id, from])
+    moved_decisions =
+      Txn.q(
+        txn,
+        """
+        SELECT id FROM decision_requests WHERE assignmentId=?1 AND status='open'
+          AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?2
+        """,
+        [assignment_id, from]
+      )
 
     # Open questions on this assignment that were waiting on the retired opener
     # now wait on the successor. The original expecter stays on the row.
@@ -105,12 +110,22 @@ defmodule Tightbeam.AssignmentOpenerAcceptance do
     )
 
     Tightbeam.Firehose.SessionIndex.capture_in_txn(
-      txn, "assignment.opened", %{id: assignment_id}, %{}, Tightbeam.Firehose.Hub
+      txn,
+      "assignment.opened",
+      %{id: assignment_id},
+      %{},
+      Tightbeam.Firehose.Hub
     )
+
     Enum.each(moved_decisions, fn [id] ->
       request = Tightbeam.Escalation.raw_by_id_in_txn(txn, id)
-      Txn.handoff(txn, Tightbeam.Firehose.Hub, {:decision_participants, id,
-        Tightbeam.Firehose.SessionIndex.decision_participants(request)})
+
+      Txn.handoff(
+        txn,
+        Tightbeam.Firehose.Hub,
+        {:decision_participants, id,
+         Tightbeam.Firehose.SessionIndex.decision_participants(request)}
+      )
     end)
 
     # Undelivered notices about this assignment go to the successor: those still

@@ -152,20 +152,21 @@ total Hub publication time including a synchronous completion barrier. A
 separate synthetic SQLite fixture times bootstrap over 10,000 sessions and
 checks that boot and live resource attribution agree. On an isolated Ubuntu 24.04 guest with 2 vCPU, 4096 MiB RAM and two BEAM
 schedulers (Elixir 1.19.5 / OTP 28.5), revision
-`e1ee09474e8b305fff621b7cff5f1ed059aac8d6` measured:
+`b2c72d0452c8d65bb6a99a1866a00505d93673de` (built after formatting) measured:
 
 | Subscription mode | p50 per publication | p99 per publication | Total, 500 publications |
 | --- | ---: | ---: | ---: |
-| Class filter baseline | 1.674 ms | 2.544 ms | 853.302 ms |
-| Matching subtree | 2.466 ms | 3.736 ms | 1264.043 ms |
-| Excluded subtree | 0.706 ms | 1.376 ms | 363.572 ms |
+| Class filter baseline | 1.661 ms | 2.053 ms | 833.182 ms |
+| Matching subtree | 2.490 ms | 3.309 ms | 1265.805 ms |
+| Excluded subtree | 0.708 ms | 0.812 ms | 357.789 ms |
 
 Baseline and hit each emit 64,000 frames; miss emits none. Each notice carries
 about 1 KiB of transcript text. These numbers include Hub matching, frame
 construction, sends and a synchronous completion barrier, but exclude socket
-JSON encoding and network transit. Bootstrap took 84.097 ms for the synthetic
+JSON encoding and network transit. Bootstrap took 34.793 ms for the synthetic
 10,000-session fixture, which has one assignment, work item and decision and
 empty reparent/move histories; this boot figure is not a production database
 estimate. This is one run, not a latency guarantee. The focused source suite
-passed 47 tests. Later opener-acceptance integration does not alter the fan-out
-algorithm; final verification results are recorded with the PR.
+passed 53 tests, including live-versus-bootstrap parity after opener
+acceptance. The measured compiled source is the formatted production tree
+published with this change; subsequent documentation edits do not affect it.
