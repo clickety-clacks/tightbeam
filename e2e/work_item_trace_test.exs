@@ -108,10 +108,86 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     check_artifacts(ctx, user, as_other, lead, worker_dir, item, short_item)
     check_scoped_reads(ctx, user, as_other, item)
     check_help(ctx)
+    check_plan(ctx, user, lead, worker, item, first)
     # Last: it seeds rows that share the item's and assignment's short ids.
     check_unknown_and_ambiguous_ids(ctx, user, item, first)
 
     assert_rows(ctx, rows)
+  end
+
+  # The recorded work becomes an editable plan, visible to the standalone
+  # viewer even when it has no conversation selected.
+  defp check_plan(ctx, user, lead, worker, item, assignment) do
+    dir = session_dir(ctx, lead)
+    read = fn ->
+      assert {200, %{"item" => value}} = SimClient.get(ctx.client, "/api/work-items/#{item}")
+      value
+    end
+    assert read.()["plan"] == nil
+    {:ok, feed} = SimClient.changes(ctx.client, %{"classes" => ["work_item."], "workItemId" => item})
+    assert {:ok, _, feed} = SimClient.await(feed, 0, &(&1["type"] == "subscription_ready"), 10_000)
+    plan = %{"currentStepId" => "draft", "steps" => [
+      %{"id" => "draft", "title" => "Draft journey orchard", "status" => "pending"},
+      %{"id" => "ship", "title" => "Deliver journey", "status" => "pending"}
+    ]}
+    cli!(ctx, dir, ["work-item-plan", item, "--plan", JSON.encode!(plan)])
+    assert {:ok, frame, feed} = SimClient.await(feed, 0, fn f ->
+      f["class"] == "work_item.updated" and get_in(f, ["payload", "plan", "currentStepId"]) == "draft"
+    end, 10_000)
+    assert get_in(frame, ["refs", "workItemId"]) == item
+    initial = read.()["plan"]
+    assert initial["updatedBySession"] == lead
+    assert Enum.map(initial["steps"], & &1["id"]) == ["draft", "ship"]
+    cli!(ctx, dir, ["work-item-plan", item, "--step", "draft", "--status", "failed", "--reason", "Dependency unavailable"])
+    assert hd(read.()["plan"]["steps"])["failureReason"] == "Dependency unavailable"
+    cli!(ctx, dir, ["work-item-plan", item, "--step", "draft", "--status", "done"])
+    assert hd(read.()["plan"]["steps"])["failureReason"] == nil
+    assert hd(read.()["plan"]["steps"])["confirmations"] == []
+
+    # Neither the author's own verdict nor a progress note supplies a seal.
+    own = cli!(ctx, ctx.sandbox.dir, ["assign", "--subject", "Author report", "--session", lead,
+      "--work-item", item, "--effect-kind", "evidence"] ++ user)["id"]
+    for {actor, part, kind, extra} <- [
+      {dir, own, "verdict", ["--verdict", "verified"]},
+      {session_dir(ctx, worker), assignment, "progress", []}
+    ] do
+      report = cli!(ctx, actor, ["attest", part, "--kind", kind, "--note", "Reported"] ++ extra)
+      source = report["id"] || get_in(report, ["attest", "id"])
+      assert is_binary(source), inspect(report)
+      refused!(ctx, dir, ["work-item-plan", item, "--step", "draft", "--confirm",
+        JSON.encode!([%{"sourceType" => "attest", "sourceId" => source}])])
+    end
+    review = cli!(ctx, session_dir(ctx, worker), ["attest", assignment, "--kind", "verdict",
+      "--verdict", "verified", "--note", "Journey verified"])
+    source = review["id"] || get_in(review, ["attest", "id"])
+    assert is_binary(source), inspect(review)
+    cli!(ctx, dir, ["work-item-plan", item, "--step", "draft", "--confirm",
+      JSON.encode!([%{"sourceType" => "attest", "sourceId" => source}])])
+    [seal] = hd(read.()["plan"]["steps"])["confirmations"]
+    assert seal["sourceId"] == source
+    assert seal["confirmedBySession"] == worker
+
+    # Reorder preserves stable IDs and evidence. Edit and current-step changes
+    # use the same CLI surface as an agent updating its ticket.
+    reordered = %{plan | "steps" => Enum.reverse(plan["steps"])}
+    reordered = put_in(reordered, ["steps", Access.at(1), "status"], "done")
+    cli!(ctx, dir, ["work-item-plan", item, "--plan", JSON.encode!(reordered)])
+    assert Enum.map(read.()["plan"]["steps"], & &1["id"]) == ["ship", "draft"]
+    assert List.last(read.()["plan"]["steps"])["confirmations"] == [seal]
+    cli!(ctx, dir, ["work-item-plan", item, "--current", "ship"])
+    cli!(ctx, dir, ["work-item-plan", item, "--step", "ship", "--title", "Deliver orchard result"])
+    assert read.()["plan"]["currentStepId"] == "ship"
+    assert {200, %{"items" => found}} = SimClient.get(ctx.client, "/api/work-items", [{"q", "orchard"}])
+    assert Enum.any?(found, &(&1["id"] == item and &1["plan"] == read.()["plan"]))
+    assert {200, %{"items" => []}} = SimClient.get(ctx.client, "/api/work-items", [{"q", "absent-plan-phrase"}])
+    before = read.()["plan"]
+    SimClient.disconnect(feed)
+    assert {:ok, _} = Tightbeam.E2E.Sandbox.restart(ctx.sandbox)
+    assert read.()["plan"] == before
+    cli!(ctx, dir, ["work-item-plan", item, "--clear-current"])
+    assert read.()["plan"]["currentStepId"] == nil
+    cli!(ctx, dir, ["work-item-plan", item, "--plan", "null"])
+    assert read.()["plan"] == nil
   end
 
   # Short ids resolve against what the caller can already read: a process that
