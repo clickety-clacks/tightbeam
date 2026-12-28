@@ -14,14 +14,13 @@ Learning Enzo registers it; enabling it is a separate host action. Configure
 running-version endpoint URLs, for example:
 
 ```json
-{"web-a":"https://chat.example.org/__chat/version"}
+{"web-a":"https://app.example.org/version"}
 ```
 
 This is a configured example, not an assertion that a deployed route is reachable.
-Chat's `server/chat-server.mjs` serves `GET /__chat/version` with
-`product: "tightbeam-chat"`, `tag` and `sourceCommit`. Confirm the selected
-route reaches that service. Other products can expose the same JSON fields at
-their configured endpoint. The watcher reads only demanded configured routes,
+Each endpoint answers `GET` with a JSON object carrying `product`, `tag` and
+`sourceCommit` for the running build. Confirm the selected route reaches the
+service you want to observe. The watcher reads only demanded configured routes,
 once per minute while running; `--once` performs one demand pass. It advertises
 coverage with `fact-producer-claim` and posts through `sentinel post`.
 An exact product/tag/sourceCommit match posts `build.observed`; a different
@@ -30,7 +29,7 @@ build or failed read posts nothing. Publication remains the responsibility of
 restart, promotion or rollback.
 
 Scope is the compact JSON array
-`["tightbeam-chat","web-a","v0.1.160","956c0fdf944b1a73388f70e148a1cb86e8d85da1","<progress ID>"]`.
+`["example-web","web-a","v1.2.3","<full source commit>","<progress ID>"]`.
 Use the owner’s progress attest ID requesting this observation as the final
 value. Reuse that ID for retries; create a fresh progress record for a later
 check of the same build after rollback. Encode with no whitespace between

@@ -23,18 +23,18 @@ When work you hold is waiting on something, record the wait: a fact wait, a wait
 
 An agent given too much to do drops things. When coordinating starts to crowd out an agent's own work, hand the coordination to a new deliverator, even if the organization has already formed.
 
-## Docs line on Tightbeam and Harklight code work
+## Docs line on code work
 
-On Tightbeam and Harklight work, the docs rule refuses a completion on an assignment whose effect kind is code until the attest says which docs you updated (skills, manuals, CLI help, guidance) or why none needed it. Add one line:
+Where the organization has set the docs rule, it refuses a completion on an assignment whose effect kind is code until the attest says which docs you updated (skills, manuals, CLI help, guidance) or why none needed it. Add one line:
 
 - `--memento uncle-enzo/docs-updated="<the docs you changed>"`
 - `--memento uncle-enzo/no-docs-needed="<reason>"`
 
-Assignments opened without `--effect-kind` count as code, so when you open non-code work here, set its effect kind.
+Assignments opened without `--effect-kind` count as code, so when you open non-code work, set its effect kind.
 
 ## A separate agent updates the end-to-end tests
 
-On Tightbeam and Harklight work, every feature added gets its own E2E-modification agent: a session other than the builder, whose job is to make the end-to-end tests cover what the user asked for. The delivery owner spawns it once the builder's change can be read, at medium effort unless the job needs more:
+Where the organization has set the end-to-end rule, every feature added gets its own E2E-modification agent: a session other than the builder, whose job is to make the end-to-end tests cover what the user asked for. The delivery owner spawns it once the builder's change can be read, at medium effort unless the job needs more:
 
 ```sh
 tightbeam spawn --display "E2E tests: <feature>" --name e2e-mod-<product>:<feature> --archetype <e2e-modifier> \
@@ -46,7 +46,7 @@ tightbeam wake --session <its key> --assignment <its assignment> --prompt "<brie
 
 The `e2e-modifier` archetype carries the instructions for this work and a default model. Give its name as `tightbeam list` shows it, which can include the bundle's name: `uncle-enzo.e2e-modifier`.
 
-The product is `tightbeam` or `harklight`, whichever the PR's repository belongs to, including for work that spans both. Put the feature's full GitHub PR URL in the subject, and use a new session for each feature. The role name, that URL and the session's own model are how the cost of this work is counted per product, PR and model. Always open the assignment with `--reviews`: that links it to the builder's work and keeps the rule from asking for a second E2E-modification agent.
+The product is the project that owns the PR's repository. When work spans projects, use the project whose repository holds the PR. Put the feature's full GitHub PR URL in the subject, and use a new session for each feature. Always open the assignment with `--reviews`: that links it to the builder's work and, where the end-to-end rule is set, keeps it from asking for a second E2E-modification agent.
 
 The brief gives it the user's original ask in the user's words, the diff or PR, and where the end-to-end suite lives. It changes the tests on the builder's branch, files an `e2e-updated` or `no-e2e-needed` verdict on its own assignment, then completes it.
 
@@ -67,10 +67,10 @@ coverage work described above. Once the exact candidate package is available,
 follow `enzo-github-release` to dispatch a separate evidence assignment to the
 same tester on the original work item. The coverage assignment can close before
 packaging. This check adds no agent type, saved rule, watcher, event or release
-requirement; the existing code completion rule still uses the coverage verdict.
+requirement; where the end-to-end rule is set, it still uses the coverage verdict.
 The repository decides how candidate findings affect release.
 
-The end-to-end rule refuses a completion on an assignment whose effect kind is code until that verdict exists, so the builder completes after it. Code work with no behavior to test, such as docs, a chore, a refactor, uploading a build of merged code, or the end-to-end tests themselves, needs no separate agent: the builder adds `--memento uncle-enzo/no-e2e-needed="<reason>"` to its own completion.
+Where it is set, the end-to-end rule refuses a completion on an assignment whose effect kind is code until that verdict exists, so the builder completes after it. Code work with no behavior to test, such as docs, a chore, a refactor, uploading a build of merged code, or the end-to-end tests themselves, needs no separate agent: the builder adds `--memento uncle-enzo/no-e2e-needed="<reason>"` to its own completion.
 
 ## Do what was asked, and nothing more
 

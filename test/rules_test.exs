@@ -7317,10 +7317,10 @@ defmodule Tightbeam.RulesTest do
     ]
   end
 
-  defp gooarchy_commit_refs do
+  defp sample_commit_refs do
     [
       %{
-        "repo" => "#{Tightbeam.Placement.local_host_name()}:/tmp/gooarchy",
+        "repo" => "#{Tightbeam.Placement.local_host_name()}:/tmp/sample-project",
         "commit" => "6e3fc667ccf47013b3c5fb2d434ab5bd28559e0b"
       }
     ]

@@ -796,7 +796,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
         "Published v1; compare the designated conversation with baseline"
       ])["attest"]["id"]
 
-    scope = JSON.encode!(["tightbeam-chat", "web-a", "v1", revision, follow_up])
+    scope = JSON.encode!(["example-web", "web-a", "v1", revision, follow_up])
 
     waiting =
       cli.([
@@ -819,7 +819,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
 
     {:ok, version} =
       Agent.start_link(fn ->
-        %{"product" => "tightbeam-chat", "tag" => "v0", "sourceCommit" => revision}
+        %{"product" => "example-web", "tag" => "v0", "sourceCommit" => revision}
       end)
 
     on_exit(fn -> if Process.alive?(version), do: Agent.stop(version) end)
@@ -840,7 +840,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
       producer_env ++
         [
           {"BUILD_WATCH_TARGETS",
-           JSON.encode!(%{"web-a" => "http://127.0.0.1:#{version_port}/__chat/version"})}
+           JSON.encode!(%{"web-a" => "http://127.0.0.1:#{version_port}/version"})}
         ]
 
     observe = fn ->
@@ -870,7 +870,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     for wrong <- [
           %{"product" => "other", "tag" => "v1", "sourceCommit" => revision},
           %{
-            "product" => "tightbeam-chat",
+            "product" => "example-web",
             "tag" => "v1",
             "sourceCommit" => String.duplicate("b", 40)
           }
@@ -881,7 +881,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     end
 
     Agent.update(version, fn _ ->
-      %{"product" => "tightbeam-chat", "tag" => "v1", "sourceCommit" => revision}
+      %{"product" => "example-web", "tag" => "v1", "sourceCommit" => revision}
     end)
 
     observe.()
@@ -899,12 +899,12 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
 
     assert %{"demand" => []} = cli.(["sentinel", "demand"])
 
-    # These are supplied verifier measurements, not a deployed Chat/browser run.
+    # These are supplied verifier measurements, not a deployed browser run.
     # The feature is guidance: exercise its evidence and ownership commands,
     # without pretending the gateway classifies symptoms.
     for {result, measurement} <- [
           {"still-present",
-           "Matching browser asset; baseline 0px, target 0px after scroll; Latest visible."},
+           "Matching browser asset; baseline 0px, target 0px after the gesture; control visible."},
           {"insufficient-evidence",
            "Server v1 before/after; browser asset still v0; target attribution missing."}
         ] do
@@ -1004,7 +1004,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
 
     def call(conn, agent) do
       case conn.request_path do
-        "/__chat/version" ->
+        "/version" ->
           Plug.Conn.send_resp(conn, 200, JSON.encode!(Agent.get(agent, & &1)))
 
         _ ->
