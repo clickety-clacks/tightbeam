@@ -370,6 +370,17 @@ defmodule Tightbeam.WorkItemPlans do
            WHERE v.id=?1 AND a.workItemId=?2 AND v.kind='verdict'
              AND (v.bySession IS NOT NULL OR v.byUser IS NOT NULL)
              AND v.verdictKind IN ('reviewed-clean','verified','merged','release-approved')
+             AND NOT EXISTS (
+               SELECT 1 FROM attests newer JOIN assignments newer_assignment ON newer_assignment.id=newer.assignmentId
+               WHERE newer.kind='verdict' AND
+                 (newer.assignmentId=v.assignmentId OR
+                  (v.verdictKind='reviewed-clean' AND a.reviewsAssignmentId IS NOT NULL
+                   AND newer_assignment.reviewsAssignmentId=a.reviewsAssignmentId))
+                 AND (newer.ts>v.ts OR (newer.ts=v.ts AND newer.rowid>v.rowid))
+                 AND ((v.verdictKind='reviewed-clean' AND newer.verdictKind IN ('reviewed-clean','changes-requested'))
+                   OR (v.verdictKind='verified' AND newer.verdictKind IN ('verified','verification-failed'))
+                   OR (v.verdictKind IN ('merged','release-approved')))
+             )
            """,
            [source_id, id]
          ) do
@@ -405,16 +416,16 @@ defmodule Tightbeam.WorkItemPlans do
   defp resolve(db, id, %{"sourceType" => "conditionFact", "sourceId" => source_id}) do
     case query(
            db,
-           "SELECT ts,kind,scope,origin,payload FROM condition_facts WHERE CAST(id AS TEXT)=?1",
+           "SELECT f.ts,f.kind,f.scope,p.actorId,f.payload FROM condition_facts f JOIN condition_fact_provenance p ON p.factId=f.id WHERE f.id=?1 AND p.actorKind IN ('process','substrate')",
            [source_id]
          ) do
-      [[at, kind, scope, "process:" <> process, encoded]] when is_binary(encoded) ->
+      [[at, kind, scope, process, encoded]] when is_binary(encoded) ->
         payload = JSON.decode!(encoded)
         positive = positive_fact?(kind, payload)
 
         related =
           scope == id or payload["workItemId"] == id or linked_assignment?(db, id, scope) or
-            linked_merge?(db, id, kind, payload) or linked_observation?(db, id, scope, payload)
+            if(kind == "landing.observed-merge", do: linked_merge?(db, id, kind, payload), else: linked_observation?(db, id, scope, payload))
 
         if positive and related, do: confirmation(at, nil, nil, process, kind), else: nil
 

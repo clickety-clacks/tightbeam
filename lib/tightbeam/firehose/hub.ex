@@ -10,8 +10,7 @@ defmodule Tightbeam.Firehose.Hub do
 
   defmodule Socket do
     @moduledoc false
-    defstruct db: nil,
-              monitor: nil,
+    defstruct monitor: nil,
               mode: :pending,
               user_id: nil,
               is_admin: false,
@@ -32,8 +31,7 @@ defmodule Tightbeam.Firehose.Hub do
   # archetype filter. It is loaded once at start and then kept current from the
   # session notices this process already receives, so matching never reads the
   # database per notice or subscription.
-  defstruct db: nil,
-            sockets: %{},
+  defstruct sockets: %{},
             archetypes: %{},
             sessions: %SessionIndex{},
             shutting_down: false,
@@ -113,7 +111,6 @@ defmodule Tightbeam.Firehose.Hub do
 
     {:ok,
      %__MODULE__{
-       db: Keyword.get(opts, :db),
        archetypes: archetypes,
        sessions: SessionIndex.load(Keyword.get(opts, :db))
      }}
@@ -133,7 +130,7 @@ defmodule Tightbeam.Firehose.Hub do
       {:reply, :ok, state}
     else
       existing = state.sockets[pid]
-      socket = existing || %Socket{db: state.db, monitor: Process.monitor(pid)}
+      socket = existing || %Socket{monitor: Process.monitor(pid)}
 
       socket =
         struct(
@@ -547,11 +544,11 @@ defmodule Tightbeam.Firehose.Hub do
   defp scope_plan_notice(socket, notice) do
     principal = %{
       kind: if(socket.principal_kind == :session, do: "session", else: "user"),
-      id: socket.user_id || socket.principal_id,
+      id: if(socket.principal_kind == :session, do: socket.principal_id, else: socket.user_id || socket.principal_id),
       is_admin: socket.is_admin
     }
 
-    Tightbeam.WorkItemPlans.scope_notice(socket.db, notice, principal)
+    Tightbeam.WorkItemPlans.scope_notice(nil, notice, principal)
   end
 
   defp app_identity(socket) do

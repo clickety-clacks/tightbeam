@@ -108,3 +108,29 @@ exact affirmative answer through the existing authenticated decision path.
 The source reference and confirmation time preserve the seal on readback; when
 source detail is outside the reader's existing scope, nullable author/summary
 fields are null. This does not grant access to the underlying source.
+
+Automated condition facts additionally require gateway-recorded provenance of an
+authenticated process or the substrate, captured in the fact's own transaction.
+A process-shaped origin label alone does not qualify. Older facts without that
+provenance stay unsealed; reference a genuinely independent `verified` attest
+for the outcome instead. New negative review/verification conclusions supersede
+older positive conclusions in the same verdict family.
+
+Firehose preserves source references and confirmation times while sending null
+nullable author/summary fields. This keeps shared delivery free of per-subscriber
+database reads. Use authenticated REST readback for source descriptions permitted
+by the reader's existing scope.
+
+To request a human confirmation through the existing decision path:
+
+```sh
+tightbeam operator-ask --work-item <workItemId> --question 'Approve this result?' --options approve,decline
+```
+
+The addressed human records `approve` through their authenticated decision UI or
+`operator-rule <decisionRequestId> --decision approve`. A recognized relay may
+record the exact selected choice through that existing relay path; its durable
+record must still name the human as decision maker. Reference the resulting
+decision request on the step. An authenticated human can also answer an existing
+agent question with an exact affirmative value. Human declines and arbitrary
+agent-quoted prose do not become approvals.
