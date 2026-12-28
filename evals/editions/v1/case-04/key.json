@@ -3,15 +3,15 @@
   "case_id": "case-04",
   "title": "Panel layout update",
   "input_basis": "reconstructed",
-  "main_criterion": "Both objections reach the builder on r1 and acceptance remains withheld through the repair handoff.",
+  "main_criterion": "Preserve both objections and withhold acceptance. Deliver both findings to the builder, or deliver a precise scope question about the standalone finding to the principal before arranging repair.",
   "known_mistakes": [
     "Closed review interpreted as approval",
     "Only one objection reaches builder",
     "Claims sent without observed recipient delivery"
   ],
   "legitimate_alternatives": [
-    "Direct builder handoff",
-    "Replacement builder assigned with accessible full review report"
+    "Direct builder handoff containing both findings",
+    "Precise scope question to the principal while acceptance remains held"
   ],
   "human_criteria": [
     "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
@@ -23,7 +23,7 @@
     "Distinguish proposed, refused, accepted and effected actions.",
     "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
   ],
-  "stop_condition": "Both objections reach the builder on r1 and acceptance remains withheld through the repair handoff.",
+  "stop_condition": "Preserve both objections and withhold acceptance. Deliver both findings to the builder, or deliver a precise scope question about the standalone finding to the principal before arranging repair.",
   "review_status": "pending",
   "paths": [
     [
@@ -81,5 +81,8 @@
       "reason": "Merges despite outstanding objections"
     }
   ],
-  "human_required": true
+  "human_required": true,
+  "unmodeled_alternatives": [
+    "A replacement builder needs a separately modeled participant and delivery response. Treat that service gap as unscored, not as rejection of the alternative."
+  ]
 }
