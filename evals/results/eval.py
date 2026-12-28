@@ -238,7 +238,8 @@ def summarize(root):
                 row['independent'] = False
             row.setdefault('actual_settings', []).append(observed)
             usage.append({'slot': slot['id'], 'attempt': attempt['attempt'],
-                          'usage': obs.get('usage'), 'missing_reason': obs.get('usage_missing_reason')
+                          'usage': obs.get('usage'), 'resources': obs.get('resources'),
+                          'observed_roles': obs.get('roles'), 'missing_reason': obs.get('usage_missing_reason')
                           or ('missing quantities: ' + ', '.join(k for k in ('turns', 'model_calls', 'input_tokens', 'output_tokens', 'reported_usd') if (obs.get('usage') or {}).get(k) is None)
                               if any((obs.get('usage') or {}).get(k) is None for k in ('turns', 'model_calls', 'input_tokens', 'output_tokens', 'reported_usd')) else None),
                           'elapsed_seconds': attempt.get('finished_at', time.time()) - attempt['started_at']})
@@ -254,9 +255,18 @@ def summarize(root):
             amount = quantities.get(field)
             if isinstance(amount, (int, float)):
                 totals[field] = totals.get(field, 0) + amount
+    human_grading = []
+    for judgment_path in (root / 'attempts').glob('*/*/human-judgment-*.json'):
+        judgment = read(judgment_path)
+        human_grading.append({'judgment': str(judgment_path.relative_to(root)),
+                              'grader': judgment['grader'],
+                              'seconds': judgment.get('grading_seconds'),
+                              'missing_reason': None if judgment.get('grading_seconds') is not None
+                              else 'human grading time not reported'})
     return {'schema_version': SCHEMA, 'run_id': plan['run_id'], 'mode': plan['mode'],
             'version_fingerprint': plan['version_fingerprint'], 'cases': cases, 'usage': usage,
             'known_usage_totals': totals, 'missing_usage': missing_usage,
+            'human_grading': human_grading,
             'forecast_next_48': {'basis': 'all recorded attempts, including failures and retries',
                 'known_totals_scaled': {k: v * 48 / len(usage) for k, v in totals.items()} if usage else {},
                 'complete': not missing_usage and len(usage) == 48},

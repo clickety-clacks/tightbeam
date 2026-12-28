@@ -119,7 +119,8 @@ python3 evals/results/eval.py grade --run DIR --mapping MAPPING_FILE \
   --grades judgments.json --grader reader-reference
 ```
 
-Judgments are a JSON list with `id`, `outcome`, `reason`, `evidence_refs`. Each
+Judgments are a JSON list with `id`, `outcome`, `reason`, `evidence_refs` and
+optional measured `grading_seconds`. Missing human time is explicitly unknown. Each
 application appends a timestamped grade and preserves the original automatic grade
 and earlier human grades. Record grading time and identity privately. Regenerate
 the report after grading; do not replace earlier published reports.
