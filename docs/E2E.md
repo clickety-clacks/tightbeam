@@ -601,7 +601,7 @@ The selections require these credentials (only the listed legs are prepared):
 | Selection | Live legs | Credential |
 | --- | --- | --- |
 | `full` | Claude Haiku, Codex, Antigravity, OpenCode OpenAI | Claude subscription (Max intended; API key also supported), Codex sign-in, Google sign-in, OpenAI API key respectively |
-| `real:claude:smoke` | Claude default Haiku preflight and one gateway turn | Claude subscription; Max must first be enrolled by the operator |
+| `real:claude:smoke` | Claude default Haiku preflight and one gateway turn | Claude `kind=subscription` required before any provider probe; Max must first be enrolled by the operator |
 | `real:claude:first-run` | Claude Tour Guide and Main | Claude subscription with access to the journey's models |
 | `real:claude:current-models` | Claude exact Opus/Sonnet acceptance | Claude subscription with access to those exact models |
 | `real:codex:steer-current-turn` | Codex steer journey | Codex sign-in |
@@ -615,8 +615,12 @@ gh workflow run e2e.yml --ref <branch> -f package=build:<full-sha> -f select=rea
 
 This prepares only Claude's default Haiku credential preflight and the core
 signed-in gateway turn. It does not run the full suite, Tour Guide or premium
-model tests. Missing or rejected credentials leave an explicit selection
-incomplete; they do not prove sign-in works. Credential enrollment and runner
+model tests. For `real:claude:smoke`, a missing, rejected or non-subscription
+credential produces `nothing_run` and exit 3. Actions reports this as a warning
+and the job can be green; consume `e2e-result.json` and require `status` to be
+`passed` before claiming sign-in validation. An API key is rejected before any
+provider probe for this selection. Other Claude legs (`full`, first-run and
+current-models) retain API-key compatibility as well as subscription support. Credential enrollment and runner
 availability must be arranged before dispatch. This change does not enroll,
 copy or refresh credentials. In particular, Claude subscription refresh
 write-back is not implemented here; continued use requires a separately

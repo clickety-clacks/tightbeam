@@ -29,8 +29,8 @@ defmodule Tightbeam.E2E.Harnesses do
   one tiny real request through its own CLI. That request checks the outside dependency, not
   Tightbeam: a harness whose credential is missing, rejected or out of quota
   is reported `not_run` with the CLI's own words and does not fail the run.
-  The request also lets the CLI renew a subscription login in place in the
-  keys directory, so the copies each test sandbox receives start fresh.
+  Refreshed Codex and Antigravity subscription credentials are copied back
+  to the keys directory. Claude subscription refreshes are not written back.
 
   Pi and Cursor are excluded from testing by operator ruling; see
   `e2e/areas.toml` (`manual:pi`, `manual:cursor`).
@@ -155,12 +155,18 @@ defmodule Tightbeam.E2E.Harnesses do
   `{:not_run, reason}` for a missing, rejected or out-of-quota credential, or
   `{:error, reason}` when the pinned release could not be installed.
   """
-  def real_credential(harness, scratch) do
+  def real_credential(harness, scratch, required_kind \\ nil) do
     with {:ok, kind} <- credentials(harness),
+         :ok <- credential_kind(kind, required_kind),
          :ok <- probe(%{harness | kind: kind}, scratch) do
       {:ok, kind}
     end
   end
+
+  defp credential_kind(kind, required) when required in [nil, kind], do: :ok
+
+  defp credential_kind(_kind, required),
+    do: {:not_run, "this selection requires a #{required} credential"}
 
   defp wanted(_name, nil), do: :ok
 
@@ -298,8 +304,8 @@ defmodule Tightbeam.E2E.Harnesses do
 
   # The probe runs with a scratch HOME and TMPDIR, and the CLI's config
   # directory is a scratch copy holding only the credential, so the CLI's
-  # working state never lands in $TB_E2E_KEYS. Only a refreshed Codex sign-in
-  # is copied back (`write_back_credential/2`).
+  # working state never lands in $TB_E2E_KEYS. Refreshed Codex and Antigravity
+  # sign-ins are copied back; Claude refreshes are not (`write_back_credential/2`).
   defp probe_command(h, work, scratch) do
     home = Path.join(work, "home")
     tmp = Path.join(work, "tmp")

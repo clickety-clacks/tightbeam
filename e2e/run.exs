@@ -155,7 +155,7 @@ defmodule Tightbeam.E2E.Runner do
             (source == "real" and selection.kind in ["full", "real"]) do
         status =
           with :ok <- h.available,
-               :ok <- leg_ready(source, h, scripted, run_root) do
+               :ok <- leg_ready(source, h, scripted, run_root, selection) do
             :run
           end
 
@@ -311,16 +311,18 @@ defmodule Tightbeam.E2E.Runner do
   defp previous_release(_package, _selection, _scripted, _harnesses, _run_root, _out_dir, _repo),
     do: nil
 
-  defp leg_ready("scripted", _h, {:ok, _}, _run_root), do: :ok
-  defp leg_ready("scripted", _h, {:not_run, reason}, _run_root), do: {:not_run, reason}
+  defp leg_ready("scripted", _h, {:ok, _}, _run_root, _selection), do: :ok
+  defp leg_ready("scripted", _h, {:not_run, reason}, _run_root, _selection), do: {:not_run, reason}
 
-  defp leg_ready("scripted", _h, {:error, reason}, _run_root),
+  defp leg_ready("scripted", _h, {:error, reason}, _run_root, _selection),
     do: {:error, "the scripted model source failed to prepare: #{reason_text(reason)}"}
 
   # A real leg without a working test credential is the one kind of leg that
   # may be skipped without stopping a full run from passing.
-  defp leg_ready("real", h, _scripted, run_root) do
-    case Harnesses.real_credential(h, run_root) do
+  defp leg_ready("real", h, _scripted, run_root, selection) do
+    required_kind = if selection.real == "real:claude:smoke", do: "subscription"
+
+    case Harnesses.real_credential(h, run_root, required_kind) do
       {:ok, _kind} -> :ok
       {:not_run, reason} -> {:not_run, reason, :no_credential}
       {:error, reason} -> {:error, reason}
