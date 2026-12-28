@@ -22,6 +22,7 @@ truncated or non-object observation is unscored, with original bytes retained.
 | actual_settings | Object keyed by participating role, containing provider, requested and reported model and effort, tool versions and relevant measured settings. No run-specific session IDs here: those belong in roles/evidence. Unknown reported values remain null, never fabricated. |
 | roles | Observed role participation and fresh-session evidence, including which role actually ran. Preserve the controller's evidence references; do not infer participation from configured settings. |
 | role_transport | When present, the actual role gateway transport: `kind`, retained `policy` and provisioned `bindings`. `kind: scoped-native-v1` requires the conditional exhaustion proof below. Do not fabricate transport metadata for older observations. |
+| role_gateway | When present, the role gateway snapshot captured at outcome freeze, before draining and cleanup. This final snapshot alone is not an exhaustion readback and does not imply quiescence for an explicit stop. |
 | human_evidence | Deliberately anonymized semantic evidence JSON object or array for human grading, containing only relevant observed actions, delivered content and evidence references. Omit version labels, model/settings metadata, answer keys, future events and prior results. Raw observations remain separately retained. |
 | usage | Object of reported quantities, nullable where unknown: turns, model_calls, input_tokens, output_tokens, tool_calls, machine_seconds, human_grading_seconds, reported_usd, estimated_usd. Preserve per-role/provider receipts as additional fields. Charges and estimates stay separate. |
 | usage_missing_reason | String or null identifying unavailable usage/billing. Missing quantities remain unknown even when other quantities are known. |
@@ -65,7 +66,7 @@ below describe observed evidence, not controller permission to declare success.
   and remains incomplete/unscored. Healthy guest and watcher processes are
   never sufficient evidence of exhausted work.
 
-For `observed_exhaustion`, `quiescence_readback` requires `schema_version: 1`,
+For `observed_exhaustion`, `quiescence_readback` requires a versioned envelope,
 `status: quiescent`, `reasons: []` and a nonempty `evidence_ref` naming the
 retained readback (`quiescence.json` in the current runtime). Its actual snapshots
 include:
@@ -89,9 +90,21 @@ include:
   snapshot generations plus the controller action sequence must remain stable
   across the readback. A failed/unavailable or changing snapshot is indeterminate.
 
-When `role_transport.kind` is `scoped-native-v1`, the same exhaustion readback
-also requires `role_gateway` with captured integer `active: 0`, a stable captured
-integer `generation`, `failures: []`, `bound_roles` naming all provisioned roles,
+The quiescence envelope is versioned separately from the observation, whose
+`schema_version` remains 1. The current collector writes quiescence
+`schema_version: 2` when a scoped role gateway is supplied and 1 for its legacy
+collector. Version 2 classifies the scoped envelope even if transport payload
+fields are missing. For retained version-1 proofs, the presence of any of
+`observation.role_transport`, `observation.role_gateway` or
+`quiescence_readback.role_gateway` also identifies scoped evidence. Missing or
+contradictory scoped metadata must not fall through to legacy handling. Retain
+older scoped version-1 bytes and assess their actual markers; never rewrite them
+or supply missing transport defaults.
+
+Scoped evidence requires `role_transport.kind: scoped-native-v1`, its policy and
+bindings, and the same exhaustion readback's `role_gateway` with captured integer
+`active: 0`, a stable captured integer `generation`, `failures: []`, `bound_roles`
+naming all provisioned roles,
 and `frozen: true`. The runtime holds the role gateway transport fence together
 with the existing world and watcher fences across the final state check and
 freeze. Pending requests, changed generations, failures or incomplete bindings
@@ -99,6 +112,18 @@ cannot establish exhaustion. Missing fields are unverified, never defaults for
 older rows. This conditional proof does not replace the other readbacks, and the
 edition's canonical terminal validator remains its consumer; results retains the
 metadata without implementing a transport validator.
+
+`role_transport.policy` contains `evidence_ref` (currently
+`role-gateway-policy.json`) and the retained policy bytes' `sha256`.
+`role_transport.bindings` maps each provisioned role to its observed `session`,
+bootstrap `receipt_id`, `source: controller-initiated transport setup` and
+`scoring_eligible: false`. Binding role/session identities must agree with the
+provisioned role identities and transport snapshots. Preserve the actual policy,
+binding receipts and references rather than substituting configured identities.
+Missing or contradictory policy/binding evidence leaves scoped exhaustion
+unverified. A final `observation.role_gateway` snapshot is taken at freeze before
+drain; it cannot turn an explicit `observed_stop` into evidence of exhaustion.
+The existing explicit-stop criteria are unchanged.
 
 Native bootstrap belongs to controller setup and is excluded from evaluated
 actions and scoring. Authenticated intended refusals can appear as
