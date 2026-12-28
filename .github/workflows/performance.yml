@@ -34,6 +34,10 @@ jobs:
           PERF_PACKAGE: build:${{ github.sha }}
         run: |
           mkdir -p "$PERF_OUTPUT"
+          # Keep benchmark scratch on the workspace filesystem, outside artifacts.
+          scratch=$(mktemp -d "$GITHUB_WORKSPACE/.performance-scratch.XXXXXX")
+          echo "PERF_TMPDIR=$scratch" >> "$GITHUB_ENV"
+          export TMPDIR="$scratch"
           python3 shared-e2e/perf/runner.py run \
             --source tightbeam-src --suite tightbeam \
             --out "$PERF_OUTPUT/results/tightbeam" \
@@ -71,6 +75,10 @@ jobs:
           path: ${{ env.PERF_OUTPUT }}/
           if-no-files-found: error
           retention-days: 90
-      - name: Remove the local artifact directory
+      - name: Remove local performance artifacts and scratch
         if: always()
-        run: rm -rf -- "$PERF_OUTPUT"
+        run: |
+          rm -rf -- "$PERF_OUTPUT"
+          if [ -n "${PERF_TMPDIR:-}" ]; then
+            rm -rf -- "$PERF_TMPDIR"
+          fi

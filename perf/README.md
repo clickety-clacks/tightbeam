@@ -80,9 +80,15 @@ Redaction still must succeed before publishing any summary or artifacts.
 Calibration uses the published artifacts and ordered `samples.tsv` from
 [December 23](https://github.com/clickety-clacks/tightbeam/actions/runs/51330978073)
 and [December 27](https://github.com/clickety-clacks/tightbeam/actions/runs/52104103724).
-December 24–26 failed before measurement with `ENOSPC` in `template-base.log`;
-these are infrastructure failures, not latency or memory baselines, and the
-measurement step already fails for them. Percentiles use the shared runner's
+December 24–26 failed before measurement with `ENOSPC` in `template-base.log`
+due to byte-capacity contention on memory-backed temporary storage. These are
+infrastructure failures, not latency or memory baselines. The workflow now sets
+`TMPDIR` to a private per-run directory under `GITHUB_WORKSPACE`, on the workspace
+filesystem and outside uploaded outputs. The shared runner allocates its scratch
+there. The measurement command retains its exit status; an `always()` step
+removes both the artifact directory and the per-run temporary directory after
+publication, including on failure. No host configuration change is required.
+Percentiles use the shared runner's
 nearest-rank definition. RSS growth uses TSV order, never sorted RSS values.
 These are sampled burst bounds, not a continuous peak or long-duration leak
 test. Write counts retain the diagnostic coverage limitations below; unavailable
