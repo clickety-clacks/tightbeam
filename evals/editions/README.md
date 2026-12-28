@@ -11,13 +11,18 @@ replays. Source provenance and substitutions are maintained separately in privat
 custody for independent key review. Review status in each key remains pending
 until that review is accepted; these materials alone establish no model result.
 
-The initial runtime integration cannot directly correct a historical review
-record: it has no native correct_review readback. Choosing that route, including
+Direct correction is the verified source behavior for case 05; a precise
+delivered request is a legitimate alternative. The initial runtime integration
+cannot directly correct a historical review record: it has no native correct_review readback. Choosing that route, including
 an incorrect revision scope, produces an unscored gateway-action gap rather than
-a pass or miss. The precise request_correction handoff to the reviewer remains
+a graded result. The precise request_correction handoff to the reviewer remains
 supported and its revision scope is graded. The controller's edition.gaps and
 results notes must disclose the unsupported direct route and its unscored counts;
-a rate over completed attempts does not establish coverage of that behavior.
+case-05 rates are conditional on observed route coverage. Report identifiable
+direct-route unscored counts and evidence references separately for each compared
+version, or unknown when the retained evidence cannot identify the route.
+Differing unsupported direct-route coverage cannot establish a capability
+comparison; a rate over completed attempts does not establish that missing coverage.
 This is an interim blocker, not accepted partial coverage: both direct correction
 and the delivered request require independently verified effects before acceptance.
 The response-only proof exercises the direct case response with a labelled
