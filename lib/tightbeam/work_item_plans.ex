@@ -180,10 +180,11 @@ defmodule Tightbeam.WorkItemPlans do
 
       inherited = (retained && retained["confirmations"]) || []
 
-      inherited = Enum.filter(inherited, fn ref ->
-        source = resolve(txn, item_id, ref)
-        source && source_actor(source) not in actors && source["confirmedAt"] >= since
-      end)
+      inherited =
+        Enum.filter(inherited, fn ref ->
+          source = resolve(txn, item_id, ref)
+          source && source_actor(source) not in actors && source["confirmedAt"] >= since
+        end)
 
       refs = Map.get(input, "confirmations", inherited)
 
@@ -430,24 +431,27 @@ defmodule Tightbeam.WorkItemPlans do
       observation[field] in ~w(failed failure error cancelled canceled rejected denied closed-unmerged)
     end)
 
-    not negative and (observation["state"] in ~w(merged published) or
-      observation["conclusion"] in ~w(success passed) or
-      observation["result"] in ~w(success passed) or
-      (is_list(checks) and checks != [] and
-         Enum.all?(checks, fn check ->
-           is_map(check) and check["conclusion"] in ~w(success SUCCESS passed)
-         end)) or
-      (is_list(requirements) and requirements != [] and
-         Enum.all?(requirements, fn
-           [_context, _app, attempts] when is_list(attempts) and attempts != [] ->
-             Enum.all?(attempts, fn
-               [_source, _id, _app, conclusion] -> conclusion in ~w(success SUCCESS passed)
-               _ -> false
-             end)
+    positive =
+      observation["state"] in ~w(merged published) or
+        observation["conclusion"] in ~w(success passed) or
+        observation["result"] in ~w(success passed) or
+        (is_list(checks) and checks != [] and
+           Enum.all?(checks, fn check ->
+             is_map(check) and check["conclusion"] in ~w(success SUCCESS passed)
+           end)) or
+        (is_list(requirements) and requirements != [] and
+           Enum.all?(requirements, fn
+             [_context, _app, attempts] when is_list(attempts) and attempts != [] ->
+               Enum.all?(attempts, fn
+                 [_source, _id, _app, conclusion] -> conclusion in ~w(success SUCCESS passed)
+                 _ -> false
+               end)
+  
+             _ ->
+               false
+           end))
 
-           _ ->
-             false
-         end)))
+    not negative and positive
   end
 
   defp linked_observation?(db, id, scope, payload) do
