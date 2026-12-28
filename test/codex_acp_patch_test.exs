@@ -233,6 +233,34 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
     assert {File.read!(bundle), File.stat!(bundle).mode, File.stat!(bundle).mtime} == before
   end
 
+  test "Claude steers only from an adapter running the pinned turn-end guard" do
+    patched = ClaudeFoldedPrompt.patch(ClaudeFoldedPrompt.fixture())
+
+    # The steer skips a turn that started ending, and every turn while a cancel
+    # is pending; both ending paths close the turn before their first await.
+    assert patched =~
+             "session.cancelled ? undefined : (session.turnQueue ?? []).find((turn) => " <>
+               "!turn.settled && !turn.tightbeamSteerClosed)"
+
+    assert patched =~ "return;\n            }\n            turn.tightbeamSteerClosed = true;"
+
+    assert patched =~
+             "resetsAt) => {\n            if (session.activeTurn) " <>
+               "session.activeTurn.tightbeamSteerClosed = true;"
+
+    assert patched =~ ~s("tightbeam.dev/turnEndGuard": true)
+    assert ClaudeFoldedPrompt.patch(patched) == patched
+
+    stock = %{"_meta" => %{"steering" => %{"supported" => true}}}
+
+    guarded = %{
+      "_meta" => %{"steering" => %{"supported" => true, "tightbeam.dev/turnEndGuard" => true}}
+    }
+
+    assert {:unsupported, _reason} = Claude.live_steering(stock)
+    assert {:supported, Tightbeam.Harness.SessionSteering} = Claude.live_steering(guarded)
+  end
+
   test "remote readiness checks and patches Codex and Claude adapters" do
     base = scratch_dir()
     parent = self()

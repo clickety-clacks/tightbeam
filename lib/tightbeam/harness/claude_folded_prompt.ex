@@ -67,7 +67,28 @@ defmodule Tightbeam.Harness.ClaudeFoldedPrompt do
   @refusal_anchor ~S'content: { type: "text", text: lastRefusalExplanation },'
   @refusal_chunk @refusal_anchor <> ~S' _meta: { "tightbeam.dev/providerRefusal": true },'
 
+  # Steer Current Turn. The adapter's steer joins any turn not yet `settled`,
+  # but a turn's outcome is fixed when settleActive or
+  # failActiveWithSessionFailure begins, and both await reports before the turn
+  # settles. Close the turn to steering at those entries, and while a cancel is
+  # pending, so a steer that cannot join the running turn answers
+  # promptRequired instead of injected. The initialize marker tells
+  # `Tightbeam.Harness.Claude.live_steering/1` that this guard is running.
+  @steer_select_anchor "const turnInFlight = (session.turnQueue ?? []).find((turn) => !turn.settled);"
+  @steer_select "const turnInFlight = session.cancelled ? undefined : (session.turnQueue ?? []).find((turn) => !turn.settled && !turn.tightbeamSteerClosed);"
+  @steer_settle_anchor "            const turn = session.activeTurn;\n            if (!turn || turn.settled || turn.settling) {\n                return;\n            }"
+  @steer_fail_anchor "const failActiveWithSessionFailure = async (kind, error, title, resetsAt) => {"
+  @steer_advert_anchor "                steering: {\n                    supported: true,\n                },"
+  @steer_advert "                steering: {\n                    supported: true,\n                    \"tightbeam.dev/turnEndGuard\": true,\n                },"
+
   @replacements [
+    {@steer_select_anchor, @steer_select},
+    {@steer_settle_anchor,
+     @steer_settle_anchor <> "\n            turn.tightbeamSteerClosed = true;"},
+    {@steer_fail_anchor,
+     @steer_fail_anchor <>
+       "\n            if (session.activeTurn) session.activeTurn.tightbeamSteerClosed = true;"},
+    {@steer_advert_anchor, @steer_advert},
     {@refusal_anchor, @refusal_chunk},
     {@helper_anchor, @helper_anchor <> "\n" <> @helper},
     {@result_anchor, @result_anchor <> "\n" <> @result},
