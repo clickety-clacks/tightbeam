@@ -1,8 +1,9 @@
 # Standalone regression journey for the runner's own credential lifecycle.
 # The CLI credential writer is synthetic; no provider or real sign-in is used.
 root = Path.expand("../..", __DIR__)
-Code.require_file("test/support/load_client_e2e.exs", root)
-Kernel.ParallelCompiler.compile(Path.wildcard(Path.join(root, "e2e/support/*.ex")))
+Kernel.ParallelCompiler.compile(
+  Enum.map(~w(e2e harnesses model_source sandbox), &Path.join(root, "e2e/support/#{&1}.ex"))
+)
 ExUnit.start()
 
 defmodule Tightbeam.E2E.ClaudeWritebackCheck do
@@ -37,6 +38,7 @@ defmodule Tightbeam.E2E.ClaudeWritebackCheck do
       link = Path.join(c.root, "old-#{before}")
       File.ln!(c.stored, link)
       old = File.read!(c.stored)
+
       File.write!(cli, """
       #!/bin/sh
       grep -q '#{before}' "$CLAUDE_CONFIG_DIR/.credentials.json" || exit 9
@@ -45,9 +47,14 @@ defmodule Tightbeam.E2E.ClaudeWritebackCheck do
       FIXTURE
       exit #{exit}
       """)
+
       File.chmod!(cli, 0o700)
       result = Harnesses.real_credential(c.h, c.root)
-      if exit == 0, do: assert(result == {:ok, "subscription"}), else: assert(match?({:not_run, _}, result))
+
+      if exit == 0,
+        do: assert(result == {:ok, "subscription"}),
+        else: assert(match?({:not_run, _}, result))
+
       assert String.trim(File.read!(c.stored)) == credential(renewed)
       assert File.read!(link) == old
       assert (File.stat!(c.stored).mode &&& 0o777) == 0o600
@@ -56,20 +63,31 @@ defmodule Tightbeam.E2E.ClaudeWritebackCheck do
     end
   end
 
-  test "unchanged, missing, empty, corrupt, invalid and API-key copies leave the source alone", c do
+  test "unchanged, missing, empty, corrupt, invalid and API-key copies leave the source alone",
+       c do
     used = Path.join(c.root, "used")
     old = File.read!(c.stored)
     inode = File.stat!(c.stored).inode
-    invalid = [old, "", "{broken", "null", "{}", credential("expired", 0),
+
+    invalid = [
+      old,
+      "",
+      "{broken",
+      "null",
+      "{}",
+      credential("expired", 0),
       credential("", System.system_time(:millisecond) + 600_000),
       ~s({"claudeAiOauth":{"accessToken":"access","refreshToken":" ","expiresAt":9999999999999}}),
-      ~s({"claudeAiOauth":{"accessToken":1,"refreshToken":"refresh","expiresAt":9999999999999}})]
+      ~s({"claudeAiOauth":{"accessToken":1,"refreshToken":"refresh","expiresAt":9999999999999}})
+    ]
+
     for bytes <- invalid do
       File.write!(used, bytes)
       Harnesses.write_back_credential(c.h, used)
       assert File.read!(c.stored) == old
       assert File.stat!(c.stored).inode == inode
     end
+
     File.rm!(used)
     Harnesses.write_back_credential(c.h, used)
     assert File.read!(c.stored) == old
@@ -89,13 +107,20 @@ defmodule Tightbeam.E2E.ClaudeWritebackCheck do
     File.mkdir_p!(Path.dirname(used))
     File.write!(used, credential("teardown"))
     parent = self()
-    holder = spawn(fn ->
-      receive do
-        :release -> send(parent, {:released, File.read!(c.stored)})
-      end
-    end)
-    :ets.insert(:tightbeam_e2e_sandboxes, {:fixture, %{gateway: nil, scripted: nil,
-      credential_holder: holder, harness: c.h, base: base}})
+
+    holder =
+      spawn(fn ->
+        receive do
+          :release -> send(parent, {:released, File.read!(c.stored)})
+        end
+      end)
+
+    :ets.insert(
+      :tightbeam_e2e_sandboxes,
+      {:fixture,
+       %{gateway: nil, scripted: nil, credential_holder: holder, harness: c.h, base: base}}
+    )
+
     assert :ok = Sandbox.stop(:fixture)
     assert_receive {:released, bytes}
     assert bytes == credential("teardown")
@@ -103,7 +128,12 @@ defmodule Tightbeam.E2E.ClaudeWritebackCheck do
   end
 
   defp credential(token, expiry \\ System.system_time(:millisecond) + 600_000) do
-    JSON.encode!(%{"claudeAiOauth" => %{"accessToken" => token,
-      "refreshToken" => "synthetic-refresh-#{token}", "expiresAt" => expiry}})
+    JSON.encode!(%{
+      "claudeAiOauth" => %{
+        "accessToken" => token,
+        "refreshToken" => "synthetic-refresh-#{token}",
+        "expiresAt" => expiry
+      }
+    })
   end
 end
