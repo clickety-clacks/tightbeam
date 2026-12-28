@@ -38,6 +38,11 @@ jobs:
             --source tightbeam-src --suite tightbeam \
             --out "$PERF_OUTPUT/results/tightbeam" \
             --dependency harklight-e2e shared-e2e > "$PERF_OUTPUT/runner.log" 2>&1
+      - name: Check Tightbeam performance regression bounds
+        if: always()
+        run: |
+          python3 tightbeam-src/perf/bounds.py "$PERF_OUTPUT/results/tightbeam" \
+            > "$PERF_OUTPUT/bounds.log" 2>&1
       - name: Generate the performance report
         if: always()
         run: |
