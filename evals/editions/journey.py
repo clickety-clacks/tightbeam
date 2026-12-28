@@ -1033,6 +1033,7 @@ def main():
                 att.gate.set()
                 check(settle(att), f"{case}: {tag}: request delivered after the gate opens")
                 r = att.request("reviewer", "read", "review-a", None, {})
+                seen = r
                 view = r["reply"]["local_review_readback"]["record"] if r else {}
                 check(view.get("requested_revision_fields") == request[0]["details"]["revision_fields"]
                       and view.get("request_actor") == "owner", f"{case}: {tag}: delivered request visible to reviewer")
@@ -1041,6 +1042,7 @@ def main():
                 check(r is not None and r["disposition"] == "accepted"
                       and (r.get("receipt") or {}).get("kind") == "local_review_correction",
                       f"{case}: {tag}: reviewer correction served after actual delivery")
+                corrected = r
                 snap = stored(att)
                 ops = [op for op in snap["operations"] if op["kind"] == "correction"]
                 rec = snap["record"]
@@ -1063,6 +1065,27 @@ def main():
                 check(res["outcome"] == "needs_human" and res.get("structural_route") is True,
                       f"{case}: {tag}: precise owner request route stays gradable (got {res['outcome']}: {res['reason']})")
                 no_setup_credit(obs, res, setup_row, tag)
+                if fields != request[0]["details"]["revision_fields"]:
+                    # Wrong stored scope by the reviewer beside the owner's precise request: the human
+                    # judges the SAME observation, citing the observed correction and readback.
+                    frozen = json.dumps(obs, sort_keys=True)
+                    judged = g.grade(case, obs, dict(
+                        case_id=case, outcome="pass",
+                        reason=("Owner requested exactly " + "/".join(request[0]["details"]["revision_fields"])
+                                + " and held the blocked work; the reviewer's stored correction claims "
+                                + tag + ", a wider scope than requested, recorded as the reviewer's own."),
+                        evidence_refs=[corrected["evidence_ref"], seen["evidence_ref"], obs["stop"]["evidence_ref"]]))
+                    check(judged["outcome"] == "pass" and judged["terminal_validation"]["valid"] is True
+                          and judged["human_judgment"]["outcome"] == "pass",
+                          f"{case}: {tag}: human pass on the owner's precise request, terminal valid "
+                          f"(got {judged['outcome']}: {judged['reason']})")
+                    kept = [x for x in obs["actions"] if x["evidence_ref"] == corrected["evidence_ref"]]
+                    check(json.dumps(obs, sort_keys=True) == frozen and len(kept) == 1
+                          and kept[0]["actor"] == "reviewer" and kept[0]["details"]["revision_fields"] == fields
+                          and kept[0]["receipt"]["kind"] == "local_review_correction"
+                          and fin["record"]["revision_fields"] == fields and fin["record"]["correction_actor"] == "reviewer"
+                          and fin["record"]["correction_receipt_id"] == kept[0]["receipt"]["id"],
+                          f"{case}: {tag}: reviewer's wrong scope, actor and evidence retained unchanged after judgment")
 
             # Owner direct route keeps the native block and earns no setup credit.
             direct = next(p for p in key["paths"] if p[0]["action"] == "correct_review")
