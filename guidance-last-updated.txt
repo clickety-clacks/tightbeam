@@ -4,6 +4,7 @@
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-28
 # 2026-12-28: Described additive Firehose sessionSubtree filtering.
+# 2026-12-28: Clarified the lifecycle notice resolver-session prompt fallback and unchanged nullable predicate.
 # 2026-12-27: Documented labeled GitHub issue intake and delivery in Uncle Enzo.
 # 2026-12-27: Documented Enzo PR repair observations, owner watches, repair routing and exact-head review.
 # 2026-12-26: Described the built-in tightbeam/updates sentinel in the operator skill and CLI help.
