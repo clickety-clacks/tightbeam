@@ -24,6 +24,7 @@ class LocalGateway:
         self.stopped = False
         self.owner = None
         self.calls = []
+        self.call_lock = threading.Lock()
         threading.Thread(target=self._relay, daemon=True).start()
 
     def _relay(self):
@@ -75,10 +76,12 @@ class LocalGateway:
         self.owner = response["userId"]
         return self.owner
 
-    def command(self, args, actor_session=None):
-        env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+    def environment(self):
+        return {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                "HOME": str(self.evidence), "TIGHTBEAM_URL": f"http://127.0.0.1:{self.port}",
                "TIGHTBEAM_TOKEN": self.guest.cli_token}
+    def command(self, args, actor_session=None):
+        env = self.environment()
         if actor_session:
             # An org credential with --as is not a session credential. Do not
             # attribute a controller command to an agent by changing a label.
@@ -87,8 +90,9 @@ class LocalGateway:
                                 capture_output=True, text=True, timeout=30)
         receipt = {"argv": args, "exit_code": result.returncode,
                    "stdout": result.stdout, "stderr": result.stderr}
-        self.calls.append(receipt)
-        (self.evidence / "gateway-commands.json").write_text(json.dumps(self.calls, indent=2))
+        with self.call_lock:
+            self.calls.append(receipt)
+            (self.evidence / "gateway-commands.json").write_text(json.dumps(self.calls, indent=2))
         if result.returncode:
             raise RuntimeError("local gateway command refused: " + result.stderr.strip())
         return json.loads(result.stdout)

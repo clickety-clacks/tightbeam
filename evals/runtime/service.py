@@ -34,7 +34,10 @@ class Service:
                     status = 200
                 except MissingResponse as error:
                     result, status = {"status": "unscored", "reason": str(error)}, 422
-                except (ValueError, KeyError, RuntimeError) as error:
+                except (ValueError, KeyError, RuntimeError, TypeError) as error:
+                    with service.world.condition:
+                        if not service.world.closed:
+                            service.world._gap("service_request_failed", error=str(error))
                     result, status = {"status": "unscored", "reason": str(error)}, 400
                 payload = json.dumps(result).encode()
                 self.send_response(status)
@@ -67,6 +70,7 @@ class Service:
             self.seen.add(query["attest"])
             self.world.observe(owner, "tool.called", request["object"], request["revision"],
                                "effect", {"gateway_attest": attest["id"], "request": request})
+            request["_gateway_attest"] = attest["id"]
             return self.world.request(owner, request)
 
     def close(self):

@@ -8,8 +8,8 @@ Implementation is in progress. `world.py` provides the local service state and
 independent event clock. `guest.py` and `inside.py` draft a Linux bubblewrap
 boundary and packaged gateway lifecycle. `gateway.py` uses the ordinary local
 CLI, and `service.py` authenticates local tool requests by reading an actual
-agent-authored gateway attest. The attempt entrypoint and end-to-end agent
-journey are not wired yet. None of these components has runtime verification
+agent-authored gateway attest. The attempt entrypoint and initial workflow readbacks are drafted; the complete
+end-to-end journey remains unverified. None of these components has runtime verification
 at this draft stage; no real-model or isolation proof is claimed.
 
 ## Local world format (schema 1)
@@ -96,3 +96,50 @@ local operation; an absent callback produces missing evidence.
 Accepted service rows include the applied `effects`, returned `reply` and local
 operation `receipt`. Independent events produce controller `event` rows with
 one applied patch per row. Separate effect rows retain before/after state.
+
+## Attempt entrypoint (draft, execution not yet verified)
+
+```
+evals/runtime/run-attempt --case CASE_DIRECTORY --version VERSION.json \
+  --mode scripted --out NEW_ATTEMPT_DIRECTORY
+```
+
+The version's `runtime` object supplies extracted `package`, prepared `template`
+(adapter code only), a controller-side scripted response file `script`, and
+optional `boot_seconds` and `deadline_seconds`. `harness` is currently `codex`.
+`roles` maps each packet role to model, optional effort and instructions.
+`packet.repository.revision` identifies the single visible repository snapshot;
+other revisions are not silently mapped to those same bytes.
+
+The controller starts the existing E2E scripted inference server outside the
+agent namespace. It boots the actual packaged gateway, pairs a local controller,
+creates fresh role sessions and assignments with ordinary commands, then wakes
+the lead role. The local service tool can issue real dispatches and review
+verdicts. Handoff acceptance requires assignment opener/holder readback and the
+assignment's user message in the recipient transcript. `session-connect` events
+trigger those reads; there is no agent polling loop.
+
+Repository merges use a fresh Git repository containing the visible snapshot,
+without a remote, and read back its before/after commits. The original fixture
+and any live repository are untouched. Workflow operations that lack a supplied
+local response, including unresolved record-correction or operator-answer paths,
+remain unscored; a report or intent receipt is not a successful retry or gateway
+completion.
+
+`stop.any` is a list of `{after, match_state?}` alternatives. It evaluates each
+new row and that instant's post-effect state. Disposition rows additionally keep
+the **pre-effect** state and current revision for predicates concerning what the
+agent saw. Conditional events capture their triggering sequence at the same
+instant, not by searching old history later. Timed events start at `start()`;
+if a timed event's state predicate fails when due, it is recorded as skipped.
+An event's state transition and its notification are separate observations: a
+failed notification does not erase an already observed state transition. A
+queued wake has `delivered: false`; only delivery readback can set it true.
+
+The collector writes `observation.json` even when setup or a supplied path is
+missing, retains scripted mode, unknown usage and missing evidence explicitly,
+and removes disposable session state. It exports a separate semantic human
+view without runtime settings or raw gateway envelopes. Runtime execution,
+full workflow coverage, subscription compatibility and isolation remain
+unverified at this draft revision. `--mode real` currently returns an explicit
+unscored reason; it does not discover or reuse any sign-in.

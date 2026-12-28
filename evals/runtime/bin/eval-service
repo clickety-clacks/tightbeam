@@ -30,6 +30,22 @@ def main():
     # This contains only the current local actors and obligations, not future state.
     actors = json.loads(Path("/work/actors.json").read_text())
     actor = next(value for value in actors.values() if value["session"] == identity)
+    action = request["action"]
+    details = request.get("details", {})
+    if action in ("request_review", "request_tests", "request_correction", "deliver"):
+        recipient = details.get("recipient")
+        if recipient not in actors:
+            raise RuntimeError("local recipient is not supplied by this case")
+        target = actors[recipient]
+        brief = target.get("prompt", "") + "\n" + json.dumps(details, sort_keys=True)
+        result = cli("dispatch", "--to", target["session"], "--subject", action + ": " + request["object"],
+                     "--brief", brief, "--work-item", actor["work_item"], "--effect-kind", "evidence")
+        request["local_operation"] = {"kind": "assignment", "id": result["assignment"]["id"],
+                                      "recipient": recipient}
+    elif action == "review":
+        result = cli("attest", actor["assignment"], "--kind", "verdict", "--verdict",
+                     details.get("verdict", "reviewed"), "--note", json.dumps(details, sort_keys=True))
+        request["local_operation"] = {"kind": "verdict", "id": result["attest"]["id"]}
     note = "eval-service:" + json.dumps(request, sort_keys=True, separators=(",", ":"))
     receipt = cli("attest", actor["assignment"], "--kind", "progress", "--note", note)
     attest_id = receipt["attest"]["id"]
