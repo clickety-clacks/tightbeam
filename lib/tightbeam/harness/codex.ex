@@ -231,18 +231,6 @@ defmodule Tightbeam.Harness.Codex do
     const path = require("node:path");
     const home = require("node:os").homedir();
     const roots = [".agents", ".codex"].map(dir => path.join(home, dir, "skills"));
-    // Retain these personal copies until their migration is explicitly approved.
-    // Canonical paths also preserve aliases reached through either personal root.
-    const retained = new Set();
-    for (const root of roots) {
-      for (const name of ["lavish", "typesafe-ai"]) {
-        try {
-          retained.add(fs.realpathSync(path.join(root, name, "SKILL.md")));
-        } catch (error) {
-          if (error.code !== "ENOENT") throw error;
-        }
-      }
-    }
     const visited = new Set();
     const skills = new Set();
     function visit(entry) {
@@ -261,8 +249,7 @@ defmodule Tightbeam.Harness.Codex do
           if (!name.startsWith(".")) visit(path.join(entry, name));
         }
       } else if (stat.isFile() && path.basename(entry) === "SKILL.md") {
-        const canonical = fs.realpathSync(entry);
-        if (!retained.has(canonical)) skills.add(canonical);
+        skills.add(fs.realpathSync(entry));
       }
     }
     for (const root of roots) visit(root);

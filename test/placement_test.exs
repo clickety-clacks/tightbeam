@@ -2048,16 +2048,14 @@ defmodule Tightbeam.PlacementTest do
     personal_home = Path.join(base_dir, "personal home'quoted")
     personal = Path.join([personal_home, ".agents", "skills", "example", "SKILL.md"])
     legacy = Path.join([personal_home, ".codex", "skills", "legacy", "SKILL.md"])
-    retained = Path.join([personal_home, ".agents", "skills", "lavish", "SKILL.md"])
-    typesafe = Path.join([personal_home, ".codex", "skills", "typesafe-ai", "SKILL.md"])
     workspace = Path.join([base_dir, "work", ".codex", "skills", "example", "SKILL.md"])
 
-    for document <- [personal, legacy, retained, typesafe, workspace] do
+    for document <- [personal, legacy, workspace] do
       File.mkdir_p!(Path.dirname(document))
       File.write!(document, "synthetic skill")
     end
 
-    File.ln_s!(Path.dirname(retained), Path.join([personal_home, ".codex", "skills", "alias"]))
+    File.ln_s!(Path.dirname(personal), Path.join([personal_home, ".codex", "skills", "alias"]))
 
     assert {:ok, _} =
              Placement.set_env_overlay(
@@ -2102,8 +2100,6 @@ defmodule Tightbeam.PlacementTest do
              canonical_paths.([personal, legacy, added])
 
     assert File.read!(workspace) == "synthetic skill"
-    assert File.read!(retained) == "synthetic skill"
-    assert File.read!(typesafe) == "synthetic skill"
 
     assert_raise RuntimeError, "Codex personal skill inventory failed with exit 9", fn ->
       failed = Map.put(config, :sh_out, fn _ -> {inventory_config(), 9} end)
