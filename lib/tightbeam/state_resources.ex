@@ -518,6 +518,7 @@ defmodule Tightbeam.StateResources do
         )
       end)
 
+    rows = if principal, do: Tightbeam.WorkItemPlans.scope_rows(db, rows, principal), else: rows
     if is_map(selection), do: rows, else: List.first(rows)
   end
 
@@ -596,6 +597,7 @@ defmodule Tightbeam.StateResources do
              |> Enum.map(&work_item_query_row/1)
         |> then(&Tightbeam.WorkItemPlans.attach_many(txn, &1))
              |> then(&WorkItemSummary.attach_many(txn, &1))
+             |> then(&Tightbeam.WorkItemPlans.scope_rows(txn, &1, principal))
              |> attach_active_turns(query, Map.get(call, :include_active_turn, false))
 
            %{page | rows: rows}

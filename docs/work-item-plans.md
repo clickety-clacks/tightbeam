@@ -48,7 +48,8 @@ work item, positive outcome and independent author, then derives the time,
 principal and summary. Positive review and verification verdicts, trusted process
 check/merge/release observations, and a human's positive operator reply qualify.
 An agent's own verdict or fact, a completion note, an artifact alone, an unrelated
-source or a negative result cannot seal its claim. A done step with a nonempty
+source or a negative result cannot seal its claim. Confirmation details are
+projected only when the reader can read the referenced source. A done step with a nonempty
 `confirmations` array earns a seal. A seal does not complete an assignment.
 
 ## Authenticated writes
@@ -85,6 +86,8 @@ An older gateway rejects `q` as `invalid_filter`; clients can fall back to their
 visible list and local matching.
 
 Firehose `work_item.updated`, with `refs.workItemId`, carries the same projection
+for authorized work-item readers. Existing invalidation notices still arrive for
+matched subscriptions; the added plan field is omitted for other subscribers. It carries
 and row version. Reconnects and legacy partial payloads use the existing REST
 readback path. Old items need no plan backfill. The additive sidecar table is
 created at schema bootstrap and its declared shape is checked on subsequent boots.
