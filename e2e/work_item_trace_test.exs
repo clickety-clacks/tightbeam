@@ -247,7 +247,9 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
         "--verdict",
         "verified",
         "--note",
-        "Journey verified"
+        "Journey verified",
+        "--commit-refs",
+        JSON.encode!([%{"repo" => "fixture:/project", "commit" => String.duplicate("a", 40)}])
       ])
 
     source = review["id"] || get_in(review, ["attest", "id"])
@@ -319,6 +321,49 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     assert {200, %{"items" => []}} =
              SimClient.get(other, "/api/work-items", [{"q", "orchard"}])
+
+    # An ordinary check observer links its positive observation through the
+    # ticket's recorded URL array and the verified revision.
+    observer = ["--as-process", "fixture-check", "--owner", ctx.client.user_id]
+    link = "https://example.org/pull/1745"
+
+    cli!(
+      ctx,
+      ctx.sandbox.dir,
+      [
+        "condition",
+        "--kind",
+        "fixture.check-passed",
+        "--scope",
+        link,
+        "--payload",
+        JSON.encode!(%{"revision" => String.duplicate("a", 40), "conclusion" => "success"})
+      ] ++ observer
+    )
+
+    fact =
+      cli!(
+        ctx,
+        ctx.sandbox.dir,
+        ["fact-get", "--kind", "fixture.check-passed", "--scope", link] ++ observer
+      )["fact"]
+
+    assert is_integer(fact["id"])
+    cli!(ctx, dir, ["work-item-plan", item, "--step", "ship", "--status", "done"])
+
+    cli!(ctx, dir, [
+      "work-item-plan",
+      item,
+      "--step",
+      "ship",
+      "--confirm",
+      JSON.encode!([%{"sourceType" => "conditionFact", "sourceId" => to_string(fact["id"])}])
+    ])
+
+    [observation] = hd(read.()["plan"]["steps"])["confirmations"]
+    assert observation["sourceType"] == "conditionFact"
+    assert observation["sourceId"] == to_string(fact["id"])
+    assert observation["confirmedByProcess"] == "fixture-check"
 
     # A current negative verification supersedes the previous positive source.
     cli!(ctx, session_dir(ctx, worker), [
