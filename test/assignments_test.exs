@@ -7491,7 +7491,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "a later revoked verdictless review cannot displace holder-reviewed-clean", ctx do
     producer =
-      assign_call({:user, "carla"}, "Surf Ace producer")
+      assign_call({:user, "carla"}, "Sample producer")
       |> put_in([:params, :effect_kind], "policy")
       |> then(&handle(ctx, "assign", &1))
 
