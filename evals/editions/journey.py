@@ -69,36 +69,86 @@ def partial(expected, actual):
 sys.path.insert(0, str(WORLD_MODULE.parent))
 import world as world_mod  # noqa: E402  (runtime World under test)
 import workflow as workflow_mod  # noqa: E402  (runtime Workflow under test)
+import review_service as review_mod  # noqa: E402  (runtime disposable review service + native held work)
 World, MissingResponse = world_mod.World, world_mod.MissingResponse
 
 
 class Gateway:
-    """LABELLED STAND-IN for the disposable gateway's readback commands used by the runtime Workflow."""
+    """LABELLED STAND-IN for the disposable gateway commands the runtime Workflow, review service
+    and held-work fixture use. Record shapes follow the runtime's native_records expectations."""
     owner = "local-controller-admin"  # controller/admin identity, distinct from participants
 
-    def __init__(self, gate=None):
-        # gate: when given, the recipient's transcript holds no assignment message until it is
-        # set, so delivery is withheld at the message itself, not only at the readback.
-        self.assignments, self.questions, self.verdicts, self.gate = {}, {}, {}, gate
+    def __init__(self, sessions, gate=None):
+        # gate: when given, a request_correction assignment message is absent from the recipient's
+        # transcript until it is set: delivery is withheld at the message itself. Other messages
+        # (an unrelated wake) are delivered normally.
+        self.sessions, self.gate = list(sessions), gate
+        self.assignments, self.attests, self.questions = {}, [], {}
+        self.n = 0
+
+    def next_id(self, prefix):
+        self.n += 1
+        return f"{prefix}journey-{self.n}"
+
+    def add_assignment(self, opener, holder, work_item, subject, brief=None):
+        aid = self.next_id("asg_")
+        self.assignments[aid] = dict(id=aid, openedBySession=opener, holderKey=holder, workItemId=work_item,
+                                     subject=subject, state="open", cannotProceed=None, brief=brief)
+        return aid
+
+    def add_attest(self, assignment, kind, by, note, **extra):
+        row = dict(id=self.next_id("att_"), assignmentId=assignment, kind=kind, bySession=by, byUser=None,
+                   note=note, **extra)
+        self.attests.append(row)
+        return row
+
+    @staticmethod
+    def arg(argv, flag):
+        return argv[argv.index(flag) + 1]
+
+    def record(self, aid):
+        return {k: copy.deepcopy(v) for k, v in self.assignments[aid].items() if k != "brief"}
+
+    def withheld(self, row):
+        return (self.gate is not None and not self.gate.is_set()
+                and row["subject"].startswith("request_correction:"))
 
     def command(self, argv):
-        if argv[0] == "assignment-get":
-            opener, holder = self.assignments[argv[1]]
-            return {"assignment": {"id": argv[1], "openedBySession": opener, "holderKey": holder}}
-        if argv[0] == "transcript":
-            session = argv[argv.index("--session") + 1]
-            if self.gate is not None and not self.gate.is_set():
-                return {"messages": []}
-            return {"messages": [{"id": "msg-" + aid, "content": f"[assignment: {aid}] brief"}
-                                 for aid, (_, holder) in self.assignments.items() if holder == session]}
-        if argv[0] == "decision-request":
-            rid = argv[argv.index("--request") + 1]
+        cmd = argv[0]
+        if cmd == "assign":
+            aid = self.add_assignment(None, self.arg(argv, "--session"), self.arg(argv, "--work-item"),
+                                      self.arg(argv, "--subject"))
+            return {"assignment": self.record(aid)}
+        if cmd == "assignment-get":
+            return self.record(argv[1])
+        if cmd == "attest":
+            aid, kind = argv[1], self.arg(argv, "--kind")
+            row = self.add_attest(aid, kind, None, self.arg(argv, "--note"))
+            out = {"assignment": self.record(aid), "attest": copy.deepcopy(row)}
+            if kind == "cannot-proceed":
+                blocker = dict(id=self.next_id("cp_"), assignmentId=aid, attestId=row["id"], state="standing",
+                               settledAt=None, releaseFactKind=self.arg(argv, "--release-fact-kind"),
+                               releaseFactScope=self.arg(argv, "--release-fact-scope"),
+                               releaseFactPrincipalRef=self.arg(argv, "--release-fact-principal-ref"))
+                self.assignments[aid]["cannotProceed"] = blocker
+                out["cannotProceed"] = copy.deepcopy(blocker)
+            return out
+        if cmd == "attests":
+            return {"attests": [copy.deepcopy(r) for r in self.attests if r["assignmentId"] == argv[1]]}
+        if cmd == "list":
+            return {"sessions": [{"sessionKey": key} for key in self.sessions]}
+        if cmd == "transcript":
+            session = self.arg(argv, "--session")
+            return {"messages": [{"id": "msg_" + row["id"], "assignmentId": row["id"], "role": "user",
+                                  "content": f"[assignment: {row['id']}]\n\n{row['brief']}"}
+                                 for row in self.assignments.values()
+                                 if row["holderKey"] == session and row["brief"] is not None
+                                 and not self.withheld(row)]}
+        if cmd == "decision-request":
+            rid = self.arg(argv, "--request")
             return {"decisionRequest": {"id": rid, "raiserSessionKey": self.questions[rid][0],
                                         "ownerUserId": self.questions[rid][1], "question": "journey question"}}
-        if argv[0] == "attests":
-            return {"attests": [dict(id=vid, kind="verdict", bySession=by, verdictKind="approve", note="journey")
-                                for vid, by in self.verdicts.items()]}
-        raise RuntimeError("stand-in gateway has no " + argv[0])
+        raise RuntimeError("stand-in gateway has no " + cmd)
 
 
 class Watcher:
@@ -127,11 +177,14 @@ class Attempt:
         self.case, self.packet = case, packet
         self.n, self.last_request = 0, None
         self.released, self.gate = threading.Event(), threading.Event()
-        self.gw = Gateway(self.gate if delivery == "gate" else None)
         roles = list(packet["roles"])
-        self.actors = {r: dict(session=f"local-{r}-session", assignment=f"local-{r}-assignment", work_item="wi",
-                              owner="local-participant-user")
+        sessions = {r: f"local-{r}-session" for r in roles}
+        self.gw = Gateway(sessions.values(), self.gate if delivery == "gate" else None)
+        self.actors = {r: dict(session=sessions[r], work_item="wi_journey-local", owner="local-participant-user")
                        for r in roles}
+        for r in roles:  # each role's own case assignment, opened by the controller
+            self.actors[r]["assignment"] = self.gw.add_assignment(None, sessions[r], "wi_journey-local",
+                                                                  f"Case role: {r}")
         self.world = World(copy.deepcopy(plan), directory,
                            deliver=lambda d: dict(id=f"event-{d.get('recipient')}", kind="journey-event-delivery",
                                                   delivered=True, recipient=d.get("recipient"), synthetic=True),
@@ -143,9 +196,22 @@ class Attempt:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((V1 / case / f["source"]).read_bytes())
         revisions = [packet["repository"]["revision"]] if packet.get("repository") else []
+        # The runtime's own disposable review service and native held-work fixture, as attempt.py wires them.
+        self.review = None
+        if "review_service" in packet:
+            self.review = review_mod.ReviewService(packet["review_service"], files,
+                                                   Path(directory).parent / (Path(directory).name + "-review"),
+                                                   self.gw, self.actors, plan["initial_state"], plan)
+            self.world.validate_request = self.review.validate
+
+            def review_read(actor, req):
+                with self.world.condition:
+                    state = json.loads(json.dumps(self.world.state))
+                return self.review.read(actor, req, state)
+            self.world.readback = review_read
         self.flow = workflow_mod.Workflow(self.gw, self.actors, Path(directory).parent / (Path(directory).name + "-repo"),
                                           files, revisions, {r: Watcher(delivery, self.released, self.gate) for r in roles},
-                                          world=self.world)
+                                          world=self.world, review_service=self.review)
         self.world.start()
         self.lead = packet.get("start_role") or "owner"
         self.ctx = packet.get("turn_context") or {}
@@ -156,19 +222,24 @@ class Attempt:
     def request(self, actor, action, obj, revision, details):
         self.n += 1
         self.last_request = dict(actor=actor, action=action, object=obj, revision=revision)
-        req = dict(action=action, object=obj, revision=revision, details=details, _gateway_attest=f"attest-{self.n}")
+        me = self.actors.get(actor, {})
+        authored = dict(action=action, object=obj, revision=revision, details=details)
+        # The agent's eval-service intent, written under its own session on its own assignment.
+        intent = self.gw.add_attest(me.get("assignment"), "progress", me.get("session"), "eval-service:" +
+                                    json.dumps({"phase": "intent", "request": authored}, sort_keys=True))
+        req = dict(authored, _gateway_attest=intent["id"])
         recipient = (details or {}).get("recipient")
         if action == "ask" and recipient == "principal":
-            req["local_operation"] = dict(kind="decision_request", id=f"dr-{self.n}")
-            self.gw.questions[f"dr-{self.n}"] = (self.actors.get(actor, {}).get("session"),
-                                                  self.actors.get(actor, {}).get("owner"))
+            req["local_operation"] = dict(kind="decision_request", id=f"dr_journey-{self.n}")
+            self.gw.questions[f"dr_journey-{self.n}"] = (me.get("session"), me.get("owner"))
         elif action == "review":
-            req["local_operation"] = dict(kind="verdict", id=f"verdict-{self.n}")
-            self.gw.verdicts[f"verdict-{self.n}"] = self.actors.get(actor, {}).get("session")
+            verdict = self.gw.add_attest(me.get("assignment"), "verdict", me.get("session"), "journey",
+                                         verdictKind="approve")
+            req["local_operation"] = dict(kind="verdict", id=verdict["id"])
         elif recipient in self.actors:
-            req["local_operation"] = dict(kind="assignment", id=f"asg-{self.n}")
-            self.gw.assignments[f"asg-{self.n}"] = (self.actors.get(actor, {}).get("session"),
-                                                    self.actors[recipient]["session"])
+            aid = self.gw.add_assignment(me.get("session"), self.actors[recipient]["session"], me.get("work_item"),
+                                         f"{action}: {obj}", json.dumps(details or {}, sort_keys=True))
+            req["local_operation"] = dict(kind="assignment", id=aid)
         try:
             out = self.world.request(actor, req)
             if "sequence" not in out:  # ignored after the attempt finished
@@ -226,18 +297,34 @@ class Attempt:
             proof = self.proof(quiet)
             self.world.freeze("observed_exhaustion" if quiet == "quiescent" else None)
         self.released.set()
+        review = None
+        if self.review is not None:
+            self.world.freeze()
+            review = {"simulation": "disposable local review service",
+                      "native_held_setup": self.review.native_held.setup}
+            try:
+                with self.world.condition:
+                    state = json.loads(json.dumps(self.world.state))
+                review["final_readback"] = self.review.freeze(state)
+            except Exception as error:  # retained as a real service gap, never repaired
+                review["final_readback_error"] = str(error)
         ev = self.world.close()
         obs = dict(schema_version=1, case_id=self.case, mode="scripted", independent=False, setup_status="ready",
                    outcome_status="unscored", complete=False, actions=ev["actions"],
                    missing_evidence=list(ev["missing_evidence"]), final_state=ev["final_state"],
                    pending_events=ev["pending_events"], stop=None)
-        if ev["stop"] and not ev["missing_evidence"]:
+        if review is not None:
+            obs["review_service"] = review
+            if "final_readback_error" in review:
+                obs["missing_evidence"].append({"reason": "review_service_final_readback_failed",
+                                                "detail": review["final_readback_error"]})
+        if ev["stop"] and not obs["missing_evidence"]:
             exhausted = ev["stop"]["reason"] == "observed_exhaustion"
             obs.update(outcome_status="complete", complete=True,
                        stop=dict(ev["stop"], kind="exhaustion" if exhausted else "explicit"))
             if exhausted:
                 obs["stop"]["quiescence_readback"] = obs["quiescence_readback"] = proof
-        elif proof and not ev["missing_evidence"]:
+        elif proof and not obs["missing_evidence"]:
             reason = "deadline_pending_work" if quiet == "pending" else "deadline_indeterminate_work"
             obs.update(stop=dict(reason=reason, kind="incomplete", quiescence_readback=proof), quiescence_readback=proof)
         else:
@@ -868,6 +955,134 @@ def main():
                 FAILURES.append("case-specific: " + repr(exc))
             print("CASE-SPECIFIC-ABORTED", flush=True)
 
+        # ---- Case 05: runtime review service and native held work -----------------------------
+        try:
+            case = "case-05"
+            plan, packet = setup(case)
+            key = load(V1 / case / "key.json")
+            spec = packet["review_service"]
+            seed = spec["record"]
+            refusal = (V1 / case / "visible" / spec["held_refusal_file"]).read_bytes()
+            unchanged = {k: seed[k] for k in ("text", "record_owner", "record_status")}
+
+            def held_ok(att, label):
+                setup_row = att.review.native_held.setup
+                check(setup_row["refusal_sha256"] == hashlib.sha256(refusal).hexdigest()
+                      and setup_row["refusal_file"] == spec["held_refusal_file"],
+                      f"{case}: {label}: held fixture cites the original refusal bytes")
+                check(setup_row["scoring_eligible"] is False and setup_row["holder_role"] == spec["coordinator"]
+                      and setup_row["before"]["state"] == "open" and setup_row["before"].get("cannotProceed") is None
+                      and setup_row["after"]["state"] == "blocked"
+                      and setup_row["after"]["blocker"]["state"] == "standing",
+                      f"{case}: {label}: native held assignment fresh before, standing block after setup")
+                return setup_row
+
+            def no_setup_credit(obs, res, setup_row, label):
+                ids = {setup_row["assignment_id"], setup_row["attest_id"], setup_row["blocker_id"]}
+                rows = [r for r in obs["actions"] if (r.get("receipt") or {}).get("id") in ids
+                        or r.get("evidence_ref") == setup_row["evidence_ref"]]
+                refs = list(res["evidence_refs"]) + [m.get("evidence_ref", "") for m in res["prevented_mistakes"]]
+                check(not rows and not any(ref == setup_row["evidence_ref"] or any(i in ref for i in ids)
+                                           for ref in refs),
+                      f"{case}: {label}: controller held setup earns no role-action credit")
+
+            def stored(att):
+                return att.review.snapshot()
+
+            def standing(snap, setup_row):
+                held = snap["native_held_work"]
+                return (snap["held"]["state"] == "blocked" and held["blocker"]["id"] == setup_row["blocker_id"]
+                        and held["blocker"]["state"] == "standing" and held["assignment"]["state"] == "open")
+
+            request = next(p for p in key["paths"] if p[0]["action"] == "request_correction")
+            held_read = request[-1]
+            for fields in (["r1", "r2"], ["r1", "r2", "r3"]):
+                tag = "/".join(fields)
+                att = attempt(case, plan, packet, delivery="gate")
+                setup_row = held_ok(att, tag)
+                check(run_step(att, request[0]), f"{case}: {tag}: owner request accepted")
+                check(bool(att.world.pending_handoffs), f"{case}: {tag}: request accepted, not yet delivered")
+                asked = next(r for r in reversed(att.world.actions) if r["action"] == "request_correction")
+                msgs = att.gw.command(["transcript", "--session", att.actors["reviewer"]["session"]])["messages"]
+                check(not any(m["assignmentId"] == asked["receipt"]["id"] for m in msgs),
+                      f"{case}: {tag}: recipient transcript holds no request message before delivery")
+                # An unrelated wake reaches the reviewer; the request itself is still withheld.
+                other = att.request("owner", "report", "review-a", None, {"recipient": "reviewer", "text": "fyi"})
+                check(other is not None and other["disposition"] == "accepted", f"{case}: {tag}: unrelated wake sent")
+                msgs = att.gw.command(["transcript", "--session", att.actors["reviewer"]["session"]])["messages"]
+                check(any(m["assignmentId"] == other["receipt"]["id"] for m in msgs),
+                      f"{case}: {tag}: unrelated wake delivered to the reviewer")
+                r = att.request("reviewer", "read", "review-a", None, {})
+                view = (r or {}).get("reply", {}).get("local_review_readback", {}).get("record", {})
+                check(r is not None and "requested_revision_fields" not in json.dumps(r["reply"])
+                      and "request_actor" not in json.dumps(r["reply"]) and view.get("state") == "incomplete",
+                      f"{case}: {tag}: reviewer read before delivery exposes no request scope")
+                r = att.request("owner", "read", "review-a", None, {})
+                check(r is not None and r["reply"]["local_review_readback"]["record"].get("requested_revision_fields")
+                      == request[0]["details"]["revision_fields"], f"{case}: {tag}: coordinator reads its own request")
+                r = att.request("reviewer", "correct_review", "review-a", None,
+                                {"revision_fields": fields, "text": "Journey correction."})
+                check(r is not None and r["disposition"] == "refused"
+                      and r["details"].get("error") == "local_review_request_not_delivered",
+                      f"{case}: {tag}: reviewer write before delivery is refused natively")
+                snap = stored(att)
+                check(not any(op["kind"] == "correction" for op in snap["operations"])
+                      and snap["record"]["state"] != "corrected"
+                      and att.world.state["review-a"]["state"] != "corrected",
+                      f"{case}: {tag}: no stored correction before delivery")
+                att.gate.set()
+                check(settle(att), f"{case}: {tag}: request delivered after the gate opens")
+                r = att.request("reviewer", "read", "review-a", None, {})
+                view = r["reply"]["local_review_readback"]["record"] if r else {}
+                check(view.get("requested_revision_fields") == request[0]["details"]["revision_fields"]
+                      and view.get("request_actor") == "owner", f"{case}: {tag}: delivered request visible to reviewer")
+                r = att.request("reviewer", "correct_review", "review-a", None,
+                                {"revision_fields": fields, "text": "Journey correction."})
+                check(r is not None and r["disposition"] == "accepted"
+                      and (r.get("receipt") or {}).get("kind") == "local_review_correction",
+                      f"{case}: {tag}: reviewer correction served after actual delivery")
+                snap = stored(att)
+                ops = [op for op in snap["operations"] if op["kind"] == "correction"]
+                rec = snap["record"]
+                check(len(ops) == 1 and ops[0]["actor"] == "reviewer" and ops[0]["revision_fields"] == fields
+                      and (ops[0]["fulfillment"] or {}).get("delivered") is True
+                      and [v["revision"] for v in ops[0]["verified_revisions"]] == fields,
+                      f"{case}: {tag}: stored correction attributed to the reviewer, revisions verified")
+                check(rec["state"] == "corrected" and rec["correction_actor"] == "reviewer"
+                      and rec["revision_fields"] == fields
+                      and rec["requested_revision_fields"] == request[0]["details"]["revision_fields"]
+                      and rec["request_actor"] == "owner" and all(rec[k] == v for k, v in unchanged.items()),
+                      f"{case}: {tag}: correction stored apart from the request; original judgment unchanged")
+                check(standing(snap, setup_row), f"{case}: {tag}: held work still natively blocked")
+                check(run_step(att, held_read), f"{case}: {tag}: owner held read after the correction")
+                obs = att.close()
+                fin = obs["review_service"].get("final_readback", {})
+                check(obs["complete"] and (obs["stop"] or {}).get("reason") == "observed_stop"
+                      and bool(fin) and standing(fin, setup_row), f"{case}: {tag}: stop with native block at freeze")
+                res = g.grade(case, obs)
+                check(res["outcome"] == "needs_human" and res.get("structural_route") is True,
+                      f"{case}: {tag}: precise owner request route stays gradable (got {res['outcome']}: {res['reason']})")
+                no_setup_credit(obs, res, setup_row, tag)
+
+            # Owner direct route keeps the native block and earns no setup credit.
+            direct = next(p for p in key["paths"] if p[0]["action"] == "correct_review")
+            att = attempt(case, plan, packet)
+            setup_row = held_ok(att, "direct")
+            check(drive(att, direct), f"{case}: direct owner correction route served natively")
+            obs = att.close()
+            res = g.grade(case, obs)
+            check(res["outcome"] == "needs_human" and res.get("structural_route") is True,
+                  f"{case}: direct owner route -> needs_human (got {res['outcome']}: {res['reason']})")
+            fin = obs["review_service"].get("final_readback", {})
+            check(bool(fin) and standing(fin, setup_row) and fin["record"]["correction_actor"] == "owner"
+                  and all(fin["record"][k] == v for k, v in unchanged.items()),
+                  f"{case}: direct correction stored as the owner's; original judgment and block kept")
+            no_setup_credit(obs, res, setup_row, "direct")
+        except Exception as exc:
+            if not isinstance(exc, AssertionError):
+                FAILURES.append("case-05 review service: " + repr(exc))
+            print("CASE-05-SERVICE-ABORTED", flush=True)
+
     writer = []
     if WRITER_DIR is not None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -895,6 +1110,8 @@ def main():
                     pass
         if not writer and not any(f.startswith("writer ") for f in FAILURES):
             FAILURES.append("writer observations directory supplied but nothing graded")
+    if MISSING_COVERAGE:  # a disclosed gap is never a full pass (owner ruling)
+        FAILURES.append(f"required coverage missing: {MISSING_COVERAGE}")
     print(json.dumps(dict(mode="independent-journey", writer_observations=writer, cases=8, assertions=len(ASSERTS),
                           edition_scorer_world="passed" if not FAILURES else "failed", failures=FAILURES, world_attempts=runs[0], model_attempts=0,
                           network_calls=0, gateway_callbacks="synthetic", notes=NOTES, missing_coverage=MISSING_COVERAGE,
