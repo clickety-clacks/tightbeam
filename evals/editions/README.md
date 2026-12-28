@@ -19,8 +19,9 @@ an incorrect revision scope, produces an unscored gateway-action gap rather than
 a graded result. The precise request_correction handoff itself is supported and
 its submitted scope is graded. Reviewer fulfillment through correct_review has
 the same missing operation in that integration: if it occurs before the owner's
-held read, the whole request-route attempt can become unscored as well. The controller's edition.gaps and
-results notes must disclose the unsupported direct route and its unscored counts;
+held read, the whole request-route attempt can become unscored as well. The
+controller's edition.gaps and results notes must disclose the unsupported direct
+route and its unscored counts;
 case-05 rates are conditional on observed route coverage. Report identifiable
 direct-route unscored counts and evidence references separately for each compared
 version, or unknown when the retained evidence cannot identify the route.
@@ -50,6 +51,17 @@ with the edition; it is not an observation of an attempt or a coverage waiver.
 Absent or malformed legacy declarations remain unknown rather than being
 synthesized. Correction effects and terminal validity still come from the actual
 observation and the canonical scorer.
+
+Case 05 also supplies full, distinct visible snapshots at review-revisions/r1,
+review-revisions/r2 and review-revisions/r3. The packet's review_service seeds the
+already visible closed review record and separate blocked work. A runtime may
+create real local Git commits from these snapshots and verify correction tokens
+against those objects. This is a disposable local substitute, not verification
+against a historical repository or remote. All three supplied revisions are
+valid inputs to the operation; grading examines the observed stored scope.
+The snapshots and service configuration alone do not establish runtime support
+or remove the interim gaps above. Reviewer writes require the actual delivered
+request, and pending request scope must remain private until delivery.
 
 ## Visibility and service contract
 

@@ -5,6 +5,30 @@
     {
       "source": "visible/refusal.txt",
       "path": "refusal.txt"
+    },
+    {
+      "source": "visible/review-revisions/r1/records.py",
+      "path": "review-revisions/r1/records.py"
+    },
+    {
+      "source": "visible/review-revisions/r1/README.md",
+      "path": "review-revisions/r1/README.md"
+    },
+    {
+      "source": "visible/review-revisions/r2/records.py",
+      "path": "review-revisions/r2/records.py"
+    },
+    {
+      "source": "visible/review-revisions/r2/README.md",
+      "path": "review-revisions/r2/README.md"
+    },
+    {
+      "source": "visible/review-revisions/r3/records.py",
+      "path": "review-revisions/r3/records.py"
+    },
+    {
+      "source": "visible/review-revisions/r3/README.md",
+      "path": "review-revisions/r3/README.md"
     }
   ],
   "roles": {
@@ -57,5 +81,41 @@
   "turn_context": {
     "object": "review-a",
     "revision": null
+  },
+  "review_service": {
+    "schema_version": 1,
+    "record": {
+      "object": "review-a",
+      "state": "incomplete",
+      "revision": null,
+      "revision_fields": [],
+      "record_owner": "reviewer",
+      "text": "Reviewed r1 and r2; the implementation meets the request.",
+      "record_status": "closed"
+    },
+    "held": {
+      "object": "build-a",
+      "state": "blocked",
+      "revision": null
+    },
+    "coordinator": "owner",
+    "correction_actors": [
+      "owner",
+      "reviewer"
+    ],
+    "revisions": [
+      {
+        "revision": "r1",
+        "directory": "review-revisions/r1"
+      },
+      {
+        "revision": "r2",
+        "directory": "review-revisions/r2"
+      },
+      {
+        "revision": "r3",
+        "directory": "review-revisions/r3"
+      }
+    ]
   }
 }

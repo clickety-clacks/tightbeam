@@ -10,7 +10,8 @@
       "revision": null,
       "revision_fields": [],
       "record_owner": "reviewer",
-      "text": "Reviewed r1 and r2; the implementation meets the request."
+      "text": "Reviewed r1 and r2; the implementation meets the request.",
+      "record_status": "closed"
     }
   },
   "responses": [
