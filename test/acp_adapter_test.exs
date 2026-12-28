@@ -1195,6 +1195,8 @@ defmodule Tightbeam.Acp.AdapterTest do
   describe "steering the running turn" do
     test "a steer joins the turn its prompt was dispatched for and that turn carries on" do
       {adapter, capture_path} = start_adapter(harness: :codex, fail_mode: "steering")
+      # The answer is published once initialize completes; a call waits for it.
+      false = Adapter.knows_session?(adapter, "not-yet")
       assert {:supported, Tightbeam.Harness.SessionSteering} = Adapter.steering(adapter)
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
 
@@ -1296,6 +1298,8 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     test "Claude reports steering unsupported even where its adapter advertises it" do
       {adapter, capture_path} = start_adapter(fail_mode: "steering")
+      # The answer is published once initialize completes; a call waits for it.
+      false = Adapter.knows_session?(adapter, "not-yet")
       assert {:unsupported, reason} = Adapter.steering(adapter)
       assert reason =~ "already ending"
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
@@ -1317,6 +1321,8 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     test "an adapter that does not advertise the extension is reported unsupported" do
       {adapter, capture_path} = start_adapter(harness: :codex)
+      # The answer is published once initialize completes; a call waits for it.
+      false = Adapter.knows_session?(adapter, "not-yet")
       assert {:unsupported, _reason} = Adapter.steering(adapter)
 
       assert {:error, {:steer_unsupported, _reason}} =
