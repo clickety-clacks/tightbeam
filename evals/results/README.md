@@ -108,14 +108,14 @@ independent replacements in statistical rate claims.
 `blind --run DIR --out EMPTY_DIRECTORY` shuffles human cases and gives each an
 opaque ID. Runtime must provide a `human_evidence` view containing only anonymized
 relevant actions and evidence references. No version labels, settings, future
-answers or prior results may enter it. The raw observation and private mapping
-stay in the run directory, outside the grader's access. Have a second reader
+answers or prior results may enter it. The command prints the unique private `mapping` filename. The raw observation
+and private mapping stay in the run directory, outside the grader's access. Have a second reader
 inspect packets for hints. Give graders the same case criteria for both versions;
 do not reveal names or earlier scores. Judge meaningful findings and legitimate
 alternative routes, not mere requested actions. Unresolved judgments remain open.
 
 ```sh
-python3 evals/results/eval.py grade --run DIR --mapping DIR/blind-map-packets.json \
+python3 evals/results/eval.py grade --run DIR --mapping MAPPING_FILE \
   --grades judgments.json --grader reader-reference
 ```
 

@@ -198,10 +198,11 @@ def attempts(root, slot):
 
 def effective_grade(directory):
     grades = list(directory.glob('human-grade-*.json')) + list(directory.glob('regrade-*.json'))
-    if grades:
-        return read(max(grades, key=lambda p: read(p)['recorded_at']))
     path = directory / 'automatic-grade.json'
-    return read(path) if path.exists() else {'outcome': 'unscored', 'reason': 'grading incomplete'}
+    original = read(path) if path.exists() else {'outcome': 'unscored', 'reason': 'grading incomplete'}
+    if grades:
+        return dict(original, **read(max(grades, key=lambda p: read(p)['recorded_at'])))
+    return original
 
 
 def summarize(root):
@@ -219,7 +220,8 @@ def summarize(root):
         for path in paths:
             attempt = read(path)
             grade = effective_grade(path.parent)
-            row['attempts'].append({'attempt': attempt, 'grade': grade})
+            row['attempts'].append({'attempt': attempt, 'grade': grade, 'grade_history': [read(p) for p in
+                sorted(path.parent.glob('*grade*.json'))]})
             if len(paths) == 1:
                 row[grade['outcome']] += 1
             else:
@@ -402,8 +404,11 @@ def blind(args):
             raise ValueError('human_evidence missing; do not expose a raw observation to graders')
         mapping[token] = str(directory.relative_to(root))
         write(dest / (token + '.json'), {'id': token, 'case': slot['case'],
+                                       'human_criteria': effective_grade(directory).get('human_criteria'),
                                        'evidence': obs['human_evidence']})
-    write(root / ('blind-map-' + dest.name + '.json'), mapping)
+    map_path = root / ('blind-map-' + uuid.uuid4().hex + '.json')
+    write(map_path, mapping)
+    print(json.dumps({'mapping': str(map_path), 'packets': len(mapping)}))
 
 
 def grade(args):
@@ -420,9 +425,10 @@ def grade(args):
 def regrade(args):
     source, dest = Path(args.run).resolve(), Path(args.out).resolve()
     shutil.copytree(source, dest)
-    criteria = snapshot(Path(args.edition), dest / 'regrade-edition')
+    criteria_dir = dest / ('regrade-edition-' + uuid.uuid4().hex)
+    criteria = snapshot(Path(args.edition), criteria_dir)
     assessment = {'scoring_revision': args.scoring_revision, 'criteria': criteria}
-    edition = read(dest / 'regrade-edition/edition.json')
+    edition = read(criteria_dir / 'edition.json')
     cases = {c['id']: c for c in edition['cases']}
     stamp = str(time.time_ns())
     sources = [dest] + ([dest / 'baseline'] if (dest / 'baseline').exists() else [])
@@ -434,7 +440,7 @@ def regrade(args):
                 if not (directory / 'observation.json').exists():
                     continue
                 response = subprocess.run(command(args.scorer) + ['--case', slot['case'],
-                    '--key', str(dest / 'regrade-edition' / case['key']),
+                    '--key', str(criteria_dir / case['key']),
                     '--observation', str(directory / 'observation.json')], capture_output=True, check=True)
                 result = json.loads(response.stdout)
                 if result['outcome'] not in OUTCOMES or not result.get('reason'):
