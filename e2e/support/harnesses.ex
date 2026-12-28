@@ -151,7 +151,8 @@ defmodule Tightbeam.E2E.Harnesses do
 
   @doc """
   Whether `harness` can run a real leg: its test credential is present and one
-  minimal request through its own CLI succeeds. Returns `{:ok, kind}`,
+  minimal request through its own CLI succeeds. An optional required kind is
+  checked before any provider probe. Returns `{:ok, kind}`,
   `{:not_run, reason}` for a missing, rejected or out-of-quota credential, or
   `{:error, reason}` when the pinned release could not be installed.
   """
