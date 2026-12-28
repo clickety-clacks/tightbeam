@@ -252,7 +252,7 @@ defmodule Tightbeam.WorkItemPlans do
   end
 
   @doc "Limit the additive plan projection to the existing work-item and source readers."
-  def scope_notice(db, %{"resource" => "work items", "payload" => payload} = notice, principal) do
+  def scope_notice(_db, %{"resource" => "work items", "payload" => payload} = notice, principal) do
     if Map.has_key?(payload, "plan") do
       readable =
         principal.is_admin or principal.kind == "session" or
@@ -261,7 +261,7 @@ defmodule Tightbeam.WorkItemPlans do
 
       payload =
         if readable,
-          do: Map.update!(payload, "plan", &scope_plan(db, &1, principal)),
+          do: Map.update!(payload, "plan", &redact_plan_descriptions/1),
           else: Map.delete(payload, "plan")
 
       Map.put(notice, "payload", payload)
@@ -272,73 +272,23 @@ defmodule Tightbeam.WorkItemPlans do
 
   def scope_notice(_db, notice, _principal), do: notice
 
-  def scope_rows(db, rows, principal), do: Enum.map(rows, &scope_item(db, &1, principal))
-  def scope_item(_db, item, nil), do: item
+  defp redact_plan_descriptions(nil), do: nil
 
-  def scope_item(db, item, principal) do
-    key = if Map.has_key?(item, :plan), do: :plan, else: "plan"
-    owner = item[:ownerUserId] || item[:owner_user_id] || item["ownerUserId"]
-
-    cond do
-      not Map.has_key?(item, key) ->
-        item
-
-      principal.is_admin or principal.kind == "session" or
-          (principal.kind == "user" and is_binary(principal.id) and owner == principal.id) ->
-        Map.update!(item, key, &scope_plan(db, &1, principal))
-
-      true ->
-        Map.delete(item, key)
-    end
-  end
-
-  def reader(db, {:user, id}) do
-    user = Tightbeam.Devices.user(db, id)
-    %{kind: "user", id: id, is_admin: not is_nil(user) and user.is_admin}
-  end
-
-  def reader(_db, {kind, id}),
-    do: %{kind: Atom.to_string(kind), id: id, is_admin: kind == :process}
-
-  defp scope_plan(_db, nil, _principal), do: nil
-
-  defp scope_plan(db, plan, principal) do
+  defp redact_plan_descriptions(plan) do
     Map.update!(plan, "steps", fn steps ->
       Enum.map(steps, fn step ->
         Map.update!(step, "confirmations", fn confirmations ->
           Enum.map(confirmations, fn confirmation ->
-            if source_visible?(db, confirmation, principal) do
-              confirmation
-            else
-              Map.merge(confirmation, %{
-                "confirmedBySession" => nil,
-                "confirmedByUser" => nil,
-                "confirmedByProcess" => nil,
-                "summary" => nil
-              })
-            end
+            Map.merge(confirmation, %{
+              "confirmedBySession" => nil,
+              "confirmedByUser" => nil,
+              "confirmedByProcess" => nil,
+              "summary" => nil
+            })
           end)
         end)
       end)
     end)
-  end
-
-  defp source_visible?(nil, _ref, _principal), do: false
-
-  defp source_visible?(db, ref, principal) do
-    {resource, row} =
-      case ref["sourceType"] do
-        "attest" ->
-          {"attests", Tightbeam.StateResources.query_attest(db, ref["sourceId"])}
-
-        "conditionFact" ->
-          {"condition facts", Tightbeam.StateResources.query_condition_fact(db, ref["sourceId"])}
-
-        "decisionRequest" ->
-          {"decision requests", Tightbeam.Escalation.raw_by_id(db, ref["sourceId"])}
-      end
-
-    Tightbeam.StateVisibility.core_detail_visible?(db, resource, row, principal)
   end
 
   defp project(_, _, nil), do: nil

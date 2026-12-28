@@ -1792,10 +1792,10 @@ defmodule Tightbeam.WorkItems do
           |> Enum.map(&work_item/1)
           |> then(&WorkItemSummary.attach_handler_rows(txn, &1))
           |> then(
-            &Tightbeam.WorkItemPlans.scope_rows(
+            &StateResources.scope_work_item_plan_rows(
               txn,
               &1,
-              Tightbeam.WorkItemPlans.reader(txn, call.principal)
+              StateResources.work_item_plan_reader(txn, call.principal)
             )
           )
           |> Enum.map(&public_summary/1)
@@ -2118,10 +2118,10 @@ defmodule Tightbeam.WorkItems do
     item
     |> then(&WorkItemSummary.attach_handler_row(db, &1))
     |> then(
-      &Tightbeam.WorkItemPlans.scope_item(
+      &StateResources.scope_work_item_plan(
         db,
         &1,
-        Tightbeam.WorkItemPlans.reader(db, call.principal)
+        StateResources.work_item_plan_reader(db, call.principal)
       )
     )
     |> public_summary()
@@ -2131,10 +2131,10 @@ defmodule Tightbeam.WorkItems do
     item
     |> then(&WorkItemSummary.attach_handler_row(db, &1))
     |> then(
-      &Tightbeam.WorkItemPlans.scope_item(
+      &StateResources.scope_work_item_plan(
         db,
         &1,
-        Tightbeam.WorkItemPlans.reader(db, call.principal)
+        StateResources.work_item_plan_reader(db, call.principal)
       )
     )
     |> public_detail_work_item()

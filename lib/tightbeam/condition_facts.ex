@@ -90,7 +90,7 @@ defmodule Tightbeam.ConditionFacts do
 
   @provenance_ddl """
   CREATE TABLE condition_fact_provenance (
-    factId INTEGER PRIMARY KEY REFERENCES condition_facts(id),
+    factId INTEGER PRIMARY KEY REFERENCES condition_facts(id) ON DELETE CASCADE,
     actorKind TEXT NOT NULL CHECK(actorKind IN ('session','user','process','substrate')),
     actorId TEXT NOT NULL
   )
