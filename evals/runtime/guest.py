@@ -96,7 +96,9 @@ env_key = "FAKE_MODEL_API_KEY"
 requires_openai_auth = false
 supports_websockets = false
 ''' % json.dumps(model))
-        self.cli_token = "tbc_" + secrets.token_urlsafe(24)
+        # A recognizable prefix lets the isolated journey detect accidental
+        # exposure without recording the randomly generated control credential.
+        self.cli_token = "tbc_eval_control_" + secrets.token_urlsafe(24)
         (self.base / "gateway.json").write_text(json.dumps({"cliToken": self.cli_token}))
         (self.base / "gateway.json").chmod(0o600)
         (self.work / "home").mkdir()
