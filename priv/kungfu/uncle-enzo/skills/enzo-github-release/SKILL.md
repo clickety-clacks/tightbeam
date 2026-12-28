@@ -67,28 +67,25 @@ windows. Separate old-build and new-build requests; a mixed average cannot
 establish recovery. Report a partial rollout’s tested group and leave wider
 recovery open. Improvement alone does not establish causation.
 
-### Chat: scroll stays above Latest
+### Example: a UI position regression
 
-Use a designated long, quiet test conversation in a separate test organization
-on the affected Chat service. Scrolling can advance read position. Use the same
-standalone web route, browser and viewport for baseline and target measurements.
-Do not run the full test driver against the deployment: it starts a scratch
-system and posts messages. Reuse only the gesture and measurement from
-[the released scroll check](https://github.com/clickety-clacks/tightbeam-chat/blob/956c0fdf944b1a73388f70e148a1cb86e8d85da1/scripts/compat/scroll.mjs#L146-L195).
+Use a designated test conversation, account or page in a separate test
+environment on the affected service, so the check does not change real users'
+state. Use the same route, browser and viewport for baseline and target
+measurements. Do not run a test driver that writes data against the deployment;
+reuse only the gesture and measurement from the project's released check.
 
 Read the server identity before and after the gesture at the configured
-`GET /__chat/version` endpoint (`product=tightbeam-chat`, `tag`,
-`sourceCommit`). Compare the page’s loaded script with the published package’s
-browser asset to detect an old tab. From rest at the bottom, scroll up 15 wheel
-steps of 10 pixels, 100 milliseconds apart. Half a second later, record how far
-up the view stayed and whether **Latest** appeared. The released check expects
-150 pixels up, within two pixels, with the button visible.
+running-version endpoint (`product`, `tag`, `sourceCommit`). Compare the page’s
+loaded script with the published package’s browser asset to detect an old tab.
+Perform the released check's gesture from its stated starting position, then
+record the measured position and visible controls it expects.
 
 A server build change during the gesture or an earlier browser asset means
-insufficient evidence for this build. A jump on the target build is
-still-present. Recovered requires a reproducing old-build baseline and a passing
-target check. Record actual measurements; a published release and version match
-alone cannot answer this question.
+insufficient evidence for this build. A failing measurement on the target build
+is still-present. Recovered requires a reproducing old-build baseline and a
+passing target check. Record actual measurements; a published release and
+version match alone cannot answer this question.
 
 ## Optional original-promise check
 
