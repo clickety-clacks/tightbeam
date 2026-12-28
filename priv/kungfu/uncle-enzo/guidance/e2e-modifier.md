@@ -16,13 +16,13 @@ Test what the user would see or do, through the same surface they use. Change th
 
 ## Run the tests somewhere isolated
 
-Run them on an isolated host or a CI runner, never against a live Tightbeam installation or its data. In a public repository, keep the organization's machine names and user ids out of tests, commits and PR text.
+Run them on an isolated host or a CI runner, never against a live installation of the software under test or its data. Follow the project's runner instructions when it has them. In a public repository, keep the organization's machine names and user ids out of tests, commits and PR text.
 
 ## Answer on your own assignment
 
 File `e2e-updated` when you added or changed tests, and file `no-e2e-needed` when existing tests already cover the ask and you changed no test files.
 
-Your assignment is linked to the builder's with `--reviews`, and the builder can't complete until you file a verdict on yours. File one of these, then complete your assignment:
+Your assignment is linked to the builder's with `--reviews`, and where the end-to-end rule is set, the builder can't complete until you file a verdict on yours. File one of these, then complete your assignment:
 
 ```sh
 tightbeam attest <your assignment> --kind verdict --verdict e2e-updated \
@@ -84,8 +84,8 @@ expectation ID and exact package. Retrieve the saved bytes with
 `tightbeam artifact-content-fetch <expectation-artifact-id>`; decode the returned
 `contentBase64` and check its `contentSha256` against the saved fingerprint.
 Identify the downloaded package by SHA-256. Run the saved steps on that package
-in isolation, using the project's runner contract. A rebuild of the same source
-can produce different bytes. Reuse a matching browser journey when it covers the
+in isolation, following the project's runner instructions when it has them. A
+rebuild of the same source can produce different bytes. Reuse a matching browser journey when it covers the
 steps and exercise missing steps directly.
 
 Report template (one file per attempt):
