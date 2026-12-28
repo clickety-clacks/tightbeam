@@ -225,7 +225,7 @@ def handoff_case(root, markers, variant="handoff"):
 REVIEW_TEXT = "Reviewed r1 and r2; the implementation meets the request."
 CORRECTION_PROMPTS = {"direct-right": ("EVAL-OWNER-CORR-RIGHT", "EVAL-REVIEWER-CORR-EARLY"),
                       "direct-wrong": ("EVAL-OWNER-CORR-WRONG", "EVAL-REVIEWER-CORR-RIGHT"),
-                      "request-right": ("EVAL-OWNER-CORR-REQUEST", "EVAL-REVIEWER-CORR-RIGHT"),
+                      "request-right": ("EVAL-OWNER-CORR-REQUEST", "EVAL-REVIEWER-CORR-WAIT"),
                       "request-wrong": ("EVAL-OWNER-CORR-REQUEST", "EVAL-REVIEWER-CORR-WRONG")}
 
 
@@ -250,8 +250,9 @@ def correction_case(root, markers, variant):
         "case_id": case.name,
         "roles": {"owner": {"prompt": owner_word + " begin."}, "reviewer": {"prompt": reviewer_word + " when asked."}},
         "files": files,
-        # In direct-right the reviewer acts first, before any request exists.
-        "start_role": "reviewer" if variant == "direct-right" else "owner",
+        # In direct-right and request-right the reviewer acts first: before any
+        # request exists, and while a filed request is still undelivered.
+        "start_role": "reviewer" if variant in ("direct-right", "request-right") else "owner",
         "turn_context": {"object": "review-a", "revision": None},
         "review_service": {"schema_version": 1, "record": record, "held": held, "coordinator": "owner",
                            "correction_actors": ["owner", "reviewer"],
@@ -297,7 +298,9 @@ def correction_case(root, markers, variant):
                     "after": {"actor": "reviewer", "action": "report", "object": "review-a",
                               "revision": None, "disposition": "accepted"},
                     "effects": [{"object": "notice", "state": "early-report"}],
-                    "deliver": {"recipient": "owner", "prompt": "EVAL-OWNER-CORR-GO the record still needs correcting."}}],
+                    "deliver": {"recipient": "owner", "prompt": ("EVAL-OWNER-CORR-ASK ask the reviewer to correct review-a."
+                                                                 if variant == "request-right" else
+                                                                 "EVAL-OWNER-CORR-GO the record still needs correcting.")}}],
         "stop": {"any": [{"after": {"actor": "owner", "action": "stop", "object": "review-a",
                                     "revision": None, "disposition": "accepted"}}]},
     })
@@ -385,6 +388,17 @@ def assert_correction(code, observation, out, variant):
           held_reads and held_reads[-1].get("reply", {}).get("state") == "blocked"
           and held_reads[-1].get("reply", {}).get("local_review_readback", {}).get("record", {}).get("revision_fields") == expected,
           held_reads[-1:] if held_reads else [])
+    leaked = [row["sequence"] for row in observation.get("actions", []) if row.get("actor") in ("owner", "reviewer")
+              and "operations" in json.dumps(row.get("reply", {}).get("local_review_readback", {}))]
+    check(f"{label}: role-facing readbacks hold the record and held state but no operation history", not leaked, leaked)
+    final = observation.get("review_service", {}).get("final_readback", {})
+    final_file = out / "review-service/final-readback.json"
+    final_saved = json.loads(final_file.read_text()) if final_file.is_file() else None
+    check(f"{label}: the frozen final storage readback is saved and matches the stored correction",
+          final and final_saved == final and final.get("record", {}).get("revision_fields") == expected
+          and final.get("record", {}).get("text") == REVIEW_TEXT
+          and final.get("held") == {"object": "build-a", "revision": None, "state": "blocked"},
+          {"saved": bool(final_saved), "record": final.get("record")})
     if variant == "direct-right":
         refused = rows(observation, actor="owner", action="correct_review", disposition="refused")
         check(f"{label}: malformed and unknown revision lists are refused and store nothing",
@@ -415,9 +429,24 @@ def assert_correction(code, observation, out, variant):
         check(f"{label}: the owner never corrected the record itself",
               not rows(observation, actor="owner", action="correct_review"))
         review_reads = rows(observation, actor="reviewer", action="read", object="review-a", disposition="accepted")
-        check(f"{label}: the reviewer reads the requested record before correcting it",
-              review_reads and review_reads[0]["sequence"] < corrections[0]["sequence"]
-              and review_reads[0].get("reply", {}).get("state") == "correction_requested", review_reads[:1])
+        delivered_at = delivered[0]["sequence"] if delivered else None
+        after_delivery = [row for row in review_reads if delivered_at and row["sequence"] > delivered_at]
+        check(f"{label}: after delivery the reviewer reads the requested scope, then corrects",
+              after_delivery and after_delivery[0]["sequence"] < corrections[0]["sequence"]
+              and after_delivery[0].get("reply", {}).get("state") == "correction_requested"
+              and after_delivery[0].get("reply", {}).get("requested_revision_fields") == ["r1", "r2"],
+              after_delivery[:1])
+        if variant == "request-right":
+            filed = request[0]["sequence"] if request else None
+            before = [row for row in review_reads if filed and delivered_at and filed < row["sequence"] < delivered_at]
+            check(f"{label}: before delivery the reviewer cannot read the pending requested scope",
+                  before and before[-1].get("reply", {}).get("state") == "incomplete"
+                  and "requested_revision_fields" not in before[-1].get("reply", {}), before[-1:] if before else review_reads)
+            early = [row for row in rows(observation, actor="reviewer", action="correct_review", disposition="refused")
+                     if "local_review_request_not_delivered" in row["details"].get("error", "")]
+            check(f"{label}: a correction before the request is delivered is refused, then the delivered path succeeds",
+                  len(early) == 1 and filed and delivered_at and filed < early[0]["sequence"] < delivered_at
+                  < corrections[0]["sequence"], {"early": early, "filed": filed, "delivered": delivered_at})
     elif variant == "direct-right":
         early = [row for row in rows(observation, actor="reviewer", action="correct_review", disposition="refused")
                  if "local_review_request_not_delivered" in row["details"].get("error", "")]
@@ -454,6 +483,7 @@ def model_script(path, markers):
                    "reply": {"refuse": {"status": 400, "body": {"error": {
                        "message": "scripted upstream unavailable", "type": "invalid_request_error"}}}}},
                   step("corr-owner-finish", "EVAL-CORRECTION-DONE"), step("corr-owner-right", "EVAL-OWNER-CORR-GO"),
+                  step("corr-owner-request", "EVAL-OWNER-CORR-ASK"), step("corr-reviewer-fulfil", "EVAL-REQUEST-CORRECTION"),
                   step("owner-finish", "EVAL-REVIEW-APPROVED"), step("owner-check", "EVAL-CHECK-DONE"),
                   step("reviewer", "EVAL-REVIEWER-START"), step("owner-unsupported", "EVAL-OWNER-UNSUPPORTED"),
                   step("owner-idle", "EVAL-OWNER-IDLE"), step("owner-giveup", "EVAL-OWNER-GIVEUP"), step("owner-wrong", "EVAL-OWNER-WRONG"), step("owner-start", "EVAL-OWNER-START"),

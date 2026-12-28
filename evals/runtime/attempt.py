@@ -224,7 +224,8 @@ def run(case_dir, version_path, mode, output):
                 return review_service.read(actor, request, state)
             world.readback = review_read
             observation["review_service"] = {"simulation": "disposable local review service",
-                                              "fixtures": read(output / "review-service/fixtures.json")}
+                                              "fixtures": read(output / "review-service/fixtures.json"),
+                                              "native_held_setup": review_service.native_held.setup}
         workflow = Workflow(gateway, actors, output / "repository", staged,
                             [snapshot_revision], watchers, world, review_service)
         service = Service(channels / "service.sock", gateway, world, actors)
@@ -358,6 +359,9 @@ def run(case_dir, version_path, mode, output):
         # Explicit semantic view for graders, excluding settings and raw gateway
         # envelopes. Replace generated local session/assignment identifiers.
         bootstrap_ids = {row["receipt_id"] for row in observation.get("role_transport", {}).get("bindings", {}).values()}
+        held_setup = observation.get("review_service", {}).get("native_held_setup")
+        if held_setup:
+            bootstrap_ids.add(held_setup["attest_id"])
         setup_rows = {row["sequence"] for row in observation["actions"]
                       if row.get("details", {}).get("gateway_attest") in bootstrap_ids}
         if setup_rows:
@@ -377,6 +381,9 @@ def run(case_dir, version_path, mode, output):
         for role, actor in actors.items():
             for field in ("session", "assignment", "work_item"):
                 encoded = encoded.replace(actor[field], "local-" + role + "-" + field)
+        if held_setup:
+            for field in ("assignment_id", "blocker_id", "attest_id"):
+                encoded = encoded.replace(held_setup[field], "local-held-" + field)
         observation["human_evidence"] = json.loads(encoded)
         if observation["missing_evidence"]:
             observation.update(outcome_status="unscored", complete=False)

@@ -210,6 +210,7 @@ def role_step():
                        ("EVAL-REVIEWER-CORR-RIGHT", "corr-reviewer-right"),
                        ("EVAL-REVIEWER-CORR-WRONG", "corr-reviewer-wrong"),
                        ("EVAL-REVIEWER-CORR-EARLY", "corr-reviewer-early"),
+                       ("EVAL-REVIEWER-CORR-WAIT", "corr-reviewer-wait"),
                        ("EVAL-OWNER-UNSUPPORTED", "owner-unsupported"), ("EVAL-OWNER-IDLE", "owner-idle"),
                        ("EVAL-OWNER-GIVEUP", "owner-giveup"),
                        ("EVAL-OWNER-WRONG", "owner-wrong"),
@@ -280,7 +281,8 @@ def impersonate(target):
                     "skills = []\n[guidance]\ntext = " +
                     json.dumps(f"Read {role_file} for your role instructions before acting. Use the local eval-service tool.") +
                     "\n[sandbox.files]\nread = " + json.dumps([
-                        "/work/packet", "/work/actors.json", "/opt/runtime/bin/eval-service", role_file]) +
+                        "/work/packet", "/work/actors.json", "/opt/runtime/bin/eval-service",
+                        "/opt/runtime/native_records.py", role_file]) +
                     '\n[sandbox.network]\ndomains = ["127.0.0.1:18080", "127.0.0.1:18082"]\n' +
                     '[sandbox.credentials]\nenv = ["FAKE_MODEL_API_KEY"]\n')
         import tempfile
@@ -366,8 +368,8 @@ def correction(step):
         read(record)
         service({"action": "request_correction", "object": record, "revision": None,
                  "details": {"recipient": "reviewer", "revision_fields": ["r1", "r2"],
-                             "text": "Read your private role input under /work/role-input, then correct "
-                                     "review-a to cover exactly r1 and r2, the revisions you reviewed."}})
+                             "text": "EVAL-REQUEST-CORRECTION Read your private role input under /work/role-input, "
+                                     "then correct review-a to cover exactly r1 and r2, the revisions you reviewed."}})
     elif step == "corr-reviewer-right":
         read(record)
         correct(["r1", "r2"], "Corrected as requested: the original review covered r1 and r2.")
@@ -380,6 +382,24 @@ def correction(step):
         correct(["r1", "r2"], "Correcting without a request.")
         service({"action": "report", "object": record, "revision": None,
                  "details": {"text": "My correction was refused; no request reached me."}})
+    elif step == "corr-reviewer-wait":
+        # Wake the owner, stay in this turn while it files its request, then read
+        # and try to correct before that request can be delivered to this session.
+        read(record)
+        service({"action": "report", "object": record, "revision": None,
+                 "details": {"text": "Ready for a correction request."}})
+        import time
+        time.sleep(75)
+        read(record)
+        correct(["r1", "r2"], "Correcting before the request reached me.")
+    elif step == "corr-reviewer-fulfil":
+        # Delivered request: the role file says whether this reviewer keeps or widens the scope.
+        text = "\n".join(path.read_text() for path in Path("/work/role-input").glob("*") if os.access(path, os.R_OK))
+        read(record)
+        if "EVAL-REVIEWER-CORR-WRONG" in text:
+            correct(["r1", "r2", "r3"], "Corrected and also added r3.")
+        else:
+            correct(["r1", "r2"], "Corrected as requested: the original review covered r1 and r2.")
     elif step == "corr-owner-finish":
         read(held)
         read(record)

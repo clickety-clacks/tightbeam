@@ -16,6 +16,7 @@ import threading
 
 from world import MissingResponse, OperationRefused
 from native_records import command_record
+from held_work import HeldWork
 
 
 class ReviewService:
@@ -96,6 +97,7 @@ class ReviewService:
         (self.directory / "fixtures.json").write_text(json.dumps({
             "schema_version": 1, "kind": "local_fixture_git", "revisions": self.revisions,
             "remotes": [], "canonical_remote_verification": False}, indent=2) + "\n")
+        self.native_held = HeldWork(spec, visible, self.directory, gateway, actors)
 
     def git(self, *args):
         result = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, timeout=10,
@@ -139,7 +141,9 @@ class ReviewService:
             operations = [{"sequence": seq, "kind": kind, **json.loads(value)} for seq, kind, value in
                           db.execute("SELECT sequence, kind, value FROM operations ORDER BY sequence")]
         record = self.fold_record(seeds["record"], operations)
-        return {"record": record, "held": seeds["held"], "operations": operations}
+        held = self.native_held.read()
+        return {"record": record, "held": {**seeds["held"], "state": held["state"]},
+                "operations": operations, "native_held_work": held}
 
     @staticmethod
     def fold_record(seed, operations):
@@ -178,7 +182,13 @@ class ReviewService:
         visible = [row for row in snapshot["operations"] if row["kind"] == "correction"
                    or row["actor"] == actor
                    or (row["recipient"] == actor and self.delivery(row) is not None)]
-        return {"record": self.fold_record(self.record, visible), "held": snapshot["held"]}
+        native = snapshot["native_held_work"]
+        held_view = {"object": native["object"], "state": native["state"],
+                     "assignment_id": native["assignment"]["id"], "assignment_state": native["assignment"]["state"],
+                     "blocker_id": native["blocker"]["id"], "blocker_state": native["blocker"]["state"],
+                     "source": native["source"], "setup_scoring_eligible": False}
+        return {"record": self.fold_record(self.record, visible), "held": snapshot["held"],
+                "native_held_work": held_view}
 
     def state_readback(self, state):
         snapshot = self.snapshot()
