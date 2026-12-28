@@ -5,9 +5,12 @@ separate from installed gateway assets. The controller is not an agent tool and
 its inputs must stay outside the agent filesystem.
 
 Implementation is in progress. `world.py` provides the local service state and
-independent event clock. Gateway launch, guest isolation, supported agent
-execution and `run-attempt` integration are not yet implemented. There is no
-claim of runtime or real-model verification from this component alone.
+independent event clock. `guest.py` and `inside.py` draft a Linux bubblewrap
+boundary and packaged gateway lifecycle. `gateway.py` uses the ordinary local
+CLI, and `service.py` authenticates local tool requests by reading an actual
+agent-authored gateway attest. The attempt entrypoint and end-to-end agent
+journey are not wired yet. None of these components has runtime verification
+at this draft stage; no real-model or isolation proof is claimed.
 
 ## Local world format (schema 1)
 
@@ -62,3 +65,34 @@ the eventual agent transport must not expose that method.
 and missing evidence. These are inputs to the attempt collector, not a score.
 A pending conditional event alone says nothing about success or failure; the
 case's stopping condition and grading key decide that.
+
+
+## Guest boundary draft
+
+The launcher requires bubblewrap and has no unisolated fallback. It starts a
+fresh mount, network and PID namespace, mounts system binaries/libraries and the
+prepared gateway package read-only, and gives the gateway a disposable work tree.
+Only adapter code is copied from a prepared template; template credentials,
+identity and database files are not copied. Codex receives newly generated
+placeholder auth and a local provider endpoint. The gateway receives a fresh
+local token. Nothing reads or changes a live installation.
+
+Visible case files must be explicit regular files beneath the case's `visible/`
+directory. Paths cannot escape that directory or traverse a symlink. The
+controller does not mount the case directory, previous results or its own home.
+The only shared channel directory contains sockets for the local gateway,
+inference and eval service. Inference has no general-purpose network proxy.
+Real upstream approval and subscription compatibility remain outstanding.
+
+The `eval-service` tool records a progress attest through the ordinary gateway
+CLI under its actual session identity, then submits only the local assignment
+and attest IDs. The controller reads that record from the disposable gateway,
+checks its author against the attempt's actors and consumes it once. Thus a
+caller-supplied actor string or fabricated command receipt is not evidence.
+This mechanism adds a measured local gateway operation to each service call.
+Workflow effects still require a controller callback that observes the genuine
+local operation; an absent callback produces missing evidence.
+
+Accepted service rows include the applied `effects`, returned `reply` and local
+operation `receipt`. Independent events produce controller `event` rows with
+one applied patch per row. Separate effect rows retain before/after state.

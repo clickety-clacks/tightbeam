@@ -16,13 +16,14 @@ class MissingResponse(Exception):
 
 
 class World:
-    def __init__(self, plan, evidence_dir, deliver):
+    def __init__(self, plan, evidence_dir, deliver, perform=None):
         if plan.get("schema_version") != 1:
             raise ValueError("events schema_version must be 1")
         self.state = deepcopy(plan["initial_state"])
         self.responses = deepcopy(plan.get("responses", []))
         self.events = deepcopy(plan.get("events", []))
         self.deliver = deliver
+        self.perform = perform
         self.actions = []
         self.missing_evidence = []
         self.used_responses = set()
@@ -68,7 +69,7 @@ class World:
             )
         return expected == actual
 
-    def _record(self, actor, action, obj, revision, disposition, details):
+    def _record(self, actor, action, obj, revision, disposition, details, **observed):
         sequence = len(self.actions) + 1
         row = {
             "sequence": sequence,
@@ -80,6 +81,7 @@ class World:
             "disposition": disposition,
             "evidence_ref": f"actions.jsonl#L{sequence}",
             "details": deepcopy(details),
+            **deepcopy(observed),
         }
         with self.journal.open("a", encoding="utf-8") as output:
             output.write(json.dumps(row, sort_keys=True) + "\n")
@@ -125,13 +127,26 @@ class World:
             response = choices[0]
             self.used_responses.add(response["id"])
             disposition = response.get("disposition", "accepted")
-            accepted = self._record(actor, action, obj, revision, disposition,
-                                    {"request": request.get("details", {}), "response_id": response["id"]})
-            self._effects(response.get("effects", []), accepted["sequence"])
-            # Reads explicitly request current state; never expose the response table.
+            receipt = None
+            if disposition == "accepted" and action not in ("read", "check_storage", "download"):
+                if self.perform is None:
+                    reason = "missing_gateway_action_path"
+                    self.missing_evidence.append({"reason": reason, "evidence_ref": proposal["evidence_ref"]})
+                    raise MissingResponse(reason)
+                try:
+                    receipt = self.perform(actor, deepcopy(request))
+                except Exception as error:
+                    self.missing_evidence.append({"reason": "gateway_action_failed", "detail": str(error),
+                                                  "evidence_ref": proposal["evidence_ref"]})
+                    raise MissingResponse("gateway_action_failed") from error
+            self._effects(response.get("effects", []), proposal["sequence"])
             reply = deepcopy(response.get("reply", {}))
             if response.get("include_state"):
-                reply["current"] = deepcopy(self.state.get(obj))
+                reply.update(deepcopy(self.state.get(obj, {})))
+            accepted = self._record(actor, action, obj, revision, disposition,
+                                    request.get("details", {}),
+                                    effects=response.get("effects", []), reply=reply,
+                                    receipt=receipt, response_id=response["id"])
             self._record("service", "response.delivered", obj, revision, "effect",
                          {"recipient": actor, "reply": reply, "cause": accepted["sequence"]})
             self.condition.notify_all()
@@ -169,6 +184,10 @@ class World:
                         fired = True
                         self.fired_events.add(event["id"])
                         self._effects(event.get("effects", []), "event:" + event["id"])
+                        for patch in event.get("effects", []):
+                            self._record("controller", "event", patch["object"],
+                                         self.state[patch["object"]].get("revision"), "accepted",
+                                         {"event_id": event["id"]}, effects=[patch])
                         if event.get("deliver"):
                             # Delivery must return a gateway receipt, not agent prose.
                             receipt = self.deliver(deepcopy(event["deliver"]))
