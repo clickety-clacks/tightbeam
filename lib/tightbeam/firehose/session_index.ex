@@ -23,7 +23,7 @@ defmodule Tightbeam.Firehose.SessionIndex do
     {:ok, items} = DB.query(db,
       @item_sql, [])
     {:ok, decisions} = DB.query(db,
-      "SELECT id, raiserSessionKey, expecterSessionKey, currentRaiserSessionKey, currentExpecterSessionKey, ruledViaSessionKey FROM decision_requests", [])
+      "SELECT id, COALESCE(currentRaiserSessionKey,raiserSessionKey), COALESCE(currentExpecterSessionKey,expecterSessionKey), ruledViaSessionKey FROM decision_requests", [])
     %__MODULE__{
       decisions: Map.new(decisions, fn [id | keys] -> {id, keys} end),
       parents: Map.new(parents, fn [key, parent] -> {key, parent} end),
@@ -70,7 +70,8 @@ defmodule Tightbeam.Firehose.SessionIndex do
   # Used on canonical transaction rows before the lifecycle observation, which
   # may intentionally have a user-only delivery audience (operator decisions).
   def decision_participants(row) do
-    Enum.map(~w(raiser_session_key expecter_session_key current_raiser_session_key current_expecter_session_key ruled_via_session_key)a, &Map.get(row, &1))
+    [row[:current_raiser_session_key] || row[:raiser_session_key],
+      row[:current_expecter_session_key] || row[:expecter_session_key], row[:ruled_via_session_key]]
   end
 
   # Only fields whose contract denotes a session participate. User IDs, roles,

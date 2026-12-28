@@ -2655,8 +2655,6 @@ defmodule Tightbeam.Escalation do
   @spec publish_decision_transition_in_txn(Txn.t(), map() | nil, map(), term()) :: map()
   def publish_decision_transition_in_txn(%Txn{} = txn, before, after_row, hub \\ Hub, call \\ %{}) do
     after_row = request_in_txn(txn, after_row.id)
-    Txn.handoff(txn, hub, {:decision_participants, after_row.id,
-      Tightbeam.Firehose.SessionIndex.decision_participants(after_row)})
     publish_lifecycle_transition_in_txn(txn, before, after_row, hub, call)
 
     if before && before.status == "open" && after_row.status != "open" do
@@ -2703,6 +2701,8 @@ defmodule Tightbeam.Escalation do
   end
 
   defp publish_lifecycle_transition_in_txn(txn, before, request, hub \\ Hub, call \\ %{}) do
+    Txn.handoff(txn, hub, {:decision_participants, request.id,
+      Tightbeam.Firehose.SessionIndex.decision_participants(request)})
     file_lifecycle_fact_in_txn(txn, before, request, call)
 
     if is_nil(before) or before.status != request.status or
@@ -2858,6 +2858,8 @@ defmodule Tightbeam.Escalation do
   def publish_wait_source_in_txn(_txn, %{context: %{"sourceUnavailable" => true}}), do: :ok
 
   def publish_wait_source_in_txn(txn, request) do
+    Txn.handoff(txn, Hub, {:decision_participants, request.id,
+      Tightbeam.Firehose.SessionIndex.decision_participants(request)})
     Tightbeam.WaitLinks.publish_source_change_in_txn(
       txn,
       if(is_map(request.context), do: request.context["workItemId"], else: nil),

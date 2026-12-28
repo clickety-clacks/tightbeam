@@ -232,6 +232,10 @@ defmodule Tightbeam.SessionCustodyTransfer do
       [target, source]
     )
 
+    Enum.each(Enum.uniq(selected.holders ++ selected.openers), fn assignment_id ->
+      Tightbeam.Firehose.SessionIndex.capture_in_txn(txn, "assignment.opened", %{id: assignment_id}, %{}, Tightbeam.Firehose.Hub)
+    end)
+
     update_ids!(
       txn,
       selected.raisers,
