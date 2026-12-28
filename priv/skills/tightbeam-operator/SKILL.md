@@ -150,7 +150,10 @@ process and out of command arguments, logs, and output.
 
 The example watches new-message notices across sessions visible to the client.
 `classes` matches class prefixes. Add `sessionKey`, `workItemId`, `origin`,
-`principal`, or `archetype` to narrow the feed. Filters do not widen access.
+`principal`, `archetype`, or `sessionSubtree` to narrow the feed.
+`sessionSubtree` names a root session and includes its descendants along current
+spawn/reparent edges, including retired sessions. It follows topology changes
+without reconnecting; `sessionKey` remains an exact-session filter. Filters do not widen access.
 Message notices identify changes. Raw Firehose has no replay. After a disconnect,
 authenticate and resubscribe first. Once the subscription is ready, buffer live
 notices and catch up separately for each watched session, using that session’s

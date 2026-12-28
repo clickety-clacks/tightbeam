@@ -64,16 +64,8 @@ defmodule Tightbeam.AssignmentOpenerAcceptance do
   end
 
   defp move!(txn, assignment_id, from, to, principal, item) do
-    Txn.q(
-      txn,
-      """
-      UPDATE assignments SET currentOpenerSessionKey=?2
-      WHERE id=?1 AND state='open' AND COALESCE(currentOpenerSessionKey,openedBySession)=?3
-      """,
-      [assignment_id, to, from]
-    )
-
-    if Txn.changes(txn) != 1, do: raise(Refusal, code: "assignment_changed", message: "retry")
+    unless Tightbeam.Assignments.move_current_opener_in_txn(txn, assignment_id, from, to),
+      do: raise(Refusal, code: "assignment_changed", message: "retry")
 
     # A cannot-proceed the retired opener was due to dispose now waits on the
     # successor, so the holder's block has someone who can release it.
@@ -84,19 +76,6 @@ defmodule Tightbeam.AssignmentOpenerAcceptance do
       WHERE assignmentId=?1 AND state='standing' AND disposerRef=?3
       """,
       [assignment_id, "session:" <> to, "session:" <> from]
-    )
-
-    # Open questions on this assignment that were waiting on the retired opener
-    # now wait on the successor. The original expecter stays on the row.
-    Txn.q(
-      txn,
-      """
-      UPDATE decision_requests
-      SET currentExpecterSessionKey=?2,rowVersion=rowVersion+1
-      WHERE assignmentId=?1 AND status='open'
-        AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?3
-      """,
-      [assignment_id, to, from]
     )
 
     # Undelivered notices about this assignment go to the successor: those still

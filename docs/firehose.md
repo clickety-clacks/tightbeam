@@ -101,3 +101,75 @@ The event has `op: "observe"` and a `payload.sourceVersion` derived from the
 gateway's completion timestamp. A successful observation advances that
 timestamp even when usage is unchanged. The event carries no provider account
 identity, upstream response, or credential data.
+
+### Session subtree subscription API
+
+Connect to `/ws/changes?protocolVersion=2`, authenticate, then send:
+
+```json
+{"type":"subscribe","subscriptionId":"tree","filters":{"sessionSubtree":"root-session-key"}}
+```
+
+`sessionSubtree` is an optional string (or null). It matches the root itself
+and transitive descendants along current spawn/reparent lineage. It combines
+with the existing filters using AND; `sessionKey` still means exact equality.
+Classes retain prefix matching. Events with no attributable session are excluded.
+Session, message, tool-call and turn notices use only their authoritative
+session reference: a shared work item or an opener in another subtree does
+not widen the event subject. Assignment,
+work item and decision notices use their own session participants, recovered
+by their own resource ID when necessary. Shared work never widens another
+assignment’s participants. Assignment and breathing observations recover assignment participants; decision
+observations recover decision participants. Decision participants are indexed from
+the canonical committed request before its lifecycle notice; its delivery
+audience does not determine attribution. An organizational role or implicit user ownership does
+not create a descendant relationship. Existing access and selected-session
+requirements apply unchanged.
+
+An open subscription follows committed spawns, explicit reparenting, custody
+transfers and retirement parent moves without reconnecting. Retired rows retain
+their ancestry. An active child moved away during retirement follows its new
+parent. The new filter is live-only, with the same reconnect/rebuild requirements
+as the stream; it does not introduce a subtree snapshot or replay endpoint.
+
+The Hub bootstraps persistent in-memory maps before accepting subscriptions,
+including retired sessions. Canonical session mutations enqueue a parent-edge
+update before their state notice in the same post-commit outbox. The database
+owner sends committed handoffs in order before replying to the mutation;
+rollback sends neither. Thus the spawn/reparent notice and subsequent notices
+see the updated edge even when no socket was open at mutation time. Matching
+per subscriber walks parent pointers in O(depth), with no database reads or
+cross-process lookup. Resource attribution snapshots come from the same canonical database fields
+at bootstrap and inside committing mutations, including current assignment
+openers and work-item delivery owners omitted from public projections. These
+mutation-time snapshots are queued before publication; Hub fan-out performs
+no database queries. Canonical assignment writers own opener and custody
+moves, with the custody writer supplied by gateway composition; the
+publication layer constructs these index handoffs rather than the domain
+mutation code. Assignment changes also refresh their work item’s holders.
+`test/firehose_subtree_test.exs` contains a reproducible fan-out workload with
+10,000 session edges, a 65-edge path, 128 draining subscriber processes and
+500 realistic message notices per mode. It compares no-subtree subscriptions
+with matching and non-matching subtree subscriptions, reporting p50/p99 and
+total Hub publication time including a synchronous completion barrier. A
+separate synthetic SQLite fixture times bootstrap over 10,000 sessions and
+checks that boot and live resource attribution agree. On an isolated Ubuntu 24.04 guest with 2 vCPU, 4096 MiB RAM and two BEAM
+schedulers (Elixir 1.19.5 / OTP 28.5), revision
+`b2c72d0452c8d65bb6a99a1866a00505d93673de` (built after formatting) measured:
+
+| Subscription mode | p50 per publication | p99 per publication | Total, 500 publications |
+| --- | ---: | ---: | ---: |
+| Class filter baseline | 1.661 ms | 2.053 ms | 833.182 ms |
+| Matching subtree | 2.490 ms | 3.309 ms | 1265.805 ms |
+| Excluded subtree | 0.708 ms | 0.812 ms | 357.789 ms |
+
+Baseline and hit each emit 64,000 frames; miss emits none. Each notice carries
+about 1 KiB of transcript text. These numbers include Hub matching, frame
+construction, sends and a synchronous completion barrier, but exclude socket
+JSON encoding and network transit. Bootstrap took 34.793 ms for the synthetic
+10,000-session fixture, which has one assignment, work item and decision and
+empty reparent/move histories; this boot figure is not a production database
+estimate. This is one run, not a latency guarantee. The focused source suite
+passed 53 tests, including live-versus-bootstrap parity after opener
+acceptance. The measured compiled source is the formatted production tree
+published with this change; subsequent documentation edits do not affect it.

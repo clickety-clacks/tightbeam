@@ -2701,6 +2701,8 @@ defmodule Tightbeam.Escalation do
   end
 
   defp publish_lifecycle_transition_in_txn(txn, before, request, hub \\ Hub, call \\ %{}) do
+    Publisher.decision_participants_in_txn(txn, request, hub)
+
     file_lifecycle_fact_in_txn(txn, before, request, call)
 
     if is_nil(before) or before.status != request.status or
@@ -2738,7 +2740,12 @@ defmodule Tightbeam.Escalation do
 
   @briefing_content_fields ~w(question concise_ask options deadline_at)a
 
-  defp file_lifecycle_fact_in_txn(txn, %{id: id, status: "open"} = before, %{id: id} = request, call) do
+  defp file_lifecycle_fact_in_txn(
+         txn,
+         %{id: id, status: "open"} = before,
+         %{id: id} = request,
+         call
+       ) do
     transition =
       case request.status do
         "open" ->
@@ -2852,10 +2859,39 @@ defmodule Tightbeam.Escalation do
   end
 
   @doc false
+  def move_assignment_expecter_in_txn(txn, assignment_id, from, to) do
+    ids =
+      Txn.q(
+        txn,
+        """
+        SELECT id FROM decision_requests WHERE assignmentId=?1 AND status='open'
+          AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?2
+        """,
+        [assignment_id, from]
+      )
+
+    Txn.q(
+      txn,
+      """
+      UPDATE decision_requests SET currentExpecterSessionKey=?2,rowVersion=rowVersion+1
+      WHERE assignmentId=?1 AND status='open'
+        AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?3
+      """,
+      [assignment_id, to, from]
+    )
+
+    Enum.each(ids, fn [id] ->
+      Publisher.decision_participants_in_txn(txn, raw_by_id_in_txn(txn, id))
+    end)
+  end
+
+  @doc false
   # A failed rail source lookup must remain reportable without repeating it.
   def publish_wait_source_in_txn(_txn, %{context: %{"sourceUnavailable" => true}}), do: :ok
 
   def publish_wait_source_in_txn(txn, request) do
+    Publisher.decision_participants_in_txn(txn, request)
+
     Tightbeam.WaitLinks.publish_source_change_in_txn(
       txn,
       if(is_map(request.context), do: request.context["workItemId"], else: nil),

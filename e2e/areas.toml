@@ -58,6 +58,7 @@ paths = [
 [area.streams]
 paths = [
   "lib/tightbeam/wire/**",
+  "lib/tightbeam/firehose/**",
   "lib/tightbeam/session_store.ex",
   "lib/tightbeam/retirements.ex",
   "lib/tightbeam/projection.ex",

@@ -127,7 +127,22 @@ defmodule Tightbeam.AssignmentOpenerAcceptanceTest do
     # The holder reports a block that still names the retired opener.
     blocked_wake = standing_cannot_proceed(ctx.db, "asg_one", "opener")
 
+    hub = start_supervised!({Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub, db: ctx.db})
+    before_index = :sys.get_state(hub).sessions
+    assert "opener" in before_index.assignments["asg_one"]
+    assert "opener" in before_index.decisions["dr_blocked"]
+
     result = accept(ctx.db, {:session, "delivery"}, %{assignment_id: "asg_one"})
+
+    Tightbeam.Firehose.Hub.sequence(hub, self())
+    live_index = :sys.get_state(hub).sessions
+    boot_index = Tightbeam.Firehose.SessionIndex.load(ctx.db)
+    assert live_index.assignments == boot_index.assignments
+    assert live_index.decisions == boot_index.decisions
+    assert "delivery" in live_index.assignments["asg_one"]
+    refute "opener" in live_index.assignments["asg_one"]
+    assert "delivery" in live_index.decisions["dr_blocked"]
+    refute "opener" in live_index.decisions["dr_blocked"]
 
     assert result["changed"] == true
     assert result["state"] == "open"
