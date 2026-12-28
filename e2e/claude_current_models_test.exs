@@ -2,8 +2,15 @@ defmodule Tightbeam.E2E.ClaudeCurrentModelsTest do
   # The newest Claude models must run in Tightbeam: on the real Claude leg, the
   # provider's live catalog lists each one with its efforts and context, and a
   # session spawned on it with an effort answers a turn that Claude Code sent
-  # to that exact model. Only `full` runs real legs.
-  use Tightbeam.E2E.Case, area: "core", source: "real", harnesses: ["claude"]
+  # to that exact model. Run explicitly with `real:claude:current-models`.
+  use ExUnit.Case,
+    async: true,
+    parameterize: Tightbeam.E2E.real_selection_parameters("claude:current-models", ["claude"])
+
+  import Tightbeam.E2E.Case
+
+  @moduletag area: "core"
+  @moduletag real_selection: "real:claude:current-models"
 
   alias Tightbeam.ClientE2E.Substrate
   alias Tightbeam.E2E.Accounts
