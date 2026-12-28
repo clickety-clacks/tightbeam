@@ -86,9 +86,9 @@ Options:
   `candidate:` and `tag:` packages are release evidence; the result says so
   for the others.
 - `--select` — `full`, `major`, `flag:<name>`, `targeted` or
-  `real:claude:steer-current-turn`. The last runs one journey only: a real
-  Claude turn, on the test credential, that a person steers; it passes only if
-  the steered instruction takes effect in that same turn. Only the Claude leg
+  `real:codex:steer-current-turn`. The last runs one journey only: a real
+  Codex turn, on the test credential, that a person steers; it passes only if
+  the steered instruction takes effect in that same turn. Only the Codex leg
   is prepared and only that journey runs. It is never part of `full`. A missing
   credential or a journey that did not run leaves the run `incomplete` (exit
   3), which the workflow shows as a warning, not a pass; read
@@ -478,8 +478,9 @@ the map.
   published meanwhile. Checks are forced by starting the sentinel; its hourly
   repeat is not covered. It runs on the Claude leg only.
 - **steer-current-turn**: a person steers a message into the turn Main is
-  running, while its shell command waits, on both legs, sending it as Chat
-  does (the operator bearer with `asUser`). Session status must report steering supported and the
+  running, while its shell command waits, on the Codex leg (Codex is the one
+  harness that steers), sending it as Chat does (the operator bearer with
+  `asUser`). Session status must report steering supported and the
   running turn; a steer must return its receipt for that turn and arrive on the
   Firehose as a `message.created` upsert in that turn, a text steer and a
   picture-only steer both. The model must be given both in the same turn, which
@@ -488,11 +489,15 @@ the map.
   reused ID with other text, an ordinary post reusing a steer's IDs, a wrong
   turn and an ended turn are refused, and none of these reach the model. The
   IDs of a steer refused for a wrong turn may be used again. Steered messages
-  carry the same sender as the person's ordinary post. The transcript must hold each steered message
-  once, in its turn. An OpenCode agent must report steering unsupported and
-  refuse a steer, with or without a picture, leaving its turn and the message
+  carry the same sender as the person's ordinary post. The transcript must
+  hold each steered message once, in its turn. A steer sent while the final
+  answer streams, with no tool call after it, must reach the model before that
+  turn ends or be refused and never reach it, and the next turn must not take
+  it in. On the Claude leg, and for an OpenCode agent, session status must
+  report steering unsupported and a steer, with or without a picture, must be
+  refused with nothing reaching the model, leaving the turn and the message
   waiting behind it unchanged. Chat's stop-then-send fallback is not driven.
-  `--select real:claude:steer-current-turn` instead runs only a real Claude
+  `--select real:codex:steer-current-turn` instead runs only a real Codex
   turn that must follow an instruction steered into it.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no

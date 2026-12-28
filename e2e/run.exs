@@ -43,7 +43,7 @@ defmodule Tightbeam.E2E.Runner do
     if rest != [] or invalid != [] or is_nil(opts[:package]) or is_nil(opts[:select]) do
       usage(
         "usage: scripts/e2e.sh --package <candidate:RUN_ID|tag:vX.Y.Z+N|file:PATH.tgz|build:GIT_SHA> " <>
-          "--select <full|major|flag:NAME|targeted|real:claude:steer-current-turn> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
+          "--select <full|major|flag:NAME|targeted|real:codex:steer-current-turn> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
           if(invalid != [] or rest != [],
             do: " (unrecognized: #{inspect(invalid ++ rest)})",
             else: ""
@@ -119,10 +119,10 @@ defmodule Tightbeam.E2E.Runner do
 
     IO.puts("e2e: selection #{selection.kind} areas #{Enum.join(selection.areas, ",")}")
 
-    # The real-provider steer selection prepares and runs the Claude leg alone.
+    # The real-provider steer selection prepares and runs the Codex leg alone.
     harnesses =
       if selection.kind == "real",
-        do: Enum.filter(Harnesses.resolve(), &(&1.name == "claude")),
+        do: Enum.filter(Harnesses.resolve(), &(&1.name == "codex")),
         else: Harnesses.resolve()
 
     # Scripted legs are the default for every area. Real signed-in legs run

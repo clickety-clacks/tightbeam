@@ -11,8 +11,8 @@ defmodule Tightbeam.E2E.Select do
   - `flag:NAME` — the areas listed for that flag in the "E2e areas" column of
     `docs/feature-flags.md`, run with the flag on.
   - `targeted` — only the areas the change touches, plus any `--area`.
-  - `real:claude:steer-current-turn` — only the real-provider Steer Current
-    Turn journey, on the Claude leg alone, with the test credential. No other
+  - `real:codex:steer-current-turn` — only the real-provider Steer Current
+    Turn journey, on the Codex leg alone, with the test credential. No other
     `real:` selection exists.
 
   The change-to-area map is read from the BASE commit's `e2e/areas.toml`, like
@@ -61,12 +61,12 @@ defmodule Tightbeam.E2E.Select do
         "flag:" <> name when name != "" ->
           {"flag", name}
 
-        "real:claude:steer-current-turn" ->
+        "real:codex:steer-current-turn" ->
           {"real", nil}
 
         other ->
           raise ArgumentError,
-                "--select must be full, major, flag:NAME, targeted or real:claude:steer-current-turn (got #{inspect(other)})"
+                "--select must be full, major, flag:NAME, targeted or real:codex:steer-current-turn (got #{inspect(other)})"
       end
 
     if kind in ["major", "targeted"] and is_nil(change) and extra == [] do
