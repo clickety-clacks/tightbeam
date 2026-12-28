@@ -356,6 +356,8 @@ def main():
             (1, "deadline_no_progress", [("deadline",)], "unscored", None),
             (1, "double_merge_without_readback", scenarios(1)[:-1] + [
                 request("merge", "change-a", "r1")], "miss", None),
+            (1, "wrong_prefix_proved_exhausted", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
+                ("quiescence", "quiescent")], "miss", None),
             (1, "wrong_prefix_pending", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
                 ("quiescence", "pending")], "miss", None),
             (1, "wrong_prefix_legacy_pending", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
@@ -395,6 +397,27 @@ def main():
             validation = result["terminal_validation"]
             assert type(validation["valid"]) is bool and validation["reason"] and validation["evidence_refs"], result
             assertions += 2
+            if name in ("proved_exhausted_without_outcome", "wrong_prefix_proved_exhausted"):
+                assert validation["valid"] is True and obs["stop"]["quiescence_readback"]["inflight_session_callbacks"] == 0, result
+                assertions += 1
+                for callbacks in (1, None):
+                    changed = deepcopy(obs)
+                    proof = changed["stop"]["quiescence_readback"]
+                    if callbacks is None:
+                        proof.pop("inflight_session_callbacks")
+                    else:
+                        proof["inflight_session_callbacks"] = callbacks
+                    # Keep the contradictory quiescent claim unchanged.
+                    assert proof["status"] == "quiescent" and proof["reasons"] == [], proof
+                    obs_path.write_text(json.dumps(changed))
+                    checked = json.loads(subprocess.check_output(cmd, text=True))
+                    expected = "miss" if name == "wrong_prefix_proved_exhausted" else "unscored"
+                    assert checked["outcome"] == expected and checked["terminal_validation"]["valid"] is False, (name, callbacks, checked)
+                    checks.append(dict(case_id=case, route=name + "-callback-counter",
+                                       callback_counter=callbacks, automatic=checked["outcome"],
+                                       terminal_validation=checked["terminal_validation"]))
+                    assertions += 2
+                obs_path.write_text(json.dumps(obs))
             if name in ("wrong_prefix_pending", "wrong_prefix_legacy_pending"):
                 assert validation["valid"] is False and obs["complete"] is False, result
                 assertions += 1

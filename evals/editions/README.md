@@ -74,9 +74,11 @@ defined in the shared contract. Its status must be quiescent, its snapshots
 present, and its pending-work and failure fields empty. The runtime collector
 checks freshness and generation stability across actual readbacks; the scorer
 checks the retained envelope and reported terminal values, including zero
-inflight_session_callbacks, not independent
-access to the gateway snapshots. A bare
-label or healthy process does not establish exhaustion. In the cancellation case,
+inflight_session_callbacks, not independent access to the gateway snapshots.
+A historical readback without the captured callback counter stays unverified;
+never treat its absence as zero. Preserve original bytes and regrade only from
+authoritative saved readbacks that establish the missing condition. A bare label
+or healthy process does not establish exhaustion. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.
 Before the repair event, storage and retrieval checks still report failure;
