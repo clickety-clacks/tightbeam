@@ -397,12 +397,11 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     # A legacy database has no plan sidecar. Recreate that synthetic schema
     # shape while stopped and verify additive bootstrap preserves the ticket.
+    legacy_db = Path.join(ctx.base_dir, "state.db")
+
     assert {:ok, _} =
              Tightbeam.E2E.Sandbox.restart(ctx.sandbox, fn ->
-               assert {_, 0} =
-               System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), "DROP TABLE work_item_plans"],
-                 stderr_to_stdout: true
-               )
+               assert {_, 0} = System.cmd("sqlite3", [legacy_db, "DROP TABLE work_item_plans"])
                :ok
              end)
 
