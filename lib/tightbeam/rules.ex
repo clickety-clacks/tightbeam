@@ -1279,6 +1279,13 @@ defmodule Tightbeam.Rules do
         _ -> "none"
       end
 
+    decision_request_resolver_session =
+      case {row_commit_value(db, call, "condition_fact.kind"),
+            row_commit_value(db, call, "decision_request.lifecycle_resolver_session")} do
+        {"decision-request-lifecycle", nil} -> "none"
+        {_, session_key} -> session_key
+      end
+
     %{
       assignment_id: assignment && assignment.id,
       decision_request_id: Map.get(call.params, :decision_request_id),
@@ -1287,8 +1294,7 @@ defmodule Tightbeam.Rules do
       decision_request_status: row_commit_value(db, call, "decision_request.lifecycle_status"),
       decision_request_resolver_principal:
         row_commit_value(db, call, "decision_request.lifecycle_resolver_principal"),
-      decision_request_resolver_session:
-        row_commit_value(db, call, "decision_request.lifecycle_resolver_session"),
+      decision_request_resolver_session: decision_request_resolver_session,
       work_item_id: work_item_id,
       holder_key: assignment && assignment.holder_key,
       holder_role: assignment && assignment[:holder_role],
