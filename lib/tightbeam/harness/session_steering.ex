@@ -6,10 +6,9 @@ defmodule Tightbeam.Harness.SessionSteering do
 
   ACP v1 defines no steering. claude-agent-acp 0.120.1, codex-acp 2.18.0 and
   pi-acp 0.0.36 all ship this extension and advertise it as
-  `_meta.steering.supported` in their `initialize` reply. codex-acp's `injected`
-  proves the message joined the running turn: it forwards to codex app-server
-  `turn/steer` with the running turn as `expectedTurnId`. claude-agent-acp's
-  does once Tightbeam's pinned turn-end guard runs. pi-acp's does not. A harness
+  `_meta.steering.supported` in their `initialize` reply, but only codex-acp's
+  `injected` proves the message joined the running turn: it forwards to codex
+  app-server `turn/steer` with the running turn as `expectedTurnId`. A harness
   plugin whose adapter proves that answers `live_steering/1` with
   `negotiate/1`; the adapter keeps the answer for the life of that process.
 

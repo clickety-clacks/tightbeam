@@ -134,12 +134,11 @@ The full proof table lives in `harness-support.md`.
   conversation disappeared, Tightbeam replaces it and retries the same
   prompt. See
   `docs/provider-accounts.md`.
-- Steer current turn: Codex steers (codex-acp 2.18.0, codex `turn/steer` with
-  the running turn as `expectedTurnId`), and Claude steers through Tightbeam's
-  pinned claude-agent-acp 0.120.1 patch, which refuses a steer once the turn
-  has started ending or a cancel is pending and marks `initialize` with
-  `tightbeam.dev/turnEndGuard`. Each running adapter reports support from its
-  own `initialize` reply through `live_steering/1`. Pi reports unsupported because
+- Steer current turn: only Codex steers (codex-acp 2.18.0, codex `turn/steer`
+  with the running turn as `expectedTurnId`). Each running adapter reports
+  support from its own `initialize` reply through `live_steering/1`. Claude
+  `DIV-STEER-CLAUDE-SETTLING-WINDOW`: claude-agent-acp 0.120.1 can answer
+  `injected` for a turn that is already ending. Pi reports unsupported because
   pi-acp 0.0.36 can answer `injected` for a message pi delivers with the next
   prompt. OpenCode `DIV-STEER-OPENCODE-NO-ACCEPTANCE`; Cursor
   `DIV-STEER-CURSOR-NO-EVIDENCE`; Antigravity documents no acceptance reply.
