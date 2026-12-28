@@ -45,8 +45,16 @@ jobs:
       - name: Check Tightbeam performance regression bounds
         if: always()
         run: |
+          mkdir -p "$PERF_OUTPUT"
+          status=0
           python3 tightbeam-src/perf/bounds.py "$PERF_OUTPUT/results/tightbeam" \
-            > "$PERF_OUTPUT/bounds.log" 2>&1
+            > "$PERF_OUTPUT/bounds.log" 2>&1 || status=$?
+          case "$status" in
+            0) ;;
+            1) echo "::error::Tightbeam performance regression bound exceeded. See the performance report." ;;
+            *) echo "::error::Tightbeam performance bounds could not be evaluated. See measurement logs and the performance report." ;;
+          esac
+          exit "$status"
       - name: Generate the performance report
         if: always()
         run: |

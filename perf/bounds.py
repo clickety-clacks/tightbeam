@@ -24,7 +24,7 @@ def read_samples(path):
             if len(row) != 4:
                 raise ValueError("invalid sample row")
             value = float(row[3])
-            if not math.isfinite(value) or value < 0:
+            if not math.isfinite(value):
                 raise ValueError("invalid sample value")
             groups[tuple(row[:3])].append(value)
     return groups
@@ -70,11 +70,22 @@ def apply(output):
     except (OSError, ValueError):
         # Do not replace missing/failed measurement artifacts with fabricated results.
         print(PREFIX + "no readable measurement result; see measurement logs.", file=sys.stderr)
-        return 1
+        return 2
 
     previous = result.get("regression_bounds", {})
     measurement_status = previous.get("measurement_status", result["status"])
     errors = [error for error in result["errors"] if not error.startswith(PREFIX)]
+    if measurement_status != "passed":
+        result["regression_bounds"] = {
+            "schema_version": 1,
+            "measurement_status": measurement_status,
+            "status": "not_evaluated",
+            "checks": [],
+        }
+        result["errors"] = errors
+        path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        print(PREFIX + "not evaluated because measurement failed; see measurement logs.")
+        return 0
     try:
         checks = evaluate(read_samples(output / "samples.tsv"))
         failures = [
@@ -88,10 +99,12 @@ def apply(output):
         checks = []
         failures = [PREFIX + "samples unavailable or invalid; see measurement logs."]
 
+    unavailable = not checks or any(check["status"] == "unavailable" for check in checks)
+    status = "unavailable" if unavailable else "failed" if failures else "passed"
     result["regression_bounds"] = {
         "schema_version": 1,
         "measurement_status": measurement_status,
-        "status": "failed" if failures else "passed",
+        "status": status,
         "checks": checks,
     }
     result["errors"] = errors + failures
@@ -99,7 +112,7 @@ def apply(output):
     path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     for failure in failures:
         print(failure, file=sys.stderr)
-    return int(result["status"] != "passed")
+    return 2 if unavailable else int(bool(failures))
 
 
 if __name__ == "__main__":

@@ -62,10 +62,14 @@ The nightly workflow runs this even if measurement failed, under the step
 `Check Tightbeam performance regression bounds`. The gate adds
 `regression_bounds` (observations, inclusive limits and per-check status) to
 `result.json`. Breaches and unavailable required observations append concise
-errors, mark the result failed, and exit nonzero. The shared report includes
+errors and mark the result failed. A breach exits 1; unavailable observations
+exit 2 with a distinct workflow annotation (and `unavailable` bounds status).
+The shared report includes
 these errors in `report.json` and `summary.md`. Existing measurement errors,
-metrics, samples and diagnostics stay intact; a failed measurement cannot be
-turned into a pass. A missing result is left missing and fails the gate.
+metrics, samples and diagnostics stay intact. If measurement already failed,
+bounds are `not_evaluated`, no bounds errors are added, and the gate exits 0;
+the measurement step and result stay failed with their original errors. A
+missing result is left missing and exits 2.
 Redaction still must succeed before publishing any summary or artifacts.
 
 | Observation | Inclusive limit | Calibration / slack |
@@ -80,7 +84,7 @@ Redaction still must succeed before publishing any summary or artifacts.
 Calibration uses the published artifacts and ordered `samples.tsv` from
 [December 23](https://github.com/clickety-clacks/tightbeam/actions/runs/51330978073)
 and [December 27](https://github.com/clickety-clacks/tightbeam/actions/runs/52104103724).
-December 24–26 failed before measurement with `ENOSPC` in `template-base.log`
+December 24–26 failed before measurement with `ENOSPC` in adapter diagnostics
 due to byte-capacity contention on memory-backed temporary storage. These are
 infrastructure failures, not latency or memory baselines. The workflow now sets
 `TMPDIR` to a private per-run directory under `GITHUB_WORKSPACE`, on the workspace
