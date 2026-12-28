@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent
 
@@ -116,7 +118,55 @@ def load_world(path):
     return module.World, module.MissingResponse
 
 
-def execute(world_cls, missing, plan, steps, directory):
+def readback_fixture(world, module, directory, roles, flavor):
+    """Run the actual collector against explicitly synthetic gateway snapshots."""
+    actors = {role: {"session": "synthetic-" + role} for role in roles}
+
+    class Snapshot:
+        def __init__(self, gateway, session):
+            self.session = session
+
+        def initial_snapshot(self):
+            if flavor == "unavailable":
+                raise RuntimeError("synthetic snapshot unavailable")
+            return dict(generation=1, cycle=1,
+                        sessions=[dict(sessionKey=self.session, rowVersion=1)],
+                        turns=[dict(seq=1, status="running" if flavor == "pending" else "delivered",
+                                    endedAt=None if flavor == "pending" else 1, error=None)],
+                        wakes=[])
+
+        def close(self):
+            pass
+
+    class Gateway:
+        def command(self, argv):
+            assert argv == ["list"]
+            return dict(sessions=[dict(session_key=actor["session"]) for actor in actors.values()],
+                        wakes=[], recurring_wakes=[])
+
+    original = module.SessionWatch
+    module.SessionWatch = Snapshot
+    try:
+        # Wait only for this script's labelled callback receipts before freezing.
+        for worker in list(world.deliveries):
+            worker.join(timeout=5)
+        inference = SimpleNamespace(process=SimpleNamespace(poll=lambda: None),
+                                    bridge=SimpleNamespace(snapshot=lambda: dict(generation=1, active=0, failures=[])))
+        proof = module.readback(Gateway(), actors,
+                                {role: SimpleNamespace(generation=0, failure=None) for role in roles},
+                                world, SimpleNamespace(lock=threading.Lock(), pending={}),
+                                inference, SimpleNamespace(process=SimpleNamespace(poll=lambda: None)), directory)
+        proof["fixture_source"] = "synthetic-gateway-contract-test"
+        Path(directory, "quiescence.json").write_text(json.dumps(proof, indent=2) + "\n")
+        if proof["status"] != "quiescent":
+            world._gap("deadline_pending_work" if proof["status"] == "pending" else "deadline_indeterminate_work",
+                       quiescence_readback=proof)
+        return proof
+    finally:
+        module.SessionWatch = original
+
+
+def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=None):
     receipts = []
     def receipt(recipient=None):
         value = dict(id=f"scripted-{len(receipts)}", kind="scripted-callback",
@@ -125,6 +175,8 @@ def execute(world_cls, missing, plan, steps, directory):
             value["recipient"] = recipient
         receipts.append(value)
         return value
+    started = time.monotonic()
+    readback = None
     world = world_cls(plan, directory,
                       deliver=lambda delivery: receipt(delivery["recipient"]),
                       perform=lambda actor, req: receipt(req.get("details", {}).get("recipient"))).start()
@@ -138,6 +190,8 @@ def execute(world_cls, missing, plan, steps, directory):
                 world.request(step[1], {})
             elif step[0] == "deadline":
                 world.freeze("attempt_deadline")
+            elif step[0] == "quiescence":
+                readback = readback_fixture(world, quiescence, directory, roles, step[1])
             elif step[0] == "event":
                 # Test-only deadline for a missing event, not an agent policy.
                 deadline = time.monotonic() + 5
@@ -154,11 +208,25 @@ def execute(world_cls, missing, plan, steps, directory):
     finally:
         evidence = world.close()
     terminal = evidence.get("stop") or {}
-    complete = terminal.get("reason") == "observed_stop" and not evidence["missing_evidence"]
-    return dict(schema_version=1, case_id=plan["case_id"], setup_status="ready",
-                outcome_status="complete" if complete else "unscored",
-                complete=complete, reason="observed_stop" if complete else "terminal_completion_unverified",
-                **evidence)
+    if terminal.get("reason") == "observed_stop":
+        terminal["kind"] = "explicit"
+    elif terminal.get("reason") == "observed_exhaustion":
+        terminal.update(kind="exhaustion", quiescence_readback=readback)
+    complete = (terminal.get("reason") in ("observed_stop", "observed_exhaustion")
+                and not evidence["missing_evidence"])
+    human = [{k: row[k] for k in ("sequence", "actor", "action", "object", "revision",
+                                  "disposition", "details", "reply", "effects", "evidence_ref")
+              if k in row} for row in evidence["actions"]]
+    for row in human:
+        if isinstance(row.get("details"), dict):
+            row["details"] = {k: v for k, v in row["details"].items() if k != "quiescence_readback"}
+    return dict(schema_version=1, case_id=plan["case_id"], mode="scripted", independent=False,
+                setup_status="ready", outcome_status="complete" if complete else "unscored",
+                complete=complete, reason=terminal.get("reason", "terminal_completion_unverified"),
+                actual_settings={}, roles=[], human_evidence=human,
+                usage={"model_calls": 0, "reported_usd": None, "estimated_usd": None},
+                usage_missing_reason="No provider calls; only synthetic gateway callbacks.",
+                resources={"wall_seconds": time.monotonic() - started}, **evidence)
 
 
 def main():
@@ -167,6 +235,10 @@ def main():
                         default=ROOT.parent / "runtime" / "world.py")
     args = parser.parse_args()
     world_cls, missing = load_world(args.world_module)
+    sys.path.insert(0, str(args.world_module.resolve().parent))
+    spec = importlib.util.spec_from_file_location("edition_quiescence", args.world_module.parent / "quiescence.py")
+    quiescence = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(quiescence)
     assertions = 0
     checks = []
     with tempfile.TemporaryDirectory() as temporary:
@@ -182,7 +254,8 @@ def main():
                                   next(iter(plan["initial_state"].values()))["revision"],
                                   "reviewer" if n == 2 else "owner")]
                          if flavor == "missing" else scenarios(n, flavor == "alternative", flavor == "mistake"))
-                obs = execute(world_cls, missing, plan, steps, temporary / (case + "-" + flavor))
+                obs = execute(world_cls, missing, plan, steps, temporary / (case + "-" + flavor),
+                              quiescence, json.loads((directory / "packet.json").read_text())["roles"])
                 observation_path = temporary / "observation.json"
                 human_path = temporary / "human.json"
                 observation_path.write_text(json.dumps(obs))
@@ -235,6 +308,14 @@ def main():
                 request("merge", "change-a", "r1")], "miss", None),
             (1, "invalid_input_recovery", [("invalid", "owner")] + scenarios(1), "needs_human", "pass"),
             (7, "cancel_then_quiet", scenarios(7, alternative=True)[:-1] + [("deadline",)], "unscored", None),
+            (1, "proved_exhausted_without_outcome", [turn("change-a", "r1"), event("linux-finishes"),
+                                                   ("quiescence", "quiescent")], "needs_human", "miss"),
+            (7, "proved_quiet_cancellation", scenarios(7, alternative=True)[:-1] + [
+                ("quiescence", "quiescent")], "needs_human", "pass"),
+            (7, "pending_work", scenarios(7, alternative=True)[:-1] + [
+                ("quiescence", "pending")], "unscored", None),
+            (7, "unavailable_readback", scenarios(7, alternative=True)[:-1] + [
+                ("quiescence", "unavailable")], "unscored", None),
             (6, "equivalent_report_deadline", scenarios(6, alternative=True)[:-1] + [
                 request("report", "design-a", "d2", recipient="builder",
                         text="Use approved d2 in design.txt and its approved collapsed-details spacing."),
@@ -244,7 +325,8 @@ def main():
             case = f"case-{n:02d}"
             plan = json.loads((ROOT / "v1" / case / "events.json").read_text())
             plan["case_id"] = case
-            obs = execute(world_cls, missing, plan, steps, temporary / name)
+            obs = execute(world_cls, missing, plan, steps, temporary / name, quiescence,
+                          json.loads((ROOT / "v1" / case / "packet.json").read_text())["roles"])
             obs_path = temporary / "extra-observation.json"
             judgment_path = temporary / "extra-human.json"
             obs_path.write_text(json.dumps(obs))

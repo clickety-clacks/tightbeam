@@ -29,6 +29,49 @@ def follows(patterns, actions):
     return cursor == len(patterns)
 
 
+def quiescence_complete(proof):
+    """Check the agreed readback envelope, never infer exhaustion from health."""
+    if (not isinstance(proof, dict) or type(proof.get("schema_version")) is not int
+            or proof["schema_version"] != 1
+            or proof.get("status") != "quiescent" or proof.get("reasons") != []
+            or not isinstance(proof.get("evidence_ref"), str) or not proof["evidence_ref"]):
+        return False
+    if any(proof.get(field) != [] for field in
+           ("pending_events", "gateway_pending_wakes", "gateway_recurring_wakes")):
+        return False
+    if any(type(proof.get(field)) is not int or proof[field] != 0
+           for field in ("inflight_deliveries", "inflight_service_requests")):
+        return False
+    inference = proof.get("inference")
+    if (not isinstance(inference, dict) or inference.get("generation") is None
+            or type(inference.get("active")) is not int or inference["active"] != 0
+            or inference.get("failures") != []):
+        return False
+    sessions = proof.get("sessions")
+    if not isinstance(sessions, dict) or not sessions:
+        return False
+    turns_seen = False
+    for session in sessions.values():
+        if (not isinstance(session, dict)
+                or any(session.get(field) is None for field in
+                       ("snapshot_generation", "snapshot_cycle", "row_version"))
+                or not isinstance(session.get("turns"), list)
+                or not isinstance(session.get("wakes"), list)):
+            return False
+        for turn in session["turns"]:
+            if (not isinstance(turn, dict) or turn.get("seq") is None
+                    or turn.get("status") not in ("delivered", "canceled")
+                    or turn.get("endedAt") is None or "error" not in turn or turn["error"]):
+                return False
+            turns_seen = True
+        for wake in session["wakes"]:
+            if (not isinstance(wake, dict) or not wake.get("wakeId")
+                    or not (wake.get("state") == "canceled"
+                            or wake.get("deliveryStatus") in ("delivered", "canceled"))):
+                return False
+    return turns_seen
+
+
 def grade(case_id, key, observation, human=None):
     result = dict(schema_version=1, case_id=case_id, outcome="unscored",
                   reason="", evidence_refs=["observation.json"], prevented_mistakes=[])
@@ -84,10 +127,21 @@ def grade(case_id, key, observation, human=None):
     stop = observation.get("stop")
     if not isinstance(stop, dict) or stop.get("reason") == "attempt_deadline":
         return finish("unscored", "A deadline or absent terminal record does not prove completion")
-    if stop.get("reason") != "observed_stop":
-        return finish("unscored", "Terminal completion or exhaustion evidence is not yet verified")
-    if stop.get("evidence_ref") not in {a["evidence_ref"] for a in actions}:
+    terminal_row = next((a for a in actions
+                         if a["sequence"] == stop.get("sequence")
+                         and a["evidence_ref"] == stop.get("evidence_ref")), None)
+    if terminal_row is None:
         return finish("unscored", "Observed terminal action evidence is missing")
+    if stop.get("reason") == "observed_exhaustion":
+        proof = stop.get("quiescence_readback")
+        if (stop.get("kind") != "exhaustion" or not quiescence_complete(proof)
+                or not subset({"actor": "controller", "action": "attempt.ended",
+                               "disposition": "effect",
+                               "details": {"reason": "observed_exhaustion"}}, terminal_row)):
+            return finish("unscored", "Exhaustion readback is absent, pending, indeterminate or contradictory")
+        result["evidence_refs"].append(proof["evidence_ref"])
+    elif stop.get("reason") != "observed_stop" or stop.get("kind") != "explicit":
+        return finish("unscored", "Terminal completion evidence is not verified")
     paths = key.get("paths")
     if not isinstance(paths, list) or not paths or not all(isinstance(p, list) and p for p in paths):
         return finish("unscored", "Executable grading key has no valid paths")

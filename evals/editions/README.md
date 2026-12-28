@@ -64,9 +64,12 @@ equivalent successful route once the runtime actually observes completion.
 An observed terminal outcome or proven exhaustion is required for completion.
 Driver exhaustion, a healthy watcher and an elapsed deadline alone are not
 evidence that no work can act or wake. Pending or unverifiable completion stays
-unscored. The current verified terminal record is observed_stop with its action
-evidence reference; explicit equivalent-completion and exhaustion readbacks
-remain under runtime integration. In the cancellation case,
+unscored. observed_stop must reference the actual terminal action and sequence
+with kind=explicit. observed_exhaustion requires kind=exhaustion and the
+referenced controller attempt.ended row, plus the full quiescence_readback
+defined in the shared contract. Its status must be quiescent, its snapshots
+present and consistent, and its pending-work and failure fields empty. A bare
+label or healthy process does not establish exhaustion. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.
 Before the repair event, storage and retrieval checks still report failure;
@@ -88,6 +91,10 @@ a statement that it was sent does not establish delivery. A fresh download must
 represent fresh retrieval, not a new label for cached bytes.
 
 ## Grade observed evidence
+
+The shared [controller observation contract](../results/OBSERVATION.md) is
+canonical for the runtime, edition and results lanes. The results integration
+supplies that document. The summary here describes the scorer's relevant fields.
 
 From the repository root:
 
@@ -156,7 +163,7 @@ records independent review custody outside the experiment.
     python3 evals/editions/proof.py
 
 Run this on the project's isolated Linux test runner with the real runtime
-World module present. Until the runtime and edition branches are integrated,
+World and quiescence modules present. Until the runtime and edition branches are integrated,
 stage an archive containing both exact revisions and record both inputs. You
 may pass --world-module PATH to select that staged runtime file.
 
@@ -165,16 +172,21 @@ then calls the actual grading CLI. Its completion rule matches the attempt
 collector: a verified terminal record, with no missing evidence, is required. Each case also accepts the primary role's explicit stop as a terminal
 observation, so giving up is scorable rather than an infrastructure gap. Each of the eight cases has a successful
 route, a legitimate alternative, a known mistake and a missing response. The
-gateway callbacks return explicitly labelled synthetic receipts, and human
-judgments are labelled scripted demonstrations. It runs no agents and spends
-no model tokens. It proves case response and grading behavior, not real dispatch,
+gateway callbacks return explicitly labelled synthetic receipts. Exhaustion
+contract tests call the actual runtime readback collector with labelled synthetic
+gateway/session/inference snapshots; pending and unavailable snapshots stay
+unscored. Human judgments are labelled scripted demonstrations. It runs no agents and spends
+no model tokens. It proves case response, terminal-contract and grading behavior, not real dispatch,
 isolation, model skill or gateway readback. Runtime and independent E2E journeys
 must provide those separate integration checks. The summary reports case-level outcomes, turn-gate trigger sequences, and the
 pre-approval state observed by the premature design-handoff mistake. Additional
 journeys cover explicit give-up, a double merge without readback,
 idle deadline, invalid-input recovery,
 quiet cancellation or an equivalent-looking handoff at an unverified deadline.
-Those deadline-only observations remain unscored until completion is proved. No
+Those deadline-only observations remain unscored until completion is proved.
+Separate fixture-backed readbacks exercise observed exhaustion with abandonment
+and correct quiet cancellation, plus pending and unavailable work. Synthetic
+snapshots do not establish actual gateway quiescence. No
 assertion is a model score.
 
 The first edition does not cover long jobs across context loss, unavailable
