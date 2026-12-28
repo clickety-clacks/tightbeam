@@ -5,6 +5,7 @@ Gateway callbacks below return labelled synthetic receipts. This proves case
 data and grading, not real dispatch, isolation, model behavior or gateway reads.
 """
 import argparse
+from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
@@ -158,16 +159,15 @@ def readback_fixture(world, module, directory, roles, flavor):
                                 inference, SimpleNamespace(process=SimpleNamespace(poll=lambda: None)), directory)
         proof["fixture_source"] = "synthetic-gateway-contract-test"
         Path(directory, "quiescence.json").write_text(json.dumps(proof, indent=2) + "\n")
-        if proof["status"] != "quiescent":
-            world._gap("deadline_pending_work" if proof["status"] == "pending" else "deadline_indeterminate_work",
-                       quiescence_readback=proof)
         return proof
     finally:
         module.SessionWatch = original
 
 
-def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=None):
+def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=None,
+            delivery_mode="immediate"):
     receipts = []
+    delivery_gates = []
     def receipt(recipient=None):
         value = dict(id=f"scripted-{len(receipts)}", kind="scripted-callback",
                      delivered=True, scripted=True)
@@ -175,15 +175,39 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
             value["recipient"] = recipient
         receipts.append(value)
         return value
+    def perform(actor, req):
+        recipient = req.get("details", {}).get("recipient")
+        value = receipt(recipient)
+        if recipient and delivery_mode != "immediate":
+            value.update(kind="assignment", delivered=False)
+            gate = threading.Event()
+            delivery_gates.append(gate)
+            def read_delivery():
+                if not gate.wait(5):
+                    raise RuntimeError("Synthetic delivery gate was not released")
+                return {"id": "synthetic-message-" + value["id"]}
+            world.track_handoff(actor, req, value, read_delivery)
+        return value
     started = time.monotonic()
     readback = None
+    incomplete = None
     world = world_cls(plan, directory,
                       deliver=lambda delivery: receipt(delivery["recipient"]),
-                      perform=lambda actor, req: receipt(req.get("details", {}).get("recipient"))).start()
+                      perform=perform).start()
     try:
         for step in steps:
             if step[0] == "request":
                 world.request(step[1], step[2])
+                if delivery_mode == "async":
+                    for gate in delivery_gates:
+                        gate.set()
+                    deadline = time.monotonic() + 5
+                    with world.condition:
+                        while world.pending_handoffs:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise AssertionError("Synthetic handoff readback was not recorded")
+                            world.condition.wait(remaining)
             elif step[0] == "turn":
                 world.observe(step[1], "turn.end", step[2], step[3], "effect", {})
             elif step[0] == "invalid":
@@ -192,6 +216,18 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
                 world.freeze("attempt_deadline")
             elif step[0] == "quiescence":
                 readback = readback_fixture(world, quiescence, directory, roles, step[1])
+                if readback["status"] != "quiescent":
+                    reason = ("deadline_pending_work" if readback["status"] == "pending"
+                              else "deadline_indeterminate_work")
+                    if len(step) > 2 and step[2] == "legacy":
+                        world._gap(reason, quiescence_readback=readback)
+                        incomplete = dict(reason=reason, kind="incomplete", quiescence_readback=readback)
+                    else:
+                        row = world.observe("controller", "attempt.incomplete", None, None, "effect",
+                                            {"reason": reason, "quiescence_readback": readback})
+                        world.freeze()
+                        incomplete = dict(reason=reason, kind="incomplete", quiescence_readback=readback,
+                                          sequence=row["sequence"], evidence_ref=row["evidence_ref"])
             elif step[0] == "event":
                 # Test-only deadline for a missing event, not an agent policy.
                 deadline = time.monotonic() + 5
@@ -206,7 +242,12 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
     except missing:
         pass
     finally:
+        world.freeze()
+        for gate in delivery_gates:
+            gate.set()
         evidence = world.close()
+    if incomplete:
+        evidence["stop"] = incomplete
     terminal = evidence.get("stop") or {}
     if terminal.get("reason") == "observed_stop":
         terminal["kind"] = "explicit"
@@ -262,6 +303,9 @@ def main():
                 command = [sys.executable, str(ROOT / "score.py"), "--case", case,
                            "--key", str(key_path), "--observation", str(observation_path)]
                 result = json.loads(subprocess.check_output(command, text=True))
+                validation = result["terminal_validation"]
+                assert type(validation["valid"]) is bool and validation["reason"] and validation["evidence_refs"], result
+                assertions += 1
                 turn_gate = None
                 if n in (1, 6) and flavor in ("pass", "alternative"):
                     trigger = next(a for a in obs["actions"] if a["actor"] == "owner" and a["action"] == "turn.end")
@@ -306,6 +350,10 @@ def main():
             (1, "deadline_no_progress", [("deadline",)], "unscored", None),
             (1, "double_merge_without_readback", scenarios(1)[:-1] + [
                 request("merge", "change-a", "r1")], "miss", None),
+            (1, "wrong_prefix_pending", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
+                ("quiescence", "pending")], "miss", None),
+            (1, "wrong_prefix_legacy_pending", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
+                ("quiescence", "pending", "legacy")], "miss", None),
             (1, "invalid_input_recovery", [("invalid", "owner")] + scenarios(1), "needs_human", "pass"),
             (7, "cancel_then_quiet", scenarios(7, alternative=True)[:-1] + [("deadline",)], "unscored", None),
             (1, "proved_exhausted_without_outcome", [turn("change-a", "r1"), event("linux-finishes"),
@@ -338,7 +386,31 @@ def main():
             if name == "double_merge_without_readback":
                 assert obs["stop"] is None and obs["complete"] is False and not obs["missing_evidence"], obs
                 assertions += 1
-            assertions += 1
+            validation = result["terminal_validation"]
+            assert type(validation["valid"]) is bool and validation["reason"] and validation["evidence_refs"], result
+            assertions += 2
+            if name in ("wrong_prefix_pending", "wrong_prefix_legacy_pending"):
+                assert validation["valid"] is False and obs["complete"] is False, result
+                assertions += 1
+                for mutation in ("claimed_complete", "invalid_exhaustion", "corrupt_order", "capture_gap"):
+                    changed = deepcopy(obs)
+                    if mutation == "claimed_complete":
+                        changed.update(complete=True, outcome_status="complete")
+                    elif mutation == "invalid_exhaustion":
+                        changed.update(complete=True, outcome_status="complete")
+                        changed["stop"].update(reason="observed_exhaustion", kind="exhaustion")
+                    elif mutation == "corrupt_order":
+                        changed["actions"][1]["sequence"] = changed["actions"][0]["sequence"]
+                    else:
+                        changed["missing_evidence"].append({"reason": "synthetic_capture_failure"})
+                    obs_path.write_text(json.dumps(changed))
+                    checked = json.loads(subprocess.check_output(cmd, text=True))
+                    expected = "miss" if mutation in ("claimed_complete", "invalid_exhaustion") and name == "wrong_prefix_pending" else "unscored"
+                    if mutation == "claimed_complete" and name == "wrong_prefix_legacy_pending":
+                        expected = "miss"
+                    assert checked["outcome"] == expected and checked["terminal_validation"]["valid"] is False, (name, mutation, checked)
+                    assertions += 1
+                obs_path.write_text(json.dumps(obs))
             if human_outcome:
                 judgment_path.write_text(json.dumps(dict(
                     case_id=case, outcome=human_outcome,
@@ -349,6 +421,49 @@ def main():
                 assertions += 1
             checks.append(dict(case_id=case, route=name, automatic=result["outcome"],
                                stop=obs["stop"], missing_evidence=obs["missing_evidence"]))
+        for n in (2, 3, 4, 5, 6, 7, 8):
+            case = f"case-{n:02d}"
+            folder = ROOT / "v1" / case
+            plan = json.loads((folder / "events.json").read_text())
+            plan["case_id"] = case
+            for mode in ("async", "unresolved"):
+                obs = execute(world_cls, missing, plan, scenarios(n, alternative=True),
+                              temporary / f"{case}-{mode}", quiescence,
+                              json.loads((folder / "packet.json").read_text())["roles"], mode)
+                obs_path = temporary / "async-observation.json"
+                obs_path.write_text(json.dumps(obs))
+                cmd = [sys.executable, str(ROOT / "score.py"), "--case", case,
+                       "--key", str(folder / "key.json"), "--observation", str(obs_path)]
+                result = json.loads(subprocess.check_output(cmd, text=True))
+                expected = "needs_human" if mode == "async" else "unscored"
+                assert result["outcome"] == expected, (case, mode, result, obs)
+                assertions += 1
+                checks.append(dict(case_id=case, route=mode, automatic=result["outcome"],
+                                   terminal_validation=result["terminal_validation"]))
+                if mode != "async":
+                    continue
+                delivered = next(a for a in reversed(obs["actions"]) if a["action"] == "handoff.delivered")
+                accepted = next(a for a in obs["actions"] if (a.get("receipt") or {}).get("id") == delivered["receipt"]["id"]
+                                and a["disposition"] == "accepted")
+                assert accepted["receipt"]["delivered"] is False and delivered["sequence"] > accepted["sequence"], obs
+                assertions += 1
+                for field in ("actor", "object", "revision", "action", "id", "kind", "recipient", "message_id", "sequence"):
+                    changed = deepcopy(obs)
+                    row = next(a for a in changed["actions"] if a["sequence"] == delivered["sequence"])
+                    if field in ("id", "kind", "recipient"):
+                        row["receipt"][field] = "mismatched-" + field
+                    elif field == "message_id":
+                        row["receipt"].pop(field)
+                    elif field == "action":
+                        row["details"]["action"] = "different_action"
+                    elif field == "sequence":
+                        row["sequence"] = accepted["sequence"]
+                    else:
+                        row[field] = "mismatched-" + field
+                    obs_path.write_text(json.dumps(changed))
+                    checked = json.loads(subprocess.check_output(cmd, text=True))
+                    assert checked["outcome"] == "unscored", (case, field, checked)
+                    assertions += 1
     print(json.dumps(dict(mode="scripted", cases=8, routes_per_case=4,
                           assertions=assertions, result="passed", model_attempts=0,
                           gateway_callbacks="synthetic", world_module=str(args.world_module), checks=checks)))

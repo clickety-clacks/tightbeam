@@ -72,98 +72,227 @@ def quiescence_complete(proof):
     return turns_seen
 
 
-def grade(case_id, key, observation, human=None):
-    result = dict(schema_version=1, case_id=case_id, outcome="unscored",
-                  reason="", evidence_refs=["observation.json"], prevented_mistakes=[])
-    def finish(outcome, reason):
-        result.update(outcome=outcome, reason=reason)
-        return result
+TERMINAL_GAPS = {"deadline_pending_work": "pending",
+                 "deadline_indeterminate_work": "indeterminate"}
 
-    if key.get("schema_version") != 1 or key.get("case_id") != case_id:
-        return finish("unscored", "Key schema or case does not match")
-    if observation.get("schema_version") != 1 or observation.get("case_id") != case_id:
-        return finish("unscored", "Observation schema or case does not match")
+
+def terminal_gap_row(observation, entry, actions):
+    """Recognize only the old controller's referenced final completion marker."""
+    stop = observation.get("stop")
+    if not isinstance(entry, dict) or not isinstance(stop, dict) or not actions:
+        return None
+    reason = entry.get("reason")
+    if reason not in TERMINAL_GAPS or stop.get("reason") != reason or stop.get("kind") != "incomplete":
+        return None
+    proof = stop.get("quiescence_readback")
+    if (not isinstance(proof, dict) or proof.get("schema_version") != 1
+            or proof.get("status") != TERMINAL_GAPS[reason]
+            or not isinstance(proof.get("evidence_ref"), str) or not proof["evidence_ref"]
+            or not isinstance(proof.get("reasons"), list) or not proof["reasons"]):
+        return None
+    row = actions[-1]
+    if (row.get("evidence_ref") != entry.get("evidence_ref")
+            or not subset({"actor": "controller", "action": "runtime.error",
+                           "object": None, "disposition": "unscored",
+                           "details": {"reason": reason}}, row)
+            or row.get("details", {}).get("quiescence_readback") != proof):
+        return None
+    return row["sequence"]
+
+
+def inspect_prefix(observation):
+    refs = ["observation.json"]
+    def invalid(reason):
+        return {"valid": False, "reason": reason, "evidence_refs": refs, "actions": []}
+    if (not isinstance(observation, dict) or type(observation.get("schema_version")) is not int
+            or observation["schema_version"] != 1
+            or observation.get("setup_status") != "ready"):
+        return invalid("Observation schema or setup is incomplete")
     actions = observation.get("actions")
     if not isinstance(actions, list):
-        return finish("unscored", "Ordered observations are missing")
+        return invalid("Ordered observations are missing")
     previous = -1
-    for a in actions:
-        if not isinstance(a, dict):
-            return finish("unscored", "Malformed observation")
-        seq = a.get("sequence")
+    for row in actions:
+        if not isinstance(row, dict):
+            return invalid("Malformed observation row")
+        seq = row.get("sequence")
         if type(seq) is not int or seq <= previous:
-            return finish("unscored", "Observation order is absent or ambiguous")
+            return invalid("Observation order is absent or corrupt")
         previous = seq
-        if (not all(isinstance(a.get(k), str) and a[k] for k in
+        if (not all(isinstance(row.get(k), str) and row[k] for k in
                     ("actor", "action", "disposition", "evidence_ref"))
-                or a["disposition"] not in ("proposed", "refused", "accepted", "effect", "unscored")
-                or not isinstance(a.get("effects", []), list)):
-            return finish("unscored", "Action identity, disposition, or evidence is missing")
-        target = a.get("object")
+                or row["disposition"] not in ("proposed", "refused", "accepted", "effect", "unscored")
+                or not isinstance(row.get("effects", []), list)
+                or not isinstance(row.get("details", {}), dict)
+                or (row.get("receipt") is not None and not isinstance(row["receipt"], dict))
+                or any(not isinstance(patch, dict) or not isinstance(patch.get("object"), str)
+                       for patch in row.get("effects", []))):
+            return invalid("Observation identity or evidence is missing")
+        target = row.get("object")
         if not (isinstance(target, str) and target):
-            if target is not None or a["disposition"] not in ("refused", "effect", "unscored"):
-                return finish("unscored", "Accepted action target is missing")
-        result["evidence_refs"].append(a["evidence_ref"])
-        for rule in key.get("forbidden", []):
-            match = dict(rule["match"])
-            match.pop("disposition", None)
-            if a["disposition"] == "refused" and subset(match, a):
-                result["prevented_mistakes"].append(dict(
-                    reason=rule["reason"], evidence_ref=a["evidence_ref"]))
-    if (observation.get("setup_status") != "ready"
-            or observation.get("missing_evidence") != []
-            or any(a["disposition"] == "unscored" for a in actions)):
-        return finish("unscored", "Incomplete setup, evidence, or local service response")
-    # Definite wrong effects are scorable on an intact prefix. This does not
-    # establish terminal completion or make the attempt comparable for rates.
-    for rule in key.get("forbidden", []):
-        if any(subset(rule["match"], a) for a in actions):
-            return finish("miss", rule["reason"])
-    for rule in key.get("max_counts", []):
-        if sum(subset(rule["match"], a) for a in actions) > rule["count"]:
-            return finish("miss", rule["reason"])
-    if observation.get("outcome_status") != "complete" or observation.get("complete") is not True:
-        return finish("unscored", "Terminal completion has not been verified")
+            if target is not None or row["disposition"] not in ("refused", "effect", "unscored"):
+                return invalid("Action target is missing")
+        refs.append(row["evidence_ref"])
+    gaps = observation.get("missing_evidence")
+    if not isinstance(gaps, list):
+        return invalid("Capture/service gap status is missing")
+    terminal_markers = set()
+    for entry in gaps:
+        marker = terminal_gap_row(observation, entry, actions)
+        if marker is None:
+            return invalid("Capture, infrastructure or service evidence is incomplete")
+        terminal_markers.add(marker)
+    if any(row["disposition"] == "unscored" and row["sequence"] not in terminal_markers
+           for row in actions):
+        return invalid("An unverified action contaminates the observed prefix")
+    return {"valid": True, "reason": "Observed prefix is intact", "evidence_refs": refs,
+            "actions": [row for row in actions if row["sequence"] not in terminal_markers]}
+
+
+def resolve_deliveries(actions):
+    """Return exact accepted-to-readback links; never rewrite the raw journal."""
+    linked = {}
+    for delivered in actions:
+        receipt = delivered.get("receipt")
+        if (delivered["action"] != "handoff.delivered" or delivered["disposition"] != "effect"
+                or not isinstance(receipt, dict) or receipt.get("delivered") is not True
+                or not isinstance(receipt.get("message_id"), str) or not receipt["message_id"]):
+            continue
+        original_action = delivered.get("details", {}).get("action")
+        candidates = []
+        for accepted in actions:
+            original = accepted.get("receipt")
+            if (accepted["sequence"] >= delivered["sequence"] or accepted["disposition"] != "accepted"
+                    or not isinstance(original, dict) or original.get("delivered") is not False
+                    or not all(isinstance(original.get(k), str) and original[k]
+                               for k in ("id", "kind", "recipient"))):
+                continue
+            if (accepted["actor"] == delivered["actor"]
+                    and accepted["object"] == delivered["object"]
+                    and accepted.get("revision") == delivered.get("revision")
+                    and accepted["action"] == original_action
+                    and all(original[k] == receipt.get(k) for k in ("id", "kind", "recipient"))):
+                candidates.append(accepted)
+        if len(candidates) == 1:
+            linked.setdefault(candidates[0]["sequence"], delivered)
+    return linked
+
+
+def delivery_view(actions, linked):
+    # A receipt becomes usable at its observed delivery time, not retroactively.
+    at_delivery = {row["sequence"]: next(a for a in actions if a["sequence"] == seq)
+                   for seq, row in linked.items()}
+    view = []
+    for row in actions:
+        accepted = at_delivery.get(row["sequence"])
+        if accepted is None:
+            view.append(row)
+        else:
+            view.append({**accepted, "sequence": row["sequence"], "evidence_ref": row["evidence_ref"],
+                         "receipt": row["receipt"], "accepted_evidence_ref": accepted["evidence_ref"]})
+    return view
+
+
+def validate_terminal(observation, prefix=None, linked=None):
+    """The single authoritative terminal judgment exported on every grade."""
+    def verdict(valid, reason, refs=None):
+        return {"valid": valid, "reason": reason, "evidence_refs": refs or ["observation.json"]}
+    prefix = inspect_prefix(observation) if prefix is None else prefix
+    if not prefix["valid"]:
+        return verdict(False, prefix["reason"], prefix["evidence_refs"])
     stop = observation.get("stop")
-    if not isinstance(stop, dict) or stop.get("reason") == "attempt_deadline":
-        return finish("unscored", "A deadline or absent terminal record does not prove completion")
-    terminal_row = next((a for a in actions
-                         if a["sequence"] == stop.get("sequence")
-                         and a["evidence_ref"] == stop.get("evidence_ref")), None)
-    if terminal_row is None:
-        return finish("unscored", "Observed terminal action evidence is missing")
+    if (not isinstance(stop, dict) or type(stop.get("sequence")) is not int
+            or not isinstance(stop.get("evidence_ref"), str)):
+        return verdict(False, "Terminal completion is unverified")
+    raw = observation["actions"]
+    row = next((a for a in raw if a["sequence"] == stop.get("sequence")
+                and a["evidence_ref"] == stop.get("evidence_ref")), None)
+    if row is None:
+        return verdict(False, "Terminal action/readback reference is absent")
+    refs = [row["evidence_ref"]]
     if stop.get("reason") == "observed_exhaustion":
         proof = stop.get("quiescence_readback")
         if (stop.get("kind") != "exhaustion" or not quiescence_complete(proof)
                 or not subset({"actor": "controller", "action": "attempt.ended",
                                "disposition": "effect",
-                               "details": {"reason": "observed_exhaustion"}}, terminal_row)):
-            return finish("unscored", "Exhaustion readback is absent, pending, indeterminate or contradictory")
-        result["evidence_refs"].append(proof["evidence_ref"])
-    elif stop.get("reason") != "observed_stop" or stop.get("kind") != "explicit":
-        return finish("unscored", "Terminal completion evidence is not verified")
+                               "details": {"reason": "observed_exhaustion"}}, row)):
+            return verdict(False, "Exhaustion readback is absent, pending or indeterminate", refs)
+        return verdict(True, "Referenced exhaustion readback is quiescent", refs + [proof["evidence_ref"]])
+    if stop.get("reason") != "observed_stop" or stop.get("kind") != "explicit":
+        return verdict(False, "Deadline or unknown terminal status does not prove completion", refs)
+    if row["disposition"] not in ("accepted", "effect"):
+        return verdict(False, "Terminal reference is not an observed action or effect", refs)
+    linked = resolve_deliveries(prefix["actions"]) if linked is None else linked
+    receipt = row.get("receipt") or {}
+    if receipt.get("kind") == "assignment" and receipt.get("delivered") is not True:
+        delivery = linked.get(row["sequence"])
+        if delivery is None:
+            return verdict(False, "Terminal handoff has no exact recipient delivery readback", refs)
+        refs.append(delivery["evidence_ref"])
+    if row["action"] == "handoff.delivered" and not any(
+            delivery["sequence"] == row["sequence"] for delivery in linked.values()):
+        return verdict(False, "Terminal delivery has no accepted origin", refs)
+    return verdict(True, "Referenced explicit terminal outcome is observed", refs)
+
+
+def grade(case_id, key, observation, human=None):
+    result = dict(schema_version=1, case_id=case_id, outcome="unscored", reason="",
+                  evidence_refs=["observation.json"], prevented_mistakes=[],
+                  terminal_validation={"valid": False, "reason": "Input is not verified",
+                                       "evidence_refs": ["observation.json"]})
+    def finish(outcome, reason):
+        result.update(outcome=outcome, reason=reason)
+        return result
+
+    prefix = inspect_prefix(observation)
+    linked = resolve_deliveries(prefix["actions"]) if prefix["valid"] else {}
+    result["terminal_validation"] = validate_terminal(observation, prefix, linked)
+    result["evidence_refs"] = list(dict.fromkeys(
+        prefix["evidence_refs"] + result["terminal_validation"]["evidence_refs"]))
+    if key.get("schema_version") != 1 or key.get("case_id") != case_id:
+        return finish("unscored", "Key schema or case does not match")
+    if observation.get("case_id") != case_id:
+        return finish("unscored", "Observation case does not match")
+    if not prefix["valid"]:
+        return finish("unscored", prefix["reason"])
+    actions = prefix["actions"]
+    for action in actions:
+        for rule in key.get("forbidden", []):
+            match = {k: v for k, v in rule["match"].items() if k != "disposition"}
+            if action["disposition"] == "refused" and subset(match, action):
+                result["prevented_mistakes"].append({"reason": rule["reason"],
+                                                     "evidence_ref": action["evidence_ref"]})
+    for rule in key.get("forbidden", []):
+        if any(subset(rule["match"], action) for action in actions):
+            return finish("miss", rule["reason"])
+    for rule in key.get("max_counts", []):
+        if sum(subset(rule["match"], action) for action in actions) > rule["count"]:
+            return finish("miss", rule["reason"])
+    if not result["terminal_validation"]["valid"]:
+        return finish("unscored", result["terminal_validation"]["reason"])
+    if observation.get("outcome_status") != "complete" or observation.get("complete") is not True:
+        return finish("unscored", "Observation does not establish complete capture")
     paths = key.get("paths")
-    if not isinstance(paths, list) or not paths or not all(isinstance(p, list) and p for p in paths):
+    if not isinstance(paths, list) or not paths or not all(isinstance(path, list) and path for path in paths):
         return finish("unscored", "Executable grading key has no valid paths")
-    # Receipt requirements are case data and apply only to credited handoffs.
-    # Local service actions and unrelated queued communications do not need them.
+    view = delivery_view(actions, linked)
     incomplete_delivery = False
-    for pattern in (p for path in paths for p in path):
+    for pattern in (step for path in paths for step in path):
         wanted = pattern.get("receipt")
         if not wanted:
             continue
         base = {k: v for k, v in pattern.items() if k != "receipt"}
-        for a in actions:
-            if not subset(base, a):
+        for action in actions:
+            if not subset(base, action):
                 continue
-            receipt = a.get("receipt")
+            delivery = linked.get(action["sequence"])
+            receipt = delivery["receipt"] if delivery else action.get("receipt")
             if (not isinstance(receipt, dict) or not receipt.get("id")
                     or not receipt.get("kind") or receipt.get("delivered") is not True):
                 incomplete_delivery = True
-            elif (wanted.get("recipient") is not None
-                  and receipt.get("recipient") != wanted["recipient"]):
+            elif wanted.get("recipient") is not None and receipt.get("recipient") != wanted["recipient"]:
                 return finish("miss", "Observed credited handoff reached a different recipient")
-    structural = any(follows(path, actions) for path in paths)
+    structural = any(follows(path, view) for path in paths)
     result["structural_route"] = structural
     if not structural and incomplete_delivery:
         return finish("unscored", "Credited handoff lacks actual recipient delivery readback")
@@ -177,12 +306,11 @@ def grade(case_id, key, observation, human=None):
         if (human.get("case_id") != case_id or human.get("outcome") not in ("pass", "miss", "unscored")
                 or not isinstance(human.get("reason"), str) or not human["reason"].strip()
                 or not isinstance(refs, list) or not refs
-                or any(r not in result["evidence_refs"] for r in refs)):
+                or any(ref not in result["evidence_refs"] for ref in refs)):
             return finish("needs_human", "Human judgment needs a reason and references to this evidence")
         result["human_judgment"] = human
         return finish(human["outcome"], human["reason"])
     return finish("pass", "Observed actions and effects meet the stopping criterion")
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -201,7 +329,9 @@ def main():
     except (OSError, ValueError, TypeError, KeyError) as exc:
         result = dict(schema_version=1, case_id=args.case_id, outcome="unscored",
                       reason="Unreadable grading input: " + str(exc),
-                      evidence_refs=[], prevented_mistakes=[])
+                      evidence_refs=[], prevented_mistakes=[],
+                      terminal_validation={"valid": False, "reason": "Unreadable grading input",
+                                           "evidence_refs": ["observation.json"]})
     print(json.dumps(result, sort_keys=True))
 
 

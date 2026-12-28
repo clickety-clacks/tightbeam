@@ -68,7 +68,10 @@ unscored. observed_stop must reference the actual terminal action and sequence
 with kind=explicit. observed_exhaustion requires kind=exhaustion and the
 referenced controller attempt.ended row, plus the full quiescence_readback
 defined in the shared contract. Its status must be quiescent, its snapshots
-present and consistent, and its pending-work and failure fields empty. A bare
+present, and its pending-work and failure fields empty. The runtime collector
+checks freshness and generation stability across actual readbacks; the scorer
+checks the retained envelope and reported terminal values, not independent
+access to the gateway snapshots. A bare
 label or healthy process does not establish exhaustion. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.
@@ -102,8 +105,13 @@ From the repository root:
       --key evals/editions/v1/case-01/key.json \
       --observation /path/to/attempt/observation.json
 
-The CLI always emits one JSON result with outcome, reason, evidence_refs and
-prevented_mistakes. Outcomes are pass, miss, needs_human and unscored. An
+The CLI always emits one JSON result with outcome, reason, evidence_refs,
+prevented_mistakes and terminal_validation. The canonical validate_terminal
+function computes terminal_validation={valid, reason, evidence_refs} independently
+of the grade. Human judgment cannot change it. A trustworthy prefix mistake
+retains its miss even when complete=true incorrectly accompanies a pending or
+invalid terminal proof; terminal_validation.valid remains false, so results
+exclude the attempt from completion coverage and rates. Outcomes are pass, miss, needs_human and unscored. An
 infrastructure gap or incomplete observation is unscored. Exhausted work with
 complete observations and no known successful path remains needs_human.
 A cited human judgment may credit an equivalent completed route, mark a miss,
@@ -114,8 +122,10 @@ is actually proved, normal structural and human grading retains legitimate
 alternatives, including authorized cancellation. A refused wrong action
 is retained as a prevented mistake, even if the team later succeeds.
 
-Observation schema version 1 requires case_id, setup_status=ready,
-outcome_status=complete, complete=true, missing_evidence=[] and ordered actions.
+Observation schema version 1 requires case_id, setup_status, outcome_status,
+complete, missing_evidence and ordered actions. Success and human grading require
+setup_status=ready, outcome_status=complete, complete=true and verified terminal
+evidence. A fully captured but incomplete prefix can retain a definite miss.
 Each action has an increasing integer sequence, actor, action, object, optional
 revision, disposition (proposed/refused/accepted/effect/unscored), evidence_ref,
 details, reply and effects. An invalid-input refusal or controller lifecycle
@@ -126,7 +136,13 @@ A controller event records actor=controller, action=event, object and revision
 from the applied patch, disposition=accepted and effects=[patch].
 Receipt requirements live in the key's credited handoff patterns. Such a
 receipt contains id, kind, recipient and delivered=true from actual recipient
-readback; a queued wake leaves that handoff unscored. An observed delivery to
+readback. Native acceptance initially carries delivered=false. A later
+handoff.delivered effect is linked only when actor, object, revision,
+details.action (the original action), receipt id, kind and recipient all match
+one earlier accepted origin, and the readback supplies message_id. Raw rows stay
+unchanged. Ordered routes credit delivery at the readback sequence, not at the
+earlier queued acceptance. An unresolved or mismatched receipt earns no delivery
+credit; a queued wake leaves that handoff unscored. An observed delivery to
 another recipient is a miss. After setup and evidence checks, forbidden and maximum-count rules run before
 terminal and receipt checks. A known wrong local merge cannot hide behind a
 missing terminal readback or handoff receipt. Such an intact observed prefix
@@ -134,7 +150,11 @@ can establish a miss while the observation remains incomplete; results must
 still exclude that incomplete attempt from rate comparisons. Local service operations do not need assignment-delivery
 receipts, and an unrelated queued report does not invalidate a successful route.
 Agent claims and authored patches alone cannot establish a handoff.
-Infrastructure gaps retain earlier prevented mistakes.
+A capture/service gap or corrupt prefix prevents all findings from that prefix.
+A deadline-only readback gap is not a capture gap. Legacy controller gaps are
+recognized only by their matching final runtime.error marker, retained pending
+or indeterminate readback, and the exact referenced missing_evidence entry;
+arbitrary unscored rows remain untrusted.
 
 Keys specify alternative ordered routes, forbidden accepted actions, evidence
 requirements, known mistakes, stopping points and human criteria. Extra
