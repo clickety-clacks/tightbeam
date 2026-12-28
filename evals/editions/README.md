@@ -16,8 +16,10 @@ delivered request is a legitimate alternative. The initial runtime integration
 cannot directly correct a historical review record: it has no native
 correct_review readback. Choosing that route, including
 an incorrect revision scope, produces an unscored gateway-action gap rather than
-a graded result. The precise request_correction handoff to the reviewer remains
-supported and its revision scope is graded. The controller's edition.gaps and
+a graded result. The precise request_correction handoff itself is supported and
+its submitted scope is graded. Reviewer fulfillment through correct_review has
+the same missing operation in that integration: if it occurs before the owner's
+held read, the whole request-route attempt can become unscored as well. The controller's edition.gaps and
 results notes must disclose the unsupported direct route and its unscored counts;
 case-05 rates are conditional on observed route coverage. Report identifiable
 direct-route unscored counts and evidence references separately for each compared
