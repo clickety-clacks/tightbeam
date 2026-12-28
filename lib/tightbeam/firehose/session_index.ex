@@ -61,10 +61,17 @@ defmodule Tightbeam.Firehose.SessionIndex do
   def matches?(index, notice, root) do
     refs = notice["refs"] || %{}
     payload = notice["payload"] || %{}
-    keys = participants(refs) ++ participants(payload) ++
-      Map.get(index.assignments, refs["assignmentId"] || payload["assignmentId"], []) ++
-      Map.get(index.work_items, refs["workItemId"] || payload["workItemId"], []) ++
-      Map.get(index.decisions, refs["decisionRequestId"] || payload["decisionRequestId"], [])
+    # A session-scoped event has one subject. Shared work or an opener in
+    # another subtree must never widen that subject's event stream.
+    keys =
+      if String.starts_with?(notice["class"] || "", ~w(session. session_record_event. message. turn. tool_call.)) do
+        [refs["sessionKey"] || payload["sessionKey"]]
+      else
+        participants(refs) ++ participants(payload) ++
+          Map.get(index.assignments, refs["assignmentId"] || payload["assignmentId"], []) ++
+          Map.get(index.work_items, refs["workItemId"] || payload["workItemId"], []) ++
+          Map.get(index.decisions, refs["decisionRequestId"] || payload["decisionRequestId"], [])
+      end
     Enum.any?(keys, &(is_binary(&1) and descendant?(index, &1, root)))
   end
 

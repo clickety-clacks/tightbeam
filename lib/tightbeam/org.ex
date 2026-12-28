@@ -2182,7 +2182,7 @@ defmodule Tightbeam.Org do
     # Keep the fanout index current even when there are no subscribers. This
     # handoff precedes the state notice in the same committed outbox.
     Txn.handoff(txn, Tightbeam.Firehose.Hub, {
-      :session_parent, session.session_key, current_parent(txn, session.session_key)
+      :session_parent, session.session_key, session.current_parent
     })
 
     Publisher.committed_in_txn(txn, class, session, %{

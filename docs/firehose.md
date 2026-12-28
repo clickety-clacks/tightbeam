@@ -114,7 +114,9 @@ Connect to `/ws/changes?protocolVersion=2`, authenticate, then send:
 and transitive descendants along current spawn/reparent lineage. It combines
 with the existing filters using AND; `sessionKey` still means exact equality.
 Classes retain prefix matching. Events with no attributable session are excluded.
-Session, message and turn notices use their session references. Assignment,
+Session, message, tool-call and turn notices use only their authoritative
+session reference: a shared work item or an opener in another subtree does
+not widen the event subject. Assignment,
 work item and decision notices also use their session participants and linked
 resource references. An organizational role or implicit user ownership does
 not create a descendant relationship. Existing access and selected-session

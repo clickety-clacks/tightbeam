@@ -52,6 +52,17 @@ defmodule Tightbeam.Firehose.SubtreeTest do
     refute Hub.matches?(notice("message.created", "child"), %{"sessionSubtree" => "root", "classes" => ["turn."]}, {%{}, index})
   end
 
+  test "canonical subjects exclude unrelated events even on shared work" do
+    index = SessionIndex.put_parent(%SessionIndex{}, "child", "root")
+    index = SessionIndex.track(index, %{"resource" => "assignments", "payload" => %{"id" => "a", "holderKey" => "unrelated", "openedBySession" => "child"}})
+    index = SessionIndex.track(index, %{"resource" => "work-items", "payload" => %{"id" => "w", "deliveryOwnerSessionKey" => "child"}})
+    for class <- ~w(turn.queued turn.started turn.ended message.created session.updated tool_call.started session_record_event.created) do
+      event = %{"class" => class, "refs" => %{"sessionKey" => "unrelated", "assignmentId" => "a", "workItemId" => "w"}, "payload" => %{"createdBySession" => "child"}}
+      refute Hub.matches?(event, %{"sessionSubtree" => "root"}, {%{}, index})
+      assert Hub.matches?(put_in(event, ["refs", "sessionKey"], "child"), %{"sessionSubtree" => "root"}, {%{}, index})
+    end
+  end
+
   test "representative many-session many-subscription matching workload" do
     index = Enum.reduce(1..10_000, %SessionIndex{}, fn n, index ->
       SessionIndex.put_parent(index, "s#{n}", if(n <= 100, do: nil, else: "s#{div(n - 1, 10)}"))
