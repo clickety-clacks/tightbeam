@@ -6,7 +6,8 @@ defmodule Tightbeam.E2E.PlainWakeTest do
   # against the packaged gateway.
   use Tightbeam.E2E.Case, area: "wakes", harnesses: ["claude"]
 
-  alias Tightbeam.ClientE2E.Substrate
+  alias Tightbeam.ClientE2E.{SimClient, Substrate}
+  alias Tightbeam.E2E.Sandbox
   alias Tightbeam.E2E.Scripted
 
   setup context do
@@ -364,6 +365,88 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     attest!(ctx, agent, work, "completion")
     assert await_turn(ctx, lead, notice)["content"] =~ ~s(outcome="completed")
     assert_arrived_once(ctx, lead, notice)
+
+    # Exercise history imported from the cancellation-based batch format on a
+    # real delivered carrier. Current batches keep membership in their own table.
+    carriers = "SELECT wakeId FROM turns WHERE sessionKey='#{lead}' AND wakeId IS NOT NULL"
+
+    assert Substrate.query(
+             ctx.base_dir,
+             "SELECT batchId FROM notice_batches WHERE deliveryWakeId IN (#{carriers})"
+           ) != []
+
+    client = SimClient.disconnect(ctx.client)
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn ->
+        sql = """
+        PRAGMA foreign_keys=ON;
+        BEGIN;
+        UPDATE messages SET recordEventIds='["z","a"]' WHERE sessionKey='#{lead}';
+        UPDATE wakes SET recordEventIds='["b","a"]' WHERE wakeId IN (#{carriers});
+        INSERT INTO wakes(wakeId,sessionKey,origin,prompt,dueAt,createdAt,recordEventIds)
+        SELECT 'e2e-history-member-' || wakeId, sessionKey, 'process:e2e', 'legacy member',
+               1, 1, '["c","b"]' FROM wakes WHERE wakeId IN (#{carriers});
+        INSERT INTO wake_cancellations(wakeId,canceledAt,requesterKind,requesterId,
+          reasonKind,causalSourceKind,causalSourceId,outcomeKind,replacementWakeId,
+          workImpactKind,actionNeeded)
+        SELECT 'e2e-history-member-' || wakeId, 1, 'process', 'tightbeam:batcher', 'superseded',
+               'wake', wakeId, 'replacement', wakeId, 'no_linked_work', 0
+        FROM wakes WHERE wakeId IN (#{carriers});
+        UPDATE wakes SET state='canceled',canceledAt=1
+        WHERE wakeId IN (SELECT 'e2e-history-member-' || wakeId FROM wakes
+                        WHERE wakeId IN (#{carriers}));
+        COMMIT;
+        """
+
+        {"", 0} =
+          System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql],
+            stderr_to_stdout: true
+          )
+
+        :ok
+      end)
+
+    {:ok, client} = SimClient.reconnect(client)
+    ctx = %{ctx | client: client, sandbox: sandbox, gateway: sandbox.gateway}
+
+    # Read the ordinary message and the delivered completion batch through
+    # Chat's history endpoint. A schema restart must retain their event IDs.
+    {:ok, history} = SimClient.history(ctx.client, lead)
+
+    notice_message =
+      Enum.find(history, &String.contains?(&1["content"], "terminal-child-owner-notification"))
+
+    assert notice_message
+    assert notice_message["recordEventIds"] == ["a", "b", "c", "z"]
+
+    for message <- history do
+      ids = message["recordEventIds"]
+      assert ids == Enum.sort(Enum.uniq(ids))
+    end
+
+    before = Map.new(history, &{&1["id"], &1["recordEventIds"]})
+    client = SimClient.disconnect(ctx.client)
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn ->
+        db = Path.join(ctx.base_dir, "state.db")
+        {"", 0} = System.cmd("sqlite3", [db, "DROP INDEX wake_cancellations_replacement_wake"])
+        :ok
+      end)
+
+    {:ok, client} = SimClient.reconnect(client)
+    {:ok, history} = SimClient.history(client, lead)
+    after_restart = Map.new(history, &{&1["id"], &1["recordEventIds"]})
+    assert Map.take(after_restart, Map.keys(before)) == before
+
+    assert [%{"name" => "wake_cancellations_replacement_wake"}] =
+             Substrate.query(
+               sandbox.base,
+               "SELECT name FROM sqlite_master WHERE type='index' " <>
+                 "AND name='wake_cancellations_replacement_wake'"
+             )
+
     assert_rows(ctx, rows)
   end
 

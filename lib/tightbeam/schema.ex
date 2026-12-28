@@ -3507,9 +3507,28 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.WorkItems.ensure_close_reason_schema(db)
     :ok = Tightbeam.Ledger.ensure_provider_column(db)
 
+    :ok = ensure_wake_cancellation_replacement_index(db)
+
     case DB.finish_schema(db) do
       :ok -> :ok
       {:error, error} -> raise error
+    end
+  end
+
+  # Cancellation migrations can rebuild the table, so create this access path last.
+  defp ensure_wake_cancellation_replacement_index(db) do
+    case DB.migration_transaction(db, :wake_cancellation_replacement_index, [], [], fn txn ->
+           Txn.exec(txn, """
+           CREATE INDEX IF NOT EXISTS wake_cancellations_replacement_wake
+           ON wake_cancellations(replacementWakeId)
+           """)
+         end) do
+      {:ok, :ok} ->
+        :ok
+
+      {:error, error} ->
+        raise ShapeError,
+          message: "wake cancellation replacement index migration failed: #{Exception.message(error)}"
     end
   end
 
@@ -4115,6 +4134,13 @@ defmodule Tightbeam.Schema do
   end
 
   defp migrate_unconstrained_trigger_source!(txn) do
+    :ok =
+      Txn.exec(txn, """
+      CREATE INDEX IF NOT EXISTS turns_unrecognized_trigger_source ON turns(triggerSource)
+      WHERE triggerSource IS NOT NULL
+        AND triggerSource NOT IN ('batch','human','agent','process','other')
+      """)
+
     case unconstrained_turn_trigger_source!(txn) do
       :neutral_rows ->
         :ok
