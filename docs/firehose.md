@@ -118,7 +118,10 @@ Session, message, tool-call and turn notices use only their authoritative
 session reference: a shared work item or an opener in another subtree does
 not widen the event subject. Assignment,
 work item and decision notices also use their session participants and linked
-resource references. An organizational role or implicit user ownership does
+resource references. Link expansion is limited to assignment, breathing,
+work-item, decision and attest classes. Decision participants are indexed from
+the canonical committed request before its lifecycle notice; its delivery
+audience does not determine attribution. An organizational role or implicit user ownership does
 not create a descendant relationship. Existing access and selected-session
 requirements apply unchanged.
 
@@ -136,4 +139,11 @@ rollback sends neither. Thus the spawn/reparent notice and subsequent notices
 see the updated edge even when no socket was open at mutation time. Matching
 per subscriber walks parent pointers in O(depth), with no database reads or
 cross-process lookup. Resource attribution maps update on canonical notices.
-See `test/firehose_subtree_test.exs` for the reproducible matching workload.
+`test/firehose_subtree_test.exs` contains a reproducible fan-out workload with
+10,000 session edges, a 65-edge path, 128 draining subscriber processes and
+500 realistic message notices per mode. It compares no-subtree subscriptions
+with matching and non-matching subtree subscriptions, reporting p50/p99 and
+total Hub publication time including a synchronous completion barrier. A
+separate synthetic SQLite fixture times bootstrap over 10,000 sessions and
+checks that boot and live resource attribution agree. Timing results are
+pending isolated verification.

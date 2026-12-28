@@ -2655,6 +2655,8 @@ defmodule Tightbeam.Escalation do
   @spec publish_decision_transition_in_txn(Txn.t(), map() | nil, map(), term()) :: map()
   def publish_decision_transition_in_txn(%Txn{} = txn, before, after_row, hub \\ Hub, call \\ %{}) do
     after_row = request_in_txn(txn, after_row.id)
+    Txn.handoff(txn, hub, {:decision_participants, after_row.id,
+      Tightbeam.Firehose.SessionIndex.decision_participants(after_row)})
     publish_lifecycle_transition_in_txn(txn, before, after_row, hub, call)
 
     if before && before.status == "open" && after_row.status != "open" do

@@ -37,7 +37,7 @@ defmodule Tightbeam.Firehose.SubtreeTest do
       {"assignment.opened", %{"holderKey" => "child"}},
       {"decision_request.opened", %{"raiserSessionKey" => "child"}},
       {"decision_request.updated", %{"currentExpecterSessionKey" => "child"}},
-      {"work_item.updated", %{"deliveryOwnerSessionKey" => "child"}},
+      {"work_item.updated", %{"createdBySession" => "child"}},
       {"work_item.updated", %{"holders" => ["child"]}}
     ] do
       event = %{"class" => class, "payload" => payload}
@@ -45,8 +45,11 @@ defmodule Tightbeam.Firehose.SubtreeTest do
       refute Hub.matches?(event, %{"sessionSubtree" => "other"}, {%{}, index})
     end
     index = SessionIndex.track(index, %{"resource" => "assignments", "payload" => %{"id" => "a", "holderKey" => "child"}})
-    assert SessionIndex.matches?(index, %{"refs" => %{"assignmentId" => "a"}}, "root")
+    assert SessionIndex.matches?(index, %{"class" => "assignment.changed", "refs" => %{"assignmentId" => "a"}}, "root")
     refute SessionIndex.matches?(index, %{"class" => "lifecycle.boot"}, "root")
+    refute SessionIndex.matches?(index, %{"class" => "lifecycle.boot", "refs" => %{"assignmentId" => "a"}}, "root")
+    index = SessionIndex.put_decision(index, "d", ["child"])
+    assert SessionIndex.matches?(index, %{"class" => "decision_request.changed", "refs" => %{"decisionRequestId" => "d"}}, "root")
     refute Hub.matches?(notice("message.created", "child"), %{"sessionKey" => "root"}, {%{}, index})
     assert Hub.matches?(notice("message.created", "child"), %{}, {%{}, index})
     refute Hub.matches?(notice("message.created", "child"), %{"sessionSubtree" => "root", "classes" => ["turn."]}, {%{}, index})
@@ -55,7 +58,7 @@ defmodule Tightbeam.Firehose.SubtreeTest do
   test "canonical subjects exclude unrelated events even on shared work" do
     index = SessionIndex.put_parent(%SessionIndex{}, "child", "root")
     index = SessionIndex.track(index, %{"resource" => "assignments", "payload" => %{"id" => "a", "holderKey" => "unrelated", "openedBySession" => "child"}})
-    index = SessionIndex.track(index, %{"resource" => "work-items", "payload" => %{"id" => "w", "deliveryOwnerSessionKey" => "child"}})
+    index = SessionIndex.track(index, %{"resource" => "work-items", "payload" => %{"id" => "w", "createdBySession" => "child"}})
     for class <- ~w(turn.queued turn.started turn.ended message.created session.updated tool_call.started session_record_event.created) do
       event = %{"class" => class, "refs" => %{"sessionKey" => "unrelated", "assignmentId" => "a", "workItemId" => "w"}, "payload" => %{"createdBySession" => "child"}}
       refute Hub.matches?(event, %{"sessionSubtree" => "root"}, {%{}, index})
@@ -63,19 +66,85 @@ defmodule Tightbeam.Firehose.SubtreeTest do
     end
   end
 
-  test "representative many-session many-subscription matching workload" do
+  @tag timeout: 120_000
+  test "Hub fanout benchmark with deep lineage and a no-subtree baseline" do
+    hub = start_supervised!({Hub, name: nil})
     index = Enum.reduce(1..10_000, %SessionIndex{}, fn n, index ->
-      SessionIndex.put_parent(index, "s#{n}", if(n <= 100, do: nil, else: "s#{div(n - 1, 10)}"))
+      parent = cond do
+        n == 1 -> nil
+        n <= 64 -> "s#{n - 1}"
+        true -> "s64"
+      end
+      GenServer.cast(hub, {:session_parent, "s#{n}", parent})
+      SessionIndex.put_parent(index, "s#{n}", parent)
     end)
-    subscriptions = for n <- 1..200, do: %{"sessionSubtree" => "s#{rem(n, 100) + 1}"}
-    notices = for n <- 1..2_000, do: notice("message.created", "s#{rem(n * 37, 10_000) + 1}")
-    {micros, count} = :timer.tc(fn ->
-      Enum.reduce(notices, 0, fn notice, total ->
-        total + Enum.count(subscriptions, &Hub.matches?(notice, &1, {%{}, index}))
-      end)
+    assert SessionIndex.descendant?(index, "s10000", "s1")
+    subscribers = for _ <- 1..128 do
+      pid = spawn_link(fn -> drain() end)
+      :ok = Hub.register(hub, pid, %{mode: :filtered, principal_kind: :observer})
+      pid
+    end
+    on_exit(fn -> Enum.each(subscribers, &send(&1, :stop)) end)
+    event = %{"class" => "message.created", "resource" => "messages", "op" => "append",
+      "refs" => %{"sessionKey" => "s10000", "assignmentId" => "shared", "workItemId" => "shared"},
+      "payload" => %{"id" => "message", "sessionKey" => "s10000", "role" => "assistant",
+        "content" => String.duplicate("representative transcript content ", 32), "ts" => 1000}}
+    for {mode, filters} <- [
+      {"baseline", %{"classes" => ["message."]}},
+      {"subtree-hit", %{"classes" => ["message."], "sessionSubtree" => "s1"}},
+      {"subtree-miss", %{"classes" => ["message."], "sessionSubtree" => "other"}}
+    ] do
+      for pid <- subscribers, do: Hub.subscribe(hub, pid, "bench", filters)
+      samples = for _ <- 1..500 do
+        {micros, _} = :timer.tc(fn ->
+          Hub.publish(hub, event)
+          Hub.sequence(hub, self())
+        end)
+        micros
+      end |> Enum.sort()
+      IO.puts("SUBTREE_FANOUT mode=#{mode} sessions=10000 subscribers=128 events=500 depth=65 p50_us=#{Enum.at(samples, 249)} p99_us=#{Enum.at(samples, 494)} total_us=#{Enum.sum(samples)}")
+    end
+    Enum.each(subscribers, &send(&1, :stop))
+  end
+
+  @tag timeout: 120_000
+  test "bootstrap timing and canonical attribution survive reload" do
+    alias Tightbeam.DB
+    db = start_supervised!({DB, name: nil, path: ":memory:"})
+    # Minimal synthetic relational fixture exercises the production bootstrap
+    # SQL, including its latest-edge resolvers, without transcript content.
+    for sql <- [
+      "CREATE TABLE sessions(sessionKey TEXT PRIMARY KEY, spawnedBy TEXT)",
+      "CREATE TABLE session_reparent_events(eventSeq INTEGER PRIMARY KEY, childSessionKey TEXT, newCurrentParentSessionKey TEXT, createdAt INTEGER)",
+      "CREATE INDEX rp_child ON session_reparent_events(childSessionKey,eventSeq)",
+      "CREATE TABLE session_retirement_parent_moves(eventSeq INTEGER PRIMARY KEY, childSessionKey TEXT, newCurrentParentSessionKey TEXT, createdAt INTEGER)",
+      "CREATE INDEX rm_child ON session_retirement_parent_moves(childSessionKey,eventSeq)",
+      "CREATE TABLE assignments(id TEXT PRIMARY KEY, holderKey TEXT, openedBySession TEXT, closedBySession TEXT, workItemId TEXT, state TEXT)",
+      "CREATE INDEX assignment_item ON assignments(workItemId,state)",
+      "CREATE TABLE work_items(id TEXT PRIMARY KEY, createdBySession TEXT)",
+      "CREATE TABLE decision_requests(id TEXT PRIMARY KEY, raiserSessionKey TEXT, expecterSessionKey TEXT, currentRaiserSessionKey TEXT, currentExpecterSessionKey TEXT, ruledViaSessionKey TEXT)"
+    ], do: DB.query(db, sql)
+    {:ok, :ok} = DB.transaction(db, fn txn ->
+      for n <- 1..10_000, do: DB.Txn.q(txn, "INSERT INTO sessions VALUES (?1,?2)", ["s#{n}", if(n == 1, do: nil, else: "s#{max(1, n - 1)}")])
+      DB.Txn.q(txn, "INSERT INTO assignments VALUES ('a','s2','s1',NULL,'w','open')")
+      DB.Txn.q(txn, "INSERT INTO work_items VALUES ('w','s1')")
+      DB.Txn.q(txn, "INSERT INTO decision_requests VALUES ('d','s2',NULL,NULL,NULL,NULL)")
+      :ok
     end)
-    assert count > 0
-    IO.puts("SUBTREE_BENCH sessions=10000 subscriptions=200 events=2000 checks=400000 elapsed_us=#{micros} matched=#{count}")
+    {micros, index} = :timer.tc(fn -> SessionIndex.load(db) end)
+    IO.puts("SUBTREE_BOOT sessions=10000 assignments=1 work_items=1 decisions=1 elapsed_us=#{micros}")
+    live = index
+      |> SessionIndex.track(%{"resource" => "assignments", "payload" => %{"id" => "a", "holderKey" => "s2", "openedBySession" => "s1", "closedBySession" => nil}})
+      |> SessionIndex.track(%{"resource" => "work-items", "payload" => %{"id" => "w", "createdBySession" => "s1", "holders" => ["s2"]}})
+      |> SessionIndex.put_decision("d", SessionIndex.decision_participants(%{raiser_session_key: "s2"}))
+    assert index == live
+  end
+
+  defp drain do
+    receive do
+      :stop -> :ok
+      _ -> drain()
+    end
   end
 
   defp notice(class, key), do: %{"class" => class, "refs" => %{"sessionKey" => key}, "payload" => %{}}

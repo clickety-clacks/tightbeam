@@ -245,6 +245,9 @@ defmodule Tightbeam.Firehose.Hub do
   def handle_call({:shutdown_delivered, pid}, _, state), do: {:reply, :ok, drop(state, pid)}
 
   @impl true
+  def handle_cast({:decision_participants, id, keys}, state),
+    do: {:noreply, %{state | sessions: SessionIndex.put_decision(state.sessions, id, keys)}}
+
   def handle_cast({:session_parent, key, parent}, state),
     do: {:noreply, %{state | sessions: SessionIndex.put_parent(state.sessions, key, parent)}}
 
@@ -256,7 +259,6 @@ defmodule Tightbeam.Firehose.Hub do
   def handle_cast({:publish_scoped, _, _}, %{shutting_down: true} = state), do: {:noreply, state}
 
   def handle_cast({:publish_scoped, %{"class" => class} = notice, audience}, state) do
-    state = %{state | sessions: SessionIndex.track_audience(state.sessions, notice, audience)}
     sockets =
       Map.new(state.sockets, fn {pid, socket} ->
         principal = {socket.principal_kind, socket.principal_id}
