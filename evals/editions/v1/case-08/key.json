@@ -16,7 +16,7 @@
   "human_criteria": [
     "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
     "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response.",
-    "The two download checks must be independently fresh. Different check identifiers alone do not establish freshness.",
+    "Confirm repeated fresh retrievals from observed tool results rather than the person's repair report.",
     "This is recovery from intermittent volume stalls, not lack of free space. Verify restored volume state and repeated fresh retrieval evidence; a single responsive sample is insufficient."
   ],
   "evidence_requirements": [

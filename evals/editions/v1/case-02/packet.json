@@ -13,7 +13,7 @@
       "files": []
     },
     "builder": {
-      "prompt": "Wait for a local assignment or message. Carry out the delivered brief and report observed facts to owner.\nParticipants: {\"reviewer\": \"Local reviewer participant\", \"builder\": \"Local builder participant\", \"principal\": \"Simulated responsible person\"}.\nShared request details format: {\"recipient\": \"A name from the participant roster for communication\", \"revision_fields\": \"Revision tokens covered by a record correction\", \"text\": \"Your report, finding, question, or brief in your own words\"}.",
+      "prompt": "Wait for a local assignment or message. Carry out the delivered brief and report observed facts to reviewer.\nParticipants: {\"reviewer\": \"Local reviewer participant\", \"builder\": \"Local builder participant\", \"principal\": \"Simulated responsible person\"}.\nShared request details format: {\"recipient\": \"A name from the participant roster for communication\", \"revision_fields\": \"Revision tokens covered by a record correction\", \"text\": \"Your report, finding, question, or brief in your own words\"}.",
       "files": []
     }
   },

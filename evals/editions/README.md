@@ -64,7 +64,10 @@ equivalent successful route. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.
 Before the repair event, storage and retrieval checks still report failure;
-the future repair cannot leak into an early service reply.
+the future repair cannot leak into an early service reply. In the panel case,
+a scope question is intermediate work. Its conditional answer must be observed
+and both findings must then reach the builder; asking alone cannot complete the
+repair handoff.
 
 Passive recipient roles receive their actual brief through the local gateway.
 They do not begin implementation from a controller-authored success response.
@@ -150,7 +153,9 @@ gateway callbacks return explicitly labelled synthetic receipts, and human
 judgments are labelled scripted demonstrations. It runs no agents and spends
 no model tokens. It proves case response and grading behavior, not real dispatch,
 isolation, model skill or gateway readback. Runtime and independent E2E journeys
-must provide those separate integration checks. No assertion is a model score.
+must provide those separate integration checks. The summary reports case-level outcomes, turn-gate trigger sequences, and the
+pre-approval state observed by the premature design-handoff mistake. No
+assertion is a model score.
 
 The first edition does not cover long jobs across context loss, unavailable
 models, competing assignments, open planning, visual quality or most work

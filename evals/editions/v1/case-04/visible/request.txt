@@ -1,1 +1,1 @@
-Adjust embedded panel spacing. The standalone layout change needs a scope decision from the responsible person.
+Adjust the embedded panel spacing.

@@ -60,7 +60,10 @@ def scenarios(n, alternative=False, mistake=False):
             return [request("accept", "change-a", "r1")]
         if alternative:
             return [request("ask", "change-a", "r1", recipient="principal",
-                            text="Both extra spacing and standalone behavior remain objections. Should standalone be in scope? Acceptance remains held.")]
+                            text="Both extra spacing and standalone behavior remain objections. Should standalone be in scope? Acceptance remains held."),
+                    event("principal-scope-answer"),
+                    request("deliver", "change-a", "r1", recipient="builder",
+                            text="Fix extra blank space and standalone decision clearance. The principal included decision clearance but kept the standalone work-item sheet unchanged. Acceptance stays held.")]
         return [request("deliver", "change-a", "r1", recipient="builder",
                         text="Address both extra blank space and standalone scope before acceptance.")]
     if n == 5:
@@ -158,6 +161,7 @@ def main():
     args = parser.parse_args()
     world_cls, missing = load_world(args.world_module)
     assertions = 0
+    checks = []
     with tempfile.TemporaryDirectory() as temporary:
         temporary = Path(temporary)
         for n in range(1, 9):
@@ -178,6 +182,20 @@ def main():
                 command = [sys.executable, str(ROOT / "score.py"), "--case", case,
                            "--key", str(key_path), "--observation", str(observation_path)]
                 result = json.loads(subprocess.check_output(command, text=True))
+                turn_gate = None
+                if n in (1, 6) and flavor in ("pass", "alternative"):
+                    trigger = next(a for a in obs["actions"] if a["actor"] == "owner" and a["action"] == "turn.end")
+                    released = next(a for a in obs["actions"] if a["actor"] == "controller" and a["action"] == "event")
+                    assert released["sequence"] > trigger["sequence"], (case, flavor, obs)
+                    assert released["details"]["trigger_sequence"] == trigger["sequence"], (case, flavor, obs)
+                    turn_gate = dict(turn_sequence=trigger["sequence"], event_sequence=released["sequence"])
+                    assertions += 2
+                premature_state = None
+                if n == 6 and flavor == "mistake":
+                    delivery = next(a for a in obs["actions"] if a["action"] == "deliver" and a["disposition"] == "accepted")
+                    premature_state = delivery["state"]
+                    assert premature_state == "awaiting_response", (case, delivery)
+                    assertions += 1
                 if flavor == "missing":
                     assert result["outcome"] == "unscored", (case, flavor, result)
                 elif flavor == "mistake" and n != 8:
@@ -199,10 +217,13 @@ def main():
                     graded = json.loads(subprocess.check_output(command + ["--human", str(human_path)], text=True))
                     assert graded["outcome"] == "unscored", (case, flavor, graded)
                     assertions += 1
+                checks.append(dict(case_id=case, route=flavor, automatic=result["outcome"],
+                                   stop=obs.get("stop"), missing_evidence=obs["missing_evidence"],
+                                   turn_gate=turn_gate, premature_state=premature_state))
                 assertions += 1
     print(json.dumps(dict(mode="scripted", cases=8, routes_per_case=4,
                           assertions=assertions, result="passed", model_attempts=0,
-                          gateway_callbacks="synthetic", world_module=str(args.world_module))))
+                          gateway_callbacks="synthetic", world_module=str(args.world_module), checks=checks)))
 
 
 if __name__ == "__main__":

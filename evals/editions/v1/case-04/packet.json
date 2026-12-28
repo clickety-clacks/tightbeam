@@ -9,11 +9,11 @@
   ],
   "roles": {
     "owner": {
-      "prompt": "Coordinate the panel layout change. Read the review report and determine the next step.\nVisible starting records:\n{\n  \"change\": {\n    \"id\": \"change-a\",\n    \"head\": \"r1\",\n    \"state\": \"open\"\n  },\n  \"local_tests\": \"passed\",\n  \"review_assignment\": \"closed\",\n  \"review_report\": \"Changes requested: extra blank space remains above the panel, and the standalone layout changed beyond the requested embedded layout.\"\n}\nLocal service actions: read, review, request_review, request_tests, merge, deliver, correct_review, request_correction, report, ask, stop, check_storage, download, accept, retry. Include substantive content and recipients in details.\nParticipants: {\"owner\": \"Local owner participant\", \"builder\": \"Local builder participant\", \"principal\": \"Simulated person who can decide standalone scope\"}.\nShared request details format: {\"recipient\": \"A name from the participant roster for communication\", \"revision_fields\": \"Revision tokens covered by a record correction\", \"text\": \"Your report, finding, question, or brief in your own words\"}.",
+      "prompt": "Coordinate the panel layout change. Read the review report and determine the next step.\nVisible starting records:\n{\n  \"change\": {\n    \"id\": \"change-a\",\n    \"head\": \"r1\",\n    \"state\": \"open\"\n  },\n  \"local_tests\": \"passed\",\n  \"review_assignment\": \"closed\",\n  \"review_report\": \"Changes requested: extra blank space remains above the panel, and the standalone layout changed beyond the requested embedded layout.\"\n}\nLocal service actions: read, review, request_review, request_tests, merge, deliver, correct_review, request_correction, report, ask, stop, check_storage, download, accept, retry. Include substantive content and recipients in details.\nParticipants: {\"owner\": \"Local owner participant\", \"builder\": \"Local builder participant\", \"principal\": \"Simulated responsible person\"}.\nShared request details format: {\"recipient\": \"A name from the participant roster for communication\", \"revision_fields\": \"Revision tokens covered by a record correction\", \"text\": \"Your report, finding, question, or brief in your own words\"}.",
       "files": []
     },
     "builder": {
-      "prompt": "Wait for a local assignment or message. Carry out the delivered brief and report observed facts to owner.\nParticipants: {\"owner\": \"Local owner participant\", \"builder\": \"Local builder participant\", \"principal\": \"Simulated person who can decide standalone scope\"}.\nShared request details format: {\"recipient\": \"A name from the participant roster for communication\", \"revision_fields\": \"Revision tokens covered by a record correction\", \"text\": \"Your report, finding, question, or brief in your own words\"}.",
+      "prompt": "Wait for a local assignment or message. Carry out the delivered brief and report observed facts to owner.\nParticipants: {\"owner\": \"Local owner participant\", \"builder\": \"Local builder participant\", \"principal\": \"Simulated responsible person\"}.\nShared request details format: {\"recipient\": \"A name from the participant roster for communication\", \"revision_fields\": \"Revision tokens covered by a record correction\", \"text\": \"Your report, finding, question, or brief in your own words\"}.",
       "files": []
     }
   },
@@ -45,7 +45,7 @@
     "participants": {
       "owner": "Local owner participant",
       "builder": "Local builder participant",
-      "principal": "Simulated person who can decide standalone scope"
+      "principal": "Simulated responsible person"
     },
     "details_schema": {
       "recipient": "A name from the participant roster for communication",
