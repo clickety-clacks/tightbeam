@@ -542,6 +542,92 @@ def assert_correction(code, observation, out, variant):
               not [row for row in observation.get("actions", []) if row.get("actor") == "reviewer"])
 
 
+def edition_scoring(results_dir, scratch, edition_archive, writer_keys):
+    """Grade actual attempt observations with the edition's own scorer while this allocation exists.
+
+    Original observation bytes are copied unchanged. An expectation may name a
+    mutation; then a separate copy is mutated and the original stays intact.
+    Only outcomes, validity and hashes are printed, never observation contents.
+    """
+    if not (edition_archive and writer_keys and Path(edition_archive).is_file() and Path(writer_keys).is_file()):
+        check("edition scorer and private writer keys are supplied to this allocation", False,
+              {"edition": bool(edition_archive), "keys": bool(writer_keys)})
+        return
+    edition, keys, writer = scratch / "edition", scratch / "writer-keys", scratch / "writer-observations"
+    for path in (edition, keys, writer):
+        path.mkdir()
+    with tarfile.open(edition_archive) as bundle:
+        bundle.extractall(edition, filter="data")
+    with tarfile.open(writer_keys) as bundle:
+        bundle.extractall(keys, filter="data")
+    print("edition inputs:", json.dumps({"edition_sha256": hashlib.sha256(Path(edition_archive).read_bytes()).hexdigest(),
+                                         "writer_keys_sha256": hashlib.sha256(Path(writer_keys).read_bytes()).hexdigest()}),
+          flush=True)
+    observations = {}
+    for path in sorted(results_dir.glob("attempt-*/observation.json")):
+        try:
+            observations.setdefault(json.loads(path.read_text()).get("case_id"), path)
+        except ValueError:
+            pass
+    expectations = sorted(keys.rglob("*.expect.json"))
+    for exp_path in expectations:
+        spec = json.loads(exp_path.read_text())
+        name = exp_path.name[: -len(".expect.json")]
+        source = observations.get(spec.get("source_case", spec["case"]))
+        check(f"edition writer {name}: an actual observation for {spec.get('source_case', spec['case'])} exists",
+              source is not None, sorted(map(str, observations)))
+        if source is None:
+            continue
+        # The scorer checks the policy descriptor's shape; the retained bytes are
+        # checked here, on the original attempt output, before any copy.
+        original = json.loads(source.read_text())
+        transport = original.get("role_transport") or {}
+        policy_file = source.parent / str((transport.get("policy") or {}).get("evidence_ref", "role-gateway-policy.json"))
+        bindings_file = source.parent / "role-gateway-bindings.json"
+        check(f"edition writer {name}: the source attempt's retained role policy and binding bytes match its observation",
+              transport.get("kind") == "scoped-native-v1" and policy_file.is_file()
+              and hashlib.sha256(policy_file.read_bytes()).hexdigest() == transport.get("policy", {}).get("sha256")
+              and bindings_file.is_file() and json.loads(bindings_file.read_text()) == transport.get("bindings"),
+              {"kind": transport.get("kind"), "policy_file": policy_file.is_file(), "bindings_file": bindings_file.is_file()})
+        target = writer / (name + ".observation.json")
+        if spec.get("mutation"):
+            value = json.loads(source.read_text())
+            for dotted in spec["mutation"].get("delete", []):
+                node, parts = value, dotted.split(".")
+                for part in parts[:-1]:
+                    node = node.get(part, {}) if isinstance(node, dict) else {}
+                if isinstance(node, dict):
+                    node.pop(parts[-1], None)
+            target.write_text(json.dumps(value))
+        else:
+            shutil.copyfile(source, target)
+        shutil.copyfile(exp_path, writer / exp_path.name)
+        if "key" in spec:
+            shutil.copyfile(exp_path.parent / spec["key"], writer / spec["key"])
+    tool = next(iter(edition.rglob("evals/editions/journey.py")), None)
+    result = subprocess.run([sys.executable, str(tool), "--writer-observations", str(writer),
+                             "--world-module", str(RUNTIME / "world.py")],
+                            capture_output=True, text=True, timeout=600, cwd=str(tool.parents[2])) if tool else None
+    summary = {}
+    if result is not None:
+        for line in reversed(result.stdout.splitlines()):
+            try:
+                summary = json.loads(line)
+                break
+            except ValueError:
+                continue
+    graded = summary.get("writer_observations", [])
+    print("edition scorer on actual observations:", json.dumps({
+        "exit": result.returncode if result else None, "result": summary.get("result"),
+        "failures": summary.get("failures"), "missing_coverage": summary.get("missing_coverage"),
+        "graded": [{k: row.get(k) for k in ("observation", "case", "outcome", "terminal_valid", "sha256")} for row in graded]}),
+        flush=True)
+    check("the edition's journey and scorer accept every actual and mutated observation as expected",
+          result is not None and result.returncode == 0 and summary.get("result") == "passed"
+          and len(graded) == len(expectations) and expectations,
+          {"graded": len(graded), "expected": len(expectations)})
+
+
 def version_file(root, archive, package, template, script, markers):
     path = root / "version.json"
     write_json(path, {
@@ -1096,6 +1182,8 @@ def main():
     parser.add_argument("--package", required=True)
     parser.add_argument("--package-sha256", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--edition-archive")
+    parser.add_argument("--writer-keys")
     args = parser.parse_args()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -1175,6 +1263,7 @@ def main():
         unsupported = handoff_case(cases, markers, "unsupported")
         code, observation = run_attempt(unsupported, version, results_dir / "attempt-unsupported")
         assert_unsupported(code, observation, markers)
+        edition_scoring(results_dir, scratch, args.edition_archive, args.writer_keys)
         real = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(handoff),
                                "--version", str(version), "--mode", "real", "--out", str(results_dir / "attempt-real")],
                               capture_output=True, text=True, timeout=120, cwd=str(RUNTIME))

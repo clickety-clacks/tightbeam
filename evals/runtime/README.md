@@ -346,6 +346,16 @@ terminal row and empty capture-gap list. This exercises preservation of a known
 wrong effect without declaring the unfinished attempt complete. The edition and
 results layers separately judge that evidence and its comparison eligibility.
 
+The combined developer journey accepts `--edition-archive` and `--writer-keys`
+tar archives alongside its package and output arguments. These controller-only
+inputs supply the matching edition source and expectations for the journey's
+synthetic cases. They are required for its writer-to-scorer check. After attempts
+finish, the journey verifies the retained policy file hash and binding bytes
+against each original observation, then passes unchanged copies to the edition's
+own journey and scorer. Negative metadata tests mutate separate copies only.
+Original observations and provenance stay intact; a missing or incompatible
+edition input fails this verification rather than inventing coverage.
+
 ## Disposable review correction
 
 `review_service.py` supplies an explicitly labeled local review-service stand-in.
@@ -432,6 +442,10 @@ retains `decisionRequest` and `decisionWake` so the isolated journey can verify
 the actual destination and any pre-wake turn or message. A standing block alone
 is not pending executable work, but a pending native notification still prevents
 an exhaustion claim. This runtime does not cancel or exempt that notification.
+While that notice remains pending, only an observed explicit stop can complete
+the attempt. If notification handling creates an additional session, native
+held reads retain an untracked-session gap; the fixture does not automatically
+admit that session as another evaluated or controller role.
 Missing or malformed blocker output is retained as
 `native_held_setup_blocker_not_supplied`, not an inferred standing block.
 
