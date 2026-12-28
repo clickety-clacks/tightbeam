@@ -53,6 +53,33 @@ defmodule Tightbeam.E2E.Steer do
     end)
     |> Enum.find(&is_boolean/1)
   end
+
+  @doc """
+  Prints the Codex binaries the running Codex adapters launched (`codex
+  app-server`) and their versions, so a run records which Codex steered.
+  """
+  def report_codex_binaries(_ctx) do
+    {out, _} = System.cmd("pgrep", ["-a", "-f", "codex.* app-server"])
+
+    # Evidence only: what it cannot read it says, and it never fails a test.
+    out
+    |> String.split("\n", trim: true)
+    |> Enum.map(fn line ->
+      line |> String.split(" ", trim: true) |> tl() |> Enum.take_while(&(&1 != "app-server"))
+    end)
+    |> Enum.uniq()
+    |> Enum.each(fn [bin | args] = command ->
+      version =
+        try do
+          {version, _} = System.cmd(bin, args ++ ["--version"], stderr_to_stdout: true)
+          String.trim(version)
+        rescue
+          error -> "unreadable (#{Exception.message(error)})"
+        end
+
+      IO.puts("e2e: codex binary #{version} (#{Enum.map_join(command, " ", &Path.basename/1)})")
+    end)
+  end
 end
 
 defmodule Tightbeam.E2E.SteerCurrentTurnTest do
@@ -366,6 +393,7 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
     end
 
     IO.puts("e2e: last-step steer on #{ctx.leg.harness}: #{inspect(late.body)}")
+    if ctx.leg.harness == "codex", do: report_codex_binaries(ctx)
 
     assert_rows(ctx, rows)
   end
@@ -551,6 +579,8 @@ defmodule Tightbeam.E2E.SteerRealCodexTest do
       "e2e: real steer receipt turn #{seq} message #{sent.body["messageId"]} " <>
         "reply #{reply["id"]} contains #{word}"
     )
+
+    report_codex_binaries(ctx)
 
     assert_rows(ctx, rows)
   end
