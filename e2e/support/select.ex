@@ -12,12 +12,21 @@ defmodule Tightbeam.E2E.Select do
     `docs/feature-flags.md`, run with the flag on.
   - `targeted` — only the areas the change touches, plus any `--area`.
   - `real:codex:steer-current-turn` — only the real-provider Steer Current
-    Turn journey, on the Codex leg alone, with its test credential. No other
-    `real:` selection exists.
+    Turn journey, on the Codex leg alone, with its test credential.
+  - `real:claude:first-run` — the live Tour Guide journeys.
+  - `real:claude:current-models` — exact premium model acceptance.
+  - `real:opencode-anthropic:restart` — API-key command and restart recall.
 
   The change-to-area map is read from the BASE commit's `e2e/areas.toml`, like
   `scripts/ci_pr_mac_scope.py`, so a change cannot rewrite its own judge.
   """
+
+  @real_areas %{
+    "real:codex:steer-current-turn" => "steer-current-turn",
+    "real:claude:first-run" => "first-run",
+    "real:claude:current-models" => "core",
+    "real:opencode-anthropic:restart" => "opencode"
+  }
 
   @areas_path "e2e/areas.toml"
   @flags_doc "docs/feature-flags.md"
@@ -61,12 +70,12 @@ defmodule Tightbeam.E2E.Select do
         "flag:" <> name when name != "" ->
           {"flag", name}
 
-        "real:codex:steer-current-turn" ->
+        real when is_map_key(@real_areas, real) ->
           {"real", nil}
 
         other ->
           raise ArgumentError,
-                "--select must be full, major, flag:NAME, targeted or real:codex:steer-current-turn (got #{inspect(other)})"
+                "--select must be full, major, flag:NAME, targeted or one of #{Enum.join(Map.keys(@real_areas), ", ")} (got #{inspect(other)})"
       end
 
     if kind in ["major", "targeted"] and is_nil(change) and extra == [] do
@@ -110,7 +119,7 @@ defmodule Tightbeam.E2E.Select do
         "major" -> {Enum.uniq(["core" | changed_tested ++ extra]), %{}}
         "targeted" -> {Enum.uniq(if(change, do: changed_tested, else: []) ++ extra), %{}}
         "flag" -> flag_areas!(repo_root, flag, extra)
-        "real" -> {["steer-current-turn"], %{}}
+        "real" -> {[Map.fetch!(@real_areas, select)], %{}}
       end
 
     # A flag may list an area that has no tests yet: what exists runs, and the

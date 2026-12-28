@@ -39,13 +39,17 @@ Each harness leg gets its model replies from one of two sources:
   reported in the result; they never fail a test. The scripted component lives in `e2e/sandbox/` and
   `e2e/fake_model/`; until it is present, and on macOS for now, scripted
   legs are reported **not run**.
-- **real**: the harness uses its test credential against the provider. Only
-  `full` runs real legs: one real signed-in turn per harness, with the
+- **real**: the harness uses its test credential against the provider. `full` runs the short signed-in readiness/turn on Claude Haiku using the
+  existing Max subscription credential path, plus the Codex, Antigravity and
+  OpenCode OpenAI legs, with the
   provider's real catalog and credential check. Antigravity has a real leg
   only (no scripted one): the pinned `agy` release, downloaded and checked
   like the gateway's own, with Antigravity turned on and its Google sign-in
   in a private native home. OpenCode has two real legs, `opencode-anthropic`
-  and `opencode-openai`, each on an API key. The turn's traffic passes
+  and `opencode-openai`, each on an API key. The Anthropic leg runs only via
+  `real:opencode-anthropic:restart`, so routine runs need no Anthropic API
+  top-up. OpenCode OAuth support requires a product change; this suite does
+  not substitute an OAuth credential for its shipped API-key onboarding. The turn's traffic passes
   through a recorder, and the result reports drift between the real and
   scripted replies under `drift`; drift never fails the run.
 
@@ -86,7 +90,13 @@ Options:
   `candidate:` and `tag:` packages are release evidence; the result says so
   for the others.
 - `--select` — `full`, `major`, `flag:<name>`, `targeted` or
-  `real:codex:steer-current-turn`. The last runs one journey only: a real
+  `real:codex:steer-current-turn`, `real:claude:first-run`,
+  `real:claude:current-models` or `real:opencode-anthropic:restart`. Each
+  `real:` selection prepares only its named harness and runs only its tagged
+  journeys. The Claude selections preserve live Tour Guide semantics and
+  exact premium model acceptance without running them in `full`; the
+  OpenCode Anthropic selection preserves command/restart recall on an API key.
+  `real:codex:steer-current-turn` runs one journey only: a real
   Codex turn that a person steers; it passes only if the steered instruction
   takes effect in that same turn. It uses the Codex test credential, prepares
   only the Codex real leg and runs only that journey. It is not part of
@@ -116,7 +126,7 @@ the map.
   must take over the base by itself, through its release provenance. Other
   packages carry no such authority, so the test authorizes the exact build
   transition with `TIGHTBEAM_LIVE_BASE_TRANSITION`, as an operator would. In `full`, also one real signed-in turn per harness,
-  and on the Claude leg one real turn on each of Claude Opus 5.6 and Claude Sonnet 5.6, spawned with an effort, which the
+  while `real:claude:current-models` runs one real turn on each of Claude Opus 5.6 and Claude Sonnet 5.6, spawned with an effort, which the
   live catalog must list with all five efforts and a 1M-token context.
   Part of `major` and `full`.
 - **identity** (upgrade): the same previous release, driven through its own
@@ -252,8 +262,9 @@ the map.
   before it runs. The archetype sandbox must hold, here and on a satellite over
   ssh. Adding OpenCode to an installation with another harness must leave the
   default harness, and spawns and tunes that name only a model, as they were.
-  In `full`, a real agent on each of Anthropic and OpenAI runs a command and
-  recalls its output after a restart. OpenCode Go has no real leg.
+  In `full`, a real OpenAI agent runs a command and recalls its output after
+  a restart. `real:opencode-anthropic:restart` exercises the same assertions
+  against Anthropic explicitly. OpenCode Go has no real leg.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
@@ -332,7 +343,7 @@ the map.
   Main's answer to the software ask must carry Main's software offer; and in
   case 6 the request for the person's first message must carry the tour. Like setup, the test takes
   whichever Chat release is marked latest, so a new Chat release can change
-  its result. In `full`, a real Tour Guide and Main hold the conversation,
+  its result. In `real:claude:first-run`, a real Tour Guide and Main hold the conversation,
   where the offer checks show the behaviour; after the yes the person answers
   what the Tour Guide asked, and outcomes are judged rather than wording. A
   second real test runs case 6 with no welcome sent: the real Tour Guide's
@@ -517,7 +528,8 @@ the map.
 
 A selected area without tests is listed as such, never as passed.
 
-`full` runs every area on every harness, plus the real legs. `major`
+`full` runs every area on every applicable scripted harness, plus the routine
+real legs. The focused `real:` selections above run separately. `major`
 runs the changed areas plus core. `flag:<name>` runs the areas listed in the
 **E2e areas** column of [feature-flags.md](feature-flags.md), with that flag on
 in every sandbox gateway (`true`, or `1` for a flag whose parser takes `1`); a

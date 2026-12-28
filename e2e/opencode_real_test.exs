@@ -1,11 +1,17 @@
 # The opencode area against the real providers, with a test API key for each. Only
-# `full` runs these (docs/E2E.md).
+# `full` runs OpenAI; Anthropic requires `real:opencode-anthropic:restart` (docs/E2E.md).
 
 defmodule Tightbeam.E2E.OpenCodeRealTest do
-  use Tightbeam.E2E.Case,
-    area: "opencode",
-    source: "real",
-    harnesses: ["opencode-anthropic", "opencode-openai"]
+  use ExUnit.Case,
+    async: true,
+    parameterize:
+      Tightbeam.E2E.leg_parameters("real", ["opencode-openai"]) ++
+        Tightbeam.E2E.real_selection_parameters("opencode-anthropic:restart", [
+          "opencode-anthropic"
+        ])
+
+  @moduletag area: "opencode"
+  @moduletag real_selection: "real:opencode-anthropic:restart"
 
   import Tightbeam.E2E.OpenCode
 

@@ -25,7 +25,7 @@ defmodule Tightbeam.E2E.Harnesses do
   `opencode-<provider>`. It is the release its adapter names, installed for the
   run (`Tightbeam.E2E.OpenCode.install!/0`), and its scripted tests take no leg.
 
-  Before a run with real legs (`full`), each harness with credentials makes
+  Before a run with real legs (`full` or an explicit `real:` selection), each harness with credentials makes
   one tiny real request through its own CLI. That request checks the outside dependency, not
   Tightbeam: a harness whose credential is missing, rejected or out of quota
   is reported `not_run` with the CLI's own words and does not fail the run.

@@ -7,7 +7,7 @@ defmodule Tightbeam.E2E.Case do
 
   runs the module once per harness leg (ExUnit `parameterize`) whose model
   source is `scripted` (the default) or, with `source: "real"`, once per real
-  signed-in leg (`full` only). It tags every test with its area, and gives each test `journey_ctx/1` and `assert_rows/2`.
+  signed-in leg. Focused live modules use `real_selection_parameters/2`. It tags every test with its area, and gives each test `journey_ctx/1` and `assert_rows/2`.
 
       use Tightbeam.E2E.Case, area: "converse", harnesses: ["claude"]
 
