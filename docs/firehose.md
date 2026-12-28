@@ -117,9 +117,10 @@ Classes retain prefix matching. Events with no attributable session are excluded
 Session, message, tool-call and turn notices use only their authoritative
 session reference: a shared work item or an opener in another subtree does
 not widen the event subject. Assignment,
-work item and decision notices also use their session participants and linked
-resource references. Link expansion is limited to assignment, breathing,
-work-item, decision and attest classes. Decision participants are indexed from
+work item and decision notices use their own session participants, recovered
+by their own resource ID when necessary. Shared work never widens another
+assignment’s participants. Assignment and breathing observations recover assignment participants; decision
+observations recover decision participants. Decision participants are indexed from
 the canonical committed request before its lifecycle notice; its delivery
 audience does not determine attribution. An organizational role or implicit user ownership does
 not create a descendant relationship. Existing access and selected-session
@@ -138,7 +139,11 @@ owner sends committed handoffs in order before replying to the mutation;
 rollback sends neither. Thus the spawn/reparent notice and subsequent notices
 see the updated edge even when no socket was open at mutation time. Matching
 per subscriber walks parent pointers in O(depth), with no database reads or
-cross-process lookup. Resource attribution maps update on canonical notices.
+cross-process lookup. Resource attribution snapshots come from the same canonical database fields
+at bootstrap and inside committing mutations, including current assignment
+openers and work-item delivery owners omitted from public projections. These
+mutation-time snapshots are queued before publication; Hub fan-out performs
+no database queries. Assignment changes also refresh their work item’s holders.
 `test/firehose_subtree_test.exs` contains a reproducible fan-out workload with
 10,000 session edges, a 65-edge path, 128 draining subscriber processes and
 500 realistic message notices per mode. It compares no-subtree subscriptions

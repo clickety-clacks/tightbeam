@@ -245,6 +245,9 @@ defmodule Tightbeam.Firehose.Hub do
   def handle_call({:shutdown_delivered, pid}, _, state), do: {:reply, :ok, drop(state, pid)}
 
   @impl true
+  def handle_cast({:resource_participants, resource, id, keys}, state),
+    do: {:noreply, %{state | sessions: SessionIndex.put_resource(state.sessions, resource, id, keys)}}
+
   def handle_cast({:decision_participants, id, keys}, state),
     do: {:noreply, %{state | sessions: SessionIndex.put_decision(state.sessions, id, keys)}}
 
@@ -353,7 +356,6 @@ defmodule Tightbeam.Firehose.Hub do
 
   defp fanout(state, notice) do
     state = track_notice_archetype(state, notice)
-    state = %{state | sessions: SessionIndex.track(state.sessions, notice)}
 
     sockets =
       Map.new(state.sockets, fn {pid, socket} ->

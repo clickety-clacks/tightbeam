@@ -44,7 +44,7 @@ defmodule Tightbeam.Firehose.SubtreeTest do
       assert Hub.matches?(event, %{"sessionSubtree" => "root"}, {%{}, index})
       refute Hub.matches?(event, %{"sessionSubtree" => "other"}, {%{}, index})
     end
-    index = SessionIndex.track(index, %{"resource" => "assignments", "payload" => %{"id" => "a", "holderKey" => "child"}})
+    index = SessionIndex.put_resource(index, :assignments, "a", ["child"])
     assert SessionIndex.matches?(index, %{"class" => "assignment.changed", "refs" => %{"assignmentId" => "a"}}, "root")
     refute SessionIndex.matches?(index, %{"class" => "lifecycle.boot"}, "root")
     refute SessionIndex.matches?(index, %{"class" => "lifecycle.boot", "refs" => %{"assignmentId" => "a"}}, "root")
@@ -57,9 +57,9 @@ defmodule Tightbeam.Firehose.SubtreeTest do
 
   test "canonical subjects exclude unrelated events even on shared work" do
     index = SessionIndex.put_parent(%SessionIndex{}, "child", "root")
-    index = SessionIndex.track(index, %{"resource" => "assignments", "payload" => %{"id" => "a", "holderKey" => "unrelated", "openedBySession" => "child"}})
-    index = SessionIndex.track(index, %{"resource" => "work-items", "payload" => %{"id" => "w", "createdBySession" => "child"}})
-    for class <- ~w(turn.queued turn.started turn.ended message.created session.updated tool_call.started session_record_event.created) do
+    index = SessionIndex.put_resource(index, :assignments, "a", ["unrelated", "child"])
+    index = SessionIndex.put_resource(index, :work_items, "w", ["child"])
+    for class <- ~w(turn.queued turn.started turn.ended message.created transition.recorded session.updated tool_call.started session_record_event.created subagent_marker.appended wake.scheduled artifact.recorded) do
       event = %{"class" => class, "refs" => %{"sessionKey" => "unrelated", "assignmentId" => "a", "workItemId" => "w"}, "payload" => %{"createdBySession" => "child"}}
       refute Hub.matches?(event, %{"sessionSubtree" => "root"}, {%{}, index})
       assert Hub.matches?(put_in(event, ["refs", "sessionKey"], "child"), %{"sessionSubtree" => "root"}, {%{}, index})
@@ -119,25 +119,33 @@ defmodule Tightbeam.Firehose.SubtreeTest do
       "CREATE INDEX rp_child ON session_reparent_events(childSessionKey,eventSeq)",
       "CREATE TABLE session_retirement_parent_moves(eventSeq INTEGER PRIMARY KEY, childSessionKey TEXT, newCurrentParentSessionKey TEXT, createdAt INTEGER)",
       "CREATE INDEX rm_child ON session_retirement_parent_moves(childSessionKey,eventSeq)",
-      "CREATE TABLE assignments(id TEXT PRIMARY KEY, holderKey TEXT, openedBySession TEXT, closedBySession TEXT, workItemId TEXT, state TEXT)",
+      "CREATE TABLE assignments(id TEXT PRIMARY KEY, holderKey TEXT, openedBySession TEXT, closedBySession TEXT, workItemId TEXT, state TEXT, currentOpenerSessionKey TEXT)",
       "CREATE INDEX assignment_item ON assignments(workItemId,state)",
-      "CREATE TABLE work_items(id TEXT PRIMARY KEY, createdBySession TEXT)",
+      "CREATE TABLE work_items(id TEXT PRIMARY KEY, deliveryOwnerSessionKey TEXT, createdBySession TEXT)",
       "CREATE TABLE decision_requests(id TEXT PRIMARY KEY, raiserSessionKey TEXT, expecterSessionKey TEXT, currentRaiserSessionKey TEXT, currentExpecterSessionKey TEXT, ruledViaSessionKey TEXT)"
     ], do: DB.query(db, sql)
     {:ok, :ok} = DB.transaction(db, fn txn ->
       for n <- 1..10_000, do: DB.Txn.q(txn, "INSERT INTO sessions VALUES (?1,?2)", ["s#{n}", if(n == 1, do: nil, else: "s#{max(1, n - 1)}")])
-      DB.Txn.q(txn, "INSERT INTO assignments VALUES ('a','s2','s1',NULL,'w','open')")
-      DB.Txn.q(txn, "INSERT INTO work_items VALUES ('w','s1')")
+      DB.Txn.q(txn, "INSERT INTO assignments VALUES ('a','s2','s1',NULL,'w','open',NULL)")
+      DB.Txn.q(txn, "INSERT INTO work_items VALUES ('w',NULL,'s1')")
       DB.Txn.q(txn, "INSERT INTO decision_requests VALUES ('d','s2',NULL,NULL,NULL,NULL)")
       :ok
     end)
     {micros, index} = :timer.tc(fn -> SessionIndex.load(db) end)
     IO.puts("SUBTREE_BOOT sessions=10000 assignments=1 work_items=1 decisions=1 elapsed_us=#{micros}")
-    live = index
-      |> SessionIndex.track(%{"resource" => "assignments", "payload" => %{"id" => "a", "holderKey" => "s2", "openedBySession" => "s1", "closedBySession" => nil}})
-      |> SessionIndex.track(%{"resource" => "work-items", "payload" => %{"id" => "w", "createdBySession" => "s1", "holders" => ["s2"]}})
-      |> SessionIndex.put_decision("d", SessionIndex.decision_participants(%{raiser_session_key: "s2"}))
-    assert index == live
+    hub = start_supervised!({Hub, name: nil})
+    {:ok, :ok} = DB.transaction(db, fn txn ->
+      SessionIndex.capture_in_txn(txn, "assignment.opened", %{id: "a"}, %{}, hub)
+      SessionIndex.capture_in_txn(txn, "work_item.updated", %{id: "w"}, %{}, hub)
+      DB.Txn.handoff(txn, hub, {:decision_participants, "d", SessionIndex.decision_participants(%{raiser_session_key: "s2"})})
+      :ok
+    end)
+    Hub.sequence(hub, self())
+    live = :sys.get_state(hub).sessions
+    assert index.assignments == live.assignments
+    assert index.work_items == live.work_items
+    assert index.decisions == live.decisions
+
   end
 
   defp drain do

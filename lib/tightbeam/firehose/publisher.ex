@@ -293,6 +293,7 @@ defmodule Tightbeam.Firehose.Publisher do
 
   @doc false
   def committed_in_txn(%Txn{} = txn, class, payload, refs, hub) do
+    Tightbeam.Firehose.SessionIndex.capture_in_txn(txn, class, payload, refs, hub)
     case class do
       "work_item.updated" ->
         Wakes.rails_work_item_changed_in_txn(txn, refs["workItemId"])
