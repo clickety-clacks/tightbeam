@@ -76,8 +76,10 @@ class Gateway:
     """LABELLED STAND-IN for the disposable gateway's readback commands used by the runtime Workflow."""
     owner = "local-controller-admin"  # controller/admin identity, distinct from participants
 
-    def __init__(self):
-        self.assignments, self.questions, self.verdicts = {}, {}, {}
+    def __init__(self, gate=None):
+        # gate: when given, the recipient's transcript holds no assignment message until it is
+        # set, so delivery is withheld at the message itself, not only at the readback.
+        self.assignments, self.questions, self.verdicts, self.gate = {}, {}, {}, gate
 
     def command(self, argv):
         if argv[0] == "assignment-get":
@@ -85,6 +87,8 @@ class Gateway:
             return {"assignment": {"id": argv[1], "openedBySession": opener, "holderKey": holder}}
         if argv[0] == "transcript":
             session = argv[argv.index("--session") + 1]
+            if self.gate is not None and not self.gate.is_set():
+                return {"messages": []}
             return {"messages": [{"id": "msg-" + aid, "content": f"[assignment: {aid}] brief"}
                                  for aid, (_, holder) in self.assignments.items() if holder == session]}
         if argv[0] == "decision-request":
@@ -122,8 +126,8 @@ class Attempt:
     def __init__(self, case, plan, packet, directory, delivery="deliver"):
         self.case, self.packet = case, packet
         self.n, self.last_request = 0, None
-        self.gw = Gateway()
         self.released, self.gate = threading.Event(), threading.Event()
+        self.gw = Gateway(self.gate if delivery == "gate" else None)
         roles = list(packet["roles"])
         self.actors = {r: dict(session=f"local-{r}-session", assignment=f"local-{r}-assignment", work_item="wi",
                               owner="local-participant-user")
