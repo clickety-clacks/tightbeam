@@ -248,6 +248,30 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     [seal] = hd(read.()["plan"]["steps"])["confirmations"]
     assert seal["sourceId"] == source
     assert seal["confirmedBySession"] == worker
+    assert is_integer(seal["confirmedAt"])
+
+    assert {:ok, sealed_event, feed} =
+             SimClient.await(
+               feed,
+               0,
+               fn frame ->
+                 frame["class"] == "work_item.updated" and
+                   Enum.any?(get_in(frame, ["payload", "plan", "steps"]) || [], fn step ->
+                     Enum.any?(step["confirmations"] || [], &(&1["sourceId"] == source))
+                   end)
+               end,
+               10_000
+             )
+
+    event_seal =
+      sealed_event["payload"]["plan"]["steps"]
+      |> Enum.find(&(&1["id"] == "draft"))
+      |> Map.fetch!("confirmations")
+      |> hd()
+
+    assert event_seal["sourceType"] == "attest"
+    assert event_seal["sourceId"] == source
+    assert event_seal["confirmedAt"] == seal["confirmedAt"]
 
     # Reorder preserves stable IDs and evidence. Edit and current-step changes
     # use the same CLI surface as an agent updating its ticket.
@@ -279,6 +303,20 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert {200, %{"items" => []}} =
              SimClient.get(other, "/api/work-items", [{"q", "orchard"}])
 
+    # A current negative verification supersedes the previous positive source.
+    cli!(ctx, session_dir(ctx, worker), [
+      "attest",
+      assignment,
+      "--kind",
+      "verdict",
+      "--verdict",
+      "verification-failed",
+      "--note",
+      "Verification no longer passes"
+    ])
+
+    assert List.last(read.()["plan"]["steps"])["confirmations"] == []
+    assert List.last(read.()["plan"]["steps"])["status"] == "done"
     before = read.()["plan"]
     SimClient.disconnect(feed)
     assert {:ok, _} = Tightbeam.E2E.Sandbox.restart(ctx.sandbox)
