@@ -309,7 +309,6 @@ defmodule Tightbeam.E2E.CoreRealTest do
   # `full` runs all three. Claude and Codex run
   # their CLIs from PATH; Antigravity runs the pinned agy release with its
   # Google sign-in in a private native home, and has no scripted leg.
-  # OpenCode's are in e2e/opencode_real_test.exs.
   use Tightbeam.E2E.Case,
     area: "core",
     source: "real",

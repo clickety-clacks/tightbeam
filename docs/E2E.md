@@ -39,19 +39,17 @@ Each harness leg gets its model replies from one of two sources:
   reported in the result; they never fail a test. The scripted component lives in `e2e/sandbox/` and
   `e2e/fake_model/`; until it is present, and on macOS for now, scripted
   legs are reported **not run**.
-- **real**: the harness uses its test credential against the provider. `full` runs the short signed-in readiness/turn on Claude Haiku using the
-  existing subscription credential path (Max enrollment is required), plus the Codex, Antigravity and
-  OpenCode OpenAI legs, with the
-  provider's real catalog and credential check. Antigravity has a real leg
-  only (no scripted one): the pinned `agy` release, downloaded and checked
-  like the gateway's own, with Antigravity turned on and its Google sign-in
-  in a private native home. OpenCode has two real legs, `opencode-anthropic`
-  and `opencode-openai`, each on an API key. The Anthropic leg runs only via
-  `real:opencode-anthropic:restart`, so routine runs need no Anthropic API
-  top-up. OpenCode OAuth support requires a product change; this suite does
-  not substitute an OAuth credential for its shipped API-key onboarding. The turn's traffic passes
-  through a recorder, and the result reports drift between the real and
-  scripted replies under `drift`; drift never fails the run.
+- **real**: the harness uses its test credential against the provider. `full`
+  runs the short signed-in readiness/turn on Claude Haiku, plus Codex and
+  Antigravity, with the provider's real catalog and credential check.
+  Claude supports subscription or API-key credentials; the focused smoke
+  selection requires a subscription. Antigravity has a real leg only (no
+  scripted one): the pinned `agy` release, downloaded and checked like the
+  gateway's own, with its Google sign-in in a private native home. OpenCode
+  runs its real CLI against the local scripted backend only; it needs no live
+  provider credential or OAuth enrollment. Turn traffic may pass through a
+  recorder, and the result reports drift between real and scripted replies
+  under `drift`; drift never fails the run.
 
 ## Running it
 
@@ -91,11 +89,10 @@ Options:
   for the others.
 - `--select` — `full`, `major`, `flag:<name>`, `targeted` or
   `real:codex:steer-current-turn`, `real:claude:smoke`, `real:claude:first-run`,
-  `real:claude:current-models` or `real:opencode-anthropic:restart`. Each
+  `real:claude:current-models`. Each
   `real:` selection prepares only its named harness and runs only its tagged
   journeys. The Claude selections preserve live Tour Guide semantics and
-  exact premium model acceptance without running them in `full`; the
-  OpenCode Anthropic selection preserves command/restart recall on an API key.
+  exact premium model acceptance without running them in `full`.
   `real:codex:steer-current-turn` runs one journey only: a real
   Codex turn that a person steers; it passes only if the steered instruction
   takes effect in that same turn. It uses the Codex test credential, prepares
@@ -262,9 +259,9 @@ the map.
   before it runs. The archetype sandbox must hold, here and on a satellite over
   ssh. Adding OpenCode to an installation with another harness must leave the
   default harness, and spawns and tunes that name only a model, as they were.
-  In `full`, a real OpenAI agent runs a command and recalls its output after
-  a restart. `real:opencode-anthropic:restart` exercises the same assertions
-  against Anthropic explicitly. OpenCode Go has no real leg.
+  The real OpenCode CLI executes a shell command against the scripted backend;
+  subsequent requests must carry its tool output through gateway restarts
+  and model tunes. No live OpenCode provider leg or API key is used.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
@@ -592,20 +589,17 @@ $TB_E2E_KEYS/codex/auth.json            Codex credential
 $TB_E2E_KEYS/codex/kind                 subscription or api_key
 $TB_E2E_KEYS/antigravity/antigravity-oauth-token
                                         Antigravity's Google sign-in
-$TB_E2E_KEYS/opencode/anthropic-api-key Anthropic API key for OpenCode
-$TB_E2E_KEYS/opencode/openai-api-key    OpenAI API key for OpenCode
 ```
 
 The selections require these credentials (only the listed legs are prepared):
 
 | Selection | Live legs | Credential |
 | --- | --- | --- |
-| `full` | Claude Haiku, Codex, Antigravity, OpenCode OpenAI | Claude subscription (Max intended; API key also supported), Codex sign-in, Google sign-in, OpenAI API key respectively |
+| `full` | Claude Haiku, Codex, Antigravity | Claude subscription (Max intended; API key also supported), Codex sign-in, Google sign-in respectively |
 | `real:claude:smoke` | Claude default Haiku preflight and one gateway turn | Claude `kind=subscription` required before any provider probe; Max must first be enrolled by the operator |
 | `real:claude:first-run` | Claude Tour Guide and Main | Claude subscription with access to the journey's models |
 | `real:claude:current-models` | Claude exact Opus/Sonnet acceptance | Claude subscription with access to those exact models |
 | `real:codex:steer-current-turn` | Codex steer journey | Codex sign-in |
-| `real:opencode-anthropic:restart` | OpenCode Anthropic command/restart recall | Anthropic API key with credit; explicit paid API selection |
 
 For a short sign-in check after operator enrollment, dispatch:
 
@@ -625,9 +619,6 @@ availability must be arranged before dispatch. This change does not enroll,
 copy or refresh credentials. In particular, Claude subscription refresh
 write-back is not implemented here; continued use requires a separately
 approved credential lifecycle plan.
-
-Each OpenCode file holds the bare key. Without one, that leg uses the `claude`
-or `codex` credential if its `kind` is `api_key`.
 
 The Antigravity file is the one the pinned `agy` writes at
 `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` when a test Google

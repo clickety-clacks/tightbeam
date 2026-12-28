@@ -16,7 +16,6 @@ defmodule Tightbeam.E2E.Select do
   - `real:claude:smoke` — the default Haiku readiness check and signed-in turn.
   - `real:claude:first-run` — the live Tour Guide journeys.
   - `real:claude:current-models` — exact premium model acceptance.
-  - `real:opencode-anthropic:restart` — API-key command and restart recall.
 
   The change-to-area map is read from the BASE commit's `e2e/areas.toml`, like
   `scripts/ci_pr_mac_scope.py`, so a change cannot rewrite its own judge.
@@ -26,8 +25,7 @@ defmodule Tightbeam.E2E.Select do
     "real:codex:steer-current-turn" => "steer-current-turn",
     "real:claude:smoke" => "core",
     "real:claude:first-run" => "first-run",
-    "real:claude:current-models" => "core",
-    "real:opencode-anthropic:restart" => "opencode"
+    "real:claude:current-models" => "core"
   }
 
   @areas_path "e2e/areas.toml"

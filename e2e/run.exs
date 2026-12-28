@@ -43,7 +43,7 @@ defmodule Tightbeam.E2E.Runner do
     if rest != [] or invalid != [] or is_nil(opts[:package]) or is_nil(opts[:select]) do
       usage(
         "usage: scripts/e2e.sh --package <candidate:RUN_ID|tag:vX.Y.Z+N|file:PATH.tgz|build:GIT_SHA> " <>
-          "--select <full|major|flag:NAME|targeted|real:codex:steer-current-turn|real:claude:smoke|real:claude:first-run|real:claude:current-models|real:opencode-anthropic:restart> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
+          "--select <full|major|flag:NAME|targeted|real:codex:steer-current-turn|real:claude:smoke|real:claude:first-run|real:claude:current-models> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
           if(invalid != [] or rest != [],
             do: " (unrecognized: #{inspect(invalid ++ rest)})",
             else: ""
@@ -123,7 +123,7 @@ defmodule Tightbeam.E2E.Runner do
     harnesses =
       if selection.kind == "real",
         do: Enum.filter(Harnesses.resolve(), &(&1.name == selection.real_harness)),
-        else: Enum.reject(Harnesses.resolve(), &(&1.name == "opencode-anthropic"))
+        else: Harnesses.resolve()
 
     # Scripted legs are the default for every area. Real signed-in legs run
     # in `full` or a focused explicit `real:` selection.

@@ -3,7 +3,7 @@
 # in throwaway sandboxes on this host. See docs/E2E.md.
 #
 #   sh scripts/e2e.sh --package <candidate:RUN_ID | tag:vX.Y.Z+N | file:PATH.tgz | build:GIT_SHA> \
-#     --select <full | major | flag:NAME | targeted | real:codex:steer-current-turn | real:claude:smoke | real:claude:first-run | real:claude:current-models | real:opencode-anthropic:restart> [--change BASE..HEAD] [--area a,b] \
+#     --select <full | major | flag:NAME | targeted | real:codex:steer-current-turn | real:claude:smoke | real:claude:first-run | real:claude:current-models> [--change BASE..HEAD] [--area a,b] \
 #     [--jobs N] [--out DIR]
 #
 # Writes OUT/e2e-result.json and OUT/summary.md. Exit: 0 passed, 1 a test

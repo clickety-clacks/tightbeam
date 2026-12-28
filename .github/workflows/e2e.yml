@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       select:
-        description: "full | major | flag:NAME | targeted | real:codex:steer-current-turn | real:claude:smoke | real:claude:first-run | real:claude:current-models | real:opencode-anthropic:restart"
+        description: "full | major | flag:NAME | targeted | real:codex:steer-current-turn | real:claude:smoke | real:claude:first-run | real:claude:current-models"
         required: true
         default: full
         type: string
