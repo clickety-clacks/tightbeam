@@ -1662,11 +1662,16 @@ prompt = "Sync {{decision_request_id}} {{decision_request_transition}} {{decisio
         rc, out, err = g.admin(*ruling)
         assert rc == 0, out + err
     [(origin, payload)] = facts(request)
+    # A person's own ruling has no resolver session. The sync rule's prompt names that binding, so its notice
+    # must still arrive, with the documented `none` in its place, rather than being dropped.
+    ruled_notice = f"Sync {request} ruled ruled none"
+    notified = bool(g.wait(lambda: g.model_saw(ruled_notice)))
     closed = retract(op, item)
     g.R.check("briefing.ruled", origin == "process:tightbeam" and payload["transition"] == "ruled"
               and payload["resolverPrincipal"] == "user:compat" and payload["resolverSessionKey"] is None
-              and lookup(request)["decisionRequest"]["status"] == "ruled" and closed,
-              f"one lifecycle fact after ruling and replay; recipient item retracted={closed}: {payload}")
+              and lookup(request)["decisionRequest"]["status"] == "ruled" and notified and closed,
+              f"one lifecycle fact after ruling and replay; notice {ruled_notice!r} delivered={notified}; "
+              f"recipient item retracted={closed}: {payload}")
 
     old = ask("Use the first proposal?")
     replacement = session_call("operator-ask", "--work-item", work, "--question", "Use the second proposal?",
