@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""On-demand evaluation history. Controller-side only; Python standard library."""
+import argparse
+import base64
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+SCHEMA = 1
+OUTCOMES = {'pass', 'miss', 'needs_human', 'unscored'}
+
+
+def read(path):
+    return json.loads(Path(path).read_text())
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+                      allow_nan=False).encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def write(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    with temporary.open('wb') as stream:
+        stream.write(canonical(value) + b'\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def snapshot(source, target):
+    """Archive exact input bytes, normalizing JSON only for content identity."""
+    source, target = Path(source), Path(target)
+    target.mkdir(parents=True)
+    files = {}
+    for path in sorted(source.rglob('*')):
+        if path.is_file():
+            rel = path.relative_to(source).as_posix()
+            data = path.read_bytes()
+            dest = target / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            normalized = canonical(json.loads(data)) if path.suffix == '.json' else data
+            files[rel] = digest(normalized)
+    return files
+
+
+def command(value):
+    return shlex.split(value)
+
+
+def invoke(argv, output):
+    """Keep failed invocations and their stdout/stderr beside observations."""
+    with (output / 'stdout.txt').open('wb') as stdout, (output / 'stderr.txt').open('wb') as stderr:
+        result = subprocess.run(argv, stdout=stdout, stderr=stderr, check=False)
+    return result.returncode
+
+
+def run(args):
+    root = Path(args.out).resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    version = read(args.version)
+    # Names and the explanation describe a version; they do not change its identity.
+    config = {k: v for k, v in version.items() if k not in ('name', 'intended_difference')}
+    edition_source = Path(args.edition).resolve()
+    files = snapshot(edition_source, root / 'edition')
+    edition = read(root / 'edition/edition.json')
+    if edition['schema_version'] != SCHEMA or edition['repetitions'] != 6 or len(edition['cases']) != 8:
+        raise ValueError('Phase 1 requires schema 1, eight ordered cases and six repetitions')
+    ids = [case['id'] for case in edition['cases']]
+    if len(set(ids)) != 8:
+        raise ValueError('edition case ids must be unique')
+    source = Path(__file__).read_bytes()
+    (root / 'results-source.py').write_bytes(source)
+    runner = command(args.runner)
+    scorer = command(args.scorer)
+    revisions = {'results': digest(source), 'runtime': args.runtime_revision,
+                 'scoring': args.scoring_revision}
+    write(root / 'version.json', version)
+    write(root / 'edition-fingerprint.json', {'files': files, 'revisions': revisions})
+    baseline = None
+    baseline_path = args.baseline
+    history = []
+    if args.history:
+        for candidate in Path(args.history).glob('*/plan.json'):
+            previous = read(candidate)
+            history.append({'run_id': previous['run_id'], 'created_at': previous['created_at'],
+                            'path': str(candidate.parent.resolve()),
+                            'version_fingerprint': previous['version_fingerprint'],
+                            'coverage': summarize(candidate.parent)['coverage']})
+        if not baseline_path and args.adopted_version:
+            eligible = [entry for entry in history if entry['version_fingerprint'] == args.adopted_version
+                        and entry['coverage'] == 'complete'
+                        and read(Path(entry['path']) / 'plan.json')['edition_fingerprint'] == digest(canonical(files))]
+            if eligible:
+                baseline_path = min(eligible, key=lambda entry: entry['created_at'])['path']
+    write(root / 'history.json', history)
+    if baseline_path:
+        baseline_root = Path(baseline_path).resolve()
+        baseline = read(baseline_root / 'plan.json')
+        # Preserve the chosen historical record before observing any new result.
+        shutil.copytree(baseline_root, root / 'baseline')
+    plan = {'schema_version': SCHEMA, 'run_id': str(uuid.uuid4()), 'created_at': time.time(),
+            'mode': args.mode, 'version_fingerprint': digest(canonical(config)),
+            'edition_fingerprint': digest(canonical(files)), 'revisions': revisions,
+            'baseline': None if baseline is None else {'run_id': baseline['run_id'],
+                'plan_sha256': digest((root / 'baseline/plan.json').read_bytes())},
+            'intended_difference': version.get('intended_difference'),
+            'runner': runner, 'scorer': scorer, 'historical_runs': history,
+            'slots': [{'id': f'{repeat + 1:02}-{case["id"]}', 'case': case['id'],
+                       'repeat': repeat + 1} for repeat in range(6) for case in edition['cases']]}
+    write(root / 'plan.json', plan)
+    write(root / 'state.json', {'state': 'running'})
+    cases = {case['id']: case for case in edition['cases']}
+    try:
+        for slot in plan['slots']:
+            case = cases[slot['case']]
+            directory = root / 'attempts' / slot['id'] / '1'
+            directory.mkdir(parents=True)
+            attempt = {'slot': slot['id'], 'case': slot['case'], 'attempt': 1,
+                       'retry_of': None, 'started_at': time.time(), 'state': 'started'}
+            write(directory / 'attempt.json', attempt)
+            try:
+                case_dir = (root / 'edition' / case.get('path', case['id'])).resolve()
+                code = invoke(runner + ['--case', str(case_dir), '--version', str(root / 'version.json'),
+                              '--mode', args.mode, '--out', str(directory)], directory)
+                attempt.update(state='finished' if code == 0 else 'failed', returncode=code)
+            except OSError as error:
+                attempt.update(state='failed', reason=str(error))
+            except KeyboardInterrupt:
+                attempt.update(state='interrupted', reason='operator interruption')
+                raise
+            finally:
+                attempt['finished_at'] = time.time()
+                write(directory / 'attempt.json', attempt)
+            automatic_grade(root, case, directory, scorer)
+    except KeyboardInterrupt:
+        write(root / 'state.json', {'state': 'interrupted'})
+        return
+    write(root / 'state.json', {'state': 'finished'})
+    write(root / 'report.json', summarize(root))
+
+
+def automatic_grade(root, case, directory, scorer):
+    attempt = read(directory / 'attempt.json')
+    observation = directory / 'observation.json'
+    grade = {'outcome': 'unscored', 'reason': 'missing observation', 'evidence_refs': [],
+             'prevented_mistakes': []}
+    if observation.exists() and attempt['state'] == 'finished':
+        key = root / 'edition' / case['key']
+        try:
+            response = subprocess.run(scorer + ['--case', case['id'], '--key', str(key),
+                                      '--observation', str(observation)], capture_output=True, check=False)
+            (directory / 'scorer-stdout.txt').write_bytes(response.stdout)
+            (directory / 'scorer-stderr.txt').write_bytes(response.stderr)
+            if response.returncode:
+                grade['reason'] = f'scorer failed: exit {response.returncode}'
+            else:
+                grade = json.loads(response.stdout)
+                if grade['outcome'] not in OUTCOMES or not grade.get('reason'):
+                    raise ValueError('invalid outcome or missing reason')
+        except (OSError, ValueError, KeyError) as error:
+            grade = {'outcome': 'unscored', 'reason': str(error)}
+    elif attempt['state'] != 'finished':
+        grade['reason'] = 'runtime ' + attempt['state']
+    write(directory / 'automatic-grade.json', grade)
+
+
+def attempts(root, slot):
+    return sorted((root / 'attempts' / slot['id']).glob('*/attempt.json'))
+
+
+def effective_grade(directory):
+    grades = sorted(directory.glob('human-grade-*.json'))
+    if grades:
+        return read(grades[-1])
+    path = directory / 'automatic-grade.json'
+    return read(path) if path.exists() else {'outcome': 'unscored', 'reason': 'grading incomplete'}
+
+
+def summarize(root):
+    root = Path(root)
+    plan = read(root / 'plan.json')
+    cases = {}
+    usage = []
+    for slot in plan['slots']:
+        row = cases.setdefault(slot['case'], {'pass': 0, 'miss': 0, 'needs_human': 0,
+                  'unscored': 0, 'omitted': 0, 'attempts': [], 'independent': True})
+        paths = attempts(root, slot)
+        if not paths:
+            row['omitted'] += 1
+            row['attempts'].append({'slot': slot['id'], 'reason': 'planned attempt omitted'})
+        for path in paths:
+            attempt = read(path)
+            grade = effective_grade(path.parent)
+            row['attempts'].append({'attempt': attempt, 'grade': grade})
+            if len(paths) == 1:
+                row[grade['outcome']] += 1
+            else:
+                row['independent'] = False
+            obs_path = path.parent / 'observation.json'
+            obs = read(obs_path) if obs_path.exists() else {}
+            observed = obs.get('actual_settings')
+            if not observed or obs.get('independent') is not True:
+                row['independent'] = False
+            row.setdefault('actual_settings', []).append(observed)
+            usage.append({'slot': slot['id'], 'attempt': attempt['attempt'],
+                          'usage': obs.get('usage'), 'missing_reason': obs.get('usage_missing_reason')
+                          or ('runtime did not report usage' if not obs.get('usage') else None),
+                          'elapsed_seconds': attempt.get('finished_at', time.time()) - attempt['started_at']})
+    # Keep per-attempt reported amounts separate from estimates and unknowns.
+    totals = {}
+    missing_usage = []
+    for entry in usage:
+        if entry['missing_reason']:
+            missing_usage.append({'slot': entry['slot'], 'attempt': entry['attempt'], 'reason': entry['missing_reason']})
+        quantities = entry['usage'] or {}
+        for field in ('turns', 'model_calls', 'input_tokens', 'output_tokens', 'tool_calls',
+                      'machine_seconds', 'human_grading_seconds', 'reported_usd', 'estimated_usd'):
+            amount = quantities.get(field)
+            if isinstance(amount, (int, float)):
+                totals[field] = totals.get(field, 0) + amount
+    return {'schema_version': SCHEMA, 'run_id': plan['run_id'], 'mode': plan['mode'],
+            'version_fingerprint': plan['version_fingerprint'], 'cases': cases, 'usage': usage,
+            'known_usage_totals': totals, 'missing_usage': missing_usage,
+            'forecast_next_48': {'basis': 'all recorded attempts, including failures and retries',
+                'known_totals_scaled': {k: v * 48 / len(usage) for k, v in totals.items()} if usage else {},
+                'complete': not missing_usage and len(usage) == 48},
+            'stored_bytes': sum(p.stat().st_size for p in root.rglob('*') if p.is_file()),
+            'coverage': 'complete' if all(len(attempts(root, s)) == 1 and
+                effective_grade(attempts(root, s)[0].parent)['outcome'] in ('pass', 'miss')
+                for s in plan['slots']) else 'incomplete',
+            'limits': 'Eight selected cases from seven jobs; no fleet-wide rate or close equivalence claim.'}
+
+
+def fisher(a, b, c, d):
+    """Two-sided fixed-margin exact test, summing tables no likelier than observed."""
+    n, successes, left = a + b + c + d, a + c, a + b
+    denominator = math.comb(n, left)
+    def probability(x):
+        return math.comb(successes, x) * math.comb(n - successes, left - x) / denominator
+    observed = probability(a)
+    return min(1., sum(probability(x) for x in range(max(0, left - (n - successes)),
+                                                   min(left, successes) + 1)
+                       if probability(x) <= observed + 1e-12))
+
+
+def holm(values):
+    ordered = sorted(enumerate(values), key=lambda pair: pair[1])
+    adjusted, running = [1.] * len(values), 0.
+    for rank, (index, p) in enumerate(ordered):
+        running = max(running, min(1., (len(values) - rank) * p))
+        adjusted[index] = running
+    return adjusted
+
+
+def compare(args):
+    new = Path(args.run)
+    old = new / 'baseline'
+    if not old.exists():
+        raise ValueError('no historical baseline selected in the saved plan; first observation only')
+    np, op = read(new / 'plan.json'), read(old / 'plan.json')
+    nr, previous = summarize(new), summarize(old)
+    nf, of = read(new / 'edition-fingerprint.json'), read(old / 'edition-fingerprint.json')
+    rows, probabilities = [], []
+    new_edition, old_edition = read(new / 'edition/edition.json'), read(old / 'edition/edition.json')
+    old_cases = {c['id']: c for c in old_edition['cases']}
+    for case in new_edition['cases']:
+        case_id = case['id']
+        a, b = nr['cases'][case_id], previous['cases'].get(case_id)
+        reasons = []
+        if np['mode'] != 'real' or op['mode'] != 'real':
+            reasons.append('scripted evidence is not model performance')
+        prefix = case.get('path', case_id).rstrip('/') + '/'
+        subset = lambda f: {k: v for k, v in f['files'].items() if k.startswith(prefix)}
+        if case != old_cases.get(case_id) or subset(nf) != subset(of):
+            reasons.append('case material or grading changed; regrade both saved originals when appropriate')
+        if np['revisions'] != op['revisions']:
+            reasons.append('runner or scoring revisions differ')
+        for label, row in [('new', a), ('baseline', b)]:
+            if not row or row['pass'] + row['miss'] != 6 or not row['independent']:
+                reasons.append(label + ' lacks six comparable independent scored attempts')
+            elif any(s != row['actual_settings'][0] for s in row['actual_settings']):
+                reasons.append(label + ' actual settings varied within case')
+        p = fisher(a['pass'], a['miss'], b['pass'], b['miss']) if not reasons else 1.
+        probabilities.append(p)
+        rows.append({'case': case_id, 'new': {k: a[k] for k in ('pass', 'miss', 'unscored', 'omitted')},
+                     'baseline': None if b is None else {k: b[k] for k in ('pass', 'miss', 'unscored', 'omitted')},
+                     'excluded_reasons': reasons, 'p': None if reasons else p})
+    for row, adjusted in zip(rows, holm(probabilities)):
+        row['holm_p'] = None if row['excluded_reasons'] else adjusted
+        row['finding'] = ('not comparable' if row['excluded_reasons'] else
+                          'no observed difference' if row['new']['pass'] == row['baseline']['pass'] else
+                          ('improvement' if row['new']['pass'] > row['baseline']['pass'] else 'regression')
+                          if adjusted <= .05 else 'uncertain')
+    result = {'planned_checks': 8, 'alpha': .05, 'cases': rows,
+              'intended_difference': np['intended_difference'],
+              'configuration_changes': differences(read(old / 'version.json'), read(new / 'version.json')),
+              'new_usage': nr['usage'], 'baseline_usage': previous['usage'],
+              'caveats': ['No meaningful pairing between attempts.',
+                          'Repeated reference use and tuning need confirmation on fresh cases.',
+                          'Unknown provider revisions limit attribution to intended changes.']}
+    write(args.out, result)
+
+
+def differences(a, b, prefix=''):
+    changes = []
+    if isinstance(a, dict) and isinstance(b, dict):
+        for key in sorted(a.keys() | b.keys()):
+            if key not in ('name', 'intended_difference'):
+                changes += differences(a.get(key), b.get(key), prefix + '/' + key)
+    elif a != b:
+        changes.append({'path': prefix, 'baseline': a, 'new': b})
+    return changes
+
+
+def retry(args):
+    root = Path(args.run).resolve()
+    plan = read(root / 'plan.json')
+    slot = next(s for s in plan['slots'] if s['id'] == args.slot)
+    prior = attempts(root, slot)
+    number = len(prior) + 1
+    directory = root / 'attempts' / args.slot / str(number)
+    directory.mkdir(parents=True, exist_ok=False)
+    attempt = {'slot': args.slot, 'case': slot['case'], 'attempt': number,
+               'retry_of': None if not prior else str(prior[-1].parent.relative_to(root)),
+               'reason': args.reason, 'state': 'started', 'started_at': time.time()}
+    write(directory / 'attempt.json', attempt)
+    case = next(c for c in read(root / 'edition/edition.json')['cases'] if c['id'] == slot['case'])
+    try:
+        code = invoke(plan['runner'] + ['--case', str(root / 'edition' / case.get('path', case['id'])),
+            '--version', str(root / 'version.json'), '--mode', plan['mode'], '--out', str(directory)], directory)
+        attempt.update(state='finished' if code == 0 else 'failed', returncode=code)
+    except OSError as error:
+        attempt.update(state='failed', reason=str(error))
+    except KeyboardInterrupt:
+        attempt.update(state='interrupted', reason='operator interruption')
+        raise
+    finally:
+        attempt['finished_at'] = time.time()
+        write(directory / 'attempt.json', attempt)
+    automatic_grade(root, case, directory, plan['scorer'])
+
+
+def blind(args):
+    root, dest = Path(args.run), Path(args.out)
+    dest.mkdir(parents=True, exist_ok=False)
+    entries = []
+    for slot in read(root / 'plan.json')['slots']:
+        for attempt in attempts(root, slot):
+            if effective_grade(attempt.parent)['outcome'] == 'needs_human':
+                entries.append((slot, attempt.parent))
+    random.SystemRandom().shuffle(entries)
+    mapping = {}
+    for slot, directory in entries:
+        token = uuid.uuid4().hex
+        obs = read(directory / 'observation.json')
+        # Runtime provides a deliberately limited evidence view with no settings or version labels.
+        if 'human_evidence' not in obs:
+            raise ValueError('human_evidence missing; do not expose a raw observation to graders')
+        mapping[token] = str(directory.relative_to(root))
+        write(dest / (token + '.json'), {'id': token, 'case': slot['case'],
+                                       'evidence': obs['human_evidence']})
+    write(root / ('blind-map-' + dest.name + '.json'), mapping)
+
+
+def grade(args):
+    root = Path(args.run)
+    mapping = read(args.mapping)
+    for item in read(args.grades):
+        if item['outcome'] not in OUTCOMES or not item.get('reason') or not item.get('evidence_refs'):
+            raise ValueError('each human judgment needs outcome, reason and evidence references')
+        directory = root / mapping[item['id']]
+        write(directory / ('human-grade-' + str(time.time_ns()) + '.json'),
+              dict(item, grader=args.grader, recorded_at=time.time()))
+
+
+def cli_json(argv):
+    return json.loads(subprocess.check_output(argv))
+
+
+def fetch_bytes(cli, artifact_id):
+    response = cli_json(cli + ['artifact-content-fetch', artifact_id])
+    item = response.get('item', response)
+    data = base64.b64decode(item['contentBase64'], validate=True)
+    if digest(data) != item['contentSha256'] or len(data) != item['contentSize']:
+        raise ValueError('artifact bytes failed readback verification')
+    return data
+
+
+def publish(args):
+    root, cli = Path(args.run).resolve(), command(args.cli)
+    manifest = {'schema_version': SCHEMA, 'run_id': read(root / 'plan.json')['run_id'], 'files': {}}
+    # Controller invokes this outside the guest; credentials never enter the evidence bundle.
+    for path in sorted(root.rglob('*')):
+        if not path.is_file() or path.name == 'publication.json':
+            continue
+        data = path.read_bytes()
+        response = cli_json(cli + ['artifact-record', '--kind', 'data', '--title', 'Eval ' + path.name,
+                                  '--path', str(path), '--work-item', args.work_item,
+                                  '--produced-by-assignment', args.assignment,
+                                  '--content-base64', base64.b64encode(data).decode()])
+        item = response.get('item', response)
+        artifact_id = item['artifactId']
+        if fetch_bytes(cli, artifact_id) != data:
+            raise ValueError('artifact readback differs from saved evidence')
+        manifest['files'][path.relative_to(root).as_posix()] = {'artifact_id': artifact_id, 'sha256': digest(data)}
+    write(root / 'publication.json', manifest)
+    response = cli_json(cli + ['artifact-record', '--kind', 'data', '--title', 'Eval run index',
+        '--path', str(root / 'publication.json'), '--work-item', args.work_item,
+        '--produced-by-assignment', args.assignment, '--content-base64',
+        base64.b64encode((root / 'publication.json').read_bytes()).decode()])
+    artifact_id = response.get('item', response)['artifactId']
+    if fetch_bytes(cli, artifact_id) != (root / 'publication.json').read_bytes():
+        raise ValueError('index readback differs')
+    print(json.dumps({'index_artifact': artifact_id, 'files_verified': len(manifest['files'])}))
+
+
+def restore(args):
+    root, cli = Path(args.out), command(args.cli)
+    root.mkdir(parents=True, exist_ok=False)
+    manifest = json.loads(fetch_bytes(cli, args.artifact))
+    for relative, item in manifest['files'].items():
+        path = root / relative
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError('artifact index path escapes output directory')
+        data = fetch_bytes(cli, item['artifact_id'])
+        if digest(data) != item['sha256']:
+            raise ValueError('artifact content differs from index')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    write(root / 'publication.json', manifest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='action', required=True)
+    p = sub.add_parser('run')
+    for name in ('edition', 'version', 'out', 'runtime-revision', 'scoring-revision'):
+        p.add_argument('--' + name, required=True)
+    p.add_argument('--runner', default='evals/runtime/run-attempt')
+    p.add_argument('--scorer', default='python3 evals/editions/score.py')
+    p.add_argument('--mode', choices=['scripted', 'real'], required=True)
+    p.add_argument('--baseline', help='saved historical run selected before execution; omit for first measurement')
+    p.add_argument('--history', help='directory of saved runs, including incomplete runs')
+    p.add_argument('--adopted-version', help='normalized adopted version fingerprint; choose its first complete run')
+    p.set_defaults(func=run)
+    p = sub.add_parser('retry')
+    for name in ('run', 'slot', 'reason'):
+        p.add_argument('--' + name, required=True)
+    p.set_defaults(func=retry)
+    p = sub.add_parser('compare')
+    p.add_argument('--run', required=True)
+    p.add_argument('--out', required=True)
+    p.set_defaults(func=compare)
+    p = sub.add_parser('report')
+    p.add_argument('--run', required=True)
+    p.set_defaults(func=lambda a: print(json.dumps(summarize(Path(a.run)), indent=2)))
+    p = sub.add_parser('blind')
+    p.add_argument('--run', required=True)
+    p.add_argument('--out', required=True)
+    p.set_defaults(func=blind)
+    p = sub.add_parser('grade')
+    for name in ('run', 'mapping', 'grades', 'grader'):
+        p.add_argument('--' + name, required=True)
+    p.set_defaults(func=grade)
+    p = sub.add_parser('publish')
+    for name in ('run', 'work-item', 'assignment'):
+        p.add_argument('--' + name, required=True)
+    p.add_argument('--cli', default='tightbeam')
+    p.set_defaults(func=publish)
+    p = sub.add_parser('restore')
+    p.add_argument('--artifact', required=True)
+    p.add_argument('--out', required=True)
+    p.add_argument('--cli', default='tightbeam')
+    p.set_defaults(func=restore)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
