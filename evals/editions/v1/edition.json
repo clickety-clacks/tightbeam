@@ -66,7 +66,8 @@
     "Competing assignments",
     "Open-ended planning",
     "Visual quality",
-    "Most non-engineering jobs"
+    "Most non-engineering jobs",
+    "Case 05 direct historical review-record correction: runtime versions without a native correction readback return unscored for correct_review, including wrong revision scopes. The request_correction route remains supported; report this runtime coverage limit separately."
   ],
   "material_status": "Reconstructed neutral decision fixtures; independent source and answer-key review required."
 }
