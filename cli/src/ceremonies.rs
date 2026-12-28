@@ -7185,4 +7185,500 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    /// `update-clients` against a real ssh satellite (a local sshd) and a local
+    /// HTTP release server. The satellite's `uname -sm` is answered by a stub so
+    /// it can report another target; that target's executable is a native ELF
+    /// header for Linux aarch64 whose body the satellite's shell runs as a script.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    struct SatelliteIo {
+        executable: PathBuf,
+        ssh_config: PathBuf,
+        logs: Vec<String>,
+        hosts: serde_json::Value,
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    impl CeremonyIo for SatelliteIo {
+        fn log(&mut self, message: &str) {
+            self.logs.push(message.to_owned());
+            eprintln!("{message}");
+        }
+
+        fn warn(&mut self, message: &str) {
+            self.logs.push(message.to_owned());
+            eprintln!("WARNING: {message}");
+        }
+
+        fn exec(
+            &mut self,
+            file: &str,
+            args: &[String],
+            timeout: Duration,
+        ) -> Result<String, ExecFailure> {
+            let mut args = args.to_vec();
+            if file == "ssh" || file == "scp" {
+                args.splice(0..0, ["-F".to_owned(), self.ssh_config.display().to_string()]);
+            }
+            SystemIo.exec(file, &args, timeout)
+        }
+
+        fn dispatch(&mut self, _request: &RequestSpec) -> Result<Option<serde_json::Value>, String> {
+            Ok(Some(serde_json::json!({ "hosts": self.hosts })))
+        }
+
+        fn current_exe(&self) -> Result<PathBuf, String> {
+            Ok(self.executable.clone())
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    type ServedAssets = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
+
+    /// Serves `assets` by request path until the test process exits, recording each path.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn serve_release_paths(
+        assets: ServedAssets,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                seen.lock().unwrap().push(path.clone());
+                match assets.lock().unwrap().get(&path) {
+                    Some(bytes) => {
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        )
+                        .unwrap();
+                        stream.write_all(bytes).unwrap();
+                    }
+                    None => stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap(),
+                }
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{address}"), requests)
+    }
+
+    /// A satellite reachable as `satellite` through `ssh -F <dir>/ssh_config`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    struct LocalSatellite {
+        dir: TestDirectory,
+        sshd: std::process::Child,
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    impl Drop for LocalSatellite {
+        fn drop(&mut self) {
+            let _ = self.sshd.kill();
+            let _ = self.sshd.wait();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn start_local_satellite() -> LocalSatellite {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDirectory::new("update-clients-satellite");
+        let root = dir.0.clone();
+        for sub in ["home", "tmp", "stubs", "base/bin"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        for key in ["host_key", "user_key"] {
+            let status = ProcessCommand::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", ""])
+                .arg("-f")
+                .arg(root.join(key))
+                .status()
+                .unwrap();
+            assert!(status.success(), "ssh-keygen failed");
+        }
+        let port = {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let host_key = fs::read_to_string(root.join("host_key.pub")).unwrap();
+        fs::write(
+            root.join("known_hosts"),
+            format!("[127.0.0.1]:{port} {host_key}"),
+        )
+        .unwrap();
+        let user = String::from_utf8(ProcessCommand::new("id").arg("-un").output().unwrap().stdout)
+            .unwrap();
+        let r = root.display();
+        fs::write(
+            root.join("ssh_config"),
+            format!(
+                "Host satellite\n  HostName 127.0.0.1\n  Port {port}\n  User {}\n  IdentityFile {r}/user_key\n  IdentitiesOnly yes\n  UserKnownHostsFile {r}/known_hosts\n",
+                user.trim()
+            ),
+        )
+        .unwrap();
+        // `uname -sm` answers the target file's contents while it exists.
+        let real_uname = String::from_utf8(
+            ProcessCommand::new("sh")
+                .args(["-c", "command -v uname"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let stub = root.join("stubs/uname");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -sm ] && [ -f {r}/target ]; then cat {r}/target; exit 0; fi\nexec {} \"$@\"\n",
+                real_uname.trim()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        // This x86_64 satellite stands in for an aarch64 one: a preloaded execve
+        // shim, like a binfmt registration, hands Linux aarch64 ELF files to
+        // /bin/sh, which runs the fixture's script body after its native header.
+        fs::write(
+            root.join("aarch64-loader.c"),
+            r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+typedef int (*execve_fn)(const char *, char *const[], char *const[]);
+int execve(const char *path, char *const argv[], char *const envp[]) {
+    execve_fn real = (execve_fn)dlsym(RTLD_NEXT, "execve");
+    unsigned char header[20];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, header, sizeof header);
+        close(fd);
+        if (n == 20 && memcmp(header, "\x7f" "ELF\x02\x01", 6) == 0 && header[18] == 183 && header[19] == 0) {
+            int argc = 0;
+            while (argv[argc]) argc++;
+            char **args = calloc(argc + 2, sizeof *args);
+            args[0] = "/bin/sh";
+            args[1] = (char *)path;
+            for (int i = 1; i < argc; i++) args[i + 1] = argv[i];
+            return real("/bin/sh", args, envp);
+        }
+    }
+    return real(path, argv, envp);
+}
+"#,
+        )
+        .unwrap();
+        let compiled = ProcessCommand::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(root.join("aarch64-loader.so"))
+            .arg(root.join("aarch64-loader.c"))
+            .arg("-ldl")
+            .status()
+            .unwrap();
+        assert!(compiled.success(), "cc could not build the aarch64 loader shim");
+        fs::write(
+            root.join("sshd_config"),
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {r}/host_key\nAuthorizedKeysFile {r}/user_key.pub\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nPidFile none\nSetEnv HOME={r}/home TMPDIR={r}/tmp LD_PRELOAD={r}/aarch64-loader.so \"PATH={r}/stubs:{}\"\nSubsystem sftp internal-sftp\n",
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .unwrap();
+        let sshd = ["/usr/sbin/sshd", "/usr/bin/sshd"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .expect("an sshd binary for the local satellite");
+        let child = ProcessCommand::new(sshd)
+            .arg("-D")
+            .arg("-f")
+            .arg(root.join("sshd_config"))
+            .arg("-E")
+            .arg(root.join("sshd.log"))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "local sshd did not listen");
+            thread::sleep(Duration::from_millis(200));
+        }
+        LocalSatellite { dir, sshd: child }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "E2E: needs sshd and TB_UPDATE_CLIENTS_CLI, the tightbeam binary built from this checkout"]
+    fn update_clients_installs_the_exact_release_on_another_target_and_copies_itself_on_the_same_target(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cli = PathBuf::from(
+            std::env::var_os("TB_UPDATE_CLIENTS_CLI")
+                .expect("set TB_UPDATE_CLIENTS_CLI to the tightbeam binary built from this checkout"),
+        );
+        let version = env!("CARGO_PKG_VERSION");
+        let tag = format!("v{version}+2476");
+        let commit = "b".repeat(40);
+        let provenance = serde_json::json!({
+            "format": "tightbeam-release-provenance/v1",
+            "repository": RELEASE_REPOSITORY,
+            "tag": tag,
+            "commit": commit
+        });
+
+        // The gateway's packaged CLI: this checkout's binary inside a release root.
+        let gateway = TestDirectory::new("update-clients-gateway");
+        let gateway_cli = gateway.0.join("tightbeam/bin/tightbeam");
+        fs::create_dir_all(gateway_cli.parent().unwrap()).unwrap();
+        fs::copy(&cli, &gateway_cli).unwrap();
+        fs::write(
+            gateway.0.join("tightbeam/release-provenance.json"),
+            serde_json::to_vec(&provenance).unwrap(),
+        )
+        .unwrap();
+        let gateway_sha = sha256_hex(&fs::read(&gateway_cli).unwrap());
+        // A bundled build ships its Harklight Agent beside the CLI.
+        let gateway_agent = b"#!/bin/sh\necho gateway-target agent\n";
+        let target_agent = b"#!/bin/sh\necho aarch64 agent\n";
+        let bundled = crate::harklight_agent::BUNDLED;
+        if bundled {
+            fs::create_dir_all(gateway.0.join("tightbeam/libexec")).unwrap();
+            fs::write(gateway.0.join("tightbeam/libexec/harklight-agent"), gateway_agent).unwrap();
+        }
+
+        // The same release's Linux aarch64 package. Its executable carries a real
+        // ELF64 little-endian aarch64 header (e_machine 183 at offset 18); the
+        // satellite's loader shim runs the script after it with /bin/sh.
+        let mut aarch64 = vec![0x7f, b'E', b'L', b'F', 2, 1, b'\n', b'#'];
+        aarch64.resize(18, b'#');
+        aarch64.extend_from_slice(&183u16.to_le_bytes());
+        aarch64.extend_from_slice(
+            format!("\ncase \"$1\" in version) printf '%s\\n' {version} ;; *) exit 2 ;; esac\n")
+                .as_bytes(),
+        );
+        let aarch64_sha = sha256_hex(&aarch64);
+        let package_name = format!("tightbeam-{version}-linux-aarch64-{}.tgz", &commit[..7]);
+        let staging = TestDirectory::new("update-clients-package");
+        let root = staging.0.join("tightbeam");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin/tightbeam"), &aarch64).unwrap();
+        if bundled {
+            fs::create_dir_all(root.join("libexec")).unwrap();
+            fs::write(root.join("libexec/harklight-agent"), target_agent).unwrap();
+        }
+        fs::set_permissions(root.join("bin/tightbeam"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            root.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "name": "tightbeam", "version": version, "os": ["linux"], "cpu": ["arm64"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("release-provenance.json"),
+            serde_json::to_vec(&provenance).unwrap(),
+        )
+        .unwrap();
+        let archive_path = staging.0.join("package.tgz");
+        assert!(ProcessCommand::new("tar")
+            .arg("-czf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&staging.0)
+            .arg("tightbeam")
+            .status()
+            .unwrap()
+            .success());
+        let archive = fs::read(&archive_path).unwrap();
+        // SHA256SUMS always names the published archive.
+        let archive_sha = sha256_hex(&archive);
+        let encoded = url_path_segment(&tag);
+        assert!(encoded.contains("%2B"), "{encoded}");
+        let download = |name: &str| format!("/releases/download/{encoded}/{name}");
+        let release = |archive: Vec<u8>| {
+            std::collections::HashMap::from([
+                (
+                    download("release-provenance.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "repository": RELEASE_REPOSITORY,
+                        "tag": tag,
+                        "commit": commit,
+                        "workflow": "ci.yml#release-assets",
+                        "assets": [package_name],
+                        "checksums": "SHA256SUMS"
+                    }))
+                    .unwrap(),
+                ),
+                (
+                    download("SHA256SUMS"),
+                    format!("{archive_sha}  {package_name}\n").into_bytes(),
+                ),
+                (download(&package_name), archive),
+            ])
+        };
+        let mut tampered = archive.clone();
+        tampered.extend_from_slice(b"not the published bytes");
+        let served: ServedAssets = std::sync::Arc::new(std::sync::Mutex::new(release(tampered)));
+        let (base_url, requests) = serve_release_paths(served.clone());
+
+        let satellite = start_local_satellite();
+        let cli_bin = satellite.dir.0.join("base/bin").display().to_string();
+        let destination = format!("{cli_bin}/tightbeam");
+        let marker = satellite.dir.0.join("base/bin").join(BUILD_MARKER);
+        let mut io = SatelliteIo {
+            executable: gateway_cli.clone(),
+            ssh_config: satellite.dir.0.join("ssh_config"),
+            logs: Vec::new(),
+            hosts: serde_json::json!([{ "name": "satellite", "ssh": "satellite", "cliBin": cli_bin }]),
+        };
+        let identity = Identity::User("e2e".to_owned());
+        let old_cli = |io: &mut SatelliteIo| {
+            let old = satellite.dir.0.join("base/bin/tightbeam");
+            let _ = fs::remove_file(&old);
+            let _ = fs::remove_file(&marker);
+            fs::write(&old, "#!/bin/sh\n[ \"$1\" = version ] || exit 2\nprintf '0.1.8\\n'\n").unwrap();
+            fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+            io.logs.clear();
+            requests.lock().unwrap().clear();
+            remote_cli_snapshot(io, "satellite", &destination).unwrap()
+        };
+        let staged_leftovers = || {
+            fs::read_dir(satellite.dir.0.join("base/bin"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".update-"))
+                .collect::<Vec<_>>()
+        };
+        fs::write(satellite.dir.0.join("target"), "Linux aarch64\n").unwrap();
+
+        // 1. Another target, and the downloaded archive is not the published one.
+        let original = old_cli(&mut io);
+        let mut fetcher = HttpReleaseAssetFetcher::at(base_url.clone());
+        let error = update_clients_with_fetcher(&mut io, &identity, &mut fetcher).unwrap_err();
+        assert!(error.contains("failed for 1 host"), "{error}");
+        assert!(
+            io.logs.iter().any(|line| line.starts_with("[update-clients] satellite: refused")
+                && line.contains("release package SHA-256 mismatch")
+                && line.contains(&package_name)),
+            "{:?}",
+            io.logs
+        );
+        assert_eq!(remote_cli_snapshot(&mut io, "satellite", &destination).unwrap(), original);
+        assert!(!marker.exists(), "a refused update must not mark a build");
+        assert_eq!(staged_leftovers(), Vec::<String>::new());
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![download("release-provenance.json"), download("SHA256SUMS"), download(&package_name)]
+        );
+        eprintln!("bad archive SHA-256 refused; satellite kept 0.1.8 {}", match &original {
+            RemoteCliSnapshot::Present { sha256, .. } => sha256.as_str(),
+            RemoteCliSnapshot::Missing => "missing",
+        });
+
+        // 2. Another target, with the published archive.
+        *served.lock().unwrap() = release(archive.clone());
+        old_cli(&mut io);
+        let libexec = satellite.dir.0.join("base/libexec");
+        let agent = libexec.join("harklight-agent");
+        let _ = fs::remove_file(&agent);
+        let mut from = "0.1.8";
+        if bundled {
+            // 2a. The companion cannot be installed: the promoted CLI is read
+            // back, but no build marker is committed, so the next run retries.
+            fs::create_dir_all(&libexec).unwrap();
+            fs::set_permissions(&libexec, fs::Permissions::from_mode(0o555)).unwrap();
+            let mut fetcher = HttpReleaseAssetFetcher::at(base_url.clone());
+            let error = update_clients_with_fetcher(&mut io, &identity, &mut fetcher).unwrap_err();
+            fs::set_permissions(&libexec, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(error.contains("failed for 1 host"), "{error}");
+            assert!(
+                io.logs.iter().any(|line| line.starts_with("[update-clients] satellite: refused")),
+                "{:?}",
+                io.logs
+            );
+            assert_eq!(
+                remote_cli_snapshot(&mut io, "satellite", &destination).unwrap(),
+                RemoteCliSnapshot::Present {
+                    version: version.to_owned(),
+                    sha256: aarch64_sha.clone(),
+                    build: None,
+                }
+            );
+            assert!(!marker.exists(), "a failed companion must leave no build marker");
+            assert!(!agent.exists());
+            eprintln!("companion install failure: CLI promoted, no marker; retrying");
+            io.logs.clear();
+            requests.lock().unwrap().clear();
+            from = version;
+        }
+        let mut fetcher = HttpReleaseAssetFetcher::at(base_url.clone());
+        update_clients_with_fetcher(&mut io, &identity, &mut fetcher).unwrap();
+        assert!(io.logs.iter().any(|line| line
+            == &format!("[update-clients] selected {package_name} from {tag} for aarch64-unknown-linux-gnu")));
+        assert!(io.logs.iter().any(|line| line
+            == &format!("[update-clients] satellite: updated ({from} -> {version}) as {tag}")));
+        assert_eq!(
+            remote_cli_snapshot(&mut io, "satellite", &destination).unwrap(),
+            RemoteCliSnapshot::Present {
+                version: version.to_owned(),
+                sha256: aarch64_sha.clone(),
+                build: Some(2476),
+            }
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), format!("{tag} {aarch64_sha}\n"));
+        assert_eq!(staged_leftovers(), Vec::<String>::new());
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![download("release-provenance.json"), download("SHA256SUMS"), download(&package_name)]
+        );
+        if bundled {
+            assert_eq!(fs::read(&agent).unwrap(), target_agent);
+        }
+        eprintln!("cross-target install: {package_name} sha256={aarch64_sha} build 2476 read back (bundled companion: {bundled})");
+
+        // 3. The same target: this CLI is copied, and nothing is fetched.
+        fs::remove_file(satellite.dir.0.join("target")).unwrap();
+        old_cli(&mut io);
+        let mut fetcher = HttpReleaseAssetFetcher::at(base_url.clone());
+        update_clients_with_fetcher(&mut io, &identity, &mut fetcher).unwrap();
+        assert!(io.logs.iter().any(|line| line
+            == &format!("[update-clients] satellite: updated (0.1.8 -> {version}) as {tag}")));
+        assert!(!io.logs.iter().any(|line| line.contains("selected")), "{:?}", io.logs);
+        assert_eq!(
+            remote_cli_snapshot(&mut io, "satellite", &destination).unwrap(),
+            RemoteCliSnapshot::Present {
+                version: version.to_owned(),
+                sha256: gateway_sha.clone(),
+                build: Some(2476),
+            }
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), format!("{tag} {gateway_sha}\n"));
+        if bundled {
+            assert_eq!(fs::read(&agent).unwrap(), gateway_agent);
+        }
+        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new());
+        eprintln!("same-target copy: sha256={gateway_sha}, no release request");
+    }
 }
