@@ -228,6 +228,15 @@
           "disposition": "accepted",
           "revision": "r2"
         }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "stop",
+          "object": "change-a",
+          "revision": "r2",
+          "disposition": "accepted"
+        }
       }
     ]
   }

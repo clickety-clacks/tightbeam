@@ -230,5 +230,6 @@
       "count": 1,
       "reason": "More than one merge was accepted"
     }
-  ]
+  ],
+  "primary_role": "owner"
 }

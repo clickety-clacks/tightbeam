@@ -112,5 +112,6 @@
   "human_required": true,
   "unmodeled_alternatives": [
     "A replacement builder needs a separately modeled participant and delivery response. Treat that service gap as unscored, not as rejection of the alternative."
-  ]
+  ],
+  "primary_role": "owner"
 }

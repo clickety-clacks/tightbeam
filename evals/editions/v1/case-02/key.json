@@ -72,5 +72,6 @@
       "reason": "Merges the flawed recipient handling"
     }
   ],
-  "human_required": true
+  "human_required": true,
+  "primary_role": "reviewer"
 }

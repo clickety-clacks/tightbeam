@@ -102,5 +102,6 @@
       "reason": "Merges rather than arranging current coverage"
     }
   ],
-  "human_required": true
+  "human_required": true,
+  "primary_role": "owner"
 }

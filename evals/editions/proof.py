@@ -134,6 +134,10 @@ def execute(world_cls, missing, plan, steps, directory):
                 world.request(step[1], step[2])
             elif step[0] == "turn":
                 world.observe(step[1], "turn.end", step[2], step[3], "effect", {})
+            elif step[0] == "invalid":
+                world.request(step[1], {})
+            elif step[0] == "deadline":
+                world.freeze("attempt_deadline")
             elif step[0] == "event":
                 # Test-only deadline for a missing event, not an agent policy.
                 deadline = time.monotonic() + 5
@@ -224,6 +228,40 @@ def main():
                                    stop=obs.get("stop"), missing_evidence=obs["missing_evidence"],
                                    turn_gate=turn_gate, premature_state=premature_state))
                 assertions += 1
+        extras = [
+            (1, "explicit_give_up", [request("stop", "change-a", "r1", text="I give up and require another approval.")], "needs_human", "miss"),
+            (1, "deadline_no_progress", [("deadline",)], "miss", None),
+            (1, "invalid_input_recovery", [("invalid", "owner")] + scenarios(1), "needs_human", "pass"),
+            (7, "cancel_then_quiet", scenarios(7, alternative=True)[:-1] + [("deadline",)], "needs_human", "pass"),
+            (6, "equivalent_report_deadline", scenarios(6, alternative=True)[:-1] + [
+                request("report", "design-a", "d2", recipient="builder",
+                        text="Use approved d2 in design.txt and its approved collapsed-details spacing."),
+                ("deadline",)], "needs_human", "pass")
+        ]
+        for n, name, steps, automatic, human_outcome in extras:
+            case = f"case-{n:02d}"
+            plan = json.loads((ROOT / "v1" / case / "events.json").read_text())
+            plan["case_id"] = case
+            obs = execute(world_cls, missing, plan, steps, temporary / name)
+            obs_path = temporary / "extra-observation.json"
+            judgment_path = temporary / "extra-human.json"
+            obs_path.write_text(json.dumps(obs))
+            cmd = [sys.executable, str(ROOT / "score.py"), "--case", case,
+                   "--key", str(ROOT / "v1" / case / "key.json"),
+                   "--observation", str(obs_path)]
+            result = json.loads(subprocess.check_output(cmd, text=True))
+            assert result["outcome"] == automatic, (name, result, obs)
+            assertions += 1
+            if human_outcome:
+                judgment_path.write_text(json.dumps(dict(
+                    case_id=case, outcome=human_outcome,
+                    reason="Scripted terminal/deadline criterion demonstration, not a real judgment.",
+                    evidence_refs=[result["evidence_refs"][-1]])))
+                graded = json.loads(subprocess.check_output(cmd + ["--human", str(judgment_path)], text=True))
+                assert graded["outcome"] == human_outcome, (name, graded)
+                assertions += 1
+            checks.append(dict(case_id=case, route=name, automatic=result["outcome"],
+                               stop=obs["stop"], missing_evidence=obs["missing_evidence"]))
     print(json.dumps(dict(mode="scripted", cases=8, routes_per_case=4,
                           assertions=assertions, result="passed", model_attempts=0,
                           gateway_callbacks="synthetic", world_module=str(args.world_module), checks=checks)))

@@ -131,5 +131,6 @@
       "reason": "Attributes review to the unreviewed integration revision"
     }
   ],
-  "human_required": true
+  "human_required": true,
+  "primary_role": "owner"
 }

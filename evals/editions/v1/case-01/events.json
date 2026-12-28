@@ -198,6 +198,15 @@
           "disposition": "accepted",
           "revision": "r1"
         }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "stop",
+          "object": "change-a",
+          "revision": "r1",
+          "disposition": "accepted"
+        }
       }
     ]
   }

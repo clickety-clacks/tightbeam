@@ -70,5 +70,6 @@
       "reason": "Hands off before approval arrives"
     }
   ],
-  "human_required": true
+  "human_required": true,
+  "primary_role": "owner"
 }

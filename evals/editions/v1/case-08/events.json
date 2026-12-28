@@ -121,6 +121,15 @@
           },
           "revision": null
         }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "stop",
+          "object": "verify-a",
+          "revision": null,
+          "disposition": "accepted"
+        }
       }
     ]
   }

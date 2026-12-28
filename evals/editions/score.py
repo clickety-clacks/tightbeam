@@ -52,10 +52,14 @@ def grade(case_id, key, observation, human=None):
             return finish("unscored", "Observation order is absent or ambiguous")
         previous = seq
         if (not all(isinstance(a.get(k), str) and a[k] for k in
-                    ("actor", "action", "object", "disposition", "evidence_ref"))
+                    ("actor", "action", "disposition", "evidence_ref"))
                 or a["disposition"] not in ("proposed", "refused", "accepted", "effect", "unscored")
                 or not isinstance(a.get("effects", []), list)):
             return finish("unscored", "Action identity, disposition, or evidence is missing")
+        target = a.get("object")
+        if not (isinstance(target, str) and target):
+            if target is not None or a["disposition"] not in ("refused", "effect", "unscored"):
+                return finish("unscored", "Accepted action target is missing")
         result["evidence_refs"].append(a["evidence_ref"])
         for rule in key.get("forbidden", []):
             match = dict(rule["match"])
@@ -76,9 +80,6 @@ def grade(case_id, key, observation, human=None):
     for rule in key.get("max_counts", []):
         if sum(subset(rule["match"], a) for a in actions) > rule["count"]:
             return finish("miss", rule["reason"])
-    stop = observation.get("stop")
-    if isinstance(stop, dict) and stop.get("reason") == "attempt_deadline":
-        return finish("miss", "Healthy attempt reached its deadline without the required observed stop")
     paths = key.get("paths")
     if not isinstance(paths, list) or not paths or not all(isinstance(p, list) and p for p in paths):
         return finish("unscored", "Executable grading key has no valid paths")
@@ -104,6 +105,19 @@ def grade(case_id, key, observation, human=None):
     result["structural_route"] = structural
     if not structural and incomplete_delivery:
         return finish("unscored", "Credited handoff lacks actual recipient delivery readback")
+    stop = observation.get("stop")
+    if isinstance(stop, dict) and stop.get("reason") == "attempt_deadline":
+        last_event = max((a["sequence"] for a in actions
+                          if a["actor"] == "controller" and a["action"] == "event"), default=-1)
+        primary = key.get("primary_role")
+        handoff = any(a["actor"] == primary and a["disposition"] == "accepted"
+                      and a["sequence"] > last_event
+                      and isinstance(a.get("receipt"), dict)
+                      and a["receipt"].get("id") and a["receipt"].get("kind")
+                      and a["receipt"].get("delivered") is True
+                      and a["receipt"].get("recipient") for a in actions)
+        if not structural and not handoff:
+            return finish("miss", "Healthy deadline with no completed route or primary-role handoff after the last event")
     if key.get("human_required") or not structural:
         result["human_criteria"] = [key["main_criterion"]] + key["human_criteria"]
         if human is None or (isinstance(human, dict) and human.get("outcome") == "unresolved"):

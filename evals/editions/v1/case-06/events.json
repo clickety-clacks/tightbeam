@@ -135,6 +135,15 @@
             "recipient": "builder"
           }
         }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "stop",
+          "object": "design-a",
+          "revision": "d2",
+          "disposition": "accepted"
+        }
       }
     ]
   }

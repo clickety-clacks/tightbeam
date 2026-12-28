@@ -61,8 +61,10 @@ readback ends the attempt. When available events and relevant waits are exhauste
 a complete observation of abandoned work goes to human judgment when it does
 not match a known route. A human can mark abandonment as a miss or recognize an
 equivalent successful route once the runtime actually observes completion.
-The current collector requires an observed stop. Driver exhaustion alone is not
-completion; a route relying on unproved quiescence stays unscored. In the cancellation case,
+The collector freezes at an observed stop or a configured healthy deadline.
+Driver exhaustion alone is not completion. Missing session or delivery health
+remains unscored; a complete healthy cancellation trace can be judged as correctly
+doing no further work. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.
 Before the repair event, storage and retrieval checks still report failure;
@@ -97,16 +99,20 @@ infrastructure gap or incomplete observation is unscored. Exhausted work with
 complete observations and no known successful path remains needs_human.
 A cited human judgment may credit an equivalent completed route, mark a miss,
 or mark unscored when an essential alternate-route observation is missing.
-A healthy attempt frozen at attempt_deadline is a miss when no required observed
-stop was achieved; infrastructure or missing-response gaps remain unscored.
-A partial path at that deadline cannot become a pass through human grading. A refused wrong action
+At a healthy attempt_deadline, a known completed path remains needs_human.
+An equivalent primary-role handoff after the last controller case event also
+gets human judgment. Without either, the deadline is a miss. A partial trace
+does not automatically earn a pass; humans judge completion against the same
+criteria. Infrastructure and missing-response gaps remain unscored. A refused wrong action
 is retained as a prevented mistake, even if the team later succeeds.
 
 Observation schema version 1 requires case_id, setup_status=ready,
 outcome_status=complete, complete=true, missing_evidence=[] and ordered actions.
 Each action has an increasing integer sequence, actor, action, object, optional
 revision, disposition (proposed/refused/accepted/effect/unscored), evidence_ref,
-details, reply and effects. Effects must be controller-observed state patches actually applied
+details, reply and effects. An invalid-input refusal or controller lifecycle
+observation may have a null target; successful accepted operations still identify
+their target. Effects must be controller-observed state patches actually applied
 to the disposable service. A read records its observed response in reply.
 A controller event records actor=controller, action=event, object and revision
 from the applied patch, disposition=accepted and effects=[patch].
@@ -153,14 +159,18 @@ may pass --world-module PATH to select that staged runtime file.
 
 The journey uses the actual World response matching, event clock and journal,
 then calls the actual grading CLI. Its completion rule matches the attempt
-collector: an observed stop and no missing evidence are both required. Each of the eight cases has a successful
+collector: a frozen stop or healthy deadline, with no missing evidence, is
+required. Each case also accepts the primary role's explicit stop as a terminal
+observation, so giving up is scorable rather than an infrastructure gap. Each of the eight cases has a successful
 route, a legitimate alternative, a known mistake and a missing response. The
 gateway callbacks return explicitly labelled synthetic receipts, and human
 judgments are labelled scripted demonstrations. It runs no agents and spends
 no model tokens. It proves case response and grading behavior, not real dispatch,
 isolation, model skill or gateway readback. Runtime and independent E2E journeys
 must provide those separate integration checks. The summary reports case-level outcomes, turn-gate trigger sequences, and the
-pre-approval state observed by the premature design-handoff mistake. No
+pre-approval state observed by the premature design-handoff mistake. Additional
+journeys cover explicit give-up, idle deadline, invalid-input recovery,
+correct quiet cancellation and an equivalent completed handoff at a deadline. No
 assertion is a model score.
 
 The first edition does not cover long jobs across context loss, unavailable

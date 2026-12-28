@@ -185,6 +185,15 @@
           },
           "revision": null
         }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "stop",
+          "object": "review-a",
+          "revision": null,
+          "disposition": "accepted"
+        }
       }
     ]
   }
