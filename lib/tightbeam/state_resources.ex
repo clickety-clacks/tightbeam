@@ -2041,18 +2041,23 @@ defmodule Tightbeam.StateResources do
                  "OR EXISTS (SELECT 1 FROM assignments a JOIN memento_current m ON m.recordKind='assignment' AND m.recordId=a.id WHERE a.workItemId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0) " <>
                  "OR EXISTS (SELECT 1 FROM memento_current m WHERE m.recordKind='work_item' AND m.recordId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0))",
                params ++ List.duplicate(word, 6)}
+
             %{"kind" => kind, "number" => number} ->
-              paths = case String.downcase(kind) do
-                "issue" -> ["/issues/"]
-                "pr" -> ["/pull/"]
-                "" -> ["/issues/", "/pull/"]
-              end
+              paths =
+                case String.downcase(kind) do
+                  "issue" -> ["/issues/"]
+                  "pr" -> ["/pull/"]
+                  "" -> ["/issues/", "/pull/"]
+                end
+
               links = Enum.map_join(paths, " OR ", fn _ -> "rtrim(ref.atom,'/') GLOB ?" end)
-              {where <> " AND EXISTS (SELECT 1 FROM memento_current m, json_tree(m.valueJson) ref " <>
-                "WHERE ref.type='text' AND (ref.atom LIKE 'https://%' OR ref.atom LIKE 'http://%') " <>
-                "AND ((m.recordKind='work_item' AND m.recordId=wi.id) OR (m.recordKind='assignment' AND EXISTS " <>
-                "(SELECT 1 FROM assignments a WHERE a.id=m.recordId AND a.workItemId=wi.id))) " <>
-                "AND (" <> links <> "))", params ++ Enum.map(paths, &("*" <> &1 <> number))}
+
+              {where <>
+                 " AND EXISTS (SELECT 1 FROM memento_current m, json_tree(m.valueJson) ref " <>
+                 "WHERE ref.type='text' AND (ref.atom LIKE 'https://%' OR ref.atom LIKE 'http://%') " <>
+                 "AND ((m.recordKind='work_item' AND m.recordId=wi.id) OR (m.recordKind='assignment' AND EXISTS " <>
+                 "(SELECT 1 FROM assignments a WHERE a.id=m.recordId AND a.workItemId=wi.id))) " <>
+                 "AND (" <> links <> "))", params ++ Enum.map(paths, &("*" <> &1 <> number))}
           end
         end)
       end)

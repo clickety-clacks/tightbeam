@@ -544,7 +544,11 @@ defmodule Tightbeam.Firehose.Hub do
   defp scope_plan_notice(socket, notice) do
     principal = %{
       kind: if(socket.principal_kind == :session, do: "session", else: "user"),
-      id: if(socket.principal_kind == :session, do: socket.principal_id, else: socket.user_id || socket.principal_id),
+      id:
+        if(socket.principal_kind == :session,
+          do: socket.principal_id,
+          else: socket.user_id || socket.principal_id
+        ),
       is_admin: socket.is_admin
     }
 

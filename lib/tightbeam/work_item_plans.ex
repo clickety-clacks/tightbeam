@@ -310,7 +310,12 @@ defmodule Tightbeam.WorkItemPlans do
             if source_visible?(db, confirmation, principal) do
               confirmation
             else
-              Map.merge(confirmation, %{"confirmedBySession" => nil, "confirmedByUser" => nil, "confirmedByProcess" => nil, "summary" => nil})
+              Map.merge(confirmation, %{
+                "confirmedBySession" => nil,
+                "confirmedByUser" => nil,
+                "confirmedByProcess" => nil,
+                "summary" => nil
+              })
             end
           end)
         end)
@@ -330,8 +335,7 @@ defmodule Tightbeam.WorkItemPlans do
           {"condition facts", Tightbeam.StateResources.query_condition_fact(db, ref["sourceId"])}
 
         "decisionRequest" ->
-          {"decision requests",
-           Tightbeam.Escalation.raw_by_id(db, ref["sourceId"])}
+          {"decision requests", Tightbeam.Escalation.raw_by_id(db, ref["sourceId"])}
       end
 
     Tightbeam.StateVisibility.core_detail_visible?(db, resource, row, principal)
@@ -390,27 +394,39 @@ defmodule Tightbeam.WorkItemPlans do
   end
 
   defp resolve(db, id, %{"sourceType" => "decisionRequest", "sourceId" => source_id}) do
-    case query(db, """
-      SELECT d.kind,d.status,d.decision,d.ruledAt,d.ruledBy,d.answer,d.answeredAt,d.answeredBy,d.ownerUserId,d.expecterUserId
-      FROM decision_requests d
-      LEFT JOIN assignments a ON a.id=d.assignmentId
-      WHERE d.id=?1 AND (a.workItemId=?2 OR json_extract(d.context,'$.workItemId')=?2)
-        AND (a.workItemId IS NULL OR a.workItemId=?2)
-        AND (json_extract(d.context,'$.workItemId') IS NULL OR json_extract(d.context,'$.workItemId')=?2)
-      """, [source_id, id]) do
+    case query(
+           db,
+           """
+           SELECT d.kind,d.status,d.decision,d.ruledAt,d.ruledBy,d.answer,d.answeredAt,d.answeredBy,d.ownerUserId,d.expecterUserId
+           FROM decision_requests d
+           LEFT JOIN assignments a ON a.id=d.assignmentId
+           WHERE d.id=?1 AND (a.workItemId=?2 OR json_extract(d.context,'$.workItemId')=?2)
+             AND (a.workItemId IS NULL OR a.workItemId=?2)
+             AND (json_extract(d.context,'$.workItemId') IS NULL OR json_extract(d.context,'$.workItemId')=?2)
+           """,
+           [source_id, id]
+         ) do
       [[kind, status, decision, at, "user:" <> user, _, _, _, owner, _]]
       when kind == "operator" and status in ["ruled", "consumed"] and user == owner ->
-        if positive_human_value?(decision), do: confirmation(at, nil, user, nil, decision), else: nil
+        if positive_human_value?(decision),
+          do: confirmation(at, nil, user, nil, decision),
+          else: nil
+
       [["statute", status, "allow", at, "user:" <> user, _, _, _, _, _]]
-      when status in ["ruled", "consumed"] -> confirmation(at, nil, user, nil, "allow")
+      when status in ["ruled", "consumed"] ->
+        confirmation(at, nil, user, nil, "allow")
+
       [["agent", "answered", _, _, _, answer, at, "user:" <> user, _, user]] ->
         if positive_human_value?(answer), do: confirmation(at, nil, user, nil, answer), else: nil
-      _ -> nil
+
+      _ ->
+        nil
     end
   end
 
   defp positive_human_value?(value) when is_binary(value),
     do: String.downcase(String.trim(value)) in ~w(approve allow yes accept confirmed)
+
   defp positive_human_value?(_value), do: false
 
   defp resolve(db, id, %{"sourceType" => "conditionFact", "sourceId" => source_id}) do
@@ -425,7 +441,10 @@ defmodule Tightbeam.WorkItemPlans do
 
         related =
           scope == id or payload["workItemId"] == id or linked_assignment?(db, id, scope) or
-            if(kind == "landing.observed-merge", do: linked_merge?(db, id, kind, payload), else: linked_observation?(db, id, scope, payload))
+            if(kind == "landing.observed-merge",
+              do: linked_merge?(db, id, kind, payload),
+              else: linked_observation?(db, id, scope, payload)
+            )
 
         if positive and related, do: confirmation(at, nil, nil, process, kind), else: nil
 

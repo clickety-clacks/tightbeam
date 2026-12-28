@@ -29,7 +29,17 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     worker_dir = session_dir(ctx, worker)
 
     item =
-      cli!(ctx, person, ["work-item-create", "--title", "Traced work", "--memento", "example/pr=https://example.org/pull/1745"] ++ user)["id"]
+      cli!(
+        ctx,
+        person,
+        [
+          "work-item-create",
+          "--title",
+          "Traced work",
+          "--memento",
+          "example/pr=https://example.org/pull/1745"
+        ] ++ user
+      )["id"]
 
     short_item = short(item)
 
@@ -262,10 +272,13 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     assert {200, %{"items" => linked}} =
              SimClient.get(ctx.client, "/api/work-items", [{"q", "1745"}])
+
     assert Enum.any?(linked, &(&1["id"] == item))
     assert {404, _} = SimClient.get(other, "/api/work-items/#{item}")
+
     assert {200, %{"items" => []}} =
              SimClient.get(other, "/api/work-items", [{"q", "orchard"}])
+
     before = read.()["plan"]
     SimClient.disconnect(feed)
     assert {:ok, _} = Tightbeam.E2E.Sandbox.restart(ctx.sandbox)
@@ -277,10 +290,12 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     # A legacy database has no plan sidecar. Recreate that synthetic schema
     # shape while stopped and verify additive bootstrap preserves the ticket.
-    assert {:ok, _} = Tightbeam.E2E.Sandbox.restart(ctx.sandbox, fn ->
-      Substrate.query(ctx.base_dir, "DROP TABLE work_item_plans")
-      :ok
-    end)
+    assert {:ok, _} =
+             Tightbeam.E2E.Sandbox.restart(ctx.sandbox, fn ->
+               Substrate.query(ctx.base_dir, "DROP TABLE work_item_plans")
+               :ok
+             end)
+
     assert read.()["id"] == item
     assert read.()["plan"] == nil
   end
