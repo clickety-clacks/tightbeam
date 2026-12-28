@@ -399,7 +399,10 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     # shape while stopped and verify additive bootstrap preserves the ticket.
     assert {:ok, _} =
              Tightbeam.E2E.Sandbox.restart(ctx.sandbox, fn ->
-               Substrate.query(ctx.base_dir, "DROP TABLE work_item_plans")
+               assert {_, 0} =
+               System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), "DROP TABLE work_item_plans"],
+                 stderr_to_stdout: true
+               )
                :ok
              end)
 
