@@ -8,7 +8,8 @@ defmodule Tightbeam.E2E.ModelSource do
     network sandbox with a local scripted model server, from a template base
     with seeded credentials and catalog. No test credential is needed.
   - `real`: the harness uses its test credential (`TB_E2E_KEYS`) against the
-    provider. Only `full` runs real legs: one real signed-in turn per harness.
+    provider. `full` runs routine real legs; explicit `real:` selections run
+    their focused live journeys.
     Its turn traffic may pass through the scripted component's recorder,
     which reports drift between real and scripted replies.
 

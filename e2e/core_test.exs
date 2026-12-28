@@ -305,16 +305,18 @@ end
 defmodule Tightbeam.E2E.CoreRealTest do
   # The real legs: one signed-in turn per harness with its test credential,
   # the provider's real catalog and the real credential check (the gateway's
-  # boot readiness verdict). Only `full` runs these. Claude and Codex run
+  # boot readiness verdict). `real:claude:smoke` runs only the Claude leg;
+  # `full` runs all three. Claude and Codex run
   # their CLIs from PATH; Antigravity runs the pinned agy release with its
   # Google sign-in in a private native home, and has no scripted leg.
-  # OpenCode's are in e2e/opencode_real_test.exs.
   use Tightbeam.E2E.Case,
     area: "core",
     source: "real",
     harnesses: ["claude", "codex", "antigravity"]
 
   alias Tightbeam.ClientE2E.Journeys
+
+  @moduletag real_selection: "real:claude:smoke"
 
   test "real signed-in turn", context do
     ctx = journey_ctx(context)
