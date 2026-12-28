@@ -1,0 +1,359 @@
+# Steer Current Turn (docs/steer-current-turn.md): a person adds a message to
+# the turn their agent is already running, through the wire Chat uses, and that
+# same turn carries on with it. An ordinary post sent meanwhile still waits.
+#
+# The packaged gateway, the real claude and codex CLIs and the ACP adapters the
+# gateway pins are real; the language model is the scripted server. Each turn
+# is held at a shell tool call that waits on a gate file, so every steer below
+# arrives while the turn is running, at a point the harness takes input in.
+
+defmodule Tightbeam.E2E.SteerCurrentTurnTest do
+  use Tightbeam.E2E.Case, area: "steer-current-turn"
+
+  alias Tightbeam.ClientE2E.{Journeys, SimClient, Substrate}
+  alias Tightbeam.E2E.{ModelSource, Scripted}
+
+  @moduletag timeout: 15 * 60_000
+  @flag {"TIGHTBEAM_STEER_CURRENT_TURN", "true"}
+  @wait_ms 180_000
+
+  @steer "STEER-MARKER-ALPHA"
+
+  test "a steered message joins the running turn; a post sent meanwhile still queues",
+       context do
+    ctx = journey_ctx(context, fn _ctx -> [@flag] end)
+    {ctx, rows} = walk(ctx, ["J0"])
+    key = ctx.main_key
+    gate = Path.join(ctx.sandbox.dir, "steer-gate")
+    image = Journeys.image()
+
+    ModelSource.script!(ctx.sandbox.scripted, %{
+      "rules" =>
+        [
+          %{
+            "id" => "steer work",
+            "when" => %{"text" => "STEER-JOURNEY begin"},
+            "reply" => %{
+              "shell" => "while [ ! -e '#{gate}' ]; do sleep 0.2; done; echo gate-opened"
+            },
+            "then" => %{"text" => "WORK FINISHED"}
+          },
+          %{"id" => "steered", "when" => %{"text" => @steer}, "reply" => %{"text" => "STEERED"}},
+          %{
+            "id" => "queued",
+            "when" => %{"text" => "say QUEUED-AFTER"},
+            "reply" => %{"text" => "QUEUED-AFTER"}
+          }
+        ] ++ Journeys.fake_model_rules(["J0"]),
+      "default" => %{"text" => "OK"},
+      # Each request's log line names which of these it carried.
+      "probes" => %{
+        "steer" => @steer,
+        "image" => Base.encode64(image),
+        "never" => "STEER-MARKER-NEVER"
+      }
+    })
+
+    # The person asks for work; the agent starts a command that waits.
+    {:ok, client, work_id} =
+      SimClient.post(ctx.client, key, "STEER-JOURNEY begin: run the scripted command.")
+
+    ctx = %{ctx | client: client}
+
+    assert await(fn -> requests(ctx, "steer work", "shell") != [] end),
+           "the agent never started its command: #{inspect(Scripted.requests(ctx.sandbox.scripted))}"
+
+    assert await(fn -> match?(%{"status" => "running"}, turn(ctx, work_id)) end)
+    %{"seq" => seq} = turn(ctx, work_id)
+    turns_before = Substrate.turns_for_session(ctx.base_dir, key)
+
+    # Chat reads whether it can steer and which turn is running.
+    {200, status} = SimClient.get(ctx.client, "/api/session-status", [{"sessionKey", key}])
+
+    assert %{"supported" => true, "attachmentsSupported" => true} =
+             status["capabilities"]["steerCurrentRun"]
+
+    assert status["run"]["turnSeq"] == seq
+
+    # An ordinary post sent now waits for the turn, as before.
+    {:ok, client, queued_id} = SimClient.post(ctx.client, key, "say QUEUED-AFTER")
+    ctx = %{ctx | client: client}
+    assert await(fn -> Substrate.queued_post_sources(ctx.base_dir, key, queued_id) != [] end)
+
+    # A steer aimed at another turn is refused and changes nothing.
+    wrong = steer(ctx, key, seq + 1000, "STEER-MARKER-NEVER wrong turn")
+    assert %{"ok" => false, "code" => "steer_turn_ended"} = wrong.body, inspect(wrong.body)
+    assert Substrate.human_post_rows(ctx.base_dir, key, wrong.id) == []
+
+    # The person steers: text, then a picture on its own.
+    watermark = SimClient.mark(ctx.client)
+    submitter = %{"identity" => ctx.client.user_id, "displayName" => "Steering Person"}
+    text = "#{@steer} also narrow the change to the parser."
+    first = steer(ctx, key, seq, text, [], submitter)
+    {:ok, asset} = SimClient.upload(ctx.client, "steer.png", "image/png", image)
+    second = steer(ctx, key, seq, "", [asset], submitter)
+
+    sent_steers = [{first, text, []}, {second, "", [asset]}]
+
+    ctx =
+      Enum.reduce(sent_steers, ctx, fn {sent, content, attachments}, ctx ->
+        body = sent.body
+        assert %{"ok" => true, "action" => "steer_current_run"} = body, inspect(body)
+        assert body["sessionKey"] == key
+        assert body["turnSeq"] == seq
+        assert body["deviceId"] == ctx.client.device_id
+        assert body["clientMessageId"] == sent.id
+        assert is_binary(body["messageId"])
+        refute body["replayed"]
+
+        # The Firehose carries it as the canonical transcript message, in the turn.
+        upsert? = fn frame ->
+          m = SimClient.message(frame)
+          m && m["id"] == body["messageId"]
+        end
+
+        assert {:ok, frame, client} = SimClient.await(ctx.client, watermark, upsert?, @wait_ms)
+        ctx = %{ctx | client: client}
+        message = SimClient.message(frame)
+        assert frame["op"] == "upsert", inspect(frame)
+        assert message["role"] == "user"
+        assert message["turnSeq"] == seq
+        assert message["deviceId"] == ctx.client.device_id
+        assert message["clientMessageId"] == sent.id
+        assert message["content"] == content
+        assert Enum.map(message["attachments"] || [], & &1["assetId"]) ==
+                 Enum.map(attachments, & &1["assetId"])
+
+        assert message["submitter"]["displayName"] == "Steering Person"
+        ctx
+      end)
+
+    # The same request again returns the first receipt; reusing its IDs for
+    # another message is refused. Neither reaches the harness.
+    again = steer(ctx, key, seq, text, [], submitter, first.id)
+    assert again.body["ok"] == true
+    assert again.body["replayed"] == true
+    assert again.body["messageId"] == first.body["messageId"]
+
+    conflict = steer(ctx, key, seq, "STEER-MARKER-NEVER other text", [], submitter, first.id)
+    assert %{"ok" => false, "code" => "client_message_conflict"} = conflict.body
+
+    # Still the one running turn; the steers added none, and the post still waits.
+    assert Substrate.turns_for_session(ctx.base_dir, key) == turns_before
+    assert %{"status" => "running"} = turn(ctx, work_id)
+
+    # Let the command finish. The same turn goes on with the steered messages.
+    File.write!(gate, "")
+    assert {:ok, ended} = Substrate.await_turn_terminal(ctx.base_dir, work_id, @wait_ms)
+    assert ended["status"] == "delivered", inspect(ended)
+
+    after_gate =
+      Scripted.requests(ctx.sandbox.scripted)
+      |> Enum.drop_while(&(&1["rule"] != "steer work"))
+      |> Enum.drop(1)
+
+    assert Enum.any?(after_gate, &("steer" in (&1["probes"] || []))),
+           "no model request in the turn carried the steered text: #{inspect(after_gate)}"
+
+    assert Enum.any?(after_gate, &("image" in (&1["probes"] || []))),
+           "no model request in the turn carried the steered picture: #{inspect(after_gate)}"
+
+    # The answer after the steers belongs to the steered turn, before it ended.
+    messages = Substrate.messages(ctx.base_dir, key)
+    steered_rows = Enum.filter(messages, &(&1["clientMessageId"] in [first.id, second.id]))
+    assert length(steered_rows) == 2, inspect(steered_rows)
+    last_steer = steered_rows |> Enum.map(& &1["seq"]) |> Enum.max()
+
+    assert Enum.any?(messages, fn m ->
+             m["role"] == "assistant" and m["seq"] > last_steer and
+               m["timestamp"] <= ended["endedAt"]
+           end),
+           "no answer followed the steers inside the turn: #{inspect(messages)}"
+
+    # The waiting post then runs in its own turn, after the steered one.
+    assert await(fn ->
+             match?(
+               %{"status" => "delivered"},
+               Substrate.delivery_turn_for_client_message(ctx.base_dir, key, queued_id)
+             )
+           end)
+
+    queued_turn = Substrate.delivery_turn_for_client_message(ctx.base_dir, key, queued_id)
+    assert queued_turn["seq"] != seq
+    assert queued_turn["startedAt"] >= ended["endedAt"]
+    assert Enum.any?(answers(ctx, key), &(&1 =~ "QUEUED-AFTER"))
+
+    # A steer for the turn that has ended is refused; nothing starts.
+    settled = Substrate.turns_for_session(ctx.base_dir, key)
+    stale = steer(ctx, key, seq, "STEER-MARKER-NEVER after the turn ended")
+    assert %{"ok" => false, "code" => "steer_turn_ended"} = stale.body, inspect(stale.body)
+    client = SimClient.settle(ctx.client, 3_000)
+    ctx = %{ctx | client: client}
+    assert Substrate.turns_for_session(ctx.base_dir, key) == settled
+    assert Substrate.human_post_rows(ctx.base_dir, key, stale.id) == []
+
+    {200, status} = SimClient.get(ctx.client, "/api/session-status", [{"sessionKey", key}])
+    assert status["run"]["turnSeq"] == nil
+
+    # The transcript Chat reads back holds each steered message once, in its turn.
+    {:ok, history} = SimClient.history(ctx.client, key)
+
+    for {sent, content} <- [{first, text}, {second, ""}] do
+      assert [row] = Enum.filter(history, &(&1["clientMessageId"] == sent.id)), inspect(history)
+      assert row["id"] == sent.body["messageId"]
+      assert row["turnSeq"] == seq
+      assert row["deviceId"] == ctx.client.device_id
+      assert row["content"] == content
+      assert row["submitter"]["displayName"] == "Steering Person"
+    end
+
+    assert [row] = Enum.filter(history, &(&1["clientMessageId"] == second.id))
+    assert Enum.map(row["attachments"], & &1["assetId"]) == [asset["assetId"]]
+
+    # No refused steer, replay or conflict ever reached the model, and the
+    # steered text never became a turn's prompt.
+    requests = Scripted.requests(ctx.sandbox.scripted)
+    refute Enum.any?(requests, &("never" in (&1["probes"] || []))), inspect(requests)
+    refute Enum.any?(settled, &((&1["prompt"] || "") =~ @steer)), inspect(settled)
+
+    assert_rows(ctx, rows)
+  end
+
+  defp steer(ctx, key, seq, content, attachments \\ [], submitter \\ nil, id \\ nil) do
+    id = id || "c_steer_#{System.unique_integer([:positive, :monotonic])}"
+
+    body =
+      %{
+        "sessionKey" => key,
+        "action" => "steer_current_run",
+        "turnSeq" => seq,
+        "content" => content,
+        "attachments" => attachments,
+        "deviceId" => ctx.client.device_id,
+        "clientMessageId" => id
+      }
+      |> then(&if(submitter, do: Map.put(&1, "submitter", submitter), else: &1))
+
+    {200, reply} = SimClient.post_json(ctx.client, "/api/session-control", body)
+    %{id: id, body: reply}
+  end
+
+  defp turn(ctx, client_message_id),
+    do: Substrate.turn_for_client_message(ctx.base_dir, client_message_id)
+
+  defp requests(ctx, rule, kind) do
+    for r <- Scripted.requests(ctx.sandbox.scripted), r["rule"] == rule, r["reply"] == kind, do: r
+  end
+
+  defp answers(ctx, key) do
+    for %{"role" => "assistant", "content" => c} <- Substrate.messages(ctx.base_dir, key),
+        do: to_string(c)
+  end
+
+  defp await(check, timeout_ms \\ @wait_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+
+    Stream.repeatedly(fn ->
+      cond do
+        check.() -> true
+        System.monotonic_time(:millisecond) > deadline -> false
+        true -> Process.sleep(250) && nil
+      end
+    end)
+    |> Enum.find(&is_boolean/1)
+  end
+end
+
+defmodule Tightbeam.E2E.SteerUnsupportedTest do
+  # A harness whose adapter cannot steer (OpenCode) reports so to Chat, and a
+  # steer sent anyway is refused before anything reaches the harness: the turn
+  # runs on unchanged and a message waiting behind it still runs after it.
+  # Chat's own stop-then-send fallback is the client's and is not driven here.
+  use Tightbeam.E2E.Case, area: "steer-current-turn", legs: :none
+
+  import Tightbeam.E2E.OpenCode
+
+  alias Tightbeam.ClientE2E.{Journeys, SimClient}
+
+  @moduletag timeout: 20 * 60_000
+  @moduletag stands_in: "the language model"
+
+  test "OpenCode reports steering unsupported and a steer changes nothing", context do
+    gw = boot!(context, env: [{"TIGHTBEAM_STEER_CURRENT_TURN", "true"}])
+    session = spawn_opencode!(gw)
+    gate = Path.join(gw.dir, "gate")
+
+    rules!(gw, [
+      %{
+        "id" => "work",
+        "when" => %{"text" => "START-STEER-WORK"},
+        "reply" => %{
+          "say" => "Starting on it.",
+          "shell" => "while [ ! -e '#{gate}' ]; do sleep 0.2; done; echo gate-opened"
+        },
+        "then" => %{"text" => "WORK FINISHED"}
+      },
+      %{
+        "id" => "queued",
+        "when" => %{"text" => "say QUEUED-AFTER"},
+        "reply" => %{"text" => "QUEUED-AFTER"}
+      }
+    ])
+
+    probe!(gw, %{"steer" => "STEER-MARKER-UNSUPPORTED"})
+    wake!(gw, session, "START-STEER-WORK")
+    assert await(fn -> match?([%{"status" => "running"}], turns(gw, session)) end), log(gw)
+    assert await(fn -> requests(gw, "work") != [] end), log(gw)
+    [%{"seq" => seq}] = turns(gw, session)
+
+    {200, status} = SimClient.get(gw.client, "/api/session-status", [{"sessionKey", session}])
+    capability = status["capabilities"]["steerCurrentRun"]
+    assert %{"supported" => false, "attachmentsSupported" => false} = capability
+    assert is_binary(capability["reason"])
+    assert status["run"]["turnSeq"] == seq
+
+    # A message for the agent that waits behind the running turn.
+    wake!(gw, session, "say QUEUED-AFTER")
+
+    {:ok, asset} = SimClient.upload(gw.client, "steer.png", "image/png", Journeys.image())
+
+    for attachments <- [[], [asset]] do
+      id = "c_steer_#{System.unique_integer([:positive, :monotonic])}"
+
+      {200, body} =
+        SimClient.post_json(gw.client, "/api/session-control", %{
+          "sessionKey" => session,
+          "action" => "steer_current_run",
+          "turnSeq" => seq,
+          "content" => "STEER-MARKER-UNSUPPORTED narrow it",
+          "attachments" => attachments,
+          "deviceId" => gw.client.device_id,
+          "clientMessageId" => id
+        })
+
+      assert %{"ok" => false, "code" => "steer_unsupported"} = body, inspect(body)
+      assert query(gw, "SELECT id FROM messages WHERE clientMessageId='#{id}'") == []
+    end
+
+    # The turn runs on unchanged.
+    assert [%{"seq" => ^seq, "status" => "running"}] = turns(gw, session)
+
+    File.write!(gate, "")
+
+    assert await(fn ->
+             match?(
+               [%{"seq" => ^seq, "status" => "delivered"}, %{"status" => "delivered"}],
+               turns(gw, session)
+             )
+           end),
+           "#{inspect(turns(gw, session))}\n#{log(gw)}"
+
+    assert Enum.any?(answers(gw, session), &(&1 =~ "WORK FINISHED"))
+    assert Enum.any?(answers(gw, session), &(&1 =~ "QUEUED-AFTER"))
+
+    requests =
+      gw.logs |> hd() |> File.stream!() |> Enum.map(&JSON.decode!/1)
+
+    refute Enum.any?(requests, &("steer" in (&1["probes"] || []))), inspect(requests)
+  end
+end

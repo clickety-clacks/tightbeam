@@ -470,6 +470,19 @@ the map.
   it must stay off through a restart; enabled again, it must report the release
   published meanwhile. Checks are forced by starting the sentinel; its hourly
   repeat is not covered. It runs on the Claude leg only.
+- **steer-current-turn**: with `TIGHTBEAM_STEER_CURRENT_TURN` on, a person
+  steers a message into the turn Main is running, while its shell command
+  waits, on both legs. Session status must report steering supported and the
+  running turn; a steer must return its receipt for that turn and arrive on the
+  Firehose as a `message.created` upsert in that turn, a text steer and a
+  picture-only steer both. The model must be given both in the same turn, which
+  then answers and ends with no turn added; a post sent meanwhile must still
+  wait and run in its own turn after it. A repeat returns the same receipt, a
+  reused ID with other text, a wrong turn and an ended turn are refused, and
+  none of these reach the model. The transcript must hold each steered message
+  once, in its turn. An OpenCode agent must report steering unsupported and
+  refuse a steer, with or without a picture, leaving its turn and the message
+  waiting behind it unchanged. Chat's stop-then-send fallback is not driven.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
