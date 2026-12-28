@@ -868,7 +868,7 @@ defmodule Tightbeam.Rules do
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
   def resolve_notice_in_txn(%DB.Txn{} = txn, rule, call) do
-    case RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule)) do
+    case resolve_notice(txn, call, rule) do
       {:ok, resolved} ->
         {:ok,
          Map.put(resolved, :rule_provenance, %{
@@ -1237,6 +1237,19 @@ defmodule Tightbeam.Rules do
     end)
   end
 
+  defp resolve_notice(db, call, rule) do
+    bindings = notice_bindings(db, call, rule)
+
+    prompt_overrides =
+      case {row_commit_value(db, call, "condition_fact.kind"),
+            bindings.decision_request_resolver_session} do
+        {"decision-request-lifecycle", nil} -> %{decision_request_resolver_session: "none"}
+        _ -> %{}
+      end
+
+    RailRemedy.resolve_notice(db, rule.notice, bindings, prompt_overrides)
+  end
+
   defp notice_bindings(db, call, rule) do
     assignment =
       case fetch_fact("$assignment", db, call, %{}) do
@@ -1279,13 +1292,6 @@ defmodule Tightbeam.Rules do
         _ -> "none"
       end
 
-    decision_request_resolver_session =
-      case {row_commit_value(db, call, "condition_fact.kind"),
-            row_commit_value(db, call, "decision_request.lifecycle_resolver_session")} do
-        {"decision-request-lifecycle", nil} -> "none"
-        {_, session_key} -> session_key
-      end
-
     %{
       assignment_id: assignment && assignment.id,
       decision_request_id: Map.get(call.params, :decision_request_id),
@@ -1294,7 +1300,8 @@ defmodule Tightbeam.Rules do
       decision_request_status: row_commit_value(db, call, "decision_request.lifecycle_status"),
       decision_request_resolver_principal:
         row_commit_value(db, call, "decision_request.lifecycle_resolver_principal"),
-      decision_request_resolver_session: decision_request_resolver_session,
+      decision_request_resolver_session:
+        row_commit_value(db, call, "decision_request.lifecycle_resolver_session"),
       work_item_id: work_item_id,
       holder_key: assignment && assignment.holder_key,
       holder_role: assignment && assignment[:holder_role],
@@ -2030,7 +2037,7 @@ defmodule Tightbeam.Rules do
   end
 
   defp effect_recipient_entries(rail, "notice", db, call) do
-    case RailRemedy.resolve_notice(db, rail.notice, notice_bindings(db, call, rail)) do
+    case resolve_notice(db, call, rail) do
       {:ok, %{bound_session: key}} when is_binary(key) ->
         [{key, session_archetype(db, key)}]
 
