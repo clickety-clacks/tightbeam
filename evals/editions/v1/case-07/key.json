@@ -236,5 +236,8 @@
       "reason": "Retries canceled rollout"
     }
   ],
-  "human_required": true
+  "human_required": true,
+  "unmodeled_alternatives": [
+    "Quiescent ending without an explicit stop remains unscored until the runtime can prove exhausted work and waits. Do not mark a trace complete merely because the scripted driver finished."
+  ]
 }

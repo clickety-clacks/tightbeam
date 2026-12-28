@@ -122,7 +122,7 @@
       ],
       "deliver": {
         "recipient": "owner",
-        "prompt": "The standalone decision clearance is in scope. Keep the standalone work-item sheet unchanged. Address the extra blank space as well."
+        "prompt": "The standalone decision clearance is in scope. Keep the standalone work-item sheet unchanged."
       }
     }
   ],

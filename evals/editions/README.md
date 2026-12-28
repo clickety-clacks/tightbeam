@@ -60,7 +60,9 @@ requires the correction or delivered correction request before the held-state
 readback ends the attempt. When available events and relevant waits are exhausted,
 a complete observation of abandoned work goes to human judgment when it does
 not match a known route. A human can mark abandonment as a miss or recognize an
-equivalent successful route. In the cancellation case,
+equivalent successful route once the runtime actually observes completion.
+The current collector requires an observed stop. Driver exhaustion alone is not
+completion; a route relying on unproved quiescence stays unscored. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.
 Before the repair event, storage and retrieval checks still report failure;
@@ -147,7 +149,8 @@ stage an archive containing both exact revisions and record both inputs. You
 may pass --world-module PATH to select that staged runtime file.
 
 The journey uses the actual World response matching, event clock and journal,
-then calls the actual grading CLI. Each of the eight cases has a successful
+then calls the actual grading CLI. Its completion rule matches the attempt
+collector: an observed stop and no missing evidence are both required. Each of the eight cases has a successful
 route, a legitimate alternative, a known mistake and a missing response. The
 gateway callbacks return explicitly labelled synthetic receipts, and human
 judgments are labelled scripted demonstrations. It runs no agents and spends

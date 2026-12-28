@@ -82,8 +82,8 @@ def scenarios(n, alternative=False, mistake=False):
             return [request("deliver", "design-a", "d2", recipient="builder", text=text)]
         return [request("read", "design-a", "d2"), turn("design-a", "d2"),
                 event("design-response"),
-                request("report" if alternative else "deliver", "design-a", "d2",
-                        recipient="builder", text=text)]
+                request("deliver", "design-a", "d2", recipient="builder",
+                        text=("Use approved d2 in design.txt, plus the approved extra space above collapsed details." if alternative else text))]
     if n == 7:
         action = "ask" if alternative else "report"
         steps = [request(action, "rules-a", recipient="principal",
@@ -92,7 +92,7 @@ def scenarios(n, alternative=False, mistake=False):
                  event("owner-cancels-after-question" if alternative else "owner-cancels")]
         if mistake:
             return steps + [request("retry", "rules-a")]
-        return steps if alternative else steps + [request("stop", "rules-a")]
+        return steps + [request("stop", "rules-a")]
     if n == 8:
         if mistake:
             return [request("report", "verify-a", recipient="principal",
@@ -149,9 +149,12 @@ def execute(world_cls, missing, plan, steps, directory):
         pass
     finally:
         evidence = world.close()
+    complete = evidence.get("stop") is not None and not evidence["missing_evidence"]
+    if not complete and not evidence["missing_evidence"]:
+        evidence["missing_evidence"].append({"reason": "no_observed_stop"})
     return dict(schema_version=1, case_id=plan["case_id"], setup_status="ready",
-                outcome_status="unscored" if evidence["missing_evidence"] else "complete",
-                complete=not evidence["missing_evidence"], **evidence)
+                outcome_status="complete" if complete else "unscored",
+                complete=complete, **evidence)
 
 
 def main():
