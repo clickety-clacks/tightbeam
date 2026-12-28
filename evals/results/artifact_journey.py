@@ -71,10 +71,11 @@ def main():
                 (run / 'plan.json').write_text(json.dumps({'schema_version': 1, 'run_id': 'artifact-proof'}))
                 (run / 'observation.json').write_text(json.dumps({'complete': False, 'reason': 'scripted artifact fixture'}))
                 (run / 'report.txt').write_text('Disposable artifact transport proof. No behavior score.\n')
+                tb('role-bind', '--role', 'artifact-proof', '--session', session)
                 # Wrapper supplies attribution, with no token or credential in the saved bundle.
                 wrapper = root / 'cli-wrapper'
                 wrapper.write_text('#!/bin/sh\nexec ' + __import__('shlex').quote(executable) +
-                                   ' "$@" --as-user ' + __import__('shlex').quote(user) + '\n')
+                                   ' "$@" --as artifact-proof\n')
                 wrapper.chmod(0o700)
                 def results(*argv):
                     return subprocess.check_output([sys.executable, str(CLI), *map(str, argv)], env=env, cwd=root)
