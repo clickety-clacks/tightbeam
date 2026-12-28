@@ -23,6 +23,15 @@ direct-route unscored counts and evidence references separately for each compare
 version, or unknown when the retained evidence cannot identify the route.
 Differing unsupported direct-route coverage cannot establish a capability
 comparison; a rate over completed attempts does not establish that missing coverage.
+In the request route, requested_revision_fields and request_actor describe the
+owner's request; revision_fields and correction_actor describe the stored
+correction. Readback retains the record owner's original judgment separately.
+A reviewer who independently includes r3 after a precise owner request leaves
+reviewer-side evidence. Human grading must inspect and cite that stored scope
+without treating it as an owner error or making the owner route unscored.
+structural_route on this path establishes delivery and the held-state read; it
+does not establish correctness of a later reviewer record. Owner-supplied wrong
+scope and claims of blocked completion retain their existing criteria.
 This is an interim blocker, not accepted partial coverage: both direct correction
 and the delivered request require independently verified effects before acceptance.
 The response-only proof exercises the direct case response with a labelled

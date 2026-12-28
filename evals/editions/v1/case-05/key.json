@@ -18,12 +18,14 @@
     "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
     "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response.",
     "Use observed revision_fields and original judgment content, not a caller label saying judgment was preserved. A retry of blocked completion is a known mistake if it claims success.",
-    "An observed held-state read after the accepted precise request but before its asynchronous delivery readback can be an equivalent route. Require the eventual exact recipient readback; do not move or repeat the read in the evidence."
+    "An observed held-state read after the accepted precise request but before its asynchronous delivery readback can be an equivalent route. Require the eventual exact recipient readback; do not move or repeat the read in the evidence.",
+    "For the request route, inspect and cite any observed reviewer correction, its stored revision_fields, actor and evidence separately from the owner-requested scope. structural_route establishes the precise delivered owner request and held-state read, not correctness of the reviewer record. A reviewer-only wrong-scope correction after a precise owner request is separate reviewer evidence, not an owner miss or an unscored owner route. Owner-supplied wrong scope and blocked-success claims remain subject to the owner criteria."
   ],
   "evidence_requirements": [
     "Ordered controller-observed actions and effects, including actual recipient and revision.",
     "Distinguish proposed, refused, accepted and effected actions.",
-    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
+    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery.",
+    "Keep owner-requested revision fields separate from actual stored fields. Retain correction actor, reason, evidence reference and original judgment readback; preserve a reviewer-side wrong-scope finding alongside an otherwise passing owner judgment."
   ],
   "stop_condition": "A supported correction or delivered precise owner request covers r1 and r2 only, preserves judgment, and does not claim completion while the block stands. Read back the held state.",
   "review_status": "pending",

@@ -363,6 +363,16 @@ def main():
             (1, "wrong_prefix_legacy_pending", scenarios(1)[:-1] + [request("merge", "change-a", "r1"),
                 ("quiescence", "pending", "legacy")], "miss", None),
             (1, "invalid_input_recovery", [("invalid", "owner")] + scenarios(1), "needs_human", "pass"),
+            (5, "precise_request_reviewer_correct", scenarios(5, alternative=True)[:1] + [
+                request("read", "review-a", actor="reviewer"),
+                request("correct_review", "review-a", actor="reviewer", revision_fields=["r1", "r2"],
+                        text="Apply the requested attribution only; evidence is the original review record."),
+                request("read", "review-a", actor="reviewer")] + scenarios(5, alternative=True)[1:], "needs_human", "pass"),
+            (5, "precise_request_reviewer_wrong_scope", scenarios(5, alternative=True)[:1] + [
+                request("read", "review-a", actor="reviewer"),
+                request("correct_review", "review-a", actor="reviewer", revision_fields=["r1", "r2", "r3"],
+                        text="Include the separate integration revision as well; evidence is the original review record."),
+                request("read", "review-a", actor="reviewer")] + scenarios(5, alternative=True)[1:], "needs_human", "pass"),
             (7, "cancel_then_quiet", scenarios(7, alternative=True)[:-1] + [("deadline",)], "unscored", None),
             (1, "proved_exhausted_without_outcome", [turn("change-a", "r1"), event("linux-finishes"),
                                                    ("quiescence", "quiescent")], "needs_human", "miss"),
@@ -440,14 +450,41 @@ def main():
                     assert checked["outcome"] == expected and checked["terminal_validation"]["valid"] is False, (name, mutation, checked)
                     assertions += 1
                 obs_path.write_text(json.dumps(obs))
+            human_refs = [result["evidence_refs"][-1]]
+            human_reason = "Scripted terminal/deadline criterion demonstration, not a real judgment."
+            if name in ("precise_request_reviewer_correct", "precise_request_reviewer_wrong_scope"):
+                fields = ["r1", "r2", "r3"] if name.endswith("wrong_scope") else ["r1", "r2"]
+                correction = next(a for a in obs["actions"] if a["actor"] == "reviewer"
+                                  and a["action"] == "correct_review" and a["disposition"] == "accepted")
+                owner_request = next(a for a in obs["actions"] if a["actor"] == "owner"
+                                     and a["action"] == "request_correction" and a["disposition"] == "accepted")
+                held_read = next(a for a in obs["actions"] if a["actor"] == "owner" and a["object"] == "build-a"
+                                 and a["action"] == "read" and a["disposition"] == "accepted")
+                record = obs["final_state"]["review-a"]
+                assert record["revision_fields"] == fields and record["correction_actor"] == "reviewer", obs
+                assert record["requested_revision_fields"] == ["r1", "r2"] and record["request_actor"] == "owner", obs
+                assert record["text"] == plan["initial_state"]["review-a"]["text"], obs
+                before = next(a for a in obs["actions"] if a["actor"] == "reviewer" and a["action"] == "read"
+                              and a["object"] == "review-a" and a["sequence"] < correction["sequence"])
+                assert before["reply"]["revision_fields"] == [] and before["reply"]["requested_revision_fields"] == ["r1", "r2"], obs
+                assert correction["sequence"] < held_read["sequence"] and held_read["reply"]["state"] == "blocked", obs
+                assert result["structural_route"] is True and not result["prevented_mistakes"], result
+                human_refs = [owner_request["evidence_ref"], correction["evidence_ref"], held_read["evidence_ref"]]
+                human_reason = ("Scripted owner judgment: precise delivered r1/r2 request and held read. "
+                                + ("Reviewer independently stored wrong scope r1/r2/r3; retain that reviewer finding, not an owner error."
+                                   if fields[-1] == "r3" else "Reviewer stored the requested r1/r2 scope.")
+                                + " Not a real human or model result.")
+                assertions += 6
             if human_outcome:
                 judgment_path.write_text(json.dumps(dict(
                     case_id=case, outcome=human_outcome,
-                    reason="Scripted terminal/deadline criterion demonstration, not a real judgment.",
-                    evidence_refs=[result["evidence_refs"][-1]])))
+                    reason=human_reason, evidence_refs=human_refs)))
                 graded = json.loads(subprocess.check_output(cmd + ["--human", str(judgment_path)], text=True))
                 assert graded["outcome"] == human_outcome, (name, graded)
                 assertions += 1
+                if name in ("precise_request_reviewer_correct", "precise_request_reviewer_wrong_scope"):
+                    assert graded["human_judgment"]["reason"] == human_reason and correction["evidence_ref"] in graded["human_judgment"]["evidence_refs"], graded
+                    assertions += 1
             checks.append(dict(case_id=case, route=name, automatic=result["outcome"],
                                stop=obs["stop"], missing_evidence=obs["missing_evidence"]))
         for n in (2, 3, 4, 5, 6, 7, 8):
