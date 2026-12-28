@@ -6,6 +6,8 @@
 # gateway pins are real; the language model is the scripted server. Each turn
 # is held at a shell tool call that waits on a gate file, so every steer below
 # arrives while the turn is running, at a point the harness takes input in.
+# Steering is on by default. Every steer is sent as Chat sends it: the
+# operator bearer with `asUser`, not the device bearer.
 
 defmodule Tightbeam.E2E.SteerCurrentTurnTest do
   use Tightbeam.E2E.Case, area: "steer-current-turn"
@@ -14,14 +16,13 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
   alias Tightbeam.E2E.{ModelSource, Scripted}
 
   @moduletag timeout: 15 * 60_000
-  @flag {"TIGHTBEAM_STEER_CURRENT_TURN", "true"}
   @wait_ms 180_000
 
   @steer "STEER-MARKER-ALPHA"
 
   test "a steered message joins the running turn; a post sent meanwhile still queues",
        context do
-    ctx = journey_ctx(context, fn _ctx -> [@flag] end)
+    ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
     key = ctx.main_key
     gate = Path.join(ctx.sandbox.dir, "steer-gate")
@@ -84,12 +85,17 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
     wrong = steer(ctx, key, seq + 1000, "STEER-MARKER-NEVER wrong turn")
     assert %{"ok" => false, "code" => "steer_turn_ended"} = wrong.body, inspect(wrong.body)
     assert Substrate.human_post_rows(ctx.base_dir, key, wrong.id) == []
+    assert [_] = Substrate.human_post_rows(ctx.base_dir, key, queued_id)
+
+    [%{"sender" => sender}] =
+      Enum.filter(Substrate.messages(ctx.base_dir, key), &(&1["clientMessageId"] == queued_id))
 
     # The person steers: text, then a picture on its own.
     watermark = SimClient.mark(ctx.client)
     submitter = %{"identity" => ctx.client.user_id, "displayName" => "Steering Person"}
     text = "#{@steer} also narrow the change to the parser."
-    first = steer(ctx, key, seq, text, [], submitter)
+    # A definite refusal released the wrong-turn steer's IDs, so they may be reused.
+    first = steer(ctx, key, seq, text, [], submitter, wrong.id)
     {:ok, asset} = SimClient.upload(ctx.client, "steer.png", "image/png", image)
     second = steer(ctx, key, seq, "", [asset], submitter)
 
@@ -125,6 +131,8 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
                  Enum.map(attachments, & &1["assetId"])
 
         assert message["submitter"]["displayName"] == "Steering Person"
+        # Attributed to the person, as their ordinary post is.
+        assert message["sender"] == sender, inspect(message)
         ctx
       end)
 
@@ -137,6 +145,23 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
 
     conflict = steer(ctx, key, seq, "STEER-MARKER-NEVER other text", [], submitter, first.id)
     assert %{"ok" => false, "code" => "client_message_conflict"} = conflict.body
+
+    # An ordinary post cannot take a steer's IDs either.
+    {post_status, post_body} =
+      SimClient.post_json_as(ctx.client, ctx.client.cli_token, "/agent/dispatch", %{
+        "verb" => "post",
+        "sessionKey" => key,
+        "asUser" => ctx.client.user_id,
+        "params" => %{
+          "clientMessageId" => first.id,
+          "deviceId" => ctx.client.device_id,
+          "content" => "STEER-MARKER-NEVER as a post",
+          "attachments" => []
+        }
+      })
+
+    assert post_status != 200 and inspect(post_body) =~ "client_message_conflict",
+           inspect({post_status, post_body})
 
     # Still the one running turn; the steers added none, and the post still waits.
     assert Substrate.turns_for_session(ctx.base_dir, key) == turns_before
@@ -205,6 +230,7 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
       assert row["deviceId"] == ctx.client.device_id
       assert row["content"] == content
       assert row["submitter"]["displayName"] == "Steering Person"
+      assert row["sender"] == sender
     end
 
     assert [row] = Enum.filter(history, &(&1["clientMessageId"] == second.id))
@@ -219,11 +245,13 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
     assert_rows(ctx, rows)
   end
 
+  # As Chat sends it: the operator bearer, acting as the person with `asUser`.
   defp steer(ctx, key, seq, content, attachments \\ [], submitter \\ nil, id \\ nil) do
     id = id || "c_steer_#{System.unique_integer([:positive, :monotonic])}"
 
     body =
       %{
+        "asUser" => ctx.client.user_id,
         "sessionKey" => key,
         "action" => "steer_current_run",
         "turnSeq" => seq,
@@ -234,7 +262,9 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
       }
       |> then(&if(submitter, do: Map.put(&1, "submitter", submitter), else: &1))
 
-    {200, reply} = SimClient.post_json(ctx.client, "/api/session-control", body)
+    {200, reply} =
+      SimClient.post_json_as(ctx.client, ctx.client.cli_token, "/api/session-control", body)
+
     %{id: id, body: reply}
   end
 
@@ -265,7 +295,8 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
 end
 
 defmodule Tightbeam.E2E.SteerUnsupportedTest do
-  # A harness whose adapter cannot steer (OpenCode) reports so to Chat, and a
+  # Steering is on by default, and a harness whose adapter cannot steer
+  # (OpenCode) reports so to Chat, and a
   # steer sent anyway is refused before anything reaches the harness: the turn
   # runs on unchanged and a message waiting behind it still runs after it.
   # Chat's own stop-then-send fallback is the client's and is not driven here.
@@ -273,13 +304,14 @@ defmodule Tightbeam.E2E.SteerUnsupportedTest do
 
   import Tightbeam.E2E.OpenCode
 
-  alias Tightbeam.ClientE2E.{Journeys, SimClient}
+  alias Tightbeam.ClientE2E.{Journeys, SimClient, Substrate}
 
   @moduletag timeout: 20 * 60_000
   @moduletag stands_in: "the language model"
 
   test "OpenCode reports steering unsupported and a steer changes nothing", context do
-    gw = boot!(context, env: [{"TIGHTBEAM_STEER_CURRENT_TURN", "true"}])
+    gw = boot!(context)
+    {:ok, cli_token} = Substrate.cli_token(gw.base)
     session = spawn_opencode!(gw)
     gate = Path.join(gw.dir, "gate")
 
@@ -321,7 +353,8 @@ defmodule Tightbeam.E2E.SteerUnsupportedTest do
       id = "c_steer_#{System.unique_integer([:positive, :monotonic])}"
 
       {200, body} =
-        SimClient.post_json(gw.client, "/api/session-control", %{
+        SimClient.post_json_as(gw.client, cli_token, "/api/session-control", %{
+          "asUser" => gw.user,
           "sessionKey" => session,
           "action" => "steer_current_run",
           "turnSeq" => seq,
