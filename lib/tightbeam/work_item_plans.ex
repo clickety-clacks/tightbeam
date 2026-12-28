@@ -59,7 +59,12 @@ defmodule Tightbeam.WorkItemPlans do
          true <- not Map.has_key?(patch, "stepId") or Enum.any?(old["steps"], &(&1["id"] == patch["stepId"])) do
       steps = Enum.map(old["steps"], fn step ->
         input = Map.take(step, ~w(id title status failureReason))
-        if step["id"] == patch["stepId"], do: Map.merge(input, Map.drop(patch, ~w(currentStepId stepId))), else: input
+        if step["id"] == patch["stepId"] do
+          input = Map.merge(input, Map.drop(patch, ~w(currentStepId stepId)))
+          if Map.has_key?(patch, "status") and patch["status"] != "failed" and not Map.has_key?(patch, "failureReason"), do: Map.put(input, "failureReason", nil), else: input
+        else
+          input
+        end
       end)
       replace(txn, id, old, %{"steps" => steps, "currentStepId" => Map.get(patch, "currentStepId", old["currentStepId"])}, principal)
     else
