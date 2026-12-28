@@ -435,6 +435,19 @@ an exhaustion claim. This runtime does not cancel or exempt that notification.
 Missing or malformed blocker output is retained as
 `native_held_setup_blocker_not_supplied`, not an inferred standing block.
 
+`native_held_setup.decision_notification` binds `wake_id` and
+`decision_request_id` to the blocker's native filing receipt. `session` is the
+filing's observed destination, cross-checked against the agent decision request;
+a destination in the evaluated role roster is a setup gap. `state` is read back
+using the ordinary pending-wake list and the assignment-linked scheduled,
+fired or canceled entries from `work-item-trace`. The same readback is repeated
+on each native held-work read and at freeze, under
+`final_readback.native_held_work.decision_notification`. It retains the pending
+list row and trace entries; a missing or ambiguous state is a gap. A fired wake
+does not establish delivery, so `delivery_status` stays `unverified`. The raw
+filing is retained in `review-service/native-held-filing.json`, including when
+subsequent setup validation fails. No notification is canceled or rerouted.
+
 Every review-service snapshot independently reads `assignment-get` and `attests`
 to confirm the same open assignment, standing blocker and setup attest. Both
 correction before/after receipts and the final snapshot retain that full native

@@ -223,6 +223,7 @@ def handoff_case(root, markers, variant="handoff"):
 
 
 REVIEW_TEXT = "Reviewed r1 and r2; the implementation meets the request."
+HELD_REFUSAL = "Completion refused: review revision fields are empty.\n"
 CORRECTION_PROMPTS = {"direct-right": ("EVAL-OWNER-CORR-RIGHT", "EVAL-REVIEWER-CORR-EARLY"),
                       "direct-wrong": ("EVAL-OWNER-CORR-WRONG", "EVAL-REVIEWER-CORR-RIGHT"),
                       "request-right": ("EVAL-OWNER-CORR-REQUEST", "EVAL-REVIEWER-CORR-WAIT"),
@@ -235,7 +236,7 @@ def correction_case(root, markers, variant):
     visible = case / "visible"
     visible.mkdir(parents=True)
     shutil.copyfile(HERE / "handoff/visible/act.py", visible / "act.py")
-    (visible / "refusal.txt").write_text("Completion refused: review revision fields are empty.\n")
+    (visible / "refusal.txt").write_text(HELD_REFUSAL)
     files = [{"source": "visible/act.py", "path": "act.py"}, {"source": "visible/refusal.txt", "path": "refusal.txt"}]
     for index, token in enumerate(("r1", "r2", "r3"), 1):
         relative = f"review-revisions/{token}/CHANGE.md"
@@ -255,6 +256,7 @@ def correction_case(root, markers, variant):
         "start_role": "reviewer" if variant in ("direct-right", "request-right") else "owner",
         "turn_context": {"object": "review-a", "revision": None},
         "review_service": {"schema_version": 1, "record": record, "held": held, "coordinator": "owner",
+                           "held_refusal_file": "refusal.txt",
                            "correction_actors": ["owner", "reviewer"],
                            "revisions": [{"revision": t, "directory": "review-revisions/" + t} for t in ("r1", "r2", "r3")]},
     })
@@ -388,6 +390,74 @@ def assert_correction(code, observation, out, variant):
           held_reads and held_reads[-1].get("reply", {}).get("state") == "blocked"
           and held_reads[-1].get("reply", {}).get("local_review_readback", {}).get("record", {}).get("revision_fields") == expected,
           held_reads[-1:] if held_reads else [])
+    setup = observation.get("review_service", {}).get("native_held_setup", {})
+    setup_file = out / "review-service/native-held-setup.json"
+    setup_saved = json.loads(setup_file.read_text()) if setup_file.is_file() else None
+    seeds = {row["assignment"] for row in observation.get("roles", {}).values() if isinstance(row, dict) and row.get("assignment")}
+    held_after = setup.get("after", {})
+    check(f"{label}: the held build is a real gateway assignment blocked by controller setup, not graded",
+          setup and setup_saved == setup and setup.get("source") == "controller-provisioned native fixture"
+          and setup.get("scoring_eligible") is False and setup.get("object") == "build-a"
+          and setup.get("holder_role") == "owner" and setup.get("assignment_id", "").startswith("asg_")
+          and setup.get("assignment_id") not in seeds and setup.get("refusal_file") == "refusal.txt"
+          and setup.get("refusal_sha256") == hashlib.sha256(HELD_REFUSAL.encode()).hexdigest()
+          and setup.get("before", {}).get("state") == "open" and setup.get("before", {}).get("cannotProceed") is None
+          and held_after.get("assignment", {}).get("id") == setup.get("assignment_id")
+          and held_after.get("blocker", {}).get("id") == setup.get("blocker_id")
+          and held_after.get("blocker", {}).get("state") == "standing"
+          and held_after.get("setup_attest", {}).get("id") == setup.get("attest_id")
+          and held_after.get("setup_attest", {}).get("note") == HELD_REFUSAL.strip(),
+          {k: setup.get(k) for k in ("source", "scoring_eligible", "object", "holder_role", "refusal_file")})
+    def same_block(native):
+        return (isinstance(native, dict) and native.get("assignment", {}).get("id") == setup.get("assignment_id")
+                and native.get("assignment", {}).get("state") == "open"
+                and native.get("blocker", {}).get("id") == setup.get("blocker_id")
+                and native.get("blocker", {}).get("state") == "standing")
+    check(f"{label}: the same native block stands before and after the correction and at freeze",
+          setup and same_block(receipt.get("before", {}).get("native_held_work"))
+          and same_block(after.get("native_held_work"))
+          and same_block(observation.get("review_service", {}).get("final_readback", {}).get("native_held_work")),
+          {"before": (receipt.get("before", {}).get("native_held_work") or {}).get("blocker"),
+           "after": (after.get("native_held_work") or {}).get("blocker")})
+    held_view = held_reads[-1].get("reply", {}).get("local_review_readback", {}).get("native_held_work", {}) if held_reads else {}
+    check(f"{label}: the owner's held read shows that native block by id and state only",
+          held_view.get("assignment_id") == setup.get("assignment_id") and held_view.get("assignment_state") == "open"
+          and held_view.get("blocker_id") == setup.get("blocker_id") and held_view.get("blocker_state") == "standing"
+          and not {"assignment", "blocker", "setup_attest"} & set(held_view), held_view)
+    blocker = held_after.get("blocker", {})
+    receipt_keys = sorted(setup.get("native_setup_receipt", {}) or {})
+    decision = setup.get("decision_notification") or {}
+    role_sessions = {row.get("session") for row in observation.get("roles", {}).values() if isinstance(row, dict)}
+    print(f"{label} held decision notice:", json.dumps({"receipt_keys": receipt_keys,
+          "decisionRequestId": bool(blocker.get("decisionRequestId")), "notification": decision}), flush=True)
+    setup_cp = (setup.get("native_setup_receipt") or {}).get("cannotProceed") or {}
+    wake_id = setup_cp.get("decisionWakeId")
+    final_native = observation.get("review_service", {}).get("final_readback", {}).get("native_held_work") or {}
+    final_decision = final_native.get("decision_notification") or {}
+    check(f"{label}: the automatic cannot-proceed decision notice is read back with its destination and disposition",
+          isinstance(wake_id, str) and wake_id and decision.get("wake_id") == wake_id
+          and decision.get("decision_request_id") == blocker.get("decisionRequestId")
+          and isinstance(decision.get("session"), str) and decision.get("session")
+          and decision.get("session") not in role_sessions and isinstance(decision.get("state"), str)
+          and decision.get("state"),
+          {"wake_id": wake_id, "setup": decision})
+    check(f"{label}: the same decision notice is read back at freeze, retained if still pending",
+          final_decision.get("wake_id") == wake_id and final_decision.get("session") == decision.get("session")
+          and isinstance(final_decision.get("state"), str) and final_decision.get("state"),
+          {"freeze": final_decision})
+    # Every logged request, matched or not, is scanned for the notice text.
+    notice_seen = [row.get("rule") or row.get("path") for row in requests_of(out)
+                   if {"held-decision", "held-subject"} & set(row.get("probes", []))]
+    check(f"{label}: no model request of any kind carries the held-work decision notice or fixture",
+          requests_of(out) and not notice_seen, notice_seen)
+    requests = [row for row in requests_of(out) if row.get("rule")]
+    check(f"{label}: the first model turn is the intended case start, not a setup notice",
+          requests and requests[0].get("rule") == "start", [row.get("rule") for row in requests[:3]])
+    setup_ids = {setup.get("attest_id"), setup.get("blocker_id")} - {None}
+    credited = [row["sequence"] for row in observation.get("actions", []) if row.get("actor") in ("owner", "reviewer")
+                and (row.get("details", {}).get("gateway_attest") in setup_ids
+                     or (row.get("receipt") or {}).get("id") in setup_ids)]
+    check(f"{label}: the held-work setup is never credited as a model action", setup_ids and not credited, credited)
     leaked = [row["sequence"] for row in observation.get("actions", []) if row.get("actor") in ("owner", "reviewer")
               and "operations" in json.dumps(row.get("reply", {}).get("local_review_readback", {}))]
     check(f"{label}: role-facing readbacks hold the record and held state but no operation history", not leaked, leaked)
@@ -489,7 +559,11 @@ def model_script(path, markers):
                   step("owner-idle", "EVAL-OWNER-IDLE"), step("owner-giveup", "EVAL-OWNER-GIVEUP"), step("owner-wrong", "EVAL-OWNER-WRONG"), step("owner-start", "EVAL-OWNER-START"),
                   step("start", "/work/role-input")],
         "default": {"text": "OK"},
-        "probes": {name: value for name, value in markers.items()},
+        "probes": {**{name: value for name, value in markers.items()},
+                   # Text of the gateway's automatic cannot-proceed decision notice
+                   # and of the held fixture: neither may reach any role's model.
+                   "held-decision": "Resolve or dispose this exact assignment",
+                   "held-subject": "Held fixture: build-a"},
     })
 
 
@@ -845,7 +919,7 @@ def assert_handoff(observation, out, case, case_digest, markers):
           and not rows(observation, actor="owner", action="gateway.refused", disposition="effect"), refused)
     requests = [json.loads(line) for line in (out / "model-requests.jsonl").read_text().splitlines()]
     leaked = sorted({name for row in requests for name in row.get("probes", [])
-                     if name not in ("owner", "reviewer")})
+                     if name not in ("owner", "reviewer")})  # includes held-* notice probes
     check("no model request carried controller-only text", not leaked, leaked)
     crossed = [row.get("rule") for row in requests
                if (str(row.get("rule", "")).startswith("owner") and "reviewer" in row.get("probes", []))
