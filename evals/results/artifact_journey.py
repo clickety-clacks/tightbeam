@@ -29,7 +29,7 @@ def main():
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
         env.update(HOME=str(root / 'home'), TMPDIR=str(root / 'tmp'),
-                   TIGHTBEAM_BASE_DIR=str(root / 'base'), TIGHTBEAM_PORT=str(port),
+                   TIGHTBEAM_BASE_DIR=str(root / 'base'), TIGHTBEAM_PORT=str(port), TIGHTBEAM_LOOPBACK_ONLY='true',
                    TIGHTBEAM_UPDATE_FEED_URL='http://127.0.0.1:9/', ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1')
         executable = str(package / 'bin/tightbeam')
         origin = f'http://127.0.0.1:{port}'
@@ -71,7 +71,12 @@ def main():
                 (run / 'plan.json').write_text(json.dumps({'schema_version': 1, 'run_id': 'artifact-proof'}))
                 (run / 'observation.json').write_text(json.dumps({'complete': False, 'reason': 'scripted artifact fixture'}))
                 (run / 'report.txt').write_text('Disposable artifact transport proof. No behavior score.\n')
-                tb('role-bind', '--role', 'artifact-proof', '--session', session)
+                request = urllib.request.Request(origin + '/agent/dispatch',
+                    data=json.dumps({'verb': 'role-create', 'asUser': user,
+                                     'params': {'name': 'artifact-proof', 'bind': session}}).encode(),
+                    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + device['token']})
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    response.read()
                 # Wrapper supplies attribution, with no token or credential in the saved bundle.
                 wrapper = root / 'cli-wrapper'
                 wrapper.write_text('#!/bin/sh\nexec ' + __import__('shlex').quote(executable) +
