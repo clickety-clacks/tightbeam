@@ -453,7 +453,9 @@ defmodule Tightbeam.StateResources do
     {"kungfu", "status"} => ~w(available installed)
   }
 
-  def scope_work_item_plan_rows(db, rows, principal), do: Enum.map(rows, &scope_work_item_plan(db, &1, principal))
+  def scope_work_item_plan_rows(db, rows, principal),
+    do: Enum.map(rows, &scope_work_item_plan(db, &1, principal))
+
   def scope_work_item_plan(_db, item, nil), do: item
 
   def scope_work_item_plan(db, item, principal) do
