@@ -615,7 +615,8 @@ and the job can be green; consume `e2e-result.json` and require `status` to be
 `passed` before claiming sign-in validation. An API key is rejected before any
 provider probe for this selection. Other Claude legs (`full`, first-run and
 current-models) retain API-key compatibility as well as subscription support. Credential enrollment and runner
-availability must be arranged before dispatch. Credential enrollment is separate from this check. Renewed Claude subscription
+availability must be arranged before dispatch. Credential enrollment is separate
+from this check. Renewed Claude subscription
 sign-ins are preserved by the probe and sandbox write-back lifecycle described
 below.
 

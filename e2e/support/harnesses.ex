@@ -24,8 +24,8 @@ defmodule Tightbeam.E2E.Harnesses do
   one tiny real request through its own CLI. That request checks the outside dependency, not
   Tightbeam: a harness whose credential is missing, rejected or out of quota
   is reported `not_run` with the CLI's own words and does not fail the run.
-  Refreshed Codex and Antigravity subscription credentials are copied back
-  to the keys directory. Claude subscription refreshes are not written back.
+  Refreshed Claude, Codex and Antigravity subscription credentials are copied
+  back to the keys directory.
 
   Pi and Cursor are excluded from testing by operator ruling; see
   `e2e/areas.toml` (`manual:pi`, `manual:cursor`).
