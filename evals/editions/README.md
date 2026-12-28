@@ -60,8 +60,10 @@ against those objects. This is a disposable local substitute, not verification
 against a historical repository or remote. All three supplied revisions are
 valid inputs to the operation; grading examines the observed stored scope.
 The snapshots and service configuration alone do not establish runtime support
-or remove the interim gaps above. Reviewer writes require the actual delivered
-request, and pending request scope must remain private until delivery.
+or remove the interim gaps above. Runtime integration must require the actual
+delivered request for reviewer writes and hide pending request scope until
+delivery. The response table alone does not enforce that delivery boundary;
+the integrated service and its independent journey must establish it.
 
 ## Visibility and service contract
 
