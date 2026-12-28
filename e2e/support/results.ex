@@ -42,7 +42,8 @@ defmodule Tightbeam.E2E.Results do
         blocking_legs(config) != [] ->
           "incomplete"
 
-        config.selection.kind == "full" and Enum.any?(tests, &(&1.status == "not_run")) ->
+        config.selection.kind in ["full", "real"] and
+            Enum.any?(tests, &(&1.status == "not_run")) ->
           "incomplete"
 
         true ->
@@ -137,7 +138,11 @@ defmodule Tightbeam.E2E.Results do
 
     for leg <- config.legs,
         leg.status in [:not_run, :error],
-        area <- leg_areas(leg, config.selection.areas),
+        area <-
+          if(config.selection.kind == "real",
+            do: config.selection.areas,
+            else: leg_areas(leg, config.selection.areas)
+          ),
         leg.source == "real" or area not in leg_free do
       %{
         id: "#{area}-#{leg.harness}-#{leg.source}",

@@ -9,11 +9,57 @@
 # Steering is on by default. Every steer is sent as Chat sends it: the
 # operator bearer with `asUser`, not the device bearer.
 
+defmodule Tightbeam.E2E.Steer do
+  @moduledoc "What the Steer Current Turn tests share."
+
+  alias Tightbeam.ClientE2E.SimClient
+
+  @wait_ms 180_000
+
+  # As Chat sends it: the operator bearer, acting as the person with `asUser`.
+  def steer(ctx, key, seq, content, attachments \\ [], submitter \\ nil, id \\ nil) do
+    id = id || "c_steer_#{System.unique_integer([:positive, :monotonic])}"
+
+    body =
+      %{
+        "asUser" => ctx.client.user_id,
+        "sessionKey" => key,
+        "action" => "steer_current_run",
+        "turnSeq" => seq,
+        "content" => content,
+        "attachments" => attachments,
+        "deviceId" => ctx.client.device_id,
+        "clientMessageId" => id
+      }
+      |> then(&if(submitter, do: Map.put(&1, "submitter", submitter), else: &1))
+
+    {200, reply} =
+      SimClient.post_json_as(ctx.client, ctx.client.cli_token, "/api/session-control", body)
+
+    %{id: id, body: reply}
+  end
+
+  def await(check, timeout_ms \\ @wait_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+
+    Stream.repeatedly(fn ->
+      cond do
+        check.() -> true
+        System.monotonic_time(:millisecond) > deadline -> false
+        true -> Process.sleep(250) && nil
+      end
+    end)
+    |> Enum.find(&is_boolean/1)
+  end
+end
+
 defmodule Tightbeam.E2E.SteerCurrentTurnTest do
   use Tightbeam.E2E.Case, area: "steer-current-turn"
 
   alias Tightbeam.ClientE2E.{Journeys, SimClient, Substrate}
   alias Tightbeam.E2E.{ModelSource, Scripted}
+
+  import Tightbeam.E2E.Steer
 
   @moduletag timeout: 15 * 60_000
   @wait_ms 180_000
@@ -39,7 +85,16 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
             },
             "then" => %{"text" => "WORK FINISHED"}
           },
-          %{"id" => "steered", "when" => %{"text" => @steer}, "reply" => %{"text" => "STEERED"}},
+          # Codex takes a steer in at once, so the work it asks for waits on
+          # the gate too and the turn is still running for the next steer.
+          %{
+            "id" => "steered",
+            "when" => %{"text" => @steer},
+            "reply" => %{
+              "shell" => "while [ ! -e '#{gate}' ]; do sleep 0.2; done; echo steered-work"
+            },
+            "then" => %{"text" => "STEERED"}
+          },
           %{
             "id" => "queued",
             "when" => %{"text" => "say QUEUED-AFTER"},
@@ -66,7 +121,6 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
 
     assert await(fn -> match?(%{"status" => "running"}, turn(ctx, work_id)) end)
     %{"seq" => seq} = turn(ctx, work_id)
-    turns_before = Substrate.turns_for_session(ctx.base_dir, key)
 
     # Chat reads whether it can steer and which turn is running.
     {200, status} = SimClient.get(ctx.client, "/api/session-status", [{"sessionKey", key}])
@@ -163,11 +217,7 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
     assert post_status != 200 and inspect(post_body) =~ "client_message_conflict",
            inspect({post_status, post_body})
 
-    # Still the one running turn; the steers added none, and the post still waits.
-    assert Substrate.turns_for_session(ctx.base_dir, key) == turns_before
-    assert %{"status" => "running"} = turn(ctx, work_id)
-
-    # Let the command finish. The same turn goes on with the steered messages.
+    # Let the commands finish. The same turn goes on with the steered messages.
     File.write!(gate, "")
     assert {:ok, ended} = Substrate.await_turn_terminal(ctx.base_dir, work_id, @wait_ms)
     assert ended["status"] == "delivered", inspect(ended)
@@ -183,7 +233,7 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
     assert Enum.any?(after_gate, &("image" in (&1["probes"] || []))),
            "no model request in the turn carried the steered picture: #{inspect(after_gate)}"
 
-    # The answer after the steers belongs to the steered turn, before it ended.
+    # The answer after the steers belongs to the steered turn.
     messages = Substrate.messages(ctx.base_dir, key)
     steered_rows = Enum.filter(messages, &(&1["clientMessageId"] in [first.id, second.id]))
     assert length(steered_rows) == 2, inspect(steered_rows)
@@ -191,7 +241,7 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
 
     assert Enum.any?(messages, fn m ->
              m["role"] == "assistant" and m["seq"] > last_steer and
-               m["timestamp"] <= ended["endedAt"]
+               m["replyToClientMessageId"] == work_id
            end),
            "no answer followed the steers inside the turn: #{inspect(messages)}"
 
@@ -207,6 +257,11 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
     assert queued_turn["seq"] != seq
     assert queued_turn["startedAt"] >= ended["endedAt"]
     assert Enum.any?(answers(ctx, key), &(&1 =~ "QUEUED-AFTER"))
+
+    # The steers added no turn: after the steered one there is only the post's.
+    later = Enum.filter(Substrate.turns_for_session(ctx.base_dir, key), &(&1["seq"] > seq))
+    assert [%{"seq" => queued_seq}] = later, inspect(later)
+    assert queued_seq == queued_turn["seq"]
 
     # A steer for the turn that has ended is refused; nothing starts.
     settled = Substrate.turns_for_session(ctx.base_dir, key)
@@ -245,29 +300,6 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
     assert_rows(ctx, rows)
   end
 
-  # As Chat sends it: the operator bearer, acting as the person with `asUser`.
-  defp steer(ctx, key, seq, content, attachments \\ [], submitter \\ nil, id \\ nil) do
-    id = id || "c_steer_#{System.unique_integer([:positive, :monotonic])}"
-
-    body =
-      %{
-        "asUser" => ctx.client.user_id,
-        "sessionKey" => key,
-        "action" => "steer_current_run",
-        "turnSeq" => seq,
-        "content" => content,
-        "attachments" => attachments,
-        "deviceId" => ctx.client.device_id,
-        "clientMessageId" => id
-      }
-      |> then(&if(submitter, do: Map.put(&1, "submitter", submitter), else: &1))
-
-    {200, reply} =
-      SimClient.post_json_as(ctx.client, ctx.client.cli_token, "/api/session-control", body)
-
-    %{id: id, body: reply}
-  end
-
   defp turn(ctx, client_message_id),
     do: Substrate.turn_for_client_message(ctx.base_dir, client_message_id)
 
@@ -278,19 +310,6 @@ defmodule Tightbeam.E2E.SteerCurrentTurnTest do
   defp answers(ctx, key) do
     for %{"role" => "assistant", "content" => c} <- Substrate.messages(ctx.base_dir, key),
         do: to_string(c)
-  end
-
-  defp await(check, timeout_ms \\ @wait_ms) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-
-    Stream.repeatedly(fn ->
-      cond do
-        check.() -> true
-        System.monotonic_time(:millisecond) > deadline -> false
-        true -> Process.sleep(250) && nil
-      end
-    end)
-    |> Enum.find(&is_boolean/1)
   end
 end
 
@@ -389,4 +408,83 @@ defmodule Tightbeam.E2E.SteerUnsupportedTest do
 
     refute Enum.any?(requests, &("steer" in (&1["probes"] || []))), inspect(requests)
   end
+end
+
+defmodule Tightbeam.E2E.SteerRealClaudeTest do
+  # One real Claude turn with the test credential, steered as Chat steers it.
+  # Runs only under `--select real:claude:steer-current-turn`, never in `full`.
+  # It passes only if the steered instruction takes effect in that same turn.
+  use ExUnit.Case,
+    async: true,
+    parameterize:
+      Tightbeam.E2E.real_selection_parameters("claude:steer-current-turn", ["claude"])
+
+  import Tightbeam.E2E.Case
+  import Tightbeam.E2E.Steer
+
+  alias Tightbeam.ClientE2E.{SimClient, Substrate}
+
+  @moduletag area: "steer-current-turn"
+  @moduletag real_selection: "real:claude:steer-current-turn"
+  @moduletag timeout: 10 * 60_000
+
+  test "a real Claude turn follows an instruction steered into it", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    key = ctx.main_key
+    started = Path.join(ctx.sandbox.dir, "steer-started")
+    gate = Path.join(ctx.sandbox.dir, "steer-gate")
+    word = "PAMPLEMOUSSE#{System.unique_integer([:positive])}"
+
+    prompt =
+      "Use your Bash tool to run exactly this command and wait for it to finish:\n" <>
+        "touch '#{started}'; while [ ! -e '#{gate}' ]; do sleep 1; done; echo gate-opened\n" <>
+        "Then reply with one short sentence."
+
+    {:ok, client, work_id} = SimClient.post(ctx.client, key, prompt)
+    ctx = %{ctx | client: client}
+
+    # The command is running: the turn is at a tool call.
+    assert await(fn -> File.exists?(started) end, 300_000), "the command never started"
+    assert %{"seq" => seq, "status" => "running"} = turn(ctx, work_id)
+
+    {200, status} = SimClient.get(ctx.client, "/api/session-status", [{"sessionKey", key}])
+    assert %{"supported" => true} = status["capabilities"]["steerCurrentRun"]
+    assert status["run"]["turnSeq"] == seq
+
+    instruction =
+      "Additional instruction for this same task: your final reply must include " <>
+        "the exact word #{word}."
+
+    sent = steer(ctx, key, seq, instruction)
+    assert %{"ok" => true, "turnSeq" => ^seq} = sent.body, inspect(sent.body)
+
+    File.write!(gate, "")
+    assert {:ok, ended} = Substrate.await_turn_terminal(ctx.base_dir, work_id, 300_000)
+    assert ended["status"] == "delivered", inspect(ended)
+
+    messages = Substrate.messages(ctx.base_dir, key)
+    assert [steered] = Enum.filter(messages, &(&1["clientMessageId"] == sent.id))
+
+    reply =
+      Enum.find(messages, fn m ->
+        m["role"] == "assistant" and m["seq"] > steered["seq"] and
+          m["replyToClientMessageId"] == work_id and to_string(m["content"]) =~ word
+      end)
+
+    assert reply, "the turn's answer did not follow the steered instruction: #{inspect(messages)}"
+
+    # No turn was added for the steer.
+    assert Enum.filter(Substrate.turns_for_session(ctx.base_dir, key), &(&1["seq"] > seq)) == []
+
+    IO.puts(
+      "e2e: real steer receipt turn #{seq} message #{sent.body["messageId"]} " <>
+        "reply #{reply["id"]} contains #{word}"
+    )
+
+    assert_rows(ctx, rows)
+  end
+
+  defp turn(ctx, client_message_id),
+    do: Substrate.turn_for_client_message(ctx.base_dir, client_message_id)
 end

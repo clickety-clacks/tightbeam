@@ -85,7 +85,14 @@ Options:
   or `build:<git sha>` (assembled from that commit in a scratch clone). Only
   `candidate:` and `tag:` packages are release evidence; the result says so
   for the others.
-- `--select` — `full`, `major`, `flag:<name>` or `targeted`.
+- `--select` — `full`, `major`, `flag:<name>`, `targeted` or
+  `real:claude:steer-current-turn`. The last runs one journey only: a real
+  Claude turn, on the test credential, that a person steers; it passes only if
+  the steered instruction takes effect in that same turn. Only the Claude leg
+  is prepared and only that journey runs. It is never part of `full`. A missing
+  credential or a journey that did not run leaves the run `incomplete` (exit
+  3), which the workflow shows as a warning, not a pass; read
+  `e2e-result.json`.
 - `--change BASE..HEAD` — the change whose paths select areas.
 - `--area a,b` — areas to add.
 - `--jobs N` — tests run at once (default: a quarter of the host's cores).
@@ -485,6 +492,8 @@ the map.
   once, in its turn. An OpenCode agent must report steering unsupported and
   refuse a steer, with or without a picture, leaving its turn and the message
   waiting behind it unchanged. Chat's stop-then-send fallback is not driven.
+  `--select real:claude:steer-current-turn` instead runs only a real Claude
+  turn that must follow an instruction steered into it.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
