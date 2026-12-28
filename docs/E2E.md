@@ -85,11 +85,16 @@ Options:
   or `build:<git sha>` (assembled from that commit in a scratch clone). Only
   `candidate:` and `tag:` packages are release evidence; the result says so
   for the others.
-- `--select` — `full`, `major`, `flag:<name>`, `targeted` or
-  `real:codex:steer-current-turn`. The last runs one journey only: a real
-  Codex turn, on the test credential, that a person steers; it passes only if
-  the steered instruction takes effect in that same turn. Only the Codex leg
-  is prepared and only that journey runs. It is never part of `full`. A missing
+- `--select` — `full`, `major`, `flag:<name>`, `targeted`,
+  `real:codex:steer-current-turn` or `real:claude:steer-last-step`. The
+  `real:` ones each run one journey only. `real:claude:steer-last-step` steers
+  a real Claude turn while it writes its final answer after its only tool
+  call: the turn must take the instruction in, or the steer must be refused as
+  ended and the next turn must not act on it. `real:codex:steer-current-turn`
+  is a real Codex turn that a person steers; it passes only if the steered
+  instruction takes effect in that same turn. Each uses its harness's test
+  credential, prepares only that harness's real leg and runs only that
+  journey. Neither is part of `full`. A missing
   credential or a journey that did not run leaves the run `incomplete` (exit
   3), which the workflow shows as a warning, not a pass; read
   `e2e-result.json`.
@@ -498,6 +503,8 @@ the map.
   it unchanged. Chat's stop-then-send fallback is not driven.
   `--select real:codex:steer-current-turn` instead runs only a real Codex
   turn that must follow an instruction steered into it.
+  `--select real:claude:steer-last-step` runs only a real Claude turn steered
+  at its last step.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to

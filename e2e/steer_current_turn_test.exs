@@ -558,3 +558,104 @@ defmodule Tightbeam.E2E.SteerRealCodexTest do
   defp turn(ctx, client_message_id),
     do: Substrate.turn_for_client_message(ctx.base_dir, client_message_id)
 end
+
+defmodule Tightbeam.E2E.SteerRealClaudeLastStepTest do
+  # One real Claude turn with the test credential: a steer sent at the turn's
+  # last step, while Claude writes its final answer after its only tool call.
+  # Runs only under `--select real:claude:steer-last-step`, never in `full`.
+  # Either branch of the turn-end guard passes, and only the one observed is
+  # credited: accepted, and the original turn's answer follows the
+  # instruction; or refused as ended, and the next turn does not take it in.
+  # An acceptance the turn did not follow, or that a later turn took in, fails.
+  use ExUnit.Case,
+    async: true,
+    parameterize: Tightbeam.E2E.real_selection_parameters("claude:steer-last-step", ["claude"])
+
+  import Tightbeam.E2E.Case
+  import Tightbeam.E2E.Steer
+
+  alias Tightbeam.ClientE2E.{SimClient, Substrate}
+
+  @moduletag area: "steer-current-turn"
+  @moduletag real_selection: "real:claude:steer-last-step"
+  @moduletag timeout: 10 * 60_000
+
+  test "a steer at a real Claude turn's last step is taken in that turn or refused", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    key = ctx.main_key
+    done = Path.join(ctx.sandbox.dir, "steer-tool-done-#{System.unique_integer([:positive])}")
+    word = "PAMPLEMOUSSE#{System.unique_integer([:positive])}"
+
+    prompt =
+      "Use your Bash tool once to run exactly this command: sleep 2; touch '#{done}'\n" <>
+        "After it finishes, do not use any tool again. Write the numbers from 1 to 150, " <>
+        "one per line, as your final answer."
+
+    {:ok, client, work_id} = SimClient.post(ctx.client, key, prompt)
+    ctx = %{ctx | client: client}
+
+    # The tool call is over; Claude is writing its final answer.
+    assert await(fn -> File.exists?(done) end, 300_000), "the command never ran"
+    Process.sleep(1_500)
+    assert %{"seq" => seq} = turn(ctx, work_id)
+
+    # Claude reports steering only from an adapter carrying the turn-end guard.
+    {200, status} = SimClient.get(ctx.client, "/api/session-status", [{"sessionKey", key}])
+    assert %{"supported" => true} = status["capabilities"]["steerCurrentRun"]
+
+    instruction =
+      "Additional instruction for this same task: end your final answer with " <>
+        "the exact word #{word}."
+
+    late = steer(ctx, key, seq, instruction)
+    assert {:ok, ended} = Substrate.await_turn_terminal(ctx.base_dir, work_id, 300_000)
+    assert ended["status"] == "delivered", inspect(ended)
+
+    {:ok, client, next_id} = SimClient.post(ctx.client, key, "Reply with exactly: NEXT-OK")
+    ctx = %{ctx | client: client}
+    assert {:ok, next} = Substrate.await_turn_terminal(ctx.base_dir, next_id, 300_000)
+    assert next["status"] == "delivered", inspect(next)
+
+    # Only the two posts made turns.
+    later = for t <- Substrate.turns_for_session(ctx.base_dir, key), t["seq"] > seq, do: t["seq"]
+    assert later == [next["seq"]], inspect(later)
+
+    messages = Substrate.messages(ctx.base_dir, key)
+    answers = fn id ->
+      for m <- messages,
+          m["role"] == "assistant",
+          m["replyToClientMessageId"] == id,
+          do: to_string(m["content"])
+    end
+
+    branch =
+      case late.body do
+        %{"ok" => true, "turnSeq" => ^seq} ->
+          assert [steered] = Enum.filter(messages, &(&1["clientMessageId"] == late.id))
+          assert Enum.any?(answers.(work_id), &(&1 =~ word)),
+                 "accepted, but the original turn did not follow it: #{inspect(messages)}"
+
+          refute Enum.any?(answers.(next_id), &(&1 =~ word)),
+                 "the next turn acted on the steer: #{inspect(messages)}"
+
+          "accepted in turn #{seq} as #{steered["id"]}"
+
+        %{"ok" => false, "code" => "steer_turn_ended"} ->
+          assert Substrate.human_post_rows(ctx.base_dir, key, late.id) == []
+          refute Enum.any?(answers.(work_id) ++ answers.(next_id), &(&1 =~ word)),
+                 "a refused steer was acted on: #{inspect(messages)}"
+
+          "refused as ended; absent from turns #{seq} and #{next["seq"]}"
+
+        other ->
+          flunk("a steer at the last step answered #{inspect(other)}")
+      end
+
+    IO.puts("e2e: real Claude last-step steer receipt: #{branch}; reply #{inspect(late.body)}")
+    assert_rows(ctx, rows)
+  end
+
+  defp turn(ctx, client_message_id),
+    do: Substrate.turn_for_client_message(ctx.base_dir, client_message_id)
+end

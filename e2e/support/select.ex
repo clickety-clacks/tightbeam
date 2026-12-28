@@ -11,9 +11,9 @@ defmodule Tightbeam.E2E.Select do
   - `flag:NAME` — the areas listed for that flag in the "E2e areas" column of
     `docs/feature-flags.md`, run with the flag on.
   - `targeted` — only the areas the change touches, plus any `--area`.
-  - `real:codex:steer-current-turn` — only the real-provider Steer Current
-    Turn journey, on the Codex leg alone, with the test credential. No other
-    `real:` selection exists.
+  - `real:codex:steer-current-turn` and `real:claude:steer-last-step` — only
+    that one real-provider Steer Current Turn journey, on that harness's leg
+    alone, with its test credential. No other `real:` selection exists.
 
   The change-to-area map is read from the BASE commit's `e2e/areas.toml`, like
   `scripts/ci_pr_mac_scope.py`, so a change cannot rewrite its own judge.
@@ -61,12 +61,12 @@ defmodule Tightbeam.E2E.Select do
         "flag:" <> name when name != "" ->
           {"flag", name}
 
-        "real:codex:steer-current-turn" ->
+        real when real in ["real:codex:steer-current-turn", "real:claude:steer-last-step"] ->
           {"real", nil}
 
         other ->
           raise ArgumentError,
-                "--select must be full, major, flag:NAME, targeted or real:codex:steer-current-turn (got #{inspect(other)})"
+                "--select must be full, major, flag:NAME, targeted, real:codex:steer-current-turn or real:claude:steer-last-step (got #{inspect(other)})"
       end
 
     if kind in ["major", "targeted"] and is_nil(change) and extra == [] do
@@ -146,6 +146,7 @@ defmodule Tightbeam.E2E.Select do
       kind: kind,
       flag: flag,
       real: if(kind == "real", do: select),
+      real_harness: if(kind == "real", do: select |> String.split(":") |> Enum.at(1)),
       flag_env: flag_env,
       change: change,
       manual_range: range,
