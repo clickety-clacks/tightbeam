@@ -18,19 +18,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
                   "      review, coordination."
 
   test "the history stays readable when an assignment has no recorded opener", context do
-    ctx =
-      journey_ctx(context, fn fixture ->
-        manifest = Path.join([fixture.base_dir, "identity", "kungfu", "example", "manifest.toml"])
-        File.mkdir_p!(Path.dirname(manifest))
-
-        File.write!(manifest, """
-        [[mementos]]
-        name = "pr"
-        records = ["work_item"]
-        """)
-
-        []
-      end)
+    ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
     owner = ctx.client.user_id
     user = ["--as-user", owner]
@@ -47,11 +35,28 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
         [
           "work-item-create",
           "--title",
-          "Traced work",
-          "--memento",
-          "example/pr=https://example.org/pull/1745"
+          "Traced work"
         ] ++ user
       )["id"]
+
+    # Seed a recorded link as synthetic state; declaration installation belongs
+    # to the identity journey. Search itself goes through authenticated REST.
+    sql = """
+    BEGIN;
+    INSERT INTO memento_history(recordKind,recordId,name,valueJson,byKind,byRef,identityRevision,ts)
+    VALUES ('work_item','#{item}','example/pr','["https://example.org/pull/1745"]',
+            'user','#{owner}','fixture',1);
+    INSERT INTO memento_current(recordKind,recordId,name,valueJson,historyId)
+    VALUES ('work_item','#{item}','example/pr','["https://example.org/pull/1745"]',last_insert_rowid());
+    COMMIT;
+    """
+
+    {output, status} =
+      System.cmd("sqlite3", ["-cmd", ".timeout 10000", Path.join(ctx.base_dir, "state.db"), sql],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, "seeding linked reference failed: #{output}"
 
     short_item = short(item)
 
