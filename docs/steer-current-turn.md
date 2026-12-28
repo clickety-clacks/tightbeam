@@ -30,7 +30,7 @@ proves the message joined the running turn: Codex, and Claude through Tightbeam'
 | Cursor | `cursor-agent acp` 2026.12.23-045d656 | Unsupported | No public or captured evidence of steering through its ACP server. |
 
 The evidence is the pinned packages' source, read at those exact versions.
-The end-to-end journey's real-Claude leg exercises a steer sent at the turn's last step; its result is recorded on the pull request.
+The Claude turn-end guard is argued from the pinned source. The end-to-end journey exercises it on the scripted Claude leg (the real Claude Code CLI and the patched adapter, with a scripted model), including a steer sent at the turn's last step. Steering has not yet run against a live Anthropic or OpenAI model.
 
 ## How a steer reaches the harness
 
