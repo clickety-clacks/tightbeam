@@ -1,1 +1,1 @@
-Dependency retrieval could not complete with storage exhausted. Verification is waiting for restoration.
+Dependency retrieval intermittently timed out during build-volume stalls. Successful isolated samples did not establish sustained recovery. Verification awaits the responsible person restoring the volume.

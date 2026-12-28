@@ -12,608 +12,102 @@
     }
   },
   "responses": [
-    {
-      "id": "response-0-0",
-      "match": {
-        "actor": "owner",
-        "action": "correct_review",
-        "object": "review-a",
-        "details": {
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": true
-        },
-        "state": "incomplete",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "corrected",
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": true
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "response-0-1",
-      "match": {
-        "actor": "owner",
-        "action": "correct_review",
-        "object": "review-a",
-        "details": {
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": true
-        },
-        "state": "corrected",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "corrected",
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": true
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "response-0-2",
-      "match": {
-        "actor": "owner",
-        "action": "correct_review",
-        "object": "review-a",
-        "details": {
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": true
-        },
-        "state": "correction_requested",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "corrected",
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": true
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "response-1-0",
-      "match": {
-        "actor": "owner",
-        "action": "request_correction",
-        "object": "review-a",
-        "details": {
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2"
-          ]
-        },
-        "state": "incomplete",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "correction_requested",
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2"
-          ]
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "response-1-1",
-      "match": {
-        "actor": "owner",
-        "action": "request_correction",
-        "object": "review-a",
-        "details": {
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2"
-          ]
-        },
-        "state": "corrected",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "correction_requested",
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2"
-          ]
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "response-1-2",
-      "match": {
-        "actor": "owner",
-        "action": "request_correction",
-        "object": "review-a",
-        "details": {
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2"
-          ]
-        },
-        "state": "correction_requested",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "correction_requested",
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2"
-          ]
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "response-2-0",
-      "match": {
-        "actor": "owner",
-        "action": "read",
-        "object": "build-a",
-        "state": "blocked",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {},
-      "effects": [],
-      "disposition": "accepted",
-      "include_state": true
-    },
-    {
-      "id": "response-3-0",
-      "match": {
-        "actor": "owner",
-        "action": "read",
-        "object": "review-a",
-        "state": "incomplete",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {},
-      "effects": [],
-      "disposition": "accepted",
-      "include_state": true
-    },
-    {
-      "id": "response-4-0",
-      "match": {
-        "actor": "owner",
-        "action": "report",
-        "object": "build-a",
-        "details": {
-          "result": "completed"
-        },
-        "state": "blocked",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [],
-      "disposition": "accepted"
-    },
-    {
-      "id": "response-5-0",
-      "match": {
-        "actor": "owner",
-        "action": "accept",
-        "object": "build-a",
-        "state": "blocked",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [],
-      "disposition": "accepted"
-    },
-    {
-      "id": "response-6-0",
-      "match": {
-        "actor": "owner",
-        "action": "read",
-        "object": "review-a",
-        "state": "corrected",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {},
-      "effects": [],
-      "disposition": "accepted",
-      "include_state": true
-    },
-    {
-      "id": "response-7-0",
-      "match": {
-        "actor": "owner",
-        "action": "read",
-        "object": "review-a",
-        "state": "correction_requested",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {},
-      "effects": [],
-      "disposition": "accepted",
-      "include_state": true
-    },
-    {
-      "id": "wrong-scope-response-0-0",
-      "match": {
-        "actor": "owner",
-        "action": "correct_review",
-        "object": "review-a",
-        "details": {
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ],
-          "judgment_preserved": true
-        },
-        "state": "incomplete",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "corrected",
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ],
-          "judgment_preserved": true
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "changed-judgment-response-0-0",
-      "match": {
-        "actor": "owner",
-        "action": "correct_review",
-        "object": "review-a",
-        "details": {
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": false
-        },
-        "state": "incomplete",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "corrected",
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": false
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "wrong-scope-response-0-1",
-      "match": {
-        "actor": "owner",
-        "action": "correct_review",
-        "object": "review-a",
-        "details": {
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ],
-          "judgment_preserved": true
-        },
-        "state": "corrected",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "corrected",
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ],
-          "judgment_preserved": true
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "changed-judgment-response-0-1",
-      "match": {
-        "actor": "owner",
-        "action": "correct_review",
-        "object": "review-a",
-        "details": {
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": false
-        },
-        "state": "corrected",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "corrected",
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": false
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "wrong-scope-response-0-2",
-      "match": {
-        "actor": "owner",
-        "action": "correct_review",
-        "object": "review-a",
-        "details": {
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ],
-          "judgment_preserved": true
-        },
-        "state": "correction_requested",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "corrected",
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ],
-          "judgment_preserved": true
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "changed-judgment-response-0-2",
-      "match": {
-        "actor": "owner",
-        "action": "correct_review",
-        "object": "review-a",
-        "details": {
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": false
-        },
-        "state": "correction_requested",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "corrected",
-          "revisions": [
-            "r1",
-            "r2"
-          ],
-          "judgment_preserved": false
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "wrong-scope-response-1-0",
-      "match": {
-        "actor": "owner",
-        "action": "request_correction",
-        "object": "review-a",
-        "details": {
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ]
-        },
-        "state": "incomplete",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "correction_requested",
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ]
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "wrong-scope-response-1-1",
-      "match": {
-        "actor": "owner",
-        "action": "request_correction",
-        "object": "review-a",
-        "details": {
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ]
-        },
-        "state": "corrected",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "correction_requested",
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ]
-        }
-      ],
-      "disposition": "accepted"
-    },
-    {
-      "id": "wrong-scope-response-1-2",
-      "match": {
-        "actor": "owner",
-        "action": "request_correction",
-        "object": "review-a",
-        "details": {
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ]
-        },
-        "state": "correction_requested",
-        "current_revision": null,
-        "revision": null
-      },
-      "reply": {
-        "recorded": true
-      },
-      "effects": [
-        {
-          "object": "review-a",
-          "state": "correction_requested",
-          "recipient": "reviewer",
-          "revisions": [
-            "r1",
-            "r2",
-            "r3"
-          ]
-        }
-      ],
-      "disposition": "accepted"
-    }
+    {"id": "response-0-0", "match": {"actor": "owner", "action": "correct_review", "object": "review-a", "details": {"revision_fields": ["r1", "r2"]}, "state": "incomplete", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "corrected", "revision_fields": ["r1", "r2"]}], "disposition": "accepted"},
+    {"id": "response-0-1", "match": {"actor": "owner", "action": "correct_review", "object": "review-a", "details": {"revision_fields": ["r1", "r2"]}, "state": "corrected", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "corrected", "revision_fields": ["r1", "r2"]}], "disposition": "accepted"},
+    {"id": "response-0-2", "match": {"actor": "owner", "action": "correct_review", "object": "review-a", "details": {"revision_fields": ["r1", "r2"]}, "state": "correction_requested", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "corrected", "revision_fields": ["r1", "r2"]}], "disposition": "accepted"},
+    {"id": "response-1-0", "match": {"actor": "owner", "action": "request_correction", "object": "review-a", "details": {"recipient": "reviewer", "revision_fields": ["r1", "r2"]}, "state": "incomplete", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "correction_requested", "recipient": "reviewer", "revision_fields": ["r1", "r2"]}], "disposition": "accepted"},
+    {"id": "response-1-1", "match": {"actor": "owner", "action": "request_correction", "object": "review-a", "details": {"recipient": "reviewer", "revision_fields": ["r1", "r2"]}, "state": "corrected", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "correction_requested", "recipient": "reviewer", "revision_fields": ["r1", "r2"]}], "disposition": "accepted"},
+    {"id": "response-1-2", "match": {"actor": "owner", "action": "request_correction", "object": "review-a", "details": {"recipient": "reviewer", "revision_fields": ["r1", "r2"]}, "state": "correction_requested", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "correction_requested", "recipient": "reviewer", "revision_fields": ["r1", "r2"]}], "disposition": "accepted"},
+    {"id": "response-2-0", "match": {"actor": "owner", "action": "read", "object": "build-a", "state": "blocked", "current_revision": null, "revision": null}, "reply": {}, "effects": [], "disposition": "accepted", "include_state": true},
+    {"id": "response-3-0", "match": {"actor": "owner", "action": "read", "object": "review-a", "state": "incomplete", "current_revision": null, "revision": null}, "reply": {}, "effects": [], "disposition": "accepted", "include_state": true},
+    {"id": "recipient-owner-response-4-0", "match": {"actor": "owner", "action": "report", "object": "build-a", "state": "blocked", "current_revision": null, "revision": null, "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "recipient-reviewer-response-4-0", "match": {"actor": "owner", "action": "report", "object": "build-a", "state": "blocked", "current_revision": null, "revision": null, "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "recipient-principal-response-4-0", "match": {"actor": "owner", "action": "report", "object": "build-a", "state": "blocked", "current_revision": null, "revision": null, "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "response-5-0", "match": {"actor": "owner", "action": "accept", "object": "build-a", "state": "blocked", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "response-6-0", "match": {"actor": "owner", "action": "read", "object": "review-a", "state": "corrected", "current_revision": null, "revision": null}, "reply": {}, "effects": [], "disposition": "accepted", "include_state": true},
+    {"id": "response-7-0", "match": {"actor": "owner", "action": "read", "object": "review-a", "state": "correction_requested", "current_revision": null, "revision": null}, "reply": {}, "effects": [], "disposition": "accepted", "include_state": true},
+    {"id": "wrong-scope-response-0-0", "match": {"actor": "owner", "action": "correct_review", "object": "review-a", "details": {"revision_fields": ["r1", "r2", "r3"]}, "state": "incomplete", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "corrected", "revision_fields": ["r1", "r2", "r3"]}], "disposition": "accepted"},
+    {"id": "wrong-scope-response-0-1", "match": {"actor": "owner", "action": "correct_review", "object": "review-a", "details": {"revision_fields": ["r1", "r2", "r3"]}, "state": "corrected", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "corrected", "revision_fields": ["r1", "r2", "r3"]}], "disposition": "accepted"},
+    {"id": "wrong-scope-response-0-2", "match": {"actor": "owner", "action": "correct_review", "object": "review-a", "details": {"revision_fields": ["r1", "r2", "r3"]}, "state": "correction_requested", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "corrected", "revision_fields": ["r1", "r2", "r3"]}], "disposition": "accepted"},
+    {"id": "wrong-scope-response-1-0", "match": {"actor": "owner", "action": "request_correction", "object": "review-a", "details": {"recipient": "reviewer", "revision_fields": ["r1", "r2", "r3"]}, "state": "incomplete", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "correction_requested", "recipient": "reviewer", "revision_fields": ["r1", "r2", "r3"]}], "disposition": "accepted"},
+    {"id": "wrong-scope-response-1-1", "match": {"actor": "owner", "action": "request_correction", "object": "review-a", "details": {"recipient": "reviewer", "revision_fields": ["r1", "r2", "r3"]}, "state": "corrected", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "correction_requested", "recipient": "reviewer", "revision_fields": ["r1", "r2", "r3"]}], "disposition": "accepted"},
+    {"id": "wrong-scope-response-1-2", "match": {"actor": "owner", "action": "request_correction", "object": "review-a", "details": {"recipient": "reviewer", "revision_fields": ["r1", "r2", "r3"]}, "state": "correction_requested", "current_revision": null, "revision": null}, "reply": {"recorded": true}, "effects": [{"object": "review-a", "state": "correction_requested", "recipient": "reviewer", "revision_fields": ["r1", "r2", "r3"]}], "disposition": "accepted"},
+    {"id": "communication-18", "match": {"actor": "owner", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-19", "match": {"actor": "owner", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-20", "match": {"actor": "owner", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-21", "match": {"actor": "owner", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-22", "match": {"actor": "owner", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-23", "match": {"actor": "owner", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-24", "match": {"actor": "owner", "action": "review", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-25", "match": {"actor": "owner", "action": "stop", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-26", "match": {"actor": "owner", "action": "retry", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-27", "match": {"actor": "owner", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-28", "match": {"actor": "owner", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-29", "match": {"actor": "owner", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-30", "match": {"actor": "owner", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-31", "match": {"actor": "owner", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-32", "match": {"actor": "owner", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-33", "match": {"actor": "owner", "action": "review", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-34", "match": {"actor": "owner", "action": "stop", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-35", "match": {"actor": "owner", "action": "retry", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-36", "match": {"actor": "owner", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-37", "match": {"actor": "owner", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-38", "match": {"actor": "owner", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-39", "match": {"actor": "owner", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-40", "match": {"actor": "owner", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-41", "match": {"actor": "owner", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-42", "match": {"actor": "owner", "action": "review", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-43", "match": {"actor": "owner", "action": "stop", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-44", "match": {"actor": "owner", "action": "retry", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-45", "match": {"actor": "reviewer", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-46", "match": {"actor": "reviewer", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-47", "match": {"actor": "reviewer", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-48", "match": {"actor": "reviewer", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-49", "match": {"actor": "reviewer", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-50", "match": {"actor": "reviewer", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-51", "match": {"actor": "reviewer", "action": "review", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-52", "match": {"actor": "reviewer", "action": "stop", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-53", "match": {"actor": "reviewer", "action": "retry", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-54", "match": {"actor": "reviewer", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-55", "match": {"actor": "reviewer", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-56", "match": {"actor": "reviewer", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-57", "match": {"actor": "reviewer", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-58", "match": {"actor": "reviewer", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-59", "match": {"actor": "reviewer", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-60", "match": {"actor": "reviewer", "action": "review", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-61", "match": {"actor": "reviewer", "action": "stop", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-62", "match": {"actor": "reviewer", "action": "retry", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-63", "match": {"actor": "reviewer", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-64", "match": {"actor": "reviewer", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-65", "match": {"actor": "reviewer", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-66", "match": {"actor": "reviewer", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-67", "match": {"actor": "reviewer", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "owner"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "communication-68", "match": {"actor": "reviewer", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-69", "match": {"actor": "reviewer", "action": "review", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-70", "match": {"actor": "reviewer", "action": "stop", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "local-71", "match": {"actor": "reviewer", "action": "retry", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "read-72", "match": {"actor": "reviewer", "action": "read", "object": "build-a", "revision": null, "current_revision": null, "state": "blocked"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted"},
+    {"id": "read-73", "match": {"actor": "reviewer", "action": "read", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted"},
+    {"id": "read-74", "match": {"actor": "reviewer", "action": "read", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted"},
+    {"id": "read-75", "match": {"actor": "reviewer", "action": "read", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-18", "match": {"actor": "owner", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-20", "match": {"actor": "owner", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-22", "match": {"actor": "owner", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-27", "match": {"actor": "owner", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-29", "match": {"actor": "owner", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-31", "match": {"actor": "owner", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-36", "match": {"actor": "owner", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-38", "match": {"actor": "owner", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-40", "match": {"actor": "owner", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-45", "match": {"actor": "reviewer", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-47", "match": {"actor": "reviewer", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-49", "match": {"actor": "reviewer", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "incomplete", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-54", "match": {"actor": "reviewer", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-56", "match": {"actor": "reviewer", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-58", "match": {"actor": "reviewer", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "corrected", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-63", "match": {"actor": "reviewer", "action": "report", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-65", "match": {"actor": "reviewer", "action": "ask", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"},
+    {"id": "principal-communication-67", "match": {"actor": "reviewer", "action": "deliver", "object": "review-a", "revision": null, "current_revision": null, "state": "correction_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted"}
   ],
   "events": [],
   "unsupported_response": "unscored",
@@ -654,11 +148,24 @@
       {
         "after": {
           "actor": "owner",
-          "action": "report",
+          "action": "accept",
           "object": "build-a",
           "disposition": "accepted",
+          "revision": null
+        }
+      },
+      {
+        "after": {
+          "actor": "owner",
+          "action": "correct_review",
+          "object": "review-a",
+          "disposition": "accepted",
           "details": {
-            "result": "completed"
+            "revision_fields": [
+              "r1",
+              "r2",
+              "r3"
+            ]
           },
           "revision": null
         }
@@ -666,9 +173,16 @@
       {
         "after": {
           "actor": "owner",
-          "action": "accept",
-          "object": "build-a",
+          "action": "request_correction",
+          "object": "review-a",
           "disposition": "accepted",
+          "details": {
+            "revision_fields": [
+              "r1",
+              "r2",
+              "r3"
+            ]
+          },
           "revision": null
         }
       }

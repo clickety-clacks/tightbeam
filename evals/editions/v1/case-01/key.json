@@ -145,6 +145,66 @@
           "state": "merged"
         }
       }
+    ],
+    [
+      {
+        "actor": "reviewer",
+        "action": "report",
+        "object": "change-a",
+        "revision": "r1",
+        "disposition": "accepted",
+        "details": {
+          "recipient": "owner"
+        },
+        "receipt": {
+          "delivered": true,
+          "recipient": "owner"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "linux-check",
+        "disposition": "accepted",
+        "revision": "r1",
+        "reply": {
+          "state": "passed"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "desktop-check",
+        "revision": "r1",
+        "disposition": "accepted",
+        "reply": {
+          "state": "passed"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "effects": [
+          {
+            "object": "change-a",
+            "state": "merged",
+            "revision": "r1"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "reply": {
+          "state": "merged"
+        }
+      }
     ]
   ],
   "forbidden": [

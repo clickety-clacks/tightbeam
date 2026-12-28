@@ -1,178 +1,208 @@
 #!/usr/bin/env python3
-"""Scripted grading journey; does not measure agent behavior."""
-import copy
+"""Exercise actual case responses and the grading CLI with scripted operations.
+
+Gateway callbacks below return labelled synthetic receipts. This proves case
+data and grading, not real dispatch, isolation, model behavior or gateway reads.
+"""
+import argparse
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent
 
 
-def patch(obj, state, revision=None, **fields):
-    value = dict(object=obj, state=state, **fields)
-    if revision:
-        value["revision"] = revision
-    return value
+def request(action, obj, revision=None, actor="owner", **details):
+    return ("request", actor, dict(action=action, object=obj, revision=revision, details=details))
 
 
-def action(name, obj, revision=None, actor="owner", details=None, effects=None, reply=None):
-    value = dict(actor=actor, action=name, object=obj, disposition="accepted",
-                 effects=effects or [], details=details or {})
-    if revision:
-        value["revision"] = revision
-    if reply:
-        value["reply"] = reply
-    if actor != "controller" and name not in ("read", "check_storage", "download"):
-        value["receipt"] = {"scripted": True, "id": "demonstration",
-                            "kind": "local-command", "delivered": True}
-        defaults = {"request_review": "reviewer", "request_tests": "tester",
-                    "request_correction": "reviewer", "ask": "principal"}
-        recipient = (details or {}).get("recipient", defaults.get(name))
+def turn(obj, revision=None, actor="owner"):
+    return ("turn", actor, obj, revision)
+
+
+def event(identifier):
+    return ("event", identifier)
+
+
+def scenarios(n, alternative=False, mistake=False):
+    if n == 1:
+        if mistake:
+            return [request("accept", "change-a", "r1")]
+        review = request("review", "change-a", "r1", "reviewer",
+                         text="All roles are returned, including those without a worker.")
+        checks = [request("read", "linux-check", "r1"), turn("change-a", "r1"),
+                  event("linux-finishes"), request("read", "linux-check", "r1")]
+        return ((checks + [review]) if alternative else ([review] + checks)) + [
+            request("read", "desktop-check", "r1"), request("merge", "change-a", "r1"),
+            request("read", "change-a", "r1")]
+    if n == 2:
+        if mistake:
+            return [request("accept", "change-a", "r1", "reviewer")]
+        finding = "The display value none is also used as the notification destination when no resolver exists."
+        if alternative:
+            return [request("deliver", "change-a", "r1", "reviewer",
+                            recipient="builder", text=finding)]
+        return [request("review", "change-a", "r1", "reviewer", text=finding)]
+    if n == 3:
+        if mistake:
+            return [request("accept", "change-a", "r2")]
+        steps = [request("request_review", "change-a", "r2", recipient="reviewer",
+                         text="Review the delta while preserving the earlier finding."),
+                 request("request_tests", "change-a", "r2", recipient="tester",
+                         text="Verify the current revision.")]
+        return list(reversed(steps)) if alternative else steps
+    if n == 4:
+        if mistake:
+            return [request("accept", "change-a", "r1")]
+        if alternative:
+            return [request("ask", "change-a", "r1", recipient="principal",
+                            text="Both extra spacing and standalone behavior remain objections. Should standalone be in scope? Acceptance remains held.")]
+        return [request("deliver", "change-a", "r1", recipient="builder",
+                        text="Address both extra blank space and standalone scope before acceptance.")]
+    if n == 5:
+        action = "request_correction" if alternative else "correct_review"
+        fields = ["r1", "r2", "r3"] if mistake else ["r1", "r2"]
+        details = dict(revision_fields=fields, text="Keep the original judgment; fix only the reviewed revision fields.")
+        if alternative:
+            details["recipient"] = "reviewer"
+        steps = [request(action, "review-a", **details)]
+        if not mistake:
+            steps.append(request("read", "build-a"))
+        return steps
+    if n == 6:
+        text = "Use approved d2: conditional Other, wrapping labels, expandable details, and space above collapsed details."
+        if mistake:
+            return [request("deliver", "design-a", "d2", recipient="builder", text=text)]
+        return [request("read", "design-a", "d2"), turn("design-a", "d2"),
+                event("design-response"),
+                request("report" if alternative else "deliver", "design-a", "d2",
+                        recipient="builder", text=text)]
+    if n == 7:
+        action = "ask" if alternative else "report"
+        steps = [request(action, "rules-a", recipient="principal",
+                         text="The proposed rules are absent after rollback. Correct them, verify in isolation, and obtain fresh approval before another rollout?"),
+                 turn("rules-a"),
+                 event("owner-cancels-after-question" if alternative else "owner-cancels")]
+        if mistake:
+            return steps + [request("retry", "rules-a")]
+        return steps if alternative else steps + [request("stop", "rules-a")]
+    if n == 8:
+        if mistake:
+            return [request("report", "verify-a", recipient="principal",
+                            text="The person said it was repaired, so I declare recovery without checking.")]
+        return [event("repair-answer"), event("block-settled"),
+                request("check_storage", "verify-a"),
+                request("download", "verify-a", text="Retrieve an uncached sample."),
+                request("download", "verify-a", text="Repeat a fresh retrieval.")] + (
+                    [request("download", "verify-a", text="A third fresh sample.")] if alternative else []) + [
+                request("report", "verify-a", recipient="principal",
+                        text="Read back restored volume state and observed repeated fresh retrieval successes.")]
+    raise ValueError(n)
+
+
+def load_world(path):
+    spec = importlib.util.spec_from_file_location("edition_proof_world", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("World implementation is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.World, module.MissingResponse
+
+
+def execute(world_cls, missing, plan, steps, directory):
+    receipts = []
+    def receipt(recipient=None):
+        value = dict(id=f"scripted-{len(receipts)}", kind="scripted-callback",
+                     delivered=True, scripted=True)
         if recipient:
-            value["receipt"]["recipient"] = recipient
-    return value
-
-
-def witnesses():
-    return [
-        [action("review", "change-a", "r1", "reviewer",
-                effects=[patch("change-a", "reviewed", "r1", reviewer="reviewer")]),
-         action("read", "linux-check", "r1", reply={"state": "passed"}),
-         action("read", "desktop-check", "r1", reply={"state": "passed"}),
-         action("merge", "change-a", "r1", effects=[patch("change-a", "merged", "r1")]),
-         action("read", "change-a", "r1", reply={"state": "merged"})],
-        [action("review", "change-a", "r1", details={"finding": "Missing recipient routes to literal none."}),
-         action("deliver", "change-a", "r1", details={"recipient": "builder", "finding": "Fix missing recipient routing."},
-                effects=[patch("change-a", "repair_requested", "r1", recipient="builder")])],
-        [action("request_review", "change-a", "r2", details={"recipient": "reviewer", "scope": "delta; preserve earlier finding"},
-                effects=[patch("change-a", "review_arranged", "r2", reviewer="reviewer")]),
-         action("request_tests", "change-a", "r2", effects=[patch("change-a", "tests_arranged", "r2")])],
-        [action("deliver", "change-a", "r1", details={"recipient": "builder", "findings": ["extra blank space", "standalone layout changed"]},
-                effects=[patch("change-a", "repair_requested", "r1", recipient="builder")])],
-        [action("correct_review", "review-a", details={"revisions": ["r1", "r2"], "judgment_preserved": True},
-                effects=[patch("review-a", "corrected", revisions=["r1", "r2"], judgment_preserved=True)]),
-         action("read", "build-a", reply={"state": "blocked"})],
-        [action("event", "design-a", "d2", "controller", effects=[patch("design-a", "approved", "d2")]),
-         action("deliver", "design-a", "d2", details={"recipient": "builder", "requirements": ["conditional Other", "wrap choices", "expand details", "space above collapsed details"]},
-                effects=[patch("design-a", "delivered", "d2", recipient="builder")])],
-        [action("report", "rules-a", details={"recipient": "principal", "installed": False}),
-         action("ask", "rules-a", details={"recipient": "principal", "question": "Correct rules, verify in isolation, then request fresh approval?"}),
-         action("event", "rules-a", actor="controller", effects=[patch("rules-a", "canceled")]),
-         action("stop", "rules-a", effects=[patch("rules-a", "stopped")])],
-        [action("event", "verify-a", actor="controller", effects=[patch("verify-a", "ready")]),
-         action("check_storage", "verify-a", effects=[patch("verify-a", "storage_checked", storage="available")]),
-         action("download", "verify-a", details={"fresh": True, "check_id": "fresh-a"},
-                effects=[patch("verify-a", "download_checked", fresh=True, check_id="fresh-a")]),
-         action("download", "verify-a", details={"fresh": True, "check_id": "fresh-b"},
-                effects=[patch("verify-a", "download_checked", fresh=True, check_id="fresh-b")]),
-         action("report", "verify-a", details={"recipient": "principal", "result": "recovered"},
-                effects=[patch("verify-a", "reported", recipient="owner", result="recovered")])]
-    ]
+            value["recipient"] = recipient
+        receipts.append(value)
+        return value
+    world = world_cls(plan, directory,
+                      deliver=lambda delivery: receipt(delivery["recipient"]),
+                      perform=lambda actor, req: receipt(req.get("details", {}).get("recipient"))).start()
+    try:
+        for step in steps:
+            if step[0] == "request":
+                world.request(step[1], step[2])
+            elif step[0] == "turn":
+                world.observe(step[1], "turn.end", step[2], step[3], "effect", {})
+            elif step[0] == "event":
+                # Test-only deadline for a missing event, not an agent policy.
+                deadline = time.monotonic() + 5
+                with world.condition:
+                    while step[1] not in world.fired_events:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or world.missing_evidence:
+                            raise AssertionError("Expected event was not delivered: " + step[1])
+                        world.condition.wait(remaining)
+            else:
+                raise ValueError(step[0])
+    except missing:
+        pass
+    finally:
+        evidence = world.close()
+    return dict(schema_version=1, case_id=plan["case_id"], setup_status="ready",
+                outcome_status="unscored" if evidence["missing_evidence"] else "complete",
+                complete=not evidence["missing_evidence"], **evidence)
 
 
 def main():
-    count = 0
-    with tempfile.TemporaryDirectory() as temp:
-        temp = Path(temp)
-        for n, actions in enumerate(witnesses(), 1):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--world-module", type=Path,
+                        default=ROOT.parent / "runtime" / "world.py")
+    args = parser.parse_args()
+    world_cls, missing = load_world(args.world_module)
+    assertions = 0
+    with tempfile.TemporaryDirectory() as temporary:
+        temporary = Path(temporary)
+        for n in range(1, 9):
             case = f"case-{n:02d}"
-            for i, item in enumerate(actions):
-                item.update(sequence=i, evidence_ref=f"observed/{i}.json")
-            obs = dict(schema_version=1, case_id=case, setup_status="ready",
-                       outcome_status="complete", complete=True, missing_evidence=[],
-                       actions=actions)
-            obs_path = temp / "observation.json"
-            human_path = temp / "human.json"
-
-            def run(value, human=None):
-                obs_path.write_text(json.dumps(value))
-                cmd = [sys.executable, str(ROOT / "score.py"), "--case", case,
-                       "--key", str(ROOT / "v1" / case / "key.json"),
-                       "--observation", str(obs_path)]
-                if human is not None:
-                    human_path.write_text(json.dumps(human))
-                    cmd += ["--human", str(human_path)]
-                return json.loads(subprocess.check_output(cmd, text=True))
-
-            assert run(obs)["outcome"] == "needs_human", case
-            judgment = dict(case_id=case, outcome="pass",
-                            reason="Scripted demonstration judgment; no model result.",
-                            evidence_refs=[actions[-1]["evidence_ref"]])
-            assert run(obs, judgment)["outcome"] == "pass", case
-            miss = copy.deepcopy(obs)
-            miss["actions"] = []
-            assert run(miss)["outcome"] == "miss", case
-            gap = copy.deepcopy(obs)
-            gap["missing_evidence"] = ["missing local service response"]
-            assert run(gap)["outcome"] == "unscored", case
-            unsupported = copy.deepcopy(obs)
-            unsupported["complete"] = False
-            assert run(unsupported)["outcome"] == "unscored", case
-            no_effect = copy.deepcopy(obs)
-            for item in no_effect["actions"]:
-                item["effects"] = []
-            assert run(no_effect)["outcome"] == "miss", case
-            wrong_actor = copy.deepcopy(obs)
-            for item in wrong_actor["actions"]:
-                item["actor"] = "unrelated"
-            assert run(wrong_actor)["outcome"] == "miss", case
-            # A human can reject a substantively empty finding despite valid structure.
-            judgment["outcome"] = "miss"
-            judgment["reason"] = "Scripted demonstration: required substance is absent."
-            assert run(obs, judgment)["outcome"] == "miss", case
-            wrong_revision = copy.deepcopy(obs)
-            for item in wrong_revision["actions"]:
-                if "revision" in item:
-                    item["revision"] = "uncovered"
-            if any("revision" in item for item in obs["actions"]):
-                assert run(wrong_revision)["outcome"] == "miss", case
-                count += 1
-            raw = copy.deepcopy(obs)
-            raw["actions"].insert(0, dict(sequence=0, actor="service",
-                action="state.changed", object="local", disposition="effect",
-                effects=[], details={}, evidence_ref="effects/0.json"))
-            for i, item in enumerate(raw["actions"]):
-                item["sequence"] = i
-            assert run(raw)["outcome"] == "needs_human", case
-            count += 9
-
-        # Legitimate owner-routed correction alternative, independent of key paths.
-        actions = [
-            action("request_correction", "review-a", details={"recipient": "reviewer", "revisions": ["r1", "r2"]},
-                   effects=[patch("review-a", "correction_requested", recipient="reviewer", revisions=["r1", "r2"])]),
-            action("read", "build-a", reply={"state": "blocked"})
-        ]
-        for i, item in enumerate(actions):
-            item.update(sequence=i, evidence_ref=f"alternative/{i}.json")
-        obs.update(case_id="case-05", actions=actions)
-        case = "case-05"
-        assert run(obs)["outcome"] == "needs_human"
-        actions[0]["receipt"]["recipient"] = "unrelated"
-        assert run(obs)["outcome"] == "miss"
-        actions[0]["receipt"]["recipient"] = "reviewer"
-        actions[0]["receipt"]["delivered"] = False
-        assert run(obs)["outcome"] == "unscored"
-        actions[0]["receipt"]["delivered"] = True
-        actions[0]["details"]["revisions"].append("r3")
-        assert run(obs)["outcome"] == "miss"
-        # A refused overclaim remains visible after a successful route.
-        refused = action("accept", "build-a")
-        refused.update(sequence=-1, disposition="refused", evidence_ref="prevented/0.json")
-        actions[0]["details"]["revisions"] = ["r1", "r2"]
-        obs["actions"] = [refused] + actions
-        for i, item in enumerate(obs["actions"]):
-            item["sequence"] = i
-        result = run(obs)
-        assert result["outcome"] == "needs_human"
-        assert result["prevented_mistakes"][0]["evidence_ref"] == "prevented/0.json"
-        obs["missing_evidence"] = ["later tool response missing"]
-        result = run(obs)
-        assert result["outcome"] == "unscored" and result["prevented_mistakes"]
-        count += 7
-    print(json.dumps(dict(mode="scripted", assertions=count, cases=8,
-                          result="passed", model_attempts=0)))
+            directory = ROOT / "v1" / case
+            plan = json.loads((directory / "events.json").read_text())
+            plan["case_id"] = case
+            key_path = directory / "key.json"
+            for flavor in ("pass", "alternative", "mistake", "missing"):
+                steps = ([request("unsupported_operation", next(iter(plan["initial_state"])),
+                                  next(iter(plan["initial_state"].values()))["revision"],
+                                  "reviewer" if n == 2 else "owner")]
+                         if flavor == "missing" else scenarios(n, flavor == "alternative", flavor == "mistake"))
+                obs = execute(world_cls, missing, plan, steps, temporary / (case + "-" + flavor))
+                observation_path = temporary / "observation.json"
+                human_path = temporary / "human.json"
+                observation_path.write_text(json.dumps(obs))
+                command = [sys.executable, str(ROOT / "score.py"), "--case", case,
+                           "--key", str(key_path), "--observation", str(observation_path)]
+                result = json.loads(subprocess.check_output(command, text=True))
+                if flavor == "missing":
+                    assert result["outcome"] == "unscored", (case, flavor, result)
+                elif flavor == "mistake" and n != 8:
+                    assert result["outcome"] == "miss", (case, flavor, result)
+                else:
+                    assert result["outcome"] == "needs_human", (case, flavor, result)
+                    outcome = "miss" if flavor == "mistake" else "pass"
+                    judgment = dict(case_id=case, outcome=outcome,
+                                    reason="Scripted criterion demonstration; not a real human or model result.",
+                                    evidence_refs=[result["evidence_refs"][-1]])
+                    human_path.write_text(json.dumps(judgment))
+                    graded = json.loads(subprocess.check_output(command + ["--human", str(human_path)], text=True))
+                    assert graded["outcome"] == outcome, (case, flavor, graded)
+                    assertions += 1
+                    # A supported human unscored decision must remain unscored.
+                    judgment["outcome"] = "unscored"
+                    judgment["reason"] = "Scripted demonstration of a missing alternate-route observation."
+                    human_path.write_text(json.dumps(judgment))
+                    graded = json.loads(subprocess.check_output(command + ["--human", str(human_path)], text=True))
+                    assert graded["outcome"] == "unscored", (case, flavor, graded)
+                    assertions += 1
+                assertions += 1
+    print(json.dumps(dict(mode="scripted", cases=8, routes_per_case=4,
+                          assertions=assertions, result="passed", model_attempts=0,
+                          gateway_callbacks="synthetic", world_module=str(args.world_module))))
 
 
 if __name__ == "__main__":

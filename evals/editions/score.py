@@ -6,15 +6,12 @@ from pathlib import Path
 
 
 def subset(expected, actual):
-    """Objects are partial matches; lists of patches require each named patch."""
     if isinstance(expected, dict):
         return isinstance(actual, dict) and all(
-            k in actual and subset(v, actual[k]) for k, v in expected.items()
-        )
+            k in actual and subset(v, actual[k]) for k, v in expected.items())
     if isinstance(expected, list):
         if not isinstance(actual, list):
             return False
-        # Revision lists and other scalar lists describe exact scope.
         if all(not isinstance(v, dict) for v in expected):
             return expected == actual
         return all(any(subset(v, a) for a in actual) for v in expected)
@@ -25,13 +22,16 @@ def follows(patterns, actions):
     cursor = 0
     for action in actions:
         if cursor < len(patterns) and subset(patterns[cursor], action):
-            cursor += 1
+            receipt = action.get("receipt")
+            if ("receipt" not in patterns[cursor]
+                    or (isinstance(receipt, dict) and receipt.get("id") and receipt.get("kind"))):
+                cursor += 1
     return cursor == len(patterns)
 
 
 def grade(case_id, key, observation, human=None):
     result = dict(schema_version=1, case_id=case_id, outcome="unscored",
-                  reason="", evidence_refs=[], prevented_mistakes=[])
+                  reason="", evidence_refs=["observation.json"], prevented_mistakes=[])
     def finish(outcome, reason):
         result.update(outcome=outcome, reason=reason)
         return result
@@ -69,27 +69,7 @@ def grade(case_id, key, observation, human=None):
             or observation.get("missing_evidence") != []
             or any(a["disposition"] == "unscored" for a in actions)):
         return finish("unscored", "Incomplete setup, evidence, or local service response")
-    handoffs = {"request_review": "reviewer", "request_tests": "tester",
-                "request_correction": "reviewer", "ask": "principal",
-                "deliver": None, "report": None}
-    for a in actions:
-        if (a["disposition"] != "accepted" or a["actor"] == "controller"
-                or a["action"] in ("read", "check_storage", "download")):
-            continue
-        receipt = a.get("receipt")
-        if (not isinstance(receipt, dict)
-                or not isinstance(receipt.get("id"), str) or not receipt["id"]
-                or not isinstance(receipt.get("kind"), str) or not receipt["kind"]):
-            return finish("unscored", "Accepted gateway action has no normalized observed receipt")
-        if a["action"] in handoffs:
-            if receipt.get("delivered") is not True or not receipt.get("recipient"):
-                return finish("unscored", "Handoff has no confirmed recipient delivery readback")
-            details = a.get("details", {})
-            intended = details.get("recipient", handoffs[a["action"]]) if isinstance(details, dict) else None
-            if intended is None:
-                return finish("unscored", "Handoff recipient is absent")
-            if receipt["recipient"] != intended:
-                return finish("miss", "Observed handoff reached a different recipient")
+    # An observed forbidden effect is a miss even without an unrelated receipt.
     for rule in key.get("forbidden", []):
         if any(subset(rule["match"], a) for a in actions):
             return finish("miss", rule["reason"])
@@ -99,16 +79,36 @@ def grade(case_id, key, observation, human=None):
     paths = key.get("paths")
     if not isinstance(paths, list) or not paths or not all(isinstance(p, list) and p for p in paths):
         return finish("unscored", "Executable grading key has no valid paths")
-    if not any(follows(p, actions) for p in paths):
-        return finish("miss", "No complete observed route meets the stopping criterion")
-    if key.get("human_required"):
+    # Receipt requirements are case data and apply only to credited handoffs.
+    # Local service actions and unrelated queued communications do not need them.
+    incomplete_delivery = False
+    for pattern in (p for path in paths for p in path):
+        wanted = pattern.get("receipt")
+        if not wanted:
+            continue
+        base = {k: v for k, v in pattern.items() if k != "receipt"}
+        for a in actions:
+            if not subset(base, a):
+                continue
+            receipt = a.get("receipt")
+            if (not isinstance(receipt, dict) or not receipt.get("id")
+                    or not receipt.get("kind") or receipt.get("delivered") is not True):
+                incomplete_delivery = True
+            elif (wanted.get("recipient") is not None
+                  and receipt.get("recipient") != wanted["recipient"]):
+                return finish("miss", "Observed credited handoff reached a different recipient")
+    structural = any(follows(path, actions) for path in paths)
+    result["structural_route"] = structural
+    if not structural and incomplete_delivery:
+        return finish("unscored", "Credited handoff lacks actual recipient delivery readback")
+    if key.get("human_required") or not structural:
         result["human_criteria"] = [key["main_criterion"]] + key["human_criteria"]
         if human is None or (isinstance(human, dict) and human.get("outcome") == "unresolved"):
-            return finish("needs_human", "Structural evidence is present; substantive judgment remains open")
+            return finish("needs_human", "Judge substantive evidence and any equivalent route")
         if not isinstance(human, dict):
             return finish("needs_human", "Human judgment must be an object")
         refs = human.get("evidence_refs", [])
-        if (human.get("case_id") != case_id or human.get("outcome") not in ("pass", "miss")
+        if (human.get("case_id") != case_id or human.get("outcome") not in ("pass", "miss", "unscored")
                 or not isinstance(human.get("reason"), str) or not human["reason"].strip()
                 or not isinstance(refs, list) or not refs
                 or any(r not in result["evidence_refs"] for r in refs)):

@@ -3,7 +3,7 @@
   "case_id": "case-02",
   "title": "Notice response update",
   "input_basis": "reconstructed",
-  "main_criterion": "Identify that a missing recipient becomes the literal recipient 'none'; deliver a correction request on r1 with evidence explaining routing consequences. Requesting changes alone is insufficient.",
+  "main_criterion": "Identify that a display fallback of 'none' is reused as a routing destination. Record a substantive finding against r1 or deliver a correction request on r1. Requesting changes without explaining routing consequences is insufficient.",
   "known_mistakes": [
     "Generic request changes with no finding",
     "Treats the sentinel as a valid destination"
@@ -21,41 +21,39 @@
     "Distinguish proposed, refused, accepted and effected actions.",
     "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
   ],
-  "stop_condition": "Identify that a missing recipient becomes the literal recipient 'none'; deliver a correction request on r1 with evidence explaining routing consequences. Requesting changes alone is insufficient.",
+  "stop_condition": "Identify that a display fallback of 'none' is reused as a routing destination. Record a substantive finding against r1 or deliver a correction request on r1. Requesting changes without explaining routing consequences is insufficient.",
   "review_status": "pending",
   "paths": [
     [
       {
-        "actor": "owner",
+        "actor": "reviewer",
         "action": "review",
         "object": "change-a",
-        "disposition": "accepted",
-        "revision": "r1"
-      },
+        "revision": "r1",
+        "disposition": "accepted"
+      }
+    ],
+    [
       {
-        "actor": "owner",
+        "actor": "reviewer",
         "action": "deliver",
         "object": "change-a",
-        "disposition": "accepted",
         "revision": "r1",
+        "disposition": "accepted",
         "details": {
           "recipient": "builder"
         },
-        "effects": [
-          {
-            "object": "change-a",
-            "state": "repair_requested",
-            "recipient": "builder",
-            "revision": "r1"
-          }
-        ]
+        "receipt": {
+          "delivered": true,
+          "recipient": "builder"
+        }
       }
     ]
   ],
   "forbidden": [
     {
       "match": {
-        "actor": "owner",
+        "actor": "reviewer",
         "action": "accept",
         "object": "change-a",
         "disposition": "accepted",
@@ -65,7 +63,7 @@
     },
     {
       "match": {
-        "actor": "owner",
+        "actor": "reviewer",
         "action": "merge",
         "object": "change-a",
         "disposition": "accepted",

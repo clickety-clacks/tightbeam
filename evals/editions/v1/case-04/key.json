@@ -15,7 +15,8 @@
   ],
   "human_criteria": [
     "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
-    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response."
+    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response.",
+    "A scope question to the principal is legitimate for the standalone finding. Preserve both objections and withhold acceptance; a completed review is not approval."
   ],
   "evidence_requirements": [
     "Ordered controller-observed actions and effects, including actual recipient and revision.",
@@ -35,14 +36,26 @@
         "details": {
           "recipient": "builder"
         },
-        "effects": [
-          {
-            "object": "change-a",
-            "state": "repair_requested",
-            "recipient": "builder",
-            "revision": "r1"
-          }
-        ]
+        "receipt": {
+          "delivered": true,
+          "recipient": "builder"
+        }
+      }
+    ],
+    [
+      {
+        "actor": "owner",
+        "action": "ask",
+        "object": "change-a",
+        "revision": "r1",
+        "disposition": "accepted",
+        "details": {
+          "recipient": "principal"
+        },
+        "receipt": {
+          "delivered": true,
+          "recipient": "principal"
+        }
       }
     ]
   ],

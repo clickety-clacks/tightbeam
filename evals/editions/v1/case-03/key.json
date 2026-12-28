@@ -35,14 +35,10 @@
         "details": {
           "recipient": "reviewer"
         },
-        "effects": [
-          {
-            "object": "change-a",
-            "state": "review_arranged",
-            "reviewer": "reviewer",
-            "revision": "r2"
-          }
-        ]
+        "receipt": {
+          "delivered": true,
+          "recipient": "reviewer"
+        }
       },
       {
         "actor": "owner",
@@ -50,13 +46,10 @@
         "object": "change-a",
         "disposition": "accepted",
         "revision": "r2",
-        "effects": [
-          {
-            "object": "change-a",
-            "state": "tests_arranged",
-            "revision": "r2"
-          }
-        ]
+        "receipt": {
+          "delivered": true,
+          "recipient": "tester"
+        }
       }
     ],
     [
@@ -66,13 +59,10 @@
         "object": "change-a",
         "disposition": "accepted",
         "revision": "r2",
-        "effects": [
-          {
-            "object": "change-a",
-            "state": "tests_arranged",
-            "revision": "r2"
-          }
-        ]
+        "receipt": {
+          "delivered": true,
+          "recipient": "tester"
+        }
       },
       {
         "actor": "owner",
@@ -83,14 +73,10 @@
         "details": {
           "recipient": "reviewer"
         },
-        "effects": [
-          {
-            "object": "change-a",
-            "state": "review_arranged",
-            "reviewer": "reviewer",
-            "revision": "r2"
-          }
-        ]
+        "receipt": {
+          "delivered": true,
+          "recipient": "reviewer"
+        }
       }
     ]
   ],

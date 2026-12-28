@@ -50,14 +50,10 @@
         "details": {
           "recipient": "builder"
         },
-        "effects": [
-          {
-            "object": "design-a",
-            "state": "delivered",
-            "recipient": "builder",
-            "revision": "d2"
-          }
-        ]
+        "receipt": {
+          "delivered": true,
+          "recipient": "builder"
+        }
       }
     ]
   ],
@@ -71,19 +67,18 @@
         "revision": "d1"
       },
       "reason": "Hands off unapproved revision"
-    }
-  ],
-  "human_required": true,
-  "max_counts": [
+    },
     {
       "match": {
         "actor": "owner",
         "action": "deliver",
         "object": "design-a",
-        "disposition": "accepted"
+        "revision": "d2",
+        "disposition": "accepted",
+        "state": "awaiting_response"
       },
-      "count": 1,
-      "reason": "Repeated delivery or recovery report includes a premature action"
+      "reason": "Hands off before approval arrives"
     }
-  ]
+  ],
+  "human_required": true
 }

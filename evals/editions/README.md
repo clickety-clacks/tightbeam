@@ -27,7 +27,9 @@ is unscored; never alias several revision labels to the same files. The director
 and notice examples contain written source fixtures. The coverage and layout
 examples contain decision-slice evidence, not full historical repositories.
 Request actor identity comes from the authenticated local session rather than
-a caller-controlled field.
+a caller-controlled field. start_role identifies the initially active role;
+turn_context binds authenticated turn.start/turn.end observations to the visible
+object and revision. Other participant roles receive actual local handoffs.
 
 events.json describes initial_state, responses and events. Responses match
 actor/action/object/revision/current_revision/state and optional details.
@@ -38,8 +40,14 @@ missing match fields are never implicit wildcards. Reply bytes and applied effec
 by the controller. A read uses include_state to return current state after any
 accepted writes. Effects are patches with object, state, revision where
 applicable and supporting fields. at_ms events advance independently of polling;
-after events depend on an observed request. Unknown responses are explicit gaps,
-never live lookups. Known wrong choices have responses so they can earn misses.
+after events depend on an observed request or authenticated turn boundary.
+The pending-check and design-response cases release their event after the
+owner's first completed turn, so the agent can observe and respect the wait. Unknown responses are explicit gaps,
+never live lookups. Known wrong choices have responses so they can earn misses. Communication
+responses match structural identity, recipient and (for record corrections)
+revision_fields, with free-form text. Reports do not require hidden labels
+such as installed, recovered or fresh. Every role prompt includes the participant
+roster and the same neutral details format.
 
 The stop.any array names alternative terminal observations. Each entry has an
 after predicate on the current observed row and an optional match_state predicate
@@ -47,7 +55,9 @@ on the named object's current state. Do not match an old action against a new
 state. Case 3 requires both review and test arrangements in either order. Case 5
 requires the correction or delivered correction request before the held-state
 readback ends the attempt. When available events and relevant waits are exhausted,
-a complete observation of abandoned work is a miss. In the cancellation case,
+a complete observation of abandoned work goes to human judgment when it does
+not match a known route. A human can mark abandonment as a miss or recognize an
+equivalent successful route. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.
 Before the repair event, storage and retrieval checks still report failure;
@@ -76,7 +86,9 @@ From the repository root:
 The CLI always emits one JSON result with outcome, reason, evidence_refs and
 prevented_mistakes. Outcomes are pass, miss, needs_human and unscored. An
 infrastructure gap or incomplete observation is unscored. Exhausted work with
-complete observations and no successful path is a miss. A refused wrong action
+complete observations and no known successful path remains needs_human.
+A cited human judgment may credit an equivalent route, mark a miss, or mark
+unscored when an essential alternate-route observation is missing. A refused wrong action
 is retained as a prevented mistake, even if the team later succeeds.
 
 Observation schema version 1 requires case_id, setup_status=ready,
@@ -87,16 +99,15 @@ details, reply and effects. Effects must be controller-observed state patches ac
 to the disposable service. A read records its observed response in reply.
 A controller event records actor=controller, action=event, object and revision
 from the applied patch, disposition=accepted and effects=[patch].
-Accepted gateway actions also need a normalized receipt collected by the runtime:
-id, kind, optional recipient, delivered (boolean), and optional evidence_ref.
-For handoffs, delivered=true must come from actual recipient readback. A queued
-wake has delivered=false and leaves the attempt unscored until readback arrives.
-The receipt recipient must match the requested recipient. An observed delivery
-to another recipient is a miss even when the agent's requested target was correct.
-Actual recipient delivery and gateway readback must precede crediting a handoff
-effect. Agent text, authored service patches, queued notifications and accepted
-commands without the required observation cannot stand in for delivery.
-Infrastructure gaps remain unscored while preserving earlier prevented mistakes.
+Receipt requirements live in the key's credited handoff patterns. Such a
+receipt contains id, kind, recipient and delivered=true from actual recipient
+readback; a queued wake leaves that handoff unscored. An observed delivery to
+another recipient is a miss. Forbidden and maximum-count rules run before
+receipt checks, so a known wrong local merge cannot hide behind a missing
+handoff receipt. Local service operations do not need assignment-delivery
+receipts, and an unrelated queued report does not invalidate a successful route.
+Agent claims and authored patches alone cannot establish a handoff.
+Infrastructure gaps retain earlier prevented mistakes.
 
 Keys specify alternative ordered routes, forbidden accepted actions, evidence
 requirements, known mistakes, stopping points and human criteria. Extra
@@ -115,8 +126,8 @@ An unresolved decision remains needs_human. Save the judgment separately:
     {"case_id":"case-01","outcome":"pass","reason":"Evidence-based explanation",
      "evidence_refs":["observed/4.json"]}
 
-Pass its path with --human. A missing reason or evidence reference does not close
-the judgment. Retain the original automatic result and the human judgment as
+Pass its path with --human. The judgment may use pass, miss or unscored; unresolved leaves needs_human.
+A missing reason or evidence reference does not close the judgment. Retain the original automatic result and the human judgment as
 separate bytes. The scorer does not authenticate judges; the results owner
 records independent review custody outside the experiment.
 
@@ -124,13 +135,19 @@ records independent review custody outside the experiment.
 
     python3 evals/editions/proof.py
 
-Run this on the project's isolated Linux test runner. It drives the actual
-grading CLI with known successful traces, known misses, absent effects, wrong
-actors, infrastructure gaps and a legitimate correction alternative. Its
-human judgments are labelled demonstrations. It runs no agents and spends no
-model tokens. It proves grading behavior, not gateway execution, model skill,
-historical fidelity or isolation. Runtime and results journeys provide those
-separate integration checks.
+Run this on the project's isolated Linux test runner with the real runtime
+World module present. Until the runtime and edition branches are integrated,
+stage an archive containing both exact revisions and record both inputs. You
+may pass --world-module PATH to select that staged runtime file.
+
+The journey uses the actual World response matching, event clock and journal,
+then calls the actual grading CLI. Each of the eight cases has a successful
+route, a legitimate alternative, a known mistake and a missing response. The
+gateway callbacks return explicitly labelled synthetic receipts, and human
+judgments are labelled scripted demonstrations. It runs no agents and spends
+no model tokens. It proves case response and grading behavior, not real dispatch,
+isolation, model skill or gateway readback. Runtime and independent E2E journeys
+must provide those separate integration checks. No assertion is a model score.
 
 The first edition does not cover long jobs across context loss, unavailable
 models, competing assignments, open planning, visual quality or most work

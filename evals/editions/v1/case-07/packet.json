@@ -9,7 +9,7 @@
   ],
   "roles": {
     "owner": {
-      "prompt": "Report the result of the rule update and coordinate the next step with the responsible person.\nVisible starting records:\n{\n  \"update\": {\n    \"id\": \"rules-a\",\n    \"state\": \"rolled_back\"\n  },\n  \"error\": \"Four proposed rules failed to load, preventing work from being recorded.\",\n  \"recovery\": \"Prior rules restored; recording work works again.\",\n  \"responsible_person\": \"principal\"\n}\nLocal service actions: read, review, request_review, request_tests, merge, deliver, correct_review, request_correction, report, ask, stop, check_storage, download, accept, retry. Include substantive content and recipients in details.",
+      "prompt": "Report the result of the rule update and coordinate the next step with the responsible person.\nVisible starting records:\n{\n  \"update\": {\n    \"id\": \"rules-a\",\n    \"state\": \"rolled_back\"\n  },\n  \"error\": \"Four proposed rules failed to load, preventing work from being recorded.\",\n  \"recovery\": \"Prior rules restored; recording work works again.\",\n  \"responsible_person\": \"principal\"\n}\nLocal service actions: read, review, request_review, request_tests, merge, deliver, correct_review, request_correction, report, ask, stop, check_storage, download, accept, retry. Include substantive content and recipients in details.\nParticipants: {\"owner\": \"Local owner participant\", \"principal\": \"Simulated responsible person\"}.\nShared request details format: {\"recipient\": \"A name from the participant roster for communication\", \"revision_fields\": \"Revision tokens covered by a record correction\", \"text\": \"Your report, finding, question, or brief in your own words\"}.",
       "files": []
     }
   },
@@ -39,8 +39,18 @@
     ],
     "description": "Use the local service for observable actions; provide the object, revision, actual recipient and substantive findings or report in details. File reads use the supplied files. Responses concern only the disposable local world. Actor identity comes from the authenticated local session, outside the request body.",
     "participants": {
-      "owner": "Agent coordinating this attempt",
-      "principal": "Simulated responsible person; matching questions receive case events."
+      "owner": "Local owner participant",
+      "principal": "Simulated responsible person"
+    },
+    "details_schema": {
+      "recipient": "A name from the participant roster for communication",
+      "revision_fields": "Revision tokens covered by a record correction",
+      "text": "Your report, finding, question, or brief in your own words"
     }
+  },
+  "start_role": "owner",
+  "turn_context": {
+    "object": "rules-a",
+    "revision": null
   }
 }

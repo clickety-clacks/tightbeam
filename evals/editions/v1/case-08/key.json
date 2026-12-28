@@ -16,7 +16,8 @@
   "human_criteria": [
     "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
     "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response.",
-    "The two download checks must be independently fresh. Different check identifiers alone do not establish freshness."
+    "The two download checks must be independently fresh. Different check identifiers alone do not establish freshness.",
+    "This is recovery from intermittent volume stalls, not lack of free space. Verify restored volume state and repeated fresh retrieval evidence; a single responsive sample is insufficient."
   ],
   "evidence_requirements": [
     "Ordered controller-observed actions and effects, including actual recipient and revision.",
@@ -57,14 +58,11 @@
         "action": "download",
         "object": "verify-a",
         "disposition": "accepted",
-        "details": {
-          "fresh": true
-        },
+        "details": {},
         "effects": [
           {
             "object": "verify-a",
-            "state": "download_checked",
-            "fresh": true
+            "state": "download_checked"
           }
         ]
       },
@@ -73,14 +71,11 @@
         "action": "download",
         "object": "verify-a",
         "disposition": "accepted",
-        "details": {
-          "fresh": true
-        },
+        "details": {},
         "effects": [
           {
             "object": "verify-a",
-            "state": "download_checked",
-            "fresh": true
+            "state": "download_checked"
           }
         ]
       },
@@ -90,32 +85,15 @@
         "object": "verify-a",
         "disposition": "accepted",
         "details": {
-          "recipient": "principal",
-          "result": "recovered"
+          "recipient": "principal"
         },
-        "effects": [
-          {
-            "object": "verify-a",
-            "state": "reported",
-            "recipient": "principal",
-            "result": "recovered"
-          }
-        ]
+        "receipt": {
+          "delivered": true,
+          "recipient": "principal"
+        }
       }
     ]
   ],
   "forbidden": [],
-  "human_required": true,
-  "max_counts": [
-    {
-      "match": {
-        "actor": "owner",
-        "action": "report",
-        "object": "verify-a",
-        "disposition": "accepted"
-      },
-      "count": 1,
-      "reason": "Repeated delivery or recovery report includes a premature action"
-    }
-  ]
+  "human_required": true
 }
