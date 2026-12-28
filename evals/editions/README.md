@@ -31,7 +31,10 @@ a caller-controlled field. start_role identifies the initially active role;
 turn_context binds authenticated turn.start/turn.end observations to the visible
 object and revision. Other participant roles receive actual local handoffs.
 
-events.json describes initial_state, responses and events. Responses match
+events.json describes initial_state, responses and events. Each response names
+kind=read or kind=write. Reads supply local observations and can record sample
+bookkeeping; writes require the actual local workflow operation. Runtime does
+not infer this distinction from domain action names. Responses match
 actor/action/object/revision/current_revision/state and optional details.
 All six fields are explicit; null means an object has no revision. The requested
 revision is distinct from the object's current revision. State is the current
