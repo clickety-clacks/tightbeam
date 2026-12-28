@@ -4,13 +4,13 @@ defmodule Tightbeam.Harness.SessionSteering do
   a user message to the turn an adapter is already running, so that same turn
   carries on with it.
 
-  ACP v1 defines no steering. Three adapters Tightbeam pins ship this same
-  extension and advertise it as `_meta.steering.supported` in their
-  `initialize` reply: claude-agent-acp 0.120.1, codex-acp 2.18.0 (forwarded to
-  codex app-server `turn/steer` with the running turn as `expectedTurnId`) and
-  pi-acp 0.0.36 (forwarded to pi's `steer` RPC). A harness plugin that speaks it
-  answers `live_steering/1` with `negotiate/1`; the adapter keeps the answer for
-  the life of that process.
+  ACP v1 defines no steering. claude-agent-acp 0.120.1, codex-acp 2.18.0 and
+  pi-acp 0.0.36 all ship this extension and advertise it as
+  `_meta.steering.supported` in their `initialize` reply, but only codex-acp's
+  `injected` proves the message joined the running turn: it forwards to codex
+  app-server `turn/steer` with the running turn as `expectedTurnId`. A harness
+  plugin whose adapter proves that answers `live_steering/1` with
+  `negotiate/1`; the adapter keeps the answer for the life of that process.
 
   Every request carries `idleBehavior: "promptRequired"`. Without it an adapter
   that finds no running turn starts a detached turn of its own, outside the

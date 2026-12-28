@@ -16,19 +16,21 @@ sent during a turn or cancels the turn first. Three adapters Tightbeam pins ship
 the same pre-standard extension, `_session/steering`, and advertise it as
 `_meta.steering.supported` in their `initialize` reply. Each adapter process
 reports its own support: the harness plugin reads that adapter's `initialize`
-reply through `live_steering/1` in `Tightbeam.Harness`.
+reply through `live_steering/1` in `Tightbeam.Harness`. Advertising the
+extension is not enough: a harness steers only where an `injected` answer
+proves the message joined the running turn. Today that is Codex alone.
 
 | Harness | Pinned adapter | Steering | Evidence |
 |---|---|---|---|
-| Claude | claude-agent-acp 0.120.1 | Supported | `v1/steering.js` registers `_session/steering`; `v1/acp-agent.js` advertises `_meta.steering.supported` and pushes the message into Claude Code's streaming input, taken in at the running turn's next tool boundary. The running `session/prompt` stays open and settles when the steered turn ends. Upstream PR #885 (v0.61.0), idle fallback #919, tool-boundary delivery #1809 (0.117.0). |
+| Claude | claude-agent-acp 0.120.1 | Unsupported | The adapter advertises `_session/steering` (`v1/steering.js`, `v1/acp-agent.js`), but its steer joins any queued turn that is not yet `settled` (`v1/acp-agent.js:1984`). A turn whose result is already fixed stays unsettled while `settleActive` and its callers await tool-call closing and the file-change report (`:3062-3137`), and `failActiveWithSessionFailure` awaits the compaction interrupt (`:3193-3225`). A steer in those windows is answered `injected` and the turn ends with its earlier result. A pinned patch could close the windows inside `settleActive`, but not the awaits its fourteen callers make first, and the boundary has not been run against the real adapter. Claude reports unsupported until it is proved closed. |
 | Codex | codex-acp 2.18.0 | Supported | `CodexAcpServer.ts` advertises `_meta.steering` and forwards the request to codex app-server `turn/steer` with the running turn as `expectedTurnId` (`CodexAcpClient.ts`). Codex refuses a steer for an ended or different turn and never starts a turn from it (openai/codex `rust-v0.180.0`, `turn_processor.rs`). The adapter documents the extension in `docs/steering.md`. Codex must run a binary with `turn/steer`, which the adapter targets at `@openai/codex` 0.180.0. |
-| Pi | pi-acp 0.0.36 | Supported | `dist/index.js` advertises `_meta.steering.supported` and forwards the message to pi's `steer` RPC, delivered after the running turn's current tool calls (pi-acp README, "Steering"). |
+| Pi | pi-acp 0.0.36 | Unsupported | The adapter advertises `_session/steering`, but decides a turn is running from its own `pendingTurn` flag (`dist/index.js:1025-1029`). The flag stays set after pi marks the run inactive and before `agent_settled` arrives. pi's `steer` RPC queues without checking for an active run, so the adapter answers `injected` (`:2717-2722`) for a message pi then delivers with the next prompt. |
 | OpenCode | `opencode acp` 1.19.6 | Unsupported | No steering request or capability. A second `session/prompt` joins the running loop (`session/prompt.ts`, `effect/runner.ts`) but answers only when the loop is idle, so acceptance cannot be known, and it starts a new turn if it arrives after the loop ended. |
 | Antigravity | `agy acp` 1.5.22 | Unsupported | Antigravity's ACP page says a prompt sent mid-turn steers that turn. agy is closed source and documents no acceptance reply or idle guard, so an injection cannot be told from a new turn. |
 | Cursor | `cursor-agent acp` 2026.12.23-045d656 | Unsupported | No public or captured evidence of steering through its ACP server. |
 
 The evidence is the pinned packages' source, read at those exact versions.
-Steering through a supported adapter has not yet run against a live provider.
+Steering through Codex has not yet run against a live provider.
 
 ## How a steer reaches the harness
 
@@ -45,7 +47,7 @@ else. A later prompt for that session is therefore always written after the
 steer, and a steer that reaches the harness after the turn ended finds no
 running turn.
 
-Claude and Codex do not echo a steered message back over ACP v1, so the gateway
+Codex does not echo a steered message back over ACP v1, so the gateway
 records it in the transcript itself, once, after the adapter answers
 `injected`.
 
@@ -63,12 +65,10 @@ records it in the transcript itself, once, after the adapter answers
 - `run.turnSeq`: the sequence of the turn now running, or `null`.
 
 The `_session/steering` request takes the same ACP content blocks as
-`session/prompt`, and each pinned adapter converts them with its prompt
-conversion: `promptToClaude` (claude-agent-acp `v1/steering.js`),
-`buildPromptItems` into `turn/steer` input (codex-acp `CodexAcpClient.ts`) and
-`promptToPiMessage` with images (pi-acp `dist/index.js`). Every adapter that
-steers therefore carries the full message, and `attachmentsSupported` is true
-wherever `supported` is.
+`session/prompt`. codex-acp converts them with its prompt conversion,
+`buildPromptItems`, into `turn/steer` input (`CodexAcpClient.ts`), so a steer
+carries the full message and `attachmentsSupported` is true wherever
+`supported` is.
 
 Firehose carries the change as usual: `turn.started` and `turn.ended` for the
 running turn, and `message.created` for a steered message.
