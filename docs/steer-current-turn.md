@@ -106,17 +106,36 @@ refusal `code` and `message`):
 | Outcome | `ok` | `code` | Meaning |
 |---|---|---|---|
 | Accepted | `true` | — | The running adapter answered that it injected the message. Carries `turnSeq`, the transcript `messageId`, `deviceId` and `clientMessageId`. |
-| Replay | `true` | — | The same `deviceId` and `clientMessageId` were accepted before with the same turn, content and attachments. Returns that receipt with `replayed: true`; nothing is sent again. |
-| Conflict | `false` | `client_message_conflict` | The IDs already name a different message. Nothing was sent. |
+| Replay | `true` | — | The same `deviceId` and `clientMessageId` were accepted before for the same turn, content, attachments, submitter and sender. Returns that receipt with `replayed: true`; nothing is sent again. |
+| Conflict | `false` | `client_message_conflict` | The IDs already name a different steer, or an ordinary post (recorded or queued). Nothing was sent. |
 | Not enabled or not supported | `false` | `steer_unsupported` | The flag is off, or the running adapter cannot steer. Nothing was sent. |
 | Attachments not carried | `false` | `steer_attachments_unsupported` | The message has attachments and the running adapter cannot carry them. Nothing was sent; the text is not sent alone. |
 | Turn ended | `false` | `steer_turn_ended` | `turnSeq` is not the running turn, the turn ended first, or the adapter answered `promptRequired` (no running turn). Nothing was delivered. |
 | Refused | `false` | `steer_rejected` | The request was never written to the adapter, or the adapter refused it while validating it (JSON-RPC invalid request, method not found or invalid params). Nothing was delivered. A `diagnostic` names the reply. |
-| Uncertain | `false` | `steer_delivery_uncertain` | The request was written and no definite answer came back: the adapter or its connection died, or it answered anything other than `injected` or `promptRequired`. pi-acp 0.0.36 and codex-acp 2.18.0 answer `outcome: "failed"` for any exception after dispatch, so a bare `failed` is uncertain too. The message may have been delivered. Nothing is resent, queued or recorded. |
+| Uncertain | `false` | `steer_delivery_uncertain` | The message may have been delivered and is not in the transcript. Either the request was written and no definite answer came back (the adapter or its connection died, or it answered anything other than `injected` or `promptRequired`; pi-acp 0.0.36 and codex-acp 2.18.0 answer `outcome: "failed"` for any exception after dispatch), or the adapter injected it and the transcript record failed. Nothing is queued or sent as a new prompt. |
 
 A refusal never stops the turn, queues the message or sends it as a new prompt.
-Retrying an uncertain steer with the same IDs sends it again, because nothing
-was recorded for it.
+
+### Retrying with the same IDs
+
+Each steer is reserved under its session, `deviceId` and `clientMessageId`
+before the adapter is asked anything, in the `steer_requests` table. A retry
+with the same IDs never reaches the harness again:
+
+- After an acceptance, it returns the original receipt with `replayed: true`.
+- After an injection whose transcript record failed, it writes the record and
+  returns the receipt with `replayed: true`.
+- While the first outcome is uncertain, it answers `steer_delivery_uncertain`
+  again. To send the message anyway, use a new `clientMessageId`.
+- After a definite refusal (`steer_turn_ended`, `steer_rejected`,
+  `steer_unsupported`), the reservation is released and the same IDs may be
+  used again.
+- With different content, attachments, submitter, sender or turn, it answers
+  `client_message_conflict`.
+
+An ordinary post that reuses a steer's IDs is refused as a conflict in the same
+transaction that would record it, and a steer that reuses a post's IDs answers
+`client_message_conflict`.
 
 ### Command line
 
@@ -131,7 +150,7 @@ as the session-control route.
 A steered message is an ordinary `role: "user"` message with the sender,
 submitter, attachments, `deviceId` and `clientMessageId` of the request, and
 the `messageId` the receipt returned. Its `turnSeq` is the turn it joined, read
-through the `steered_messages` link table, in transcript reads and in its
+through the `steer_requests` table, in transcript reads and in its
 `message.created` notice (`op: "upsert"`). The message, its link and its
 Firehose notice are written in one ledger transaction, only after the adapter
 answered `injected`. It does not become the turn's initiating message.

@@ -302,8 +302,8 @@ defmodule Tightbeam.StateResources do
         UNION
         -- A message steered into a running turn belongs to the turn it joined.
         SELECT steered.turnSeq
-        FROM steered_messages AS steered
-        WHERE m.role='user' AND steered.messageId = m.id
+        FROM steer_requests AS steered
+        WHERE m.role='user' AND steered.messageId = m.id AND steered.state = 'recorded'
       )
      AND NOT EXISTS (
        SELECT 1 FROM turn_repair_attempts AS r WHERE r.attemptSeq = t.seq

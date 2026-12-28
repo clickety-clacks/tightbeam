@@ -323,6 +323,24 @@ defmodule Tightbeam.Projection do
 
   @doc false
   def prompt_message_result_in_txn(%Txn{} = txn, input) do
+    # A steer request holds its client identity from before it is dispatched, so
+    # a post reusing that identity is a different message, never a duplicate.
+    if steer_holds_identity?(txn, input),
+      do: {:conflict, %{code: "client_message_conflict"}},
+      else: prompt_identity_result_in_txn(txn, input)
+  end
+
+  defp steer_holds_identity?(txn, input) do
+    case {input[:device_id], input[:client_message_id]} do
+      {device, client} when is_binary(device) and is_binary(client) ->
+        Tightbeam.SteeredMessages.holds_identity_in_txn?(txn, input.session_key, device, client)
+
+      _ ->
+        false
+    end
+  end
+
+  defp prompt_identity_result_in_txn(txn, input) do
     case client_message_result_in_txn(txn, input) do
       :new ->
         case {input[:device_id], input[:client_message_id]} do

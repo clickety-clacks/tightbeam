@@ -5239,8 +5239,9 @@ defmodule Tightbeam.Gateway do
 
   # Steer Current Turn. The steered message joins the running turn `turnSeq`
   # through the adapter running it; nothing is queued, stopped or sent as a new
-  # prompt. A retry with the same device and client message ID returns the first
-  # receipt and never reaches the harness again.
+  # prompt. The request is reserved under its client identity before dispatch,
+  # so a retry with the same device and client message ID never reaches the
+  # harness again (see `Tightbeam.SteeredMessages`).
   defp steer_result(config, db, call) do
     p = call.params
     session_key = p[:session_key] || call.session_key
@@ -5248,15 +5249,17 @@ defmodule Tightbeam.Gateway do
     with :ok <- steer_enabled(),
          {:ok, request} <- steer_request(db, config, call, p),
          {:ok, session} <- steer_session(db, call, session_key) do
-      :global.trans({{__MODULE__, :steer, session_key}, self()}, fn ->
-        case SteeredMessages.find(
-               db,
-               session_key,
-               request.device_id,
-               request.client_message_id
-             ) do
+      request =
+        Map.merge(request, %{
+          id: "s_" <> Tightbeam.Id.uuid4(),
+          session_key: session.session_key,
+          sender: call.origin
+        })
+
+      :global.trans({{__MODULE__, :steer, session.session_key}, self()}, fn ->
+        case SteeredMessages.existing(db, request) do
           nil -> steer_running_turn(config, db, call, session, request)
-          prior -> steer_replay(prior, request)
+          prior -> steer_retry(db, prior, request)
         end
       end)
     end
@@ -5337,37 +5340,51 @@ defmodule Tightbeam.Gateway do
   defp steer_submitter(_db, _call, submitter), do: submitter
 
   defp steer_running_turn(config, db, call, session, request) do
-    message_id = "s_" <> Tightbeam.Id.uuid4()
-
     with :ok <- steer_turn_running(db, session.session_key, request.turn_seq),
          %{harness_session_id: sid} <-
            Org.current_pointer(db, session.session_key) || steer_refusal(:turn_not_current),
          {:ok, adapter, _generation} <- steer_adapter(resident_adapter(db, session)),
          :ok <- steer_protocol(adapter, request) do
-      prepared = steer_content(config, db, call, session, request, message_id)
+      prepared = steer_content(config, db, call, session, request, request.id)
 
-      case Adapter.steer(adapter, sid, request.turn_seq, prepared.content) do
-        {:ok, :injected} ->
-          {:ok, ^message_id} =
-            SteeredMessages.record(db, %{
-              id: message_id,
-              session_key: session.session_key,
-              turn_seq: request.turn_seq,
-              content: request.content,
-              attachments: request.attachments,
-              sender: call.origin,
-              submitter: request.submitter,
-              device_id: request.device_id,
-              client_message_id: request.client_message_id
-            })
-
-          persist_attachment_attempts(db, prepared.attempts, :accepted)
-          steer_receipt(message_id, request, false)
-
-        {:error, reason} ->
-          steer_refusal(reason)
+      case SteeredMessages.reserve(db, request) do
+        :reserved -> steer_dispatch(db, adapter, sid, request, prepared)
+        :taken -> steer_refusal(:client_message_conflict)
+        {:existing, prior} -> steer_retry(db, prior, request)
       end
     end
+  end
+
+  defp steer_dispatch(db, adapter, sid, request, prepared) do
+    case Adapter.steer(adapter, sid, request.turn_seq, prepared.content) do
+      {:ok, :injected} ->
+        with %{ok: true} = receipt <- steer_accepted(db, request, false) do
+          persist_attachment_attempts(db, prepared.attempts, :accepted)
+          receipt
+        end
+
+      # The adapter may have delivered it: keep the reservation.
+      {:error, {:steer_unconfirmed, _detail} = reason} ->
+        steer_refusal(reason)
+
+      # Definitely not delivered: the identity is free for another try.
+      {:error, reason} ->
+        :ok = SteeredMessages.release(db, request)
+        steer_refusal(reason)
+    end
+  end
+
+  # The harness has the message. A record that fails here is written by the
+  # next retry with the same identity; until then the client is told only that
+  # the message may have arrived.
+  defp steer_accepted(db, request, replayed) do
+    if not replayed, do: :ok = SteeredMessages.mark_injected(db, request)
+    {:ok, message_id} = SteeredMessages.record(db, request)
+    steer_receipt(message_id, request, replayed)
+  rescue
+    error ->
+      Logger.error("steered message is not recorded yet: #{inspect(error.__struct__)}")
+      steer_refusal({:steer_unconfirmed, :delivered_not_recorded})
   end
 
   # Attachments ride only where the running adapter carries the full message.
@@ -5443,16 +5460,25 @@ defmodule Tightbeam.Gateway do
   defp steer_adapter({:ok, _adapter, _generation} = resident), do: resident
   defp steer_adapter(_unavailable), do: steer_refusal(:turn_not_current)
 
-  # The same accepted request replays its receipt; any other reuse of the
-  # message identity is refused.
-  defp steer_replay(%{turn_seq: turn_seq} = prior, request)
-       when is_integer(turn_seq) and turn_seq == request.turn_seq do
-    if prior.content == request.content and prior.attachments == request.attachments,
-      do: steer_receipt(prior.message_id, request, true),
-      else: steer_refusal(:client_message_conflict)
-  end
+  # A retry of the same request answers from its reservation and never reaches
+  # the harness; any other reuse of the identity is refused.
+  defp steer_retry(db, prior, request) do
+    request = %{request | id: prior.message_id}
 
-  defp steer_replay(_prior, _request), do: steer_refusal(:client_message_conflict)
+    cond do
+      not SteeredMessages.same_request?(prior, request) ->
+        steer_refusal(:client_message_conflict)
+
+      prior.state == "recorded" ->
+        steer_receipt(prior.message_id, request, true)
+
+      prior.state == "injected" ->
+        steer_accepted(db, request, true)
+
+      true ->
+        steer_refusal({:steer_unconfirmed, :earlier_request_unresolved})
+    end
+  end
 
   defp steer_refusal(:turn_not_current),
     do: %{
