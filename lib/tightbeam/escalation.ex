@@ -2701,12 +2701,7 @@ defmodule Tightbeam.Escalation do
   end
 
   defp publish_lifecycle_transition_in_txn(txn, before, request, hub \\ Hub, call \\ %{}) do
-    Txn.handoff(
-      txn,
-      hub,
-      {:decision_participants, request.id,
-       Tightbeam.Firehose.SessionIndex.decision_participants(request)}
-    )
+    Publisher.decision_participants_in_txn(txn, request, hub)
 
     file_lifecycle_fact_in_txn(txn, before, request, call)
 
@@ -2864,16 +2859,27 @@ defmodule Tightbeam.Escalation do
   end
 
   @doc false
+  def move_assignment_expecter_in_txn(txn, assignment_id, from, to) do
+    ids = Txn.q(txn, """
+      SELECT id FROM decision_requests WHERE assignmentId=?1 AND status='open'
+        AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?2
+      """, [assignment_id, from])
+    Txn.q(txn, """
+      UPDATE decision_requests SET currentExpecterSessionKey=?2,rowVersion=rowVersion+1
+      WHERE assignmentId=?1 AND status='open'
+        AND COALESCE(currentExpecterSessionKey,expecterSessionKey)=?3
+      """, [assignment_id, to, from])
+    Enum.each(ids, fn [id] ->
+      Publisher.decision_participants_in_txn(txn, raw_by_id_in_txn(txn, id))
+    end)
+  end
+
+  @doc false
   # A failed rail source lookup must remain reportable without repeating it.
   def publish_wait_source_in_txn(_txn, %{context: %{"sourceUnavailable" => true}}), do: :ok
 
   def publish_wait_source_in_txn(txn, request) do
-    Txn.handoff(
-      txn,
-      Hub,
-      {:decision_participants, request.id,
-       Tightbeam.Firehose.SessionIndex.decision_participants(request)}
-    )
+    Publisher.decision_participants_in_txn(txn, request)
 
     Tightbeam.WaitLinks.publish_source_change_in_txn(
       txn,

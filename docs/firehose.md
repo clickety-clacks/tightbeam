@@ -143,7 +143,10 @@ cross-process lookup. Resource attribution snapshots come from the same canonica
 at bootstrap and inside committing mutations, including current assignment
 openers and work-item delivery owners omitted from public projections. These
 mutation-time snapshots are queued before publication; Hub fan-out performs
-no database queries. Assignment changes also refresh their work item’s holders.
+no database queries. Canonical assignment writers own opener and custody
+moves, with the custody writer supplied by gateway composition; the
+publication layer owns the index handoffs. Domain writers do not reference
+the Hub or its matching index directly. Assignment changes also refresh their work item’s holders.
 `test/firehose_subtree_test.exs` contains a reproducible fan-out workload with
 10,000 session edges, a 65-edge path, 128 draining subscriber processes and
 500 realistic message notices per mode. It compares no-subtree subscriptions

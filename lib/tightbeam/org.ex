@@ -2179,14 +2179,6 @@ defmodule Tightbeam.Org do
     if class in ["session.spawned", "session.retired"],
       do: Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
 
-    # Keep the fanout index current even when there are no subscribers. This
-    # handoff precedes the state notice in the same committed outbox.
-    Txn.handoff(txn, Tightbeam.Firehose.Hub, {
-      :session_parent,
-      session.session_key,
-      session.current_parent
-    })
-
     Publisher.committed_in_txn(txn, class, session, %{
       "sessionKey" => session.session_key
     })

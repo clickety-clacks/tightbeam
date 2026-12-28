@@ -24,6 +24,37 @@ defmodule Tightbeam.Assignments do
     WorkItemSummary
   }
 
+  @doc false
+  def move_current_opener_in_txn(txn, id, from, to) do
+    Txn.q(txn, """
+      UPDATE assignments SET currentOpenerSessionKey=?2
+      WHERE id=?1 AND state='open' AND COALESCE(currentOpenerSessionKey,openedBySession)=?3
+      """, [id, to, from])
+    if Txn.changes(txn) == 1 do
+      Tightbeam.Firehose.Publisher.assignment_participants_in_txn(txn, id)
+      Escalation.move_assignment_expecter_in_txn(txn, id, from, to)
+      true
+    else
+      false
+    end
+  end
+
+  @doc false
+  def transfer_current_custody_in_txn(txn, holders, openers, from, to) do
+    moves = [{holders, "holderKey=?3", "holderKey"},
+             {openers, "COALESCE(currentOpenerSessionKey,openedBySession)=?3", "currentOpenerSessionKey"}]
+    changed = Enum.all?(moves, fn {ids, predicate, column} ->
+      Enum.all?(ids, fn id ->
+        Txn.q(txn, "UPDATE assignments SET #{column}=?2 WHERE id=?1 AND #{predicate} AND state='open'", [id, to, from])
+        Txn.changes(txn) == 1
+      end)
+    end)
+    if changed do
+      Enum.each(Enum.uniq(holders ++ openers), &Tightbeam.Firehose.Publisher.assignment_participants_in_txn(txn, &1))
+    end
+    changed
+  end
+
   @effect_kinds ~w(code policy release live_mutation evidence review coordination)
   @effect_kind_sql Enum.map_join(@effect_kinds, ", ", &"'#{&1}'")
   @completion_blocking_verdict_kinds ~w(blocked waiting)

@@ -300,6 +300,13 @@ defmodule Tightbeam.Firehose.Publisher do
 
   @doc false
   def committed_in_txn(%Txn{} = txn, class, payload, refs, hub) do
+    # The publication owner queues lineage before the session's notice. Writers
+    # supply their canonical row; they do not depend on the fanout implementation.
+    if class in ~w(session.spawned session.updated session.harness_changed session.retired) and
+         Map.has_key?(payload, :current_parent) do
+      Txn.handoff(txn, hub, {:session_parent, payload.session_key, payload.current_parent})
+    end
+
     Tightbeam.Firehose.SessionIndex.capture_in_txn(txn, class, payload, refs, hub)
 
     case class do
@@ -327,6 +334,17 @@ defmodule Tightbeam.Firehose.Publisher do
     else
       Txn.handoff(txn, Hub.destination(hub), {:committed, class, payload, refs})
     end
+  end
+
+  @doc false
+  def assignment_participants_in_txn(txn, id) do
+    Tightbeam.Firehose.SessionIndex.capture_in_txn(txn, "assignment.opened", %{id: id}, %{}, Hub)
+  end
+
+  @doc false
+  def decision_participants_in_txn(txn, request, hub \\ Hub) do
+    Txn.handoff(txn, hub, {:decision_participants, request.id,
+      Tightbeam.Firehose.SessionIndex.decision_participants(request)})
   end
 
   @doc "Capture one artifact lifecycle snapshot independently of dispatch flags."
