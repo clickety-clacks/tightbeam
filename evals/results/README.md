@@ -258,6 +258,12 @@ setup and an evidence assignment, performs no model calls, and removes the scrat
 organization after checking the restored bytes. Supply a verified package archive
 as a test input; this fixture neither downloads one nor reads host credentials.
 
+The artifact journey supplies a disposable, version-only harness stand-in on its
+local PATH for packaged startup readiness. It audits invocations after gateway
+shutdown and fails if anything other than `--version` ran. The packaged gateway,
+artifact APIs and byte comparisons remain real. This proves artifact publication
+and restore only; runtime, harness and model behavior need separate evidence.
+
 Human judgments go back through the edition scorer with `--human`, so its original
 structural checks and evidence-reference checks remain authoritative. The raw
 judgment and scorer response are retained separately. A rejected or unresolved
