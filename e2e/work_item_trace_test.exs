@@ -408,6 +408,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
                           ["-cmd", ".timeout 10000", legacy_db, "DROP TABLE work_item_plans"],
                           stderr_to_stdout: true
                         )
+
                :ok
              end)
 
