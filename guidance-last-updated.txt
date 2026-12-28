@@ -3,6 +3,7 @@
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-28
+# 2026-12-28: Clarified the lifecycle notice resolver-session prompt fallback and unchanged nullable predicate.
 # 2026-12-28: Made Uncle Enzo's docs and E2E guidance, build-watch setup example and release follow-up example product-neutral; checked shipped guidance for the Codex personal-skill change, which no skill describes.
 # 2026-12-27: Documented labeled GitHub issue intake and delivery in Uncle Enzo.
 # 2026-12-27: Documented Enzo PR repair observations, owner watches, repair routing and exact-head review.
