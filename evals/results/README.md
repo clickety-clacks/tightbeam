@@ -14,8 +14,8 @@ Never overwrite an old run. An unmeasured proposed version is **untested**.
 ## Inputs and first measurement
 
 An edition directory contains `edition.json` with `schema_version: 1`, `id`,
-`repetitions: 6` and eight ordered `cases`. Each case has `id`, `path` (case
-directory relative to the edition root), and `key` (key file relative to that root).
+`repetitions: 6` and eight ordered `cases`. Each case has `id`, `packet`, `events` and `key` paths relative to the edition
+root. The packet parent is the case directory; an explicit `path` overrides it.
 Packet, service events and keys remain separate. The runtime receives controller
 paths; it must stage only the allowlisted visible packet into agent environments.
 
@@ -137,7 +137,7 @@ python3 evals/results/eval.py restore --artifact INDEX_ARTIFACT --out RESTORED_D
 ```
 
 Publication records each file with `artifact-record --produced-by-assignment` and
-explicit bytes, then retrieves it using `artifact-content-fetch`. It checks the
+the CLI's existing file-content capture, then retrieves it using `artifact-content-fetch`. It checks the
 returned size, SHA-256 and exact original bytes. The final run index maps paths to
 artifacts and hashes and is itself fetched and verified. A path-only artifact is
 missing evidence, never successful publication. List history with
@@ -170,3 +170,18 @@ operator CLI through run, historical selection, failure, blind grade, retry,
 omission, costs and compare. Its stand-in runner/scorer tests only results-side
 orchestration; it proves neither agent behavior nor disposable-gateway artifacts.
 Actual artifact bytes round-trip and runtime integration need separate evidence.
+
+For grading-only changes, `regrade --run DIR --edition CRITERIA_EDITION --scorer
+'python3 SCORER' --scoring-revision REVISION --out NEW_DIR` copies both saved sides,
+retains original evidence and grades, and appends new assessments using the same
+criteria. The comparison permits changed keys only when both sides share that
+assessment; changed agent packets or events still exclude the case. `blind`
+automatically mixes pending judgments from both saved sides into one shuffled
+packet directory. Apply judgments using that directory's private mapping.
+
+`python3 evals/results/artifact_journey.py --package EXTRACTED_PACKAGE` exercises
+publication and restore against an actual disposable packaged gateway on loopback.
+Run it only in the approved isolated test allocation. It uses ordinary first-device
+setup and an evidence assignment, performs no model calls, and removes the scratch
+organization after checking the restored bytes. Supply a verified package archive
+as a test input; this fixture neither downloads one nor reads host credentials.

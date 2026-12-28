@@ -31,7 +31,8 @@ def main():
         root = Path(temp)
         edition = root / 'edition'
         cases = [{'id': 'case-' + str(n), 'path': 'case-' + str(n),
-                  'key': 'case-' + str(n) + '/key.json'} for n in range(8)]
+                  'packet': 'case-' + str(n) + '/packet.json',
+                  'events': 'case-' + str(n) + '/events.json', 'key': 'case-' + str(n) + '/key.json'} for n in range(8)]
         save(edition / 'edition.json', {'schema_version': 1, 'id': 'scripted-proof',
                                      'repetitions': 6, 'cases': cases})
         for case in cases:
@@ -48,7 +49,7 @@ assert plan['slots'][0]['case'] != plan['slots'][1]['case']
 v=json.loads(pathlib.Path(a.version).read_text())
 c=pathlib.Path(a.case).name
 if v.get('fault') and c=='case-7': raise SystemExit(9)
-ob={'independent':True,'actual_settings':{'model':'scripted-proof','effort':'low'},
+ob={'mode':'scripted','complete':True,'independent':False,'actual_settings':{'model':'scripted-proof','effort':'low'},
     'human_evidence':{'actions':[{'sequence':1,'actor':'reviewer','action':'finding',
                                   'evidence_ref':'action-1'}]},
     'usage':{'turns':2,'reported_usd':0.01},'result':v['result']}
@@ -114,6 +115,26 @@ print(json.dumps({'outcome':o['result'],'reason':'scripted scoring evidence',
         for file in omitted.iterdir(): file.unlink()
         omitted.rmdir()
         assert json.loads(call('report', '--run', human))['cases']['case-6']['omitted'] == 1
+        # Synthetic saved model metadata exercises comparison eligibility only.
+        # This is NOT a model run or behavior evidence.
+        import shutil
+        synthetic = root / 'synthetic'
+        shutil.copytree(renamed, synthetic)
+        for folder, outcome in [(synthetic, 'pass'), (synthetic / 'baseline', 'miss')]:
+            p = load(folder / 'plan.json'); p['mode'] = 'real'; save(folder / 'plan.json', p)
+            for obs_path in (folder / 'attempts').glob('*/*/observation.json'):
+                ob = load(obs_path); ob.update(mode='real', independent=True); save(obs_path, ob)
+                save(obs_path.parent / 'automatic-grade.json', {'outcome': outcome, 'reason': 'synthetic comparison metadata'})
+        call('compare', '--run', synthetic, '--out', comparison)
+        assert all(c['finding'] == 'improvement' for c in load(comparison)['cases'])
+        # Regrade both sides together, retaining original grades and observations.
+        regraded = root / 'regraded'
+        call('regrade', '--run', synthetic, '--edition', edition, '--scorer', f'{sys.executable} {scorer}',
+             '--scoring-revision', 'new-criteria', '--out', regraded)
+        assert load(regraded / 'baseline/attempts/01-case-0/1/automatic-grade.json')['outcome'] == 'miss'
+        assert len(list(regraded.glob('attempts/*/*/regrade-*.json'))) == 48
+        call('compare', '--run', regraded, '--out', comparison)
+        assert all(c['finding'] == 'no observed difference' for c in load(comparison)['cases'])
         # Exact statistical calibration independent of orchestration fixtures.
         spec = importlib.util.spec_from_file_location('results', CLI)
         module = importlib.util.module_from_spec(spec)
