@@ -113,16 +113,21 @@ older rows. This conditional proof does not replace the other readbacks, and the
 edition's canonical terminal validator remains its consumer; results retains the
 metadata without implementing a transport validator.
 
-`role_transport.policy` contains `evidence_ref` (currently
-`role-gateway-policy.json`) and the retained policy bytes' `sha256`.
+`role_transport.policy` contains nonempty string `evidence_ref` (currently
+`role-gateway-policy.json`) and the retained policy bytes' nonempty string `sha256`.
 `role_transport.bindings` maps each provisioned role to its observed `session`,
 bootstrap `receipt_id`, `source: controller-initiated transport setup` and
-`scoring_eligible: false`. Binding role/session identities must agree with the
-provisioned role identities and transport snapshots. Preserve the actual policy,
+`scoring_eligible: false`. Binding keys must equal both `observation.roles` keys
+and `quiescence_readback.sessions` keys. Each binding's nonempty string `session`
+must equal `observation.roles[role].session`, and its `receipt_id` must be a
+nonempty string. `bound_roles` contains the same role names as strings. Preserve
+the actual policy,
 binding receipts and references rather than substituting configured identities.
 Missing or contradictory policy/binding evidence leaves scoped exhaustion
 unverified. A final `observation.role_gateway` snapshot is taken at freeze before
-drain; it cannot turn an explicit `observed_stop` into evidence of exhaustion.
+drain; it is a scope-classification marker, not a requirement for generation
+equality with a separately captured exhaustion readback. It cannot turn an
+explicit `observed_stop` into evidence of exhaustion.
 The existing explicit-stop criteria are unchanged.
 
 Native bootstrap belongs to controller setup and is excluded from evaluated
