@@ -94,6 +94,7 @@ defmodule Tightbeam.Firehose.Publisher do
   @spec accepted_in_txn(Txn.t(), map(), term()) :: :ok
   def accepted_in_txn(%Txn{} = txn, call, result) do
     signal_current_state_from_acceptance(txn, call, result)
+
     call =
       with_source_work_item_ref(txn, call, result)
 
@@ -195,9 +196,15 @@ defmodule Tightbeam.Firehose.Publisher do
   end
 
   defp signal_current_state_from_acceptance(txn, %{verb: verb, params: params}, result)
-       when verb in ~w(assign dispatch attest revoke-assignment reopen-assignment) and is_map(result) do
+       when verb in ~w(assign dispatch attest revoke-assignment reopen-assignment) and
+              is_map(result) do
     row = result[:assignment] || result
-    Wakes.rails_assignment_changed_in_txn(txn, row[:id] || params[:assignment_id], row[:workItemId])
+
+    Wakes.rails_assignment_changed_in_txn(
+      txn,
+      row[:id] || params[:assignment_id],
+      row[:workItemId]
+    )
   end
 
   defp signal_current_state_from_acceptance(_txn, _call, _result), do: :ok
@@ -293,6 +300,15 @@ defmodule Tightbeam.Firehose.Publisher do
 
   @doc false
   def committed_in_txn(%Txn{} = txn, class, payload, refs, hub) do
+    # The publication owner queues lineage before the session's notice. Writers
+    # supply their canonical row; they do not depend on the fanout implementation.
+    if class in ~w(session.spawned session.updated session.harness_changed session.retired) and
+         Map.has_key?(payload, :current_parent) do
+      Txn.handoff(txn, hub, {:session_parent, payload.session_key, payload.current_parent})
+    end
+
+    Tightbeam.Firehose.SessionIndex.capture_in_txn(txn, class, payload, refs, hub)
+
     case class do
       "work_item.updated" ->
         Wakes.rails_work_item_changed_in_txn(txn, refs["workItemId"])
@@ -318,6 +334,21 @@ defmodule Tightbeam.Firehose.Publisher do
     else
       Txn.handoff(txn, Hub.destination(hub), {:committed, class, payload, refs})
     end
+  end
+
+  @doc false
+  def assignment_participants_in_txn(txn, id) do
+    Tightbeam.Firehose.SessionIndex.capture_in_txn(txn, "assignment.opened", %{id: id}, %{}, Hub)
+  end
+
+  @doc false
+  def decision_participants_in_txn(txn, request, hub \\ Hub) do
+    Txn.handoff(
+      txn,
+      hub,
+      {:decision_participants, request.id,
+       Tightbeam.Firehose.SessionIndex.decision_participants(request)}
+    )
   end
 
   @doc "Capture one artifact lifecycle snapshot independently of dispatch flags."
@@ -481,7 +512,14 @@ defmodule Tightbeam.Firehose.Publisher do
 
   def assignment_changed_in_txn(txn, assignment_id, work_item_id, session_key) do
     Wakes.rails_assignment_changed_in_txn(txn, assignment_id, work_item_id)
-    assignment_observation_in_txn(txn, "assignment.changed", assignment_id, work_item_id, session_key)
+
+    assignment_observation_in_txn(
+      txn,
+      "assignment.changed",
+      assignment_id,
+      work_item_id,
+      session_key
+    )
   end
 
   @doc "Invalidate an assignment's derived breathing state after the source transaction commits."

@@ -216,21 +216,16 @@ defmodule Tightbeam.SessionCustodyTransfer do
       end
     end
 
-    update_ids!(
-      txn,
-      selected.holders,
-      "UPDATE assignments SET holderKey=?2 WHERE id=?1 AND holderKey=?3 AND state='open'",
-      [target, source]
-    )
+    unless call.transfer_assignment_custody_in_txn.(
+             txn,
+             selected.holders,
+             selected.openers,
+             source,
+             target
+           ),
+           do: raise(Refusal, code: "custody_row_changed")
 
     Tightbeam.HolderProd.custody_changed_in_txn(txn, selected.holders, at)
-
-    update_ids!(
-      txn,
-      selected.openers,
-      "UPDATE assignments SET currentOpenerSessionKey=?2 WHERE id=?1 AND COALESCE(currentOpenerSessionKey,openedBySession)=?3 AND state='open'",
-      [target, source]
-    )
 
     update_ids!(
       txn,

@@ -9,7 +9,7 @@ defmodule Tightbeam.Wire.ChangeSocket do
   require Logger
   @max_subscriptions 100
   @turn_classes ~w(turn.queued turn.started turn.ended)
-  @filter_keys ~w(classes sessionKey workItemId origin principal archetype accountId)
+  @filter_keys ~w(classes sessionKey sessionSubtree workItemId origin principal archetype accountId)
   defstruct phase: :unauthed,
             user_id: nil,
             device_id: nil,
