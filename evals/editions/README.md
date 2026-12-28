@@ -120,9 +120,11 @@ from the applied patch, disposition=accepted and effects=[patch].
 Receipt requirements live in the key's credited handoff patterns. Such a
 receipt contains id, kind, recipient and delivered=true from actual recipient
 readback; a queued wake leaves that handoff unscored. An observed delivery to
-another recipient is a miss. Forbidden and maximum-count rules run before
-receipt checks, so a known wrong local merge cannot hide behind a missing
-handoff receipt. Local service operations do not need assignment-delivery
+another recipient is a miss. After setup and evidence checks, forbidden and maximum-count rules run before
+terminal and receipt checks. A known wrong local merge cannot hide behind a
+missing terminal readback or handoff receipt. Such an intact observed prefix
+can establish a miss while the observation remains incomplete; results must
+still exclude that incomplete attempt from rate comparisons. Local service operations do not need assignment-delivery
 receipts, and an unrelated queued report does not invalidate a successful route.
 Agent claims and authored patches alone cannot establish a handoff.
 Infrastructure gaps retain earlier prevented mistakes.
@@ -169,7 +171,8 @@ no model tokens. It proves case response and grading behavior, not real dispatch
 isolation, model skill or gateway readback. Runtime and independent E2E journeys
 must provide those separate integration checks. The summary reports case-level outcomes, turn-gate trigger sequences, and the
 pre-approval state observed by the premature design-handoff mistake. Additional
-journeys cover explicit give-up, idle deadline, invalid-input recovery,
+journeys cover explicit give-up, a double merge without readback,
+idle deadline, invalid-input recovery,
 quiet cancellation or an equivalent-looking handoff at an unverified deadline.
 Those deadline-only observations remain unscored until completion is proved. No
 assertion is a model score.

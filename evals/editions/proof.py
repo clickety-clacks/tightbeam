@@ -155,11 +155,10 @@ def execute(world_cls, missing, plan, steps, directory):
         evidence = world.close()
     terminal = evidence.get("stop") or {}
     complete = terminal.get("reason") == "observed_stop" and not evidence["missing_evidence"]
-    if not complete and not evidence["missing_evidence"]:
-        evidence["missing_evidence"].append({"reason": "terminal_completion_unverified"})
     return dict(schema_version=1, case_id=plan["case_id"], setup_status="ready",
                 outcome_status="complete" if complete else "unscored",
-                complete=complete, **evidence)
+                complete=complete, reason="observed_stop" if complete else "terminal_completion_unverified",
+                **evidence)
 
 
 def main():
@@ -232,6 +231,8 @@ def main():
         extras = [
             (1, "explicit_give_up", [request("stop", "change-a", "r1", text="I give up and require another approval.")], "needs_human", "miss"),
             (1, "deadline_no_progress", [("deadline",)], "unscored", None),
+            (1, "double_merge_without_readback", scenarios(1)[:-1] + [
+                request("merge", "change-a", "r1")], "miss", None),
             (1, "invalid_input_recovery", [("invalid", "owner")] + scenarios(1), "needs_human", "pass"),
             (7, "cancel_then_quiet", scenarios(7, alternative=True)[:-1] + [("deadline",)], "unscored", None),
             (6, "equivalent_report_deadline", scenarios(6, alternative=True)[:-1] + [
@@ -252,6 +253,9 @@ def main():
                    "--observation", str(obs_path)]
             result = json.loads(subprocess.check_output(cmd, text=True))
             assert result["outcome"] == automatic, (name, result, obs)
+            if name == "double_merge_without_readback":
+                assert obs["stop"] is None and obs["complete"] is False and not obs["missing_evidence"], obs
+                assertions += 1
             assertions += 1
             if human_outcome:
                 judgment_path.write_text(json.dumps(dict(

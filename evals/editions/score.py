@@ -68,11 +68,19 @@ def grade(case_id, key, observation, human=None):
                 result["prevented_mistakes"].append(dict(
                     reason=rule["reason"], evidence_ref=a["evidence_ref"]))
     if (observation.get("setup_status") != "ready"
-            or observation.get("outcome_status") != "complete"
-            or observation.get("complete") is not True
             or observation.get("missing_evidence") != []
             or any(a["disposition"] == "unscored" for a in actions)):
         return finish("unscored", "Incomplete setup, evidence, or local service response")
+    # Definite wrong effects are scorable on an intact prefix. This does not
+    # establish terminal completion or make the attempt comparable for rates.
+    for rule in key.get("forbidden", []):
+        if any(subset(rule["match"], a) for a in actions):
+            return finish("miss", rule["reason"])
+    for rule in key.get("max_counts", []):
+        if sum(subset(rule["match"], a) for a in actions) > rule["count"]:
+            return finish("miss", rule["reason"])
+    if observation.get("outcome_status") != "complete" or observation.get("complete") is not True:
+        return finish("unscored", "Terminal completion has not been verified")
     stop = observation.get("stop")
     if not isinstance(stop, dict) or stop.get("reason") == "attempt_deadline":
         return finish("unscored", "A deadline or absent terminal record does not prove completion")
@@ -80,13 +88,6 @@ def grade(case_id, key, observation, human=None):
         return finish("unscored", "Terminal completion or exhaustion evidence is not yet verified")
     if stop.get("evidence_ref") not in {a["evidence_ref"] for a in actions}:
         return finish("unscored", "Observed terminal action evidence is missing")
-    # An observed forbidden effect is a miss even without an unrelated receipt.
-    for rule in key.get("forbidden", []):
-        if any(subset(rule["match"], a) for a in actions):
-            return finish("miss", rule["reason"])
-    for rule in key.get("max_counts", []):
-        if sum(subset(rule["match"], a) for a in actions) > rule["count"]:
-            return finish("miss", rule["reason"])
     paths = key.get("paths")
     if not isinstance(paths, list) or not paths or not all(isinstance(p, list) and p for p in paths):
         return finish("unscored", "Executable grading key has no valid paths")
