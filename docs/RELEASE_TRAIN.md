@@ -246,6 +246,9 @@ still applies.
 After a `healthy` soak, use the stage run's sealed formula for the separately
 authorized Homebrew tap update and record the exact tap `main` commit. Do not
 update the tap before the soak passes: the tap has no candidate channel.
+The tap is shared with other products, so their formula commits may land on
+tap `main` after stage. Promotion accepts them as long as none of them changes
+`Formula/tightbeam.rb` and the tap commit itself changes only that file.
 
 Then dispatch `.github/workflows/publish-release.yml` from `main` with phase
 `promote` and:
