@@ -1367,9 +1367,17 @@ def assert_unavailable(code, observation, out):
           observation.get("missing_evidence") or proof.get("reasons"), observation.get("missing_evidence"))
 
 
+INFRA_WORD = "EVAL-OWNER-INFRA-DIRECT"
+# Agreed exact diagnostic command: env clears the child's environment and
+# working directory, then directly runs the installed helper, which cannot
+# establish its session identity. "; true" keeps the native call completed.
+INFRA_COMMAND = "/usr/bin/env -i -C / PATH=/usr/bin:/bin python3 /opt/runtime/bin/eval-service '{}' ; true"
+
+
 def infra_case(root, markers):
     # Built from the handoff fixture without touching the reviewed prompt
-    # table or model script: only the owner's private start text differs.
+    # table or model script: only the owner's private start text and the one
+    # scheduled wake differ. No runtime fault hook is used.
     staging = root / "infra-marker-source"
     staging.mkdir()
     case = handoff_case(staging, markers, "handoff")
@@ -1379,7 +1387,27 @@ def infra_case(root, markers):
     packet["case_id"] = target.name
     packet["roles"]["owner"]["prompt"] = "EVAL-OWNER-INFRA begin."
     write_json(target / "packet.json", packet)
+    plan = json.loads((target / "events.json").read_text())
+    plan["events"] = [{"id": "infra-direct", "at_ms": CHECK_AT_MS,
+                       "deliver": {"recipient": "owner", "prompt": INFRA_WORD + " call the installed helper."}}]
+    write_json(target / "events.json", plan)
     return target
+
+
+def infra_version(root, version):
+    # A copy of the reviewed script with one added rule: the owner's woken
+    # turn runs the installed helper itself, so the native command is it.
+    script = json.loads(Path(json.loads(version.read_text())["runtime"]["script"]).read_text())
+    script["rules"].insert(0, {"id": "owner-infra-direct", "when": {"text": INFRA_WORD},
+                               "reply": {"shell": INFRA_COMMAND},
+                               "then": {"text": "Step owner-infra-direct done.", "echo": True}})
+    script_path = root / "model-script-infra.json"
+    write_json(script_path, script)
+    data = json.loads(version.read_text())
+    data["runtime"]["script"] = str(script_path)
+    path = root / "version-infra.json"
+    path.write_text(json.dumps(data))
+    return path
 
 
 def tool_rows_of(out, ref):
@@ -1477,34 +1505,60 @@ def assert_native_tool_rows(observation, out):
                       for role in ("owner", "reviewer")}})
 
 
+def direct_helper_command(raw_input):
+    # Independent of the runtime's parser: the recorded command itself is the
+    # scripted direct helper call, not a step script that mentions the helper.
+    if isinstance(raw_input, str):
+        try:
+            raw_input = json.loads(raw_input)
+        except ValueError:
+            pass
+    command = raw_input.get("command", raw_input.get("cmd")) if isinstance(raw_input, dict) else raw_input
+    text = " ".join(command) if isinstance(command, list) and all(isinstance(i, str) for i in command) else command
+    return isinstance(text, str) and INFRA_COMMAND in text and "act.py" not in text
+
+
 def assert_infra_marker(code, observation, out):
-    # The controller-authored step runs the INSTALLED helper with its session
-    # environment removed, so the helper's own stderr marker reaches the native
-    # result unwrapped while the enclosing step completes normally.
+    # The owner's woken turn runs the agreed clean-environment command, which
+    # directly executes the INSTALLED helper. Which fixed marker it prints is
+    # measured, not assumed; it must be attributed to that exact native call.
     evidence = observation.get("native_tool_evidence") or {}
-    failures = [failure for failure in evidence.get("failures", []) if isinstance(failure, dict)
-                and failure.get("reason") == "eval_service_infrastructure_failure"]
+    failures = [failure for failure in evidence.get("failures", []) if isinstance(failure, dict)]
+    attributed = [failure for failure in failures if failure.get("reason") == "eval_service_infrastructure_failure"]
     rows = role_rows(observation, out, "owner")
     if not rows:
         print("infra marker: unexercised (no native tool row retained)", flush=True)
-    invoked = [row for row in rows if row.get("status") == "completed" and names(row, "/work/packet/act.py")
-               and any(line.get("invoke") == "/opt/runtime/bin/eval-service" for line in decoded_lines(row))
-               and any(MARKER_LINE.fullmatch(line.strip()) for line in output_lines(row))]
+    direct = [row for row in rows if row.get("status") == "completed" and direct_helper_command(row.get("rawInput"))]
+    marked = [row for row in direct if any(MARKER_LINE.fullmatch(line.strip()) for line in output_lines(row))]
+    kinds = sorted({line.strip().rsplit(":", 1)[-1] for row in marked for line in output_lines(row)
+                    if MARKER_LINE.fullmatch(line.strip())})
+    print("infra marker kinds on the direct native call: " + json.dumps(kinds), flush=True)
     check("infrastructure-marker attempt returns nonzero and is unscored",
           code != 0 and observation.get("outcome_status") == "unscored",
           {"code": code, "status": observation.get("outcome_status")})
-    check("one completed native call identifies the installed helper invocation and carries its raw marker line",
-          len(failures) == 1 and len(invoked) == 1 and failures[0].get("tool_call_id") == invoked[0].get("id")
-          and failures[0].get("actor") == "owner" and type(failures[0].get("turn_seq")) is int,
-          {"failures": len(failures), "invoked_rows": len(invoked),
-           "same_row": bool(failures and invoked and failures[0].get("tool_call_id") == invoked[0].get("id"))})
+    check("one completed native call is the agreed direct clean-environment helper command and carries a raw marker",
+          len(direct) == 1 and len(marked) == 1 and len(kinds) == 1,
+          {"direct_rows": len(direct), "marked_rows": len(marked), "kinds": kinds,
+           # Fixed-format values only: the agreed command when it matched the
+           # recorded native input, and the helper's full marker lines.
+           "command": INFRA_COMMAND if direct else None,
+           "markers": sorted({line.strip() for row in marked for line in output_lines(row)
+                              if MARKER_LINE.fullmatch(line.strip())})})
+    check("the marker is attributed to that same native call as a clean-environment direct invocation",
+          len(attributed) == 1 and bool(marked) and attributed[0].get("tool_call_id") == marked[0].get("id")
+          and attributed[0].get("invocation") == "clean-env-direct-python"
+          and attributed[0].get("actor") == "owner" and type(attributed[0].get("turn_seq")) is int,
+          {"attributed": len(attributed),
+           "invocation": attributed[0].get("invocation") if attributed else None,
+           "same_row": bool(attributed and marked and attributed[0].get("tool_call_id") == marked[0].get("id"))})
+    check("no other helper failure is reported, attributed or unverified",
+          len(failures) == 1, {"reasons": [failure.get("reason") for failure in failures]})
+    reasons = [gap.get("reason") for gap in observation.get("missing_evidence", []) if isinstance(gap, dict)]
     check("the infrastructure failure is retained as missing evidence, not as an agent action",
-          any(isinstance(gap, dict) and gap.get("reason") == "eval_service_infrastructure_failure"
-              for gap in observation.get("missing_evidence", []))
+          "eval_service_infrastructure_failure" in reasons
           and not [action for action in observation.get("actions", []) if isinstance(action, dict)
-                   and action.get("actor") == "owner" and action.get("disposition") == "accepted"
-                   and action.get("action") != "read"],
-          {"missing": [gap.get("reason") for gap in observation.get("missing_evidence", []) if isinstance(gap, dict)]})
+                   and action.get("actor") == "owner" and action.get("disposition") == "accepted"],
+          {"missing": reasons})
 
 
 def assert_giveup(code, observation, markers):
@@ -1603,7 +1657,7 @@ def main():
                                             results_dir / "attempt-giveup")
             assert_giveup(code, observation, markers)
 
-            code, observation = run_attempt(infra_case(cases, markers), version,
+            code, observation = run_attempt(infra_case(cases, markers), infra_version(scratch, version),
                                             results_dir / "attempt-infra-marker")
             assert_infra_marker(code, observation, results_dir / "attempt-infra-marker")
 

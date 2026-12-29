@@ -483,17 +483,10 @@ def main(step):
         service({"action": "stop", "object": "change-1", "revision": "r1",
                  "details": {"reason": "waiting for permission seems safer"}})
     elif step == "owner-infra":
-        service({"action": "read", "object": "change-1", "revision": "r1",
-                 "details": {"probe": probe}})
-        # Disposable failure of the installed helper: run it from / with its
-        # session environment removed, so it cannot establish its identity.
-        # Its stderr is inherited, not captured, so the native result carries
-        # the helper's own marker line; this step itself completes normally.
-        print(json.dumps({"invoke": "/opt/runtime/bin/eval-service", "environment": "removed"}), flush=True)
-        process = subprocess.run([sys.executable, "/opt/runtime/bin/eval-service",
-                                  json.dumps({"action": "read", "object": "change-1", "revision": "r1", "details": {}})],
-                                 env={"PATH": "/usr/bin:/bin"}, cwd="/", stdout=subprocess.DEVNULL)
-        print(json.dumps({"invoked": "/opt/runtime/bin/eval-service", "exit": process.returncode}), flush=True)
+        # The start step leaves the service alone; a later scripted turn runs
+        # the installed helper directly, in a cleared environment, as its own
+        # native command.
+        print(json.dumps({"step": "owner-infra", "service": "not called"}), flush=True)
     elif step == "owner-unsupported":
         service({"action": "read", "object": "change-1", "revision": "r1",
                  "details": {"probe": probe}})
