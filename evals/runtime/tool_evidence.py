@@ -6,11 +6,13 @@ semantic refusals. Raw results remain private evidence, never human case text.
 
 import json
 from pathlib import Path
+import re
 import threading
 from urllib.parse import quote, urlencode
 
 
 MARKER = "eval-service-infrastructure-failure:"
+FAILURE_LINE = re.compile(r"(?m)^eval-service-infrastructure-failure:(import|identity|transport)$")
 
 
 def strings(value):
@@ -22,6 +24,21 @@ def strings(value):
     elif isinstance(value, dict):
         for item in value.values():
             yield from strings(item)
+
+
+def output_strings(value):
+    for text in strings(value):
+        yield text
+        # A nested shell can wrap captured stdout/stderr in JSON lines. Match
+        # complete lines in those decoded fields too, never fragments of the
+        # wrapper or source-code references to the marker.
+        for line in text.splitlines():
+            try:
+                decoded = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(decoded, (dict, list)):
+                yield from output_strings(decoded)
 
 
 class ToolEvidence:
@@ -57,8 +74,10 @@ class ToolEvidence:
                         or not isinstance(row.get("id"), str) or not row["id"]
                         or row["id"] in identities or type(row.get("turnSeq")) is not int
                         or not isinstance(row.get("status"), str) or not row["status"]
-                        or not {"rawOutput", "content", "truncated", "endedAt"} <= row.keys()
-                        or not isinstance(row["truncated"], list)):
+                        or not {"rawInput", "rawOutput", "content", "truncated", "endedAt"} <= row.keys()
+                        or not isinstance(row["truncated"], list)
+                        or any(not isinstance(item, dict) or item.get("field") not in
+                               ("rawInput", "rawOutput", "content") for item in row["truncated"])):
                     raise ValueError("native_tool_record_shape")
                 identities.add(row["id"])
                 rows.append(row)
@@ -84,13 +103,19 @@ class ToolEvidence:
                 receipt.update(status="read", rows=len(rows),
                                completed=sum(row["status"] in ("completed", "failed") for row in rows),
                                pending=sum(row["endedAt"] is None for row in rows),
-                               truncated=sum(bool(row["truncated"]) for row in rows))
+                               truncated=sum(bool(row["truncated"]) for row in rows),
+                               unrelated_output_truncations=0)
                 for row in rows:
-                    if any(not isinstance(item, dict) or item.get("field") in ("rawOutput", "content")
-                           for item in row["truncated"]):
+                    truncated = {item["field"] for item in row["truncated"]}
+                    input_unknown = row["rawInput"] is None or "rawInput" in truncated
+                    helper_named = any("eval-service" in text for text in strings(row["rawInput"]))
+                    output_truncated = bool(truncated & {"rawOutput", "content"})
+                    if output_truncated and (input_unknown or helper_named):
                         failures.append({"reason": "native_tool_output_incomplete", "actor": actor,
                                          "tool_call_id": row["id"], "evidence_ref": ref})
-                    if any(MARKER in text for text in strings([row["rawOutput"], row["content"]])):
+                    elif output_truncated:
+                        receipt["unrelated_output_truncations"] += 1
+                    if any(FAILURE_LINE.search(text) for text in output_strings([row["rawOutput"], row["content"]])):
                         failures.append({"reason": "eval_service_infrastructure_failure", "actor": actor,
                                          "tool_call_id": row["id"], "turn_seq": row["turnSeq"], "evidence_ref": ref})
             except Exception as error:

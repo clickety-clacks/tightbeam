@@ -216,10 +216,14 @@ exit code 78 if its native-record import, local identity setup or service
 transport fails. Invalid input and semantic operation refusals retain their
 existing handling. At turn end and again before gateway teardown, the controller
 reads every page of each role's native tool-call collection under its own
-administrator identity. It scans `rawOutput` and `content` for this marker even
-when an enclosing shell reports success. A marker is an unscored
-`eval_service_infrastructure_failure`; unavailable records or truncated output
-are capture gaps. Raw tool results remain private files referenced by
+administrator identity. It scans `rawOutput` and `content` for a complete marker
+line ending in `import`, `identity` or `transport`, including decoded fields in
+nested JSON output, even when an enclosing shell reports success. Reading the
+helper source or quoting a marker fragment does not match. A marker is an
+unscored `eval_service_infrastructure_failure`. Unavailable records are capture
+gaps; truncated output is a gap only when its input is unavailable, truncated,
+or names `eval-service`. Other output truncations are counted separately.
+Raw tool results remain private files referenced by
 `native_tool_evidence`, outside the human case view. Read receipts explicitly
 report empty collections and pending results; an empty collection is not proof
 that the helper worked. The isolated journey must establish that the adapter
