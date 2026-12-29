@@ -20,7 +20,7 @@ def infrastructure_failure(reason):
 
 
 try:
-    from native_records import command_record
+    from native_records import NativeRecordError, command_record
 except Exception:
     infrastructure_failure("import")
 
@@ -67,9 +67,38 @@ def perform(request, actor, actors):
     raise RuntimeError("no local operation supplied for this request")
 
 
-def _submit(actor, envelope):
+def submission_reason(error):
+    """Fixed diagnostic categories only; never return CLI text or request data."""
+    if isinstance(error, NativeRecordError):
+        return "native_record_mismatch"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "cli_timeout"
+    if isinstance(error, RuntimeError):
+        # cli() retains stderr for existing operation semantics. Inspect only
+        # its final JSON envelope here and disclose one known native code.
+        try:
+            value = json.loads(str(error).splitlines()[-1])
+            detail = value.get("error") if isinstance(value, dict) else None
+            if isinstance(detail, dict) and detail.get("code") == "invalid_note":
+                return "invalid_note"
+        except (ValueError, IndexError, RecursionError):
+            pass
+        return "cli_failure"
+    if isinstance(error, json.JSONDecodeError):
+        return "invalid_json"
+    if isinstance(error, (OSError, http.client.HTTPException)):
+        return "io_failure"
+    return "unclassified"
+
+
+def _submit(actor, envelope, diagnostic):
     note = "eval-service:" + json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+    # ensure_ascii is on above, so this character count also matches the
+    # pinned gateway's Unicode length check. It is evidence, not a local gate.
+    diagnostic["note_size"] = "over_2000" if len(note) > 2000 else "within_2000"
+    diagnostic["stage"] = "progress_attest"
     receipt = cli("attest", actor["assignment"], "--kind", "progress", "--note", note)
+    diagnostic["stage"] = "attest_readback"
     attest_id = command_record(receipt, "attest", {"assignmentId": actor["assignment"],
                                 "bySession": actor["session"], "kind": "progress"})["id"]
     # The controller reads this attest from the actual gateway and derives actor
@@ -77,6 +106,7 @@ def _submit(actor, envelope):
     # trusted here. This endpoint cannot execute an arbitrary controller command.
     body = json.dumps({"assignment": actor["assignment"], "attest": attest_id}).encode()
     headers = {"Content-Type": "application/json"}
+    diagnostic["stage"] = "http_setup"
     # Native archetype sandboxes list loopback in NO_PROXY for their own local
     # servers. This endpoint lives outside that sandbox: use its granted proxy
     # explicitly, just as the ordinary gateway CLI does.
@@ -91,7 +121,9 @@ def _submit(actor, envelope):
         connection = http.client.HTTPConnection("127.0.0.1", 18082, timeout=95)
         path = "/request"
     try:
+        diagnostic["stage"] = "http_request"
         connection.request("POST", path, body, headers)
+        diagnostic["stage"] = "http_response"
         response = connection.getresponse()
         return response.status, json.loads(response.read())
     finally:
@@ -99,9 +131,14 @@ def _submit(actor, envelope):
 
 
 def submit(actor, envelope):
+    diagnostic = {"phase": "operation" if envelope.get("phase") == "operation" else "intent",
+                  "stage": "encode", "note_size": "unknown"}
     try:
-        return _submit(actor, envelope)
-    except Exception:
+        return _submit(actor, envelope, diagnostic)
+    except Exception as error:
+        diagnostic["reason"] = submission_reason(error)
+        print("eval-service-submission-diagnostic:" + json.dumps(diagnostic, separators=(",", ":")),
+              file=sys.stderr, flush=True)
         infrastructure_failure("transport")
 
 

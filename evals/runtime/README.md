@@ -248,6 +248,17 @@ that the helper worked. The isolated journey must establish that the adapter
 actually records the helper's results. This mechanism is not a pre-wake sandbox
 self-check and does not establish the cause of an adapter startup failure.
 
+On a submission exception, the helper also emits an
+`eval-service-submission-diagnostic:` JSON line containing only fixed categories:
+intent/operation phase, submission stage, note size (`within_2000`, `over_2000`
+or `unknown`), and failure reason. The pinned gateway caps progress-attest notes
+at 2,000 characters; the diagnostic distinguishes its `invalid_note` error from
+other CLI, receipt and HTTP failures without printing the note or error text.
+It does not reject or shorten a request locally. This line is diagnostic output,
+not invocation authority: it cannot turn a wrapped helper marker into a confirmed
+cause or change scoring. The native call and its existing failure classification
+remain the evidence boundary.
+
 The independent journey's installed-helper failure fixture removes its child
 process environment inside the existing role sandbox. No runtime fault hook is
 installed. Its native result must identify the invocation and the helper's own
