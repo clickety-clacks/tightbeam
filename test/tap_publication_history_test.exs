@@ -92,8 +92,7 @@ defmodule Tightbeam.TapPublicationHistoryTest do
           "base_commit" => %{"sha" => @base},
           "merge_base_commit" => %{"sha" => @base},
           "commits" => Enum.map(commits, &Map.delete(&1, "files")),
-          "files" =>
-            commits |> Enum.flat_map(& &1["files"]) |> Enum.uniq_by(& &1["filename"])
+          "files" => commits |> Enum.flat_map(& &1["files"]) |> Enum.uniq_by(& &1["filename"])
         },
         overrides
       )
