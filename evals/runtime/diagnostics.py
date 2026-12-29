@@ -16,9 +16,9 @@ SECRET_TEXT = re.compile(
 def retain_adapter_stderr(base, destination, control_token, limit=6000):
     """Read only native adapter stderr files, never descriptors or session homes.
 
-    Dropping a partial first line avoids retaining a truncated credential whose
-    identifying prefix fell outside the tail. This is private diagnostic output,
-    not case evidence and not an indication that the adapter started correctly.
+    Redaction precedes tail selection so a secret's identifying prefix cannot
+    be lost at the cutoff. This is private diagnostic output, not case evidence
+    and not an indication that the adapter started correctly.
     """
     chunks = []
     for path in sorted(Path(base).glob("adapter-*.stderr.log")):
@@ -27,13 +27,10 @@ def retain_adapter_stderr(base, destination, control_token, limit=6000):
             metadata = os.fstat(stream.fileno())
             if not stat.S_ISREG(metadata.st_mode):
                 continue
-            start = max(0, metadata.st_size - limit)
-            stream.seek(start)
-            data = stream.read(limit)
-        if start:
-            data = data.split(b"\n", 1)[1] if b"\n" in data else b""
+            data = stream.read()
         text = data.decode("utf-8", errors="replace").replace(control_token, "<redacted>")
-        chunks.append(f"{path.name} (bounded stderr tail, redacted):\n" + SECRET_TEXT.sub("<redacted>", text))
+        text = SECRET_TEXT.sub("<redacted>", text)[-limit:]
+        chunks.append(f"{path.name} (bounded stderr tail, redacted):\n" + text)
     if chunks:
         Path(destination).write_text("\n".join(chunks) + "\n")
     return len(chunks)

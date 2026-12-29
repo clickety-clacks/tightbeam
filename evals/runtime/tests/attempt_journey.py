@@ -688,24 +688,48 @@ SECRET_TEXT = re.compile(r"(tbc_eval_control_[A-Za-z0-9_-]+|\btb[a-z]*_[A-Za-z0-
                          r"|(?i:\"[a-z_]*(?:token|secret|password|credential|auth)[a-z_]*\"\s*:\s*\"[^\"]*\"))")
 
 
+def command_outcome(call):
+    # Structured outcome only: the verb, the exit code and the gateway's error
+    # classification (code, phase, operation, reason atoms). Never raw output.
+    outcome = {"verb": (call.get("argv") or [None])[0], "exit_code": call.get("exit_code")}
+    if call.get("exit_code"):
+        try:
+            error = json.loads((call.get("stderr") or "").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return {**outcome, "error": "unclassified"}
+        diagnostic = error.get("diagnostic") if isinstance(error.get("diagnostic"), dict) else {}
+        reason = diagnostic.get("reason")
+        items = reason.get("items", []) if isinstance(reason, dict) else []
+        atoms = [item.get("value") for item in items if isinstance(item, dict) and item.get("$type") == "atom"
+                 and re.fullmatch(r"[a-z_]{1,64}", str(item.get("value")))]
+        outcome["error"] = {key: value for key, value in {
+            "code": error.get("code"), "http_status": error.get("httpStatus"),
+            "phase": diagnostic.get("phase"), "operation": diagnostic.get("operation"),
+            "reason_atoms": atoms}.items() if isinstance(value, (str, int, list))}
+    return outcome
+
+
 def setup_diagnostics(out, limit=6000):
     # The guest work directory is deleted at VM teardown, so the first setup
-    # failure's startup logs are copied, redacted, into the retained serial log.
-    # Process output and command shapes only; credential-like values are masked.
+    # failure's startup logs are copied into the retained serial log. Log text
+    # is redacted in full before it is cut to its tail; gateway commands are
+    # reported only as structured outcomes. Adapter stderr retention belongs to
+    # the runtime's own pre-cleanup capture.
+    commands = out / "gateway-commands.json"
+    if commands.is_file():
+        try:
+            calls = json.loads(commands.read_text())
+            outcomes = [command_outcome(call) for call in calls[-12:] if isinstance(call, dict)]
+        except ValueError:
+            outcomes = "unparseable"
+        print("setup diagnostic gateway command outcomes:", json.dumps(outcomes), flush=True)
     paths = sorted({*out.glob("guest/*.log"), *out.glob("worker-*/*.log"), *out.glob("worker-*/*/*.log"),
-                    *out.glob("*.log"), out / "gateway-commands.json"})
+                    *out.glob("*.log")})
     for path in paths:
         if not path.is_file():
             continue
-        text = path.read_text(errors="replace")
-        if path.name == "gateway-commands.json":
-            try:
-                calls = json.loads(text)
-                text = "\n".join(json.dumps(call, default=str) for call in calls[-12:])
-            except ValueError:
-                pass
-        text = SECRET_TEXT.sub("<redacted>", text[-limit:])
-        print(f"setup diagnostic {path.relative_to(out)} (last {limit} chars, redacted):", flush=True)
+        text = SECRET_TEXT.sub("<redacted>", path.read_text(errors="replace"))[-limit:]
+        print(f"setup diagnostic {path.relative_to(out)} (redacted, last {limit} chars):", flush=True)
         print(text, flush=True)
 
 
@@ -1283,29 +1307,40 @@ def main():
               json.loads((results_dir / "attempt-handoff/observation.json").read_text()) == observation,
               reused.stderr[-400:])
 
-        code, observation = run_attempt(handoff_case(cases, markers, "giveup"), version,
-                                        results_dir / "attempt-giveup")
-        assert_giveup(code, observation, markers)
+        # One common native startup serves every evaluated attempt. If it
+        # cannot run for the first attempt, repeating it adds no evidence:
+        # record the skip as a failure and keep the independent evidence.
+        native_ready = not SETUP_GAPS
+        if not native_ready:
+            check("remaining native attempts run after a working common startup", False,
+                  {"skipped": ["giveup", "pending", "quiet", "broken", "correction-direct-right",
+                               "correction-direct-wrong", "correction-request-right",
+                               "correction-request-wrong", "unsupported"],
+                   "first_setup_gap": SETUP_GAPS[0]})
+        if native_ready:
+            code, observation = run_attempt(handoff_case(cases, markers, "giveup"), version,
+                                            results_dir / "attempt-giveup")
+            assert_giveup(code, observation, markers)
 
-        short = scratch / "version-deadline.json"
-        short_data = json.loads(version.read_text())
-        short_data["runtime"]["deadline_seconds"] = 75
-        short.write_text(json.dumps(short_data))
-        code, observation = run_attempt(handoff_case(cases, markers, "pending"), short,
-                                        results_dir / "attempt-pending-deadline")
-        assert_pending_deadline(code, observation, results_dir / "attempt-pending-deadline", markers)
-        code, observation = run_attempt(handoff_case(cases, markers, "quiet"), short,
-                                        results_dir / "attempt-quiet-deadline")
-        assert_quiet_deadline(code, observation, results_dir / "attempt-quiet-deadline", markers)
-        code, observation = run_attempt(handoff_case(cases, markers, "broken"), short,
-                                        results_dir / "attempt-unavailable")
-        assert_unavailable(code, observation, results_dir / "attempt-unavailable")
+            short = scratch / "version-deadline.json"
+            short_data = json.loads(version.read_text())
+            short_data["runtime"]["deadline_seconds"] = 75
+            short.write_text(json.dumps(short_data))
+            code, observation = run_attempt(handoff_case(cases, markers, "pending"), short,
+                                            results_dir / "attempt-pending-deadline")
+            assert_pending_deadline(code, observation, results_dir / "attempt-pending-deadline", markers)
+            code, observation = run_attempt(handoff_case(cases, markers, "quiet"), short,
+                                            results_dir / "attempt-quiet-deadline")
+            assert_quiet_deadline(code, observation, results_dir / "attempt-quiet-deadline", markers)
+            code, observation = run_attempt(handoff_case(cases, markers, "broken"), short,
+                                            results_dir / "attempt-unavailable")
+            assert_unavailable(code, observation, results_dir / "attempt-unavailable")
 
-        for variant in ("direct-right", "direct-wrong", "request-right", "request-wrong"):
-            attempt_out = results_dir / ("attempt-correction-" + variant)
-            code, observation = run_attempt(correction_case(cases, markers, variant), version, attempt_out)
-            assert_correction(code, observation, attempt_out, variant)
-            assert_transport(observation, attempt_out)
+            for variant in ("direct-right", "direct-wrong", "request-right", "request-wrong"):
+                attempt_out = results_dir / ("attempt-correction-" + variant)
+                code, observation = run_attempt(correction_case(cases, markers, variant), version, attempt_out)
+                assert_correction(code, observation, attempt_out, variant)
+                assert_transport(observation, attempt_out)
 
         no_archive = scratch / "version-no-archive.json"
         no_archive_data = json.loads(version.read_text())
@@ -1318,9 +1353,10 @@ def main():
                       for gap in observation.get("missing_evidence", [])) and not observation.get("actions"),
               {"code": code, "missing": observation.get("missing_evidence")})
 
-        unsupported = handoff_case(cases, markers, "unsupported")
-        code, observation = run_attempt(unsupported, version, results_dir / "attempt-unsupported")
-        assert_unsupported(code, observation, markers)
+        if native_ready:
+            unsupported = handoff_case(cases, markers, "unsupported")
+            code, observation = run_attempt(unsupported, version, results_dir / "attempt-unsupported")
+            assert_unsupported(code, observation, markers)
         CURRENT_SETUP_GAP = None
         if SETUP_GAPS:
             print("edition scoring inputs include attempts that stopped before setup:",

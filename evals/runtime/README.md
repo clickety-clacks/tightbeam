@@ -367,8 +367,12 @@ On a setup failure, the controller retains bounded, redacted tails of native
 adapter stderr in `guest/adapter-startup.log` or the corresponding worker
 directory before removing disposable state. It reads only adapter stderr files,
 not gateway descriptors or session homes. The journey prints the first failed
-attempt's redacted startup logs and recent command results into its retained
-output. These diagnostics are separate from scored actions. A native
+attempt's redacted startup logs and structured command outcomes into its retained
+output. Log redaction precedes tail selection; raw command output is not printed
+by the diagnostic collector. If the first evaluated attempt fails setup, the
+journey reports the remaining native attempts as unexecuted failures rather than
+repeating the same startup. Independent edition checks and preflight refusals
+still run. These diagnostics are separate from scored actions. A native
 `adapter_unavailable: noproc` response alone identifies a dead adapter, not the
 reason it exited; it does not justify bypassing native placement or sandboxing.
 
