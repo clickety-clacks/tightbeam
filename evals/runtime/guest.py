@@ -186,7 +186,6 @@ supports_websockets = false
         self.witness.stop_binding()
         try:
             if self.process and self.process.poll() is None:
-                self.witness.data.setdefault('termination_started_ns', time.monotonic_ns())
                 self.process.terminate()
                 try:
                     self.process.wait(timeout=max(0, deadline - time.monotonic()))

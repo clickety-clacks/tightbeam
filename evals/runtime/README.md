@@ -462,12 +462,6 @@ a complete JSON object is sufficient, without waiting for EOF. Missing or late
 info cannot spend the native readiness budget. Receipt publication is atomic;
 witness-only I/O failures are reported in `teardown_evidence`, separately from
 genuine process or private-state cleanup errors.
-Each component records `termination_started_ns` immediately before the controller
-first attempts to terminate its still-running owned launcher, and `finished_ns`
-at the end of namespace observation and descriptor cleanup. Both use the
-controller's monotonic clock. A component already ended or never started has no
-termination-start timestamp. These are observation boundaries, not a descendant
-exit timestamp, and do not independently make an unverified receipt succeed.
 The launch receipt identifies the direct bwrap argv0 and required
 `--die-with-parent` mode. Unverified binding/exit receipts use categorical reasons
 such as `no_binding`, `pidfd_unsupported`, `metadata_denied`, `partial_start`,
