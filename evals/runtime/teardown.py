@@ -1,11 +1,18 @@
 """Controller-owned namespace end evidence, separate from case scoring."""
 
 from copy import deepcopy
+import errno
 import json
 import os
 from pathlib import Path
 import select
 import time
+
+
+class WitnessUnavailable(ValueError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
 
 
 def identity(pid):
@@ -28,7 +35,7 @@ class NamespaceWitness:
         self.data = {'component': component, 'scope': 'owned_bwrap_pid_namespace',
                      'launch': 'not_invoked', 'mode': 'default_pid1',
                      'outer_wait': {'status': 'unverified'},
-                     'namespace_init': {'status': 'unverified', 'exit_observed': False},
+                     'namespace_init': {'status': 'unverified', 'reason': 'no_binding', 'exit_observed': False},
                      'cleanup': {'status': 'unverified'}}
 
     def unavailable(self, reason, error=None):
@@ -38,8 +45,12 @@ class NamespaceWitness:
 
     def prepare(self, command):
         # This is evidence eligibility, not a replacement launch policy.
-        eligible = ('--unshare-all' in command and '--as-pid-1' not in command
+        eligible = (Path(command[0]).name == 'bwrap' and '--die-with-parent' in command
+                    and '--unshare-all' in command and '--as-pid-1' not in command
                     and '--pidns' not in command and '--share-pid' not in command)
+        self.data['launcher'] = {'argv0': command[0], 'direct_popen': True,
+                                 'die_with_parent': '--die-with-parent' in command,
+                                 'unshare_all': '--unshare-all' in command}
         self.data['scope_verified'] = eligible
         if not eligible:
             self.unavailable('unsupported_namespace_launch')
@@ -60,12 +71,13 @@ class NamespaceWitness:
         self.process = process
         self.data['launch'] = 'started'
         fd = None
+        phase = 'identity'
         try:
             if os.getpid() != self.controller_pid or not self.data.get('scope_verified'):
-                raise ValueError('controller_or_scope_mismatch')
+                raise WitnessUnavailable('identity_mismatch')
             outer_before = identity(process.pid)
             if outer_before['parent'] != self.controller_pid or process.poll() is not None:
-                raise ValueError('launcher_not_owned_and_live')
+                raise WitnessUnavailable('partial_start')
             chunks = []
             while True:
                 remaining = max(0, deadline - time.monotonic())
@@ -78,28 +90,44 @@ class NamespaceWitness:
             reported = json.loads(b''.join(chunks))
             pid, namespace = reported['child-pid'], reported['pid-namespace']
             if type(pid) is not int or pid <= 0 or type(namespace) is not int or namespace <= 0:
-                raise ValueError('invalid_namespace_identity')
+                raise WitnessUnavailable('no_binding')
             before = identity(pid)
             controller = identity(self.controller_pid)
             if (before['parent'] != process.pid or before['pid_namespace'] != namespace
                     or namespace == controller['pid_namespace'] or before['nspid'][-1] != 1
                     or len(before['nspid']) != len(controller['nspid']) + 1):
-                raise ValueError('namespace_init_binding_mismatch')
+                raise WitnessUnavailable('identity_mismatch')
+            if not hasattr(os, 'pidfd_open'):
+                raise WitnessUnavailable('pidfd_unsupported')
+            phase = 'pidfd_open'
             fd = os.pidfd_open(pid)
+            phase = 'identity'
             after = identity(pid)
             outer_after = identity(process.pid)
             if before != after or outer_before != outer_after or process.poll() is not None:
-                raise ValueError('namespace_identity_changed')
+                raise WitnessUnavailable('identity_mismatch')
             if select.select([fd], [], [], 0)[0]:
-                raise ValueError('namespace_init_already_exited')
+                raise WitnessUnavailable('partial_start')
             self.pidfd, fd = fd, None
             self.data['namespace_init'] = {
                 'status': 'bound', 'source': 'bwrap-info-fd/proc-identity/pidfd',
                 'controller_pid': self.controller_pid, 'outer': outer_after,
                 'identity_before': before, 'identity_after': after,
                 'bound_before_termination': True, 'exit_observed': False}
+        except WitnessUnavailable as error:
+            self.unavailable(error.reason)
+        except PermissionError as error:
+            self.unavailable('metadata_denied', error)
+        except (FileNotFoundError, ProcessLookupError) as error:
+            self.unavailable('partial_start', error)
+        except TimeoutError as error:
+            self.unavailable('timeout', error)
+        except OSError as error:
+            reason = ('pidfd_unsupported' if phase == 'pidfd_open'
+                      and error.errno in (errno.ENOSYS, errno.EINVAL) else 'no_binding')
+            self.unavailable(reason, error)
         except Exception as error:
-            self.unavailable('namespace_binding_unavailable', error)
+            self.unavailable('no_binding', error)
         finally:
             if fd is not None:
                 os.close(fd)
@@ -113,6 +141,8 @@ class NamespaceWitness:
                 code = process.poll()
                 if type(code) is int:
                     self.data['outer_wait'] = {'status': 'ended', 'returncode': code}
+                else:
+                    self.data['outer_wait'] = {'status': 'unverified', 'reason': 'timeout'}
                 if self.pidfd is not None:
                     poller = select.poll()
                     poller.register(self.pidfd, select.POLLIN)
@@ -120,8 +150,10 @@ class NamespaceWitness:
                     ended = any(fd == self.pidfd and flags & select.POLLIN for fd, flags in events)
                     self.data['namespace_init'].update(status='ended' if ended else 'unverified',
                                                        exit_observed=ended)
+                    if not ended:
+                        self.data['namespace_init']['reason'] = 'timeout'
             elif self.data['launch'] not in ('not_invoked', 'spawn_failed_clean'):
-                self.unavailable('owned_process_handle_unavailable')
+                self.unavailable('partial_start')
         except Exception as error:
             self.unavailable('namespace_exit_unavailable', error)
         finally:

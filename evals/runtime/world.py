@@ -47,9 +47,16 @@ class World:
         self.journal = self.evidence_dir / "actions.jsonl"
         self.journal.touch(exist_ok=False)
         self.operation_journal = self.evidence_dir / "operation-evidence.jsonl"
-        self.operation_journal.touch(exist_ok=False)
         self.operation_rows = 0
         self.operation_journal_failed = False
+        try:
+            self.operation_journal.touch(exist_ok=False)
+        except OSError as error:
+            # Optional diagnostics must not prevent the semantic world from
+            # initializing. Their absence remains explicit capture uncertainty.
+            self.operation_journal_failed = True
+            self.missing_evidence.append({"reason": "operation_evidence_unavailable",
+                                          "error_kind": type(error).__name__})
         self._validate()
         self.worker = threading.Thread(target=self._clock, name="case-clock", daemon=True)
 

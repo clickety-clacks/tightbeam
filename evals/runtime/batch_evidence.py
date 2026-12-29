@@ -5,7 +5,7 @@ import re
 
 BATCH_STATES = {"open", "sealed", "delivery_pending", "delivered", "delivery_failed", "canceled"}
 MEMBER_STATES = {"active", "included", "canceled"}
-BATCH_HINT = re.compile(r"\bbatchId=(nb_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=\s|$)")
+BATCH_HINT = re.compile(r"(?m)^batchId=(nb_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) wake (w_nb_[0-9a-f]{64})(?=\s|$)")
 
 
 class BatchEvidenceUnavailable(ValueError):
@@ -132,10 +132,17 @@ def collect(gateway, snapshot, session):
     if not unresolved:
         return [], []
     hints = set()
-    for row in [*snapshot["turns"], *snapshot["wakes"]]:
+    for row in snapshot["turns"]:
+        if (row.get("triggerSource") != "batch" or row.get("sessionKey") != session
+                or row.get("status") != "delivered" or row.get("endedAt") is None or row.get("error")):
+            continue
         prompt = row.get("prompt")
         if isinstance(prompt, str):
-            hints.update(BATCH_HINT.findall(prompt))
+            # The native carrier header is a lookup hint only. Ignore ordinary
+            # source text, quoted later headers and headers naming another wake.
+            header = BATCH_HINT.search("\n".join(prompt.splitlines()[:2]))
+            if header is not None and header.group(2) == row.get("wakeId"):
+                hints.add(header.group(1))
     links, sources_read, failures = {}, {}, []
     for batch_id in sorted(hints):
         try:

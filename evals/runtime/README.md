@@ -407,6 +407,8 @@ was canceled. No score relies on silence from a still-running operation.
 Logical freeze and the in-memory overlap gap precede optional diagnostic I/O.
 If that sidecar cannot be written, `operation_evidence_unavailable` is retained
 and the world remains frozen; later writes cannot erase the overlap finding.
+Failure to create the optional sidecar at startup is likewise retained without
+aborting World initialization; the semantic action journal is still required.
 Native capture failures remain unscored, including late helper failures whose
 ordering or cause cannot be independently established. Invalid agent input is recorded as a refusal and
 can be corrected by the agent; it is not missing infrastructure evidence. An
@@ -436,6 +438,8 @@ establish a positive link. Competing active memberships, conflicting reads or mi
 delivery indeterminate. Prompt batch IDs are lookup hints only. Raw inspect
 responses are never retained: prompts, payloads, envelopes and tokens are omitted
 before the typed evidence enters `quiescence.json` and the embedded observation.
+Lookup hints are taken only from the first two lines of an ended native batch
+carrier's prompt, with its header wake ID matching that turn in the same session.
 The existing transport, callback, generation and action-prefix fences still apply.
 
 The controller writes `teardown-witness.json` separately from case scoring.
@@ -450,6 +454,10 @@ failure state; an interrupted launch is unverified. Process end and cleanup are
 separate facts. Any unknown makes this witness unverified without changing the
 case outcome. The isolated journey must still validate actual descendant
 lifetime on the allocation's kernel, including partial-start and negative cases.
+The launch receipt identifies the direct bwrap argv0 and required
+`--die-with-parent` mode. Unverified binding/exit receipts use categorical reasons
+such as `no_binding`, `pidfd_unsupported`, `metadata_denied`, `partial_start`,
+`identity_mismatch` or `timeout`, without retaining native error text.
 The test-only producer index records actual subprocess return codes before
 parsing outputs and requires these witnesses before admitting original samples
 to the results integration leg; it never infers teardown from `complete`.
