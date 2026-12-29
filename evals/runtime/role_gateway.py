@@ -135,6 +135,9 @@ class RoleGateway:
         self.condition = threading.Condition()
         self.active = self.generation = 0
         self.frozen = False
+        self.closure_stop_sequence = None
+        self.closure_requests = []
+        self.closure_unavailable = False
         self.on_refusal = None
         self.failures = []
         self.bindings = {}
@@ -255,7 +258,25 @@ class RoleGateway:
                         boundary.active += 1
                         boundary.generation += 1
                 if frozen:
-                    self.respond(410, {"error": {"code": "eval_boundary_closed", "message": "attempt is frozen"}})
+                    # Observe only already-proven credentials on this listener.
+                    # Do not read the body, authorize new scope or forward after
+                    # freeze. Failure to observe must not change the refusal.
+                    receipt = None
+                    try:
+                        receipt = boundary.closed_request(name, self.command, self.path,
+                            self.headers.get_all("Authorization", []),
+                            self.headers.get_all("x-tightbeam-cli-version", []))
+                    except Exception:
+                        boundary.closure_unavailable = True
+                    sent = False
+                    try:
+                        self.respond(410, {"error": {"code": "eval_boundary_closed", "message": "attempt is frozen"}})
+                        sent = True
+                    finally:
+                        try:
+                            boundary.closed_response(receipt, sent)
+                        except Exception:
+                            boundary.closure_unavailable = True
                     return
                 rule, status = "eval-boundary-request-shape", 400
                 authorization = []
@@ -395,8 +416,43 @@ class RoleGateway:
                 raise RuntimeError("role_gateway_binding_evidence_mismatch")
             return {"policy": dict(self.policy), "bindings": bindings}
 
-    def freeze(self):
+    def closed_request(self, name, method, path, authorization, cli_versions):
+        """Diagnostic only: no request body, credential or native tool claim."""
         with self.condition:
+            binding = self.bindings.get(name)
+            bound = (len(authorization) == 1 and binding is not None and hmac.compare_digest(
+                binding["fingerprint"], hashlib.sha256(authorization[0].encode()).hexdigest()))
+            row = {"sequence": len(self.closure_requests) + 2, "after_freeze": self.frozen,
+                   "listener_role": name, "credential_bound": bound,
+                   "cli_version_matched": cli_versions == [CLI_VERSION],
+                   "method": method if method in ("GET", "POST") else "other",
+                   "route": "version" if path == "/version" else "dispatch" if path == "/agent/dispatch" else "other",
+                   "status": 410, "reason": "eval_boundary_closed", "response": "pending"}
+            self.closure_requests.append(row)
+            return row
+
+    def closed_response(self, receipt, sent):
+        with self.condition:
+            if receipt is None:
+                self.closure_unavailable = True
+            else:
+                receipt["response"] = "write_returned" if sent else "write_failed"
+
+    def closure_snapshot(self):
+        with self.condition:
+            return {"schema_version": 1, "source": "controller role gateway closure observation",
+                    "diagnostic_only": True, "scoring_eligible": False,
+                    "coverage": "observed_requests_only",
+                    "status": "unverified" if self.closure_unavailable or any(
+                        row["response"] != "write_returned" for row in self.closure_requests) else "recorded",
+                    "freeze": {"sequence": 1 if self.frozen else None,
+                               "stop_sequence": self.closure_stop_sequence},
+                    "requests": [dict(row) for row in self.closure_requests]}
+
+    def freeze(self, stop_sequence=None):
+        with self.condition:
+            if not self.frozen:
+                self.closure_stop_sequence = stop_sequence if type(stop_sequence) is int and stop_sequence > 0 else None
             self.frozen = True
 
     def close(self):

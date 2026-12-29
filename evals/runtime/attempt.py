@@ -291,7 +291,7 @@ def run(case_dir, version_path, mode, output):
         # is retained separately and cannot change the frozen model outcome.
         observation["cleanup_evidence"] = []
         if role_gateway:
-            role_gateway.freeze()
+            role_gateway.freeze(observation.get("stop", {}).get("sequence"))
         if world:
             world.freeze()
         if review_service:
@@ -352,6 +352,16 @@ def run(case_dir, version_path, mode, output):
                 if component is guest or component in workers:
                     component.witness.data["cleanup"] = {"status": "unverified", "error_kind": type(error).__name__}
                 observation["cleanup_evidence"].append({"reason": "cleanup_failed", "detail": str(error)})
+        if role_gateway:
+            # Keep post-freeze transport observations separate from semantic
+            # actions and capture failures. They cannot exempt a tool marker.
+            try:
+                closure = role_gateway.closure_snapshot()
+                (output / "role-gateway-closure.json").write_text(json.dumps(closure, indent=2) + "\n")
+                observation["role_gateway_closure"] = closure
+            except Exception:
+                observation["role_gateway_closure"] = {"schema_version": 1, "diagnostic_only": True,
+                    "scoring_eligible": False, "status": "unverified", "reason": "closure_evidence_unavailable"}
         if temporary:
             try:
                 temporary.cleanup()

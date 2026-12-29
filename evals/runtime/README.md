@@ -444,6 +444,20 @@ header. The ended carrier's header wake ID must match that turn in the same
 session; headers in later text are ignored.
 The existing transport, callback, generation and action-prefix fences still apply.
 
+The controller also retains `role-gateway-closure.json` and the same diagnostic
+under `observation.role_gateway_closure`. It records requests observed after
+the role facade froze, whether their credentials match an already established
+listener binding, fixed method/route categories, and whether writing the existing
+410 refusal returned or failed. It never reads the request body or retains
+credentials. The optional stop sequence is captured only at the first facade
+freeze; it stays null when that freeze preceded the stop record. Sequence numbers
+order these local observations, not native tool calls. `recorded` describes only
+the observed requests: it does not establish complete capture, client receipt,
+or attribution to a particular helper call. Missing or pending observations remain
+unverified. Diagnostic publication failure cannot change cleanup or case scoring.
+The deliberate post-stop read and all existing native marker/capture checks remain;
+this diagnostic cannot exempt a marker or forward a request after freeze.
+
 The controller writes `teardown-witness.json` separately from case scoring.
 Its `sample_id` binds the receipt to that attempt directory. A typed top-level
 reason accompanies `succeeded` or `unverified`.
