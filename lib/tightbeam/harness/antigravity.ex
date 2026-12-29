@@ -360,7 +360,10 @@ defmodule Tightbeam.Harness.Antigravity do
   @token_file Path.join([".gemini", "antigravity-cli", "antigravity-oauth-token"])
   # The CLI keeps every session's conversations side by side in here, so a
   # sandboxed session has a folder of its own.
-  @conversations Enum.map(["conversations", "brain"], &Path.join([".gemini", "antigravity-cli", &1]))
+  @conversations Enum.map(
+                   ["conversations", "brain"],
+                   &Path.join([".gemini", "antigravity-cli", &1])
+                 )
 
   defp signed_in?(target, home),
     do: Tightbeam.Homes.credential_ready?(target, home, [@token_file])
@@ -702,6 +705,11 @@ defmodule Tightbeam.Harness.Antigravity do
 
   @relative_duration "(?:\\d+(?:\\.\\d+)?(?:ms|[dhms])(?![a-z])(?:[ \\t]+(?=\\d))?)+(?![a-z0-9]|[ \\t]+\\d|\\.\\d)"
   @quota_warning_notice ~r/\A⚠\x{FE0F}?[ \t]+Individual quota reached(?:[.!]?(?:[ \t]+Please upgrade your subscription to increase your limits[.!]?)?(?:[ \t]+Resets in[ \t]+#{@relative_duration}[.!]?)?|[.!][ \t]+[^\r\n]+?[ \t]+Resets in[ \t]+#{@relative_duration}[.!]?)\z/iu
+  # `agy acp` reports an agent executor failure as the whole assistant message:
+  # a warning line and, after retries, one "Output retries exhausted" line, with
+  # stopReason "end_turn" and no other output. Anchoring on the whole message
+  # keeps replies that quote or discuss the phrase.
+  @executor_error_notice ~r/\A⚠\x{FE0F}?[ \t]+agent executor error:[ \t]+generating and executing:[ \t]+[^\r\n]+(?:\r?\n[ \t]*Output retries exhausted after \d+ attempts[.!]?)?\z/u
   @relative_reset ~r/\bresets[ \t]+in[ \t]+(?<duration>#{@relative_duration})/i
   @duration_segment ~r/(\d+(?:\.\d+)?)(ms|[dhms])/i
 
@@ -714,16 +722,23 @@ defmodule Tightbeam.Harness.Antigravity do
       when is_binary(text) do
     trimmed = String.trim(text)
 
-    if Regex.match?(@quota_warning_notice, trimmed) do
-      {:error,
-       %{
-         "code" => -32_000,
-         "message" => trimmed,
-         "data" => %{
-           "errorKind" => "rate_limit",
-           "reason" => "RESOURCE_EXHAUSTED"
-         }
-       }}
+    cond do
+      Regex.match?(@quota_warning_notice, trimmed) ->
+        {:error,
+         %{
+           "code" => -32_000,
+           "message" => trimmed,
+           "data" => %{
+             "errorKind" => "rate_limit",
+             "reason" => "RESOURCE_EXHAUSTED"
+           }
+         }}
+
+      Regex.match?(@executor_error_notice, trimmed) ->
+        {:error, %{"code" => -32_000, "message" => trimmed}}
+
+      true ->
+        nil
     end
   end
 
