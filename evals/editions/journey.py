@@ -233,7 +233,7 @@ class Attempt:
     """One disposable attempt: real World plus the runtime's real Workflow.perform behind a stand-in gateway."""
 
     def __init__(self, case, plan, packet, directory, delivery="deliver", fault=None):
-        self.case, self.packet = case, packet
+        self.case, self.packet, self.delivery = case, packet, delivery
         self.n, self.last_request = 0, None
         self.released, self.gate = threading.Event(), threading.Event()
         roles = list(packet["roles"])
@@ -346,9 +346,12 @@ class Attempt:
         quiescent: World.freeze('observed_exhaustion') plus a synthetic full readback.
         pending/indeterminate: stop kind=incomplete, complete=false, no capture gap added.
         """
-        deadline = time.monotonic() + 5
-        while self.world.pending_handoffs and time.monotonic() < deadline and self.world.stop is None:
-            time.sleep(0.02)
+        # Drain on the World's own condition: the delivery thread notifies it when each accepted
+        # handoff's recipient readback is journaled or fails. Held or still-gated deliveries are
+        # deliberately pending and are not drained.
+        if self.delivery != "hold" and (self.delivery != "gate" or self.gate.is_set()):
+            check(wait_handoffs(self), f"{self.case}: accepted handoff readback still pending after the "
+                                       f"{HANDOFF_HANG_GUARD:.0f} s hang guard ({sorted(self.world.pending_handoffs)})")
         proof = None
         if self.world.stop is None and not self.world.missing_evidence:
             if self.world.pending_handoffs:
@@ -477,12 +480,26 @@ def check_known_gap(g, case, obs, reason, label, request):
     MISSING_COVERAGE.append(dict(case=case, item=label, gap=list(reason), graded="unscored"))
 
 
-def settle(att, timeout=5.0):
+HANDOFF_HANG_GUARD = 120.0  # hang guard only; readiness is the World condition, never elapsed time
+
+
+def wait_handoffs(att, limit=HANDOFF_HANG_GUARD):
+    """Block on the World condition until no accepted handoff awaits its recipient readback
+    (or the attempt stopped or froze). Returns False only if the hang guard expired."""
+    w = att.world
+    deadline = time.monotonic() + limit
+    with w.condition:
+        while w.pending_handoffs and w.stop is None and not w.frozen and not w.closed:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            w.condition.wait(left)
+        return True
+
+
+def settle(att):
     """Wait for every accepted handoff's real recipient delivery before the next key step."""
-    deadline = time.monotonic() + timeout
-    while att.world.pending_handoffs and att.world.stop is None and time.monotonic() < deadline:
-        time.sleep(0.02)
-    return not att.world.pending_handoffs
+    return wait_handoffs(att) and not att.world.pending_handoffs
 
 
 def drive(att, steps, wait_delivery=True):
