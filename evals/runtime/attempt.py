@@ -51,19 +51,12 @@ def run(case_dir, version_path, mode, output):
     role_gateway = None
     review_service = None
     tool_evidence = None
-    fault_worker = None
     try:
         packet, plan, version = read(Path(case_dir) / "packet.json"), read(Path(case_dir) / "events.json"), read(version_path)
         observation["case_id"] = packet["case_id"]
         runtime = version["runtime"]
         if mode != "scripted":
             raise MissingResponse("approved_real_inference_relay_unavailable")
-        helper_fault = packet.get("helper_fault")
-        if helper_fault is not None:
-            if (not isinstance(helper_fault, dict) or set(helper_fault) != {"role", "kind"}
-                    or helper_fault.get("kind") != "transport" or helper_fault.get("role") not in packet["roles"]):
-                raise MissingResponse("unsupported_helper_fault_fixture")
-            observation["helper_fault"] = {**helper_fault, "prepared": False, "scoring_eligible": False}
         if runtime.get("harness", "codex") != "codex":
             raise MissingResponse("unsupported_harness")
         if not runtime.get("package_archive"):
@@ -110,13 +103,8 @@ def run(case_dir, version_path, mode, output):
         shutil.copytree(staged, guest.work / "packet")
         for index, name in enumerate(packet["roles"]):
             worker = Worker(output / f"worker-{index}", runtime["package"], runtime["template"],
-                            Path(__file__).parent, channels, roles[name]["model"], index, guest,
-                            helper_fault=bool(helper_fault and helper_fault["role"] == name))
+                            Path(__file__).parent, channels, roles[name]["model"], index, guest)
             workers.append(worker)
-            if helper_fault and helper_fault["role"] == name:
-                fault_worker = worker
-                observation["helper_fault"].update(prepared=True, worker=worker.name,
-                                                  mechanism="controller-closes-role-service-channel")
             shutil.copytree(staged, worker.work / "packet")
         guest.remote_workers = workers
         (guest.work / "remote-hosts.json").write_text(json.dumps(
@@ -291,12 +279,6 @@ def run(case_dir, version_path, mode, output):
         # Freeze the experiment before stopping any transport. Teardown evidence
         # is retained separately and cannot change the frozen model outcome.
         observation["cleanup_evidence"] = []
-        if observation.get("helper_fault"):
-            observation["helper_fault"]["closed_connections"] = (fault_worker.service_link.closed_connections
-                                                                  if fault_worker else 0)
-            # Deliberately damaged fixtures are diagnostic-only, regardless of
-            # whether their expected failure marker was successfully captured.
-            observation["missing_evidence"].append({"reason": "controller_prepared_helper_fault"})
         if role_gateway:
             role_gateway.freeze()
         if world:

@@ -17,8 +17,7 @@ from inside import pump
 
 class Channel:
     def __init__(self, path, upstream):
-        self.upstream = str(upstream) if upstream is not None else None
-        self.closed_connections = 0
+        self.upstream = str(upstream)
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(str(path))
         self.listener.listen()
@@ -30,12 +29,6 @@ class Channel:
                 client, _ = self.listener.accept()
             except OSError:
                 return
-            if self.upstream is None:
-                # Explicit controller-prepared test fault. The installed role
-                # helper sees a closed transport; no request reaches service.
-                self.closed_connections += 1
-                client.close()
-                continue
             upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 upstream.connect(self.upstream)
@@ -51,7 +44,7 @@ class Channel:
 
 
 class Worker(Guest):
-    def __init__(self, root, package, template, runtime_dir, channels, model, index, controller, helper_fault=False):
+    def __init__(self, root, package, template, runtime_dir, channels, model, index, controller):
         self.index, self.name = index, f"eval-worker-{index}"
         channels = Path(channels) / self.name
         channels.mkdir()
@@ -59,13 +52,8 @@ class Worker(Guest):
         (self.base / "homes/eval").rename(self.base / "homes" / self.name)
         self.control = self.root / "control"
         self.control.mkdir(mode=0o700)
-        self.links = []
-        for name, upstream in (("inference", "inference"), ("service", "service"), ("control", "gateway")):
-            target = None if helper_fault and name == "service" else controller.channels / (upstream + ".sock")
-            link = Channel(channels / (name + ".sock"), target)
-            self.links.append(link)
-            if name == "service":
-                self.service_link = link
+        self.links = [Channel(channels / (name + ".sock"), controller.channels / (upstream + ".sock"))
+                      for name, upstream in (("inference", "inference"), ("service", "service"), ("control", "gateway"))]
         ssh_dir = controller.work / "home/.ssh"
         ssh_dir.mkdir(mode=0o700, exist_ok=True)
         client_key = ssh_dir / (self.name + ".key")

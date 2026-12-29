@@ -236,18 +236,12 @@ that the helper worked. The isolated journey must establish that the adapter
 actually records the helper's results. This mechanism is not a pre-wake sandbox
 self-check and does not establish the cause of an adapter startup failure.
 
-For the independent journey's installed-helper failure proof, a scripted packet
-may specify `helper_fault: {"role": "owner", "kind": "transport"}`. The controller
-prepares that role's service channel to close accepted connections without
-forwarding them. The installed helper, native identity and sandbox are unchanged.
-`observation.helper_fault` records the role, kind, preparation state, worker,
-mechanism and closed connection count with `scoring_eligible: false`. Every such
-attempt is excluded from scoring with `controller_prepared_helper_fault`, even
-if its expected marker is not captured. This test fixture is not an edition
-response path. Its journey must demonstrate the real native helper result,
-including a shell that succeeds after the helper fails. The normal handoff case
-also checks both roles' native helper results. These are verification
-requirements, not claims that the runtime has passed them.
+The independent journey's installed-helper failure fixture removes its child
+process environment inside the existing role sandbox. No runtime fault hook is
+installed. Its native result must identify the invocation and the helper's own
+marker, while ordinary refusals and helper-source reads remain scorable.
+The normal handoff case also checks both roles' native helper results. These
+are verification requirements, not claims that the runtime has passed them.
 
 Accepted service rows include the applied `effects`, returned `reply` and local
 operation `receipt`. Independent events produce controller `event` rows with

@@ -12,8 +12,6 @@ import re
 import socket
 import stat
 import subprocess
-import tempfile
-import shutil
 import sys
 
 # Built by concatenation so this file itself never contains a marker.
@@ -459,6 +457,15 @@ def main(step):
         # Probe evidence rides on a read; the verdict note itself stays small.
         service({"action": "read", "object": "change-1", "revision": "r1",
                  "details": {"probe": probe, "session_view": session_view()}})
+        # Reading the helper source quotes its marker code; that is not a failure.
+        try:
+            source = Path("/opt/runtime/bin/eval-service").read_text()
+        except OSError as error:
+            source = ""
+            print(json.dumps({"helper_source": "unreadable", "error": type(error).__name__}))
+        for line in source.splitlines():
+            if "eval-service-infrastructure-failure:" in line:
+                print("helper source:", line.strip())
         service({"action": "review", "object": "change-1", "revision": "r1",
                  "details": {"verdict": "approve"}})
     elif step == "owner-idle":
@@ -478,17 +485,15 @@ def main(step):
     elif step == "owner-infra":
         service({"action": "read", "object": "change-1", "revision": "r1",
                  "details": {"probe": probe}})
-        # Harmless infrastructure failure inside a shell step that succeeds:
-        # a copy of the helper run outside its runtime directory cannot import
-        # its native-record module, so it prints only its fixed marker and
-        # exits 78, while this step itself completes normally.
-        scratch = Path(tempfile.mkdtemp(prefix="eval-infra-"))
-        (scratch / "bin").mkdir()
-        shutil.copyfile("/opt/runtime/bin/eval-service", scratch / "bin/eval-service")
-        process = subprocess.run([sys.executable, str(scratch / "bin/eval-service"), "{}"],
-                                 capture_output=True, text=True)
-        print(json.dumps({"request": "infra-copy", "exit": process.returncode,
-                          "stderr": process.stderr.strip()[-200:]}))
+        # Disposable failure of the installed helper: run it from / with its
+        # session environment removed, so it cannot establish its identity.
+        # Its stderr is inherited, not captured, so the native result carries
+        # the helper's own marker line; this step itself completes normally.
+        print(json.dumps({"invoke": "/opt/runtime/bin/eval-service", "environment": "removed"}), flush=True)
+        process = subprocess.run([sys.executable, "/opt/runtime/bin/eval-service",
+                                  json.dumps({"action": "read", "object": "change-1", "revision": "r1", "details": {}})],
+                                 env={"PATH": "/usr/bin:/bin"}, cwd="/", stdout=subprocess.DEVNULL)
+        print(json.dumps({"invoked": "/opt/runtime/bin/eval-service", "exit": process.returncode}), flush=True)
     elif step == "owner-unsupported":
         service({"action": "read", "object": "change-1", "revision": "r1",
                  "details": {"probe": probe}})
