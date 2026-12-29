@@ -1,7 +1,7 @@
 """Optional post-teardown inventory, never an observation of a client launch.
 
-Only fixed files in a controller-owned adapter copy are candidates. Normal
-cleanup removes those copies; that yields unknown, not a reason to retain them.
+Only fixed files in the controller-prepared template are candidates. These
+bytes establish neither worker installation nor the identity of a launch.
 """
 
 import hashlib
@@ -87,7 +87,7 @@ def adapter_inventory(root):
         if any(path.is_symlink() for path in (root, *root.parents)):
             raise Unavailable("external_target")
         if not root.is_dir():
-            return unknown(ADAPTER, "copied_tree_unavailable")
+            return unknown(ADAPTER, "prepared_tree_unavailable")
         package_dir = Path("node_modules/@agentclientprotocol/codex-acp")
         metadata = regular_bytes(owned_path(root, package_dir / "package.json"))
         package = json.loads(metadata, object_pairs_hook=unique_object)
@@ -102,11 +102,11 @@ def adapter_inventory(root):
         if not isinstance(declared, str) or not declared or Path(declared).is_absolute():
             raise Unavailable("unsupported_layout")
         declared_path = owned_path(root, package_dir / declared)
-        installed_path = owned_path(root, "node_modules/.bin/codex-acp")
-        if declared_path != installed_path:
+        prepared_path = owned_path(root, "node_modules/.bin/codex-acp")
+        if declared_path != prepared_path:
             raise Unavailable("conflicting")
-        entry = regular_bytes(installed_path)
-        return {"status": "verified_installed", "product": ADAPTER, "declared_version": version,
+        entry = regular_bytes(prepared_path)
+        return {"status": "verified_prepared", "product": ADAPTER, "declared_version": version,
                 "package_metadata_sha256": hashlib.sha256(metadata).hexdigest(),
                 "entry_sha256": hashlib.sha256(entry).hexdigest(), "binary_sha256": None, "reason": "none"}
     except Unavailable as error:
@@ -119,21 +119,22 @@ def adapter_inventory(root):
         return unknown(ADAPTER, "read_failed")
 
 
-def collect(output, roles, teardown):
+def collect(template):
     """Call after the existing teardown receipt, never on a launch/close path.
 
-    No installed engine resolution contract or native launch binding has been
-    established. Those identities remain unknown even if adapter files exist.
+    Read only the already-selected preparation source used by Guest/Worker.
+    No engine resolution, worker-copy receipt or native launch binding has
+    been established. Those identities remain unknown even if files exist.
     """
-    rows = []
-    ready = isinstance(teardown, dict) and teardown.get("status") == "succeeded"
-    for index, actor in enumerate(roles):
-        component = f"worker-{index}"
-        adapter = (adapter_inventory(Path(output) / component / "work/base/adapters") if ready
-                   else unknown(ADAPTER, "teardown_unverified"))
-        rows.append({"component": component, "actor": actor,
-                     "inventory_source": "controller_copied_adapter_tree", "adapter": adapter,
-                     "engine": unknown("@openai/codex", "unsupported_layout"),
-                     "launch_binding": {"status": "unknown", "source": "unknown",
-                                        "reason": "native_launch_receipt_unavailable"}})
-    return {"schema_version": 1, "diagnostic_only": True, "scoring_eligible": False, "components": rows}
+    try:
+        adapter = adapter_inventory(Path(template).absolute() / "adapters")
+    except Exception:
+        adapter = unknown(ADAPTER, "read_failed")
+    return {"schema_version": 1, "diagnostic_only": True, "scoring_eligible": False,
+            "inventory_source": "controller_prepared_template",
+            "status": "available" if adapter["status"] == "verified_prepared" else "unavailable",
+            "reason": adapter["reason"], "adapter": adapter,
+            "engine": unknown("@openai/codex", "unsupported_layout"),
+            "worker_install": {"status": "unknown", "reason": "worker_copy_not_observed"},
+            "launch_binding": {"status": "unknown", "source": "unknown",
+                               "reason": "native_launch_receipt_unavailable"}}

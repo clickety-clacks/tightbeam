@@ -55,7 +55,6 @@ def run(case_dir, version_path, mode, output):
     tool_evidence = None
     filesystem_evidence = None
     teardown_components = {}
-    teardown_receipt = None
     try:
         packet, plan, version = read(Path(case_dir) / "packet.json"), read(Path(case_dir) / "events.json"), read(version_path)
         observation["case_id"] = packet["case_id"]
@@ -414,7 +413,7 @@ def run(case_dir, version_path, mode, output):
                 witness.data["cleanup"]["status"] = "unverified"
         try:
             output.mkdir(parents=True, exist_ok=True)
-            teardown_receipt = write_teardown_receipt(output, teardown_components, not observation["cleanup_evidence"])
+            write_teardown_receipt(output, teardown_components, not observation["cleanup_evidence"])
         except Exception as error:
             observation["teardown_evidence"] = {"status": "unverified", "reason": "witness_io_unavailable",
                                                  "error_kind": type(error).__name__}
@@ -433,13 +432,13 @@ def run(case_dir, version_path, mode, output):
             try:
                 model_requests = [json.loads(line) for line in requests_path.read_text().splitlines()]
                 # Optional inventory is after every close, private-path cleanup
-                # and witness publication. Copies normally no longer exist;
-                # never retain them or move cleanup for this diagnostic.
+                # and witness publication. Only the prepared template is read;
+                # worker copies stay deleted and cleanup is never moved.
                 if any(isinstance(row, dict) and isinstance(row.get("tool_evidence"), dict)
                        for row in model_requests):
                     try:
                         from client_inventory import collect
-                        inventory = collect(output, packet["roles"], teardown_receipt)
+                        inventory = collect(runtime["template"])
                         (output / "client-inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
                     except Exception:
                         # Publication and observation failures cannot change

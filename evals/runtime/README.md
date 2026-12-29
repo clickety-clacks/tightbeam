@@ -9,11 +9,12 @@ diagnostics distinguish the advertised function/custom input format and fixed
 parameter types. They do not prove callability, wait bounds beyond explicit
 declarations, or continuation support. Existing capability views stay separate.
 After cleanup and teardown evidence, the controller may write
-`client-inventory.json` from fixed regular files in its copied adapter trees.
-Normal cleanup deletes those trees, so their inventory is unavailable; cleanup
-is not delayed or changed to obtain it. Declared package versions and file hashes
-never establish an actual launch. Engine resolution and launch binding remain
-unknown. The sidecar is diagnostic only, outside results retention and scoring;
+`client-inventory.json` from fixed regular files in the controller-prepared
+template adapters tree. Missing or invalid sources are unavailable. Worker
+copies stay deleted; cleanup is not delayed or changed to obtain inventory.
+Declared package versions and file hashes identify prepared bytes only. Worker
+installation, engine resolution and actual launch binding remain unknown.
+The sidecar is diagnostic only, outside results retention and scoring;
 missing or unreadable diagnostics do not alter the attempt. No result-envelope
 or native completion inference is added.
 
