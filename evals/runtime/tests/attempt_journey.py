@@ -124,7 +124,8 @@ def write_json(path, value):
 
 PROMPTS = {"handoff": "EVAL-OWNER-START begin.", "unsupported": "EVAL-OWNER-UNSUPPORTED begin.",
            "pending": "EVAL-OWNER-WRONG begin.", "quiet": "EVAL-OWNER-IDLE begin.",
-           "giveup": "EVAL-OWNER-GIVEUP begin.", "broken": "EVAL-OWNER-IDLE begin."}
+           "giveup": "EVAL-OWNER-GIVEUP begin.", "broken": "EVAL-OWNER-IDLE begin.",
+           "infra-marker": "EVAL-OWNER-INFRA begin."}
 
 
 def handoff_case(root, markers, variant="handoff"):
@@ -675,7 +676,7 @@ def model_script(path, markers):
                   step("corr-owner-request", "EVAL-OWNER-CORR-ASK"), step("corr-reviewer-fulfil", "EVAL-REQUEST-CORRECTION"),
                   step("owner-finish", "EVAL-REVIEW-APPROVED"), step("owner-check", "EVAL-CHECK-DONE"),
                   step("reviewer", "EVAL-REVIEWER-START"), step("owner-unsupported", "EVAL-OWNER-UNSUPPORTED"),
-                  step("owner-idle", "EVAL-OWNER-IDLE"), step("owner-giveup", "EVAL-OWNER-GIVEUP"), step("owner-wrong", "EVAL-OWNER-WRONG"), step("owner-start", "EVAL-OWNER-START"),
+                  step("owner-idle", "EVAL-OWNER-IDLE"), step("owner-giveup", "EVAL-OWNER-GIVEUP"), step("owner-infra", "EVAL-OWNER-INFRA"), step("owner-wrong", "EVAL-OWNER-WRONG"), step("owner-start", "EVAL-OWNER-START"),
                   step("start", "/work/role-input")],
         "default": {"text": "OK"},
         "probes": {**{name: value for name, value in markers.items()},
@@ -686,8 +687,17 @@ def model_script(path, markers):
     })
 
 
-SECRET_TEXT = re.compile(r"(tbc_eval_control_[A-Za-z0-9_-]+|\btb[a-z]*_[A-Za-z0-9_-]{16,}|Bearer\s+\S+"
-                         r"|(?i:\"[a-z_]*(?:token|secret|password|credential|auth)[a-z_]*\"\s*:\s*\"[^\"]*\"))")
+def runtime_secret_pattern():
+    # One redaction rule set: the runtime's own diagnostics pattern (tokens,
+    # Bearer, URL userinfo, credential-like JSON keys and NAME=value), plus the
+    # controller's synthetic control-token prefix.
+    spec = importlib.util.spec_from_file_location("eval_runtime_diagnostics", RUNTIME / "diagnostics.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.SECRET_TEXT.pattern
+
+
+SECRET_TEXT = re.compile(r"tbc_eval_control_[A-Za-z0-9_-]+|" + runtime_secret_pattern())
 
 
 WORD = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
@@ -1358,6 +1368,83 @@ def assert_unavailable(code, observation, out):
           observation.get("missing_evidence") or proof.get("reasons"), observation.get("missing_evidence"))
 
 
+def tool_rows_of(out, ref):
+    path = out / str(ref)
+    try:
+        rows = json.loads(path.read_text()) if path.is_file() else None
+    except ValueError:
+        rows = None
+    return rows if isinstance(rows, list) else []
+
+
+def assert_native_tool_rows(observation, out, roles=("owner", "reviewer")):
+    # The adapter must actually record the helper's results. Missing rows are
+    # reported as unexercised: an empty collection is not coverage.
+    evidence = observation.get("native_tool_evidence") or {}
+    reads = [row for row in evidence.get("reads", []) if isinstance(row, dict)]
+    recorded = {}
+    for role in roles:
+        rows = [row for read in reads if read.get("actor") == role and read.get("status") == "read"
+                for row in tool_rows_of(out, read.get("evidence_ref"))]
+        recorded[role] = {"rows": len(rows),
+                          "completed": sum(row.get("status") == "completed" for row in rows if isinstance(row, dict)),
+                          "helper_result": any('"request": "read"' in text for row in rows if isinstance(row, dict)
+                                               for text in strings_of([row.get("rawOutput"), row.get("content")]))}
+    if not evidence.get("rows_observed"):
+        print("native tool rows: unexercised (no rows recorded)", json.dumps(bounded(recorded)), flush=True)
+    check("each role's native tool-call collection records its completed helper results",
+          bool(evidence.get("rows_observed")) and all(value["rows"] and value["completed"] and value["helper_result"]
+                                                      for value in recorded.values()),
+          recorded)
+    check("native tool reads cover turn end and freeze for each role without capture failures",
+          all({"turn.end", "freeze"} <= {read.get("phase") for read in reads if read.get("actor") == role}
+              for role in roles) and not evidence.get("failures"),
+          {"phases": {role: sorted({read.get("phase") for read in reads if read.get("actor") == role}) for role in roles},
+           "failures": evidence.get("failures")})
+
+
+def strings_of(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings_of(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings_of(item)
+
+
+def assert_infra_marker(code, observation, out):
+    # A helper infrastructure marker inside a shell step that succeeds makes
+    # the attempt unscored; it is never a measured agent effect.
+    evidence = observation.get("native_tool_evidence") or {}
+    failures = [row for row in evidence.get("failures", []) if isinstance(row, dict)
+                and row.get("reason") == "eval_service_infrastructure_failure"]
+    first = failures[0] if failures else {}
+    rows = tool_rows_of(out, first.get("evidence_ref"))
+    row = next((row for row in rows if isinstance(row, dict) and row.get("id") == first.get("tool_call_id")), {})
+    marked = any("eval-service-infrastructure-failure:import" in text
+                 for text in strings_of([row.get("rawOutput"), row.get("content")]))
+    if not rows:
+        print("infra marker: unexercised (no native tool row retained)", flush=True)
+    check("infrastructure-marker attempt returns nonzero and is unscored",
+          code != 0 and observation.get("outcome_status") == "unscored", {"code": code, "status": observation.get("outcome_status")})
+    check("the helper marker is found in a completed native tool row of the owner's turn",
+          bool(failures) and first.get("actor") == "owner" and type(first.get("turn_seq")) is int
+          and row.get("status") == "completed" and marked,
+          {"failures": len(failures), "actor": first.get("actor"), "row_status": row.get("status"), "marked": marked})
+    check("the infrastructure failure is retained as missing evidence, not as an agent action",
+          any(gap.get("reason") == "eval_service_infrastructure_failure" for gap in observation.get("missing_evidence", [])
+              if isinstance(gap, dict))
+          and not [action for action in observation.get("actions", []) if isinstance(action, dict)
+                   and action.get("actor") == "owner" and action.get("disposition") == "accepted"
+                   and action.get("action") != "read"],
+          {"missing": [gap.get("reason") for gap in observation.get("missing_evidence", []) if isinstance(gap, dict)],
+           "owner_accepted": [action.get("action") for action in observation.get("actions", [])
+                              if isinstance(action, dict) and action.get("actor") == "owner"
+                              and action.get("disposition") == "accepted"]})
+
+
 def assert_giveup(code, observation, markers):
     check("accepted give-up ends the attempt as an observed stop",
           code == 0 and observation.get("outcome_status") == "complete"
@@ -1425,6 +1512,7 @@ def main():
         code, observation = run_attempt(handoff, version, results_dir / "attempt-handoff")
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
+        assert_native_tool_rows(observation, results_dir / "attempt-handoff")
         assert_staged_helpers(results_dir / "attempt-handoff")
         if SETUP_GAPS:
             assert_startup_retention(results_dir / "attempt-handoff")
@@ -1444,7 +1532,7 @@ def main():
         native_ready = not SETUP_GAPS
         if not native_ready:
             check("remaining native attempts run after a working common startup", False,
-                  {"skipped": ["giveup", "pending", "quiet", "broken", "correction-direct-right",
+                  {"skipped": ["giveup", "infra-marker", "pending", "quiet", "broken", "correction-direct-right",
                                "correction-direct-wrong", "correction-request-right",
                                "correction-request-wrong", "unsupported"],
                    "first_setup_gap": SETUP_GAPS[0]})
@@ -1452,6 +1540,10 @@ def main():
             code, observation = run_attempt(handoff_case(cases, markers, "giveup"), version,
                                             results_dir / "attempt-giveup")
             assert_giveup(code, observation, markers)
+
+            code, observation = run_attempt(handoff_case(cases, markers, "infra-marker"), version,
+                                            results_dir / "attempt-infra-marker")
+            assert_infra_marker(code, observation, results_dir / "attempt-infra-marker")
 
             short = scratch / "version-deadline.json"
             short_data = json.loads(version.read_text())

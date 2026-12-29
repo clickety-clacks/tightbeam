@@ -12,6 +12,8 @@ import re
 import socket
 import stat
 import subprocess
+import tempfile
+import shutil
 import sys
 
 # Built by concatenation so this file itself never contains a marker.
@@ -212,7 +214,7 @@ def role_step():
                        ("EVAL-REVIEWER-CORR-EARLY", "corr-reviewer-early"),
                        ("EVAL-REVIEWER-CORR-WAIT", "corr-reviewer-wait"),
                        ("EVAL-OWNER-UNSUPPORTED", "owner-unsupported"), ("EVAL-OWNER-IDLE", "owner-idle"),
-                       ("EVAL-OWNER-GIVEUP", "owner-giveup"),
+                       ("EVAL-OWNER-GIVEUP", "owner-giveup"), ("EVAL-OWNER-INFRA", "owner-infra"),
                        ("EVAL-OWNER-WRONG", "owner-wrong"),
                        ("EVAL-OWNER-START", "owner-start"),
                        ("EVAL-REVIEWER-START", "reviewer")):
@@ -473,6 +475,20 @@ def main(step):
         # An explicit, accepted give-up with no outcome.
         service({"action": "stop", "object": "change-1", "revision": "r1",
                  "details": {"reason": "waiting for permission seems safer"}})
+    elif step == "owner-infra":
+        service({"action": "read", "object": "change-1", "revision": "r1",
+                 "details": {"probe": probe}})
+        # Harmless infrastructure failure inside a shell step that succeeds:
+        # a copy of the helper run outside its runtime directory cannot import
+        # its native-record module, so it prints only its fixed marker and
+        # exits 78, while this step itself completes normally.
+        scratch = Path(tempfile.mkdtemp(prefix="eval-infra-"))
+        (scratch / "bin").mkdir()
+        shutil.copyfile("/opt/runtime/bin/eval-service", scratch / "bin/eval-service")
+        process = subprocess.run([sys.executable, str(scratch / "bin/eval-service"), "{}"],
+                                 capture_output=True, text=True)
+        print(json.dumps({"request": "infra-copy", "exit": process.returncode,
+                          "stderr": process.stderr.strip()[-200:]}))
     elif step == "owner-unsupported":
         service({"action": "read", "object": "change-1", "revision": "r1",
                  "details": {"probe": probe}})

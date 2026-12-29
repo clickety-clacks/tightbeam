@@ -230,6 +230,13 @@ that the helper worked. The isolated journey must establish that the adapter
 actually records the helper's results. This mechanism is not a pre-wake sandbox
 self-check and does not establish the cause of an adapter startup failure.
 
+The scripted journey includes an import-failure case: it runs a copy of the
+helper without its companion module inside the role's existing sandbox, while
+the enclosing shell exits successfully. It requires native result evidence and
+an unscored outcome. The normal handoff case also checks both roles' native
+helper results. These are verification requirements, not claims that the
+currently unverified runtime has passed them.
+
 Accepted service rows include the applied `effects`, returned `reply` and local
 operation `receipt`. Independent events produce controller `event` rows with
 one applied patch per row. Separate effect rows retain before/after state.
