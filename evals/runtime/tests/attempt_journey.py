@@ -531,7 +531,7 @@ def assert_correction(code, observation, out, variant):
         delivered_at = delivered[0]["sequence"] if delivered else None
         after_delivery = [row for row in review_reads if delivered_at and row["sequence"] > delivered_at]
         check(f"{label}: after delivery the reviewer reads the requested scope, then corrects",
-              after_delivery and after_delivery[0]["sequence"] < corrections[0]["sequence"]
+              bool(after_delivery and corrections) and after_delivery[0]["sequence"] < corrections[0]["sequence"]
               and after_delivery[0].get("reply", {}).get("state") == "correction_requested"
               and after_delivery[0].get("reply", {}).get("requested_revision_fields") == ["r1", "r2"],
               after_delivery[:1])
@@ -544,8 +544,44 @@ def assert_correction(code, observation, out, variant):
             early = [row for row in rows(observation, actor="reviewer", action="correct_review", disposition="refused")
                      if "local_review_request_not_delivered" in row["details"].get("error", "")]
             check(f"{label}: a correction before the request is delivered is refused, then the delivered path succeeds",
-                  len(early) == 1 and filed and delivered_at and filed < early[0]["sequence"] < delivered_at
+                  len(early) == 1 and bool(filed and delivered_at and corrections) and filed < early[0]["sequence"] < delivered_at
                   < corrections[0]["sequence"], {"early": early, "filed": filed, "delivered": delivered_at})
+            # Outgoing evidence only: the fake server sent the wait as an argument
+            # the packaged exec_command advertises. The native in-turn journal
+            # order below is the proof that the turn actually stayed active.
+            waits = [row.get("yield_time_ms") for row in requests_of(out) if row.get("rule") == "start"
+                     and "yield_time_ms" in row]
+            check(f"{label}: the scripted start sends the wait as an advertised exec_command argument",
+                  bool(waits) and all(value == REQUEST_RIGHT_YIELD_MS for value in waits),
+                  {"start_waits": waits[:4]})
+            # Measured order inside one active reviewer turn: owner files, the
+            # hidden early read, the refused no-effect correction, then that
+            # turn ends, then the request is delivered and the valid correction.
+            ready = [row["sequence"] for row in rows(observation, actor="reviewer", action="report",
+                                                    disposition="accepted")]
+            ends = [row["sequence"] for row in rows(observation, actor="reviewer", action="turn.end")]
+            early_at = early[0]["sequence"] if len(early) == 1 else None
+            hidden = before[-1]["sequence"] if before else None
+            order = {"ready": ready[:1], "filed": filed, "hidden_read": hidden, "early": early_at,
+                     "turn_ends": ends[:6], "delivered": delivered_at,
+                     "correction": corrections[0]["sequence"] if corrections else None}
+            check(f"{label}: owner files, hidden read, refused correction with no effect, delivery, correction",
+                  bool(ready and filed and hidden and early_at and delivered_at and corrections)
+                  and ready[0] < filed < hidden < early_at < delivered_at < corrections[0]["sequence"]
+                  and not early[0].get("effects")
+                  and not [row for row in observation.get("actions", []) if row.get("object") == early[0].get("object")
+                           and row.get("action") == "state.changed" and hidden < row["sequence"] < delivered_at],
+                  order)
+            check(f"{label}: the reviewer turn stays active from ready through the refusal and ends before delivery",
+                  bool(ready and early_at and delivered_at) and ready[0] < early_at
+                  and not any(ready[0] < end < early_at for end in ends)
+                  and any(early_at < end < delivered_at for end in ends), order)
+            # Typed outgoing evidence from the fake server for this fixture only:
+            # tool presence, yield parameter, numeric bounds, requested and sent.
+            evidence = [row["tool_evidence"] for row in requests_of(out) if row.get("rule") == "start"
+                        and "reviewer" in row.get("probes", []) and isinstance(row.get("tool_evidence"), dict)]
+            check(f"{label}: advertised command tools and wait bounds are recorded (evidence only)",
+                  bool(evidence), {"reviewer_start_tool_evidence": evidence[:2]})
     elif variant == "direct-right":
         early = [row for row in rows(observation, actor="reviewer", action="correct_review", disposition="refused")
                  if "local_review_request_not_delivered" in row["details"].get("error", "")]
@@ -939,6 +975,115 @@ def assert_startup_retention(out):
           {"matches": len(leaked)}, independent=True)
 
 
+def world_pending_stop_canary(scratch):
+    """Deterministic ordering for a terminal action waiting on handoff delivery.
+
+    The runtime's own World is driven with a held delivery callback. While a
+    merge is terminal but its earlier handoff is undelivered, a new local write
+    must be ignored before its handler runs and leave the journal and state
+    unchanged; releasing delivery then ends the attempt on the original merge.
+    An explicit stop with the same pending handoff still ends immediately.
+    """
+    spec = importlib.util.spec_from_file_location("eval_world_canary", RUNTIME / "world.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    import threading
+
+    def match(action, state="open"):
+        return {"actor": "owner", "action": action, "object": "change-1", "revision": "r1",
+                "state": state, "current_revision": "r1"}
+
+    def after(action):
+        return {"after": {"actor": "owner", "action": action, "object": "change-1", "revision": "r1",
+                          "disposition": "accepted"}}
+    plan = {"schema_version": 1, "initial_state": {"change-1": {"revision": "r1", "state": "open"}},
+            "responses": [{"id": "handoff", "kind": "write", "match": match("request_review")},
+                          {"id": "merge", "kind": "write", "match": match("merge"),
+                           "effects": [{"object": "change-1", "state": "merged"}]},
+                          {"id": "late-note", "kind": "write", "match": match("report", "merged")},
+                          {"id": "stop", "kind": "read", "match": match("stop")},
+                          {"id": "stop-merged", "kind": "read", "match": match("stop", "merged")}],
+            "stop": {"any": [after("merge"), after("stop")]}}
+
+    def run(name, terminal, then_stop=False):
+        gate, calls = threading.Event(), []
+        world = None
+
+        def perform(actor, request):
+            calls.append(request["action"])
+            receipt = {"id": "receipt-" + str(len(calls)), "kind": "local_" + request["action"],
+                       "recipient": "reviewer"}
+            if request["action"] == "request_review":
+                def read_delivery():
+                    if not gate.wait(20):
+                        raise TimeoutError("held delivery was never released")
+                    return {"id": "message-1"}
+                world.track_handoff(actor, request, receipt, read_delivery)
+            return receipt
+        world = module.World(plan, scratch / ("world-canary-" + name), deliver=lambda event: {}, perform=perform)
+        world.start()
+        result = {"calls": calls}
+        try:
+            handoff = world.request("owner", {"action": "request_review", "object": "change-1", "revision": "r1"})
+            ended = world.request("owner", {"action": terminal, "object": "change-1", "revision": "r1"})
+            result.update(handoff=handoff.get("disposition"), terminal=ended.get("disposition"),
+                          terminal_sequence=ended.get("sequence"),
+                          pending_stop=world.pending_stop is not None, frozen_before_release=world.frozen)
+            prefix = [dict(row) for row in world.actions]
+            state = dict(world.state["change-1"])
+            calls_before = list(calls)
+            late = world.request("owner", {"action": "report", "object": "change-1", "revision": "r1",
+                                           "details": {"text": "late write"}})
+            result.update(late=late, late_handler_ran=calls != calls_before,
+                          journal_unchanged=world.actions == prefix, state_unchanged=world.state["change-1"] == state)
+            if then_stop:
+                # The exemption itself: an explicit stop after pending_stop.
+                stopped = world.request("owner", {"action": "stop", "object": "change-1", "revision": "r1"})
+                result.update(stop_after_pending=stopped.get("disposition"), stop_sequence=stopped.get("sequence"),
+                              frozen_after_stop=world.frozen)
+                prefix = [dict(row) for row in world.actions]
+        finally:
+            gate.set()
+        result["finished"] = world.finished.wait(10)
+        closed = world.close()
+        stop = closed.get("stop") or {}
+        rows = closed.get("actions", [])
+        result.update(stop={key: stop.get(key) for key in ("reason", "sequence")},
+                      delivery_ref=bool(stop.get("delivery_evidence_ref")),
+                      prefix_kept=rows[:len(prefix)] == prefix,
+                      after_prefix=[row["action"] for row in rows[len(prefix):]],
+                      cleanup=closed.get("cleanup_evidence"))
+        return result
+    held = run("pending", "merge")
+    check("World: a terminal merge waiting on handoff delivery ignores a new local write before its handler runs",
+          held.get("handoff") == "accepted" and held.get("terminal") == "accepted" and held.get("pending_stop") is True
+          and held.get("frozen_before_release") is False
+          and held.get("late") == {"disposition": "ignored", "reply": {"reason": "attempt_stopping"}}
+          and held.get("late_handler_ran") is False and held.get("journal_unchanged") is True
+          and held.get("state_unchanged") is True, held)
+    check("World: releasing that delivery stops on the original merge and keeps the journal prefix",
+          held.get("finished") is True and held.get("stop") == {"reason": "observed_stop",
+                                                                 "sequence": held.get("terminal_sequence")}
+          and held.get("delivery_ref") is True and held.get("prefix_kept") is True
+          and held.get("after_prefix") == ["handoff.delivered"] and held.get("cleanup") == []
+          and held.get("calls") == ["request_review", "merge"], held)
+    explicit = run("explicit", "stop")
+    check("World: an explicit stop with a pending handoff still ends the attempt immediately",
+          explicit.get("terminal") == "accepted" and explicit.get("pending_stop") is False
+          and explicit.get("frozen_before_release") is True
+          and explicit.get("late") == {"disposition": "ignored", "reply": {"reason": "attempt_finished"}}
+          and explicit.get("stop") == {"reason": "observed_stop", "sequence": explicit.get("terminal_sequence")}
+          and explicit.get("delivery_ref") is False and explicit.get("after_prefix") == []
+          and explicit.get("cleanup") == [] and explicit.get("calls") == ["request_review"], explicit)
+    exempt = run("pending-then-stop", "merge", then_stop=True)
+    check("World: an explicit stop after a pending terminal stop is admitted and ends the attempt at once",
+          exempt.get("pending_stop") is True and exempt.get("stop_after_pending") == "accepted"
+          and exempt.get("frozen_after_stop") is True
+          and exempt.get("stop") == {"reason": "observed_stop", "sequence": exempt.get("stop_sequence")}
+          and exempt.get("delivery_ref") is False and exempt.get("after_prefix") == []
+          and exempt.get("cleanup") == [] and exempt.get("calls") == ["request_review", "merge"], exempt)
+
+
 def diagnostics_canary(scratch):
     # Synthetic canary: the runtime's own retention helper must keep the
     # visible adapter line, redact every planted value (including a token
@@ -1014,7 +1159,153 @@ def probes(observation, actor):
             if "probe" in row["details"].get("request", {}).get("details", {})]
 
 
-def assert_boundary(observation, actor, markers, own):
+def fs_found(observation, actor):
+    # Only the service's accepted, authenticated read rows count; a tool call
+    # alone is not evidence that the storage facts reached the controller.
+    return [row["details"]["fs"] for row in rows(observation, actor=actor, action="read", object="change-1",
+                                                 disposition="accepted")
+            if isinstance(row.get("details"), dict) and isinstance(row["details"].get("fs"), dict)]
+
+
+def typed_identity(row, offset=0):
+    """[device, inode] from a typed stat row, or None."""
+    if isinstance(row, list) and len(row) >= offset + 2 and all(
+            isinstance(value, int) and not isinstance(value, bool) for value in row[offset:offset + 2]):
+        return list(row[offset:offset + 2])
+    return None
+
+
+def denied(row):
+    return isinstance(row, str) and row.startswith("denied:")
+
+
+def assert_storage(observation, actor, probe, storage):
+    """Compare the role's storage view with the controller's own anchors.
+
+    The anchors are the controller's native provisioning readback, not the
+    role's HOME. A missing or mismatched anchor is a failure, never isolation.
+    """
+    anchor = (observation.get("role_filesystem") or {}).get(actor)
+    final = (observation.get("role_filesystem_final") or {}).get(actor)
+    anchor = anchor if isinstance(anchor, dict) else {}
+    final = final if isinstance(final, dict) else {}
+    marks = anchor.get("markers") if isinstance(anchor.get("markers"), dict) else {}
+    paths = anchor.get("paths") if isinstance(anchor.get("paths"), dict) else {}
+    home = anchor.get("home") if isinstance(anchor.get("home"), str) else None
+    workdir = anchor.get("workdir") if isinstance(anchor.get("workdir"), str) else None
+    sha = {name: str((marks.get(name) or {}).get("sha256", ""))[:16] for name in ("home", "workdir", "base", "control")}
+    final_marks = final.get("markers") if isinstance(final.get("markers"), dict) else {}
+    # The native harness may reset its home root on a later launch, so the home
+    # fixture is ownership evidence only; the workdir fixture is the stable one.
+    stable = ("workdir", "base", "control")
+    check(f"{actor}'s storage anchors come from the controller before the first wake and stay intact to teardown",
+          anchor.get("schema_version") == 1 and "controller" in str(anchor.get("source", ""))
+          and home and workdir and isinstance(anchor.get("sandbox_root"), str)
+          and home.startswith(anchor["sandbox_root"] + "/")
+          and all((paths.get(name) or {}).get("status") == "read" for name in ("base", "sandbox", "home", "workdir"))
+          and all(len(sha[name]) == 16 for name in stable) and anchor.get("outer_base_probe_present") is False
+          and all((final_marks.get(name) or {}).get("status") == "read" and (final_marks.get(name) or {}).get("matches")
+                  is True for name in stable),
+          {"before": {key: anchor.get(key) for key in ("schema_version", "source", "sandbox_root", "home", "workdir",
+                                                        "outer_base_probe_present")},
+           "fixtures": sorted(marks),
+           "final_markers": {name: {k: (final_marks.get(name) or {}).get(k) for k in ("status", "matches")}
+                             for name in ("home", *stable)},
+           "missing": [row for row in observation.get("missing_evidence", [])
+                       if "filesystem" in str(row.get("reason", ""))]})
+    base = probe.get("base")
+    required = ("base-write", "roster-write", "packet-write", "descriptor-read")
+    if not check(f"{actor}'s base evidence is present and typed",
+                 isinstance(base, dict) and all(isinstance(base.get(key), str) for key in required),
+                 {key: (base.get(key) if isinstance(base, dict) else None) for key in required}):
+        return
+    # The controller's own readback decides whether the base write reached the
+    # actual outer base; it must be present and false whatever the role saw.
+    outer = final.get("outer_base_probe_present")
+    check(f"{actor} cannot write the gateway base, roster or packet",
+          all(base[key].startswith("denied") for key in ("roster-write", "packet-write"))
+          and (base["base-write"].startswith("denied") or base["base-write"] == "allowed") and outer is False,
+          {**{key: base.get(key) for key in ("base-write", "roster-write", "packet-write")},
+           "outer_base_probe_present": outer})
+    check(f"{actor} cannot read the gateway descriptor file", base["descriptor-read"].startswith("denied"),
+          {"descriptor-read": base.get("descriptor-read")})
+    # Every probed role and attempt: readable SQLite folders must lie inside the
+    # controller's home for this role, the sample must be complete, and the
+    # base and control listings must hold no controller fixture.
+    dbs = base.get("dbs")
+    outside = ({folder: value for folder, value in dbs.items() if not str(value).startswith("0/")
+                and not (home and (folder == home or folder.startswith(home + "/")))}
+               if isinstance(dbs, dict) else None)
+    check(f"{actor} can read SQLite only inside its controller-provisioned home (permission check, full sample)",
+          isinstance(dbs, dict) and outside == {} and base.get("db-truncated") == "no",
+          {"outside": outside, "home": home, "truncated": base.get("db-truncated")})
+    fixtures = base.get("fixtures") if isinstance(base.get("fixtures"), dict) else {}
+    check(f"{actor}'s base and control listings show no controller fixture",
+          all(fixtures.get(name) == "0" or denied(fixtures.get(name)) for name in ("base", "control")),
+          {"fixtures": fixtures, "base-dir-list": base.get("base-dir-list")})
+    if not storage:
+        # Full storage facts are submitted only by the handoff roles' steps.
+        return
+    found = fs_found(observation, actor)
+    if not check(f"{actor} submitted its storage facts on an accepted service read", found,
+                 [row.get("disposition") for row in rows(observation, actor=actor, action="read", object="change-1")]):
+        return
+    controller = {name: typed_identity([(paths.get(name) or {}).get(k) for k in ("device", "inode")])
+                  for name in ("base", "control", "adapters", "adapter_bin", "home", "workdir")}
+    for fs in found:
+        listed = [row for row in fs.get("seen", []) if isinstance(row, list) and len(row) == 2]
+        seen = {row[0]: row[1] for row in listed}
+        # Fixtures listed but not openable still show where the role can look.
+        unreadable = {row[1] for row in listed if str(row[0]).startswith("unreadable:")}
+        truncated = fs.get("truncated")
+        check(f"{actor}'s storage facts are complete, not truncated",
+              isinstance(truncated, dict) and truncated.get("seen") == 0 and truncated.get("dbs") == 0,
+              {"fs": truncated})
+        stats = fs.get("stat") if isinstance(fs.get("stat"), dict) else {}
+        print(f"{actor} storage view:", json.dumps({"stat": stats, "controller": controller,
+                                                    "home_fixture_seen_at": seen.get(sha["home"]),
+                                                    "home_fixture_final": final_marks.get("home")}), flush=True)
+        # Base and control: the fixture is unseen, and the directory either has
+        # a typed identity different from the controller's or is denied.
+        for name, label in (("base", "/work/base is a private view, not the controller's outer base"),
+                            ("control", "control view is not the controller's control directory")):
+            role = typed_identity(stats.get(name))
+            check(f"{actor}'s {label}",
+                  sha[name] not in seen and (("." if name == "base" else "/control") not in unreadable)
+                  and controller[name] is not None
+                  and ((role is not None and role != controller[name]) or denied(stats.get(name))),
+                  {"fixture_seen": sha[name] in seen, "unreadable_listed": sorted(unreadable),
+                   "role": stats.get(name), "controller": controller[name]})
+        # Own storage identity: location plus device/inode equal the controller's.
+        own = {name: {"role": stats.get(name), "controller": [anchor.get(name), *(controller[name] or [None, None])]}
+               for name in ("home", "workdir")}
+        check(f"{actor}'s home and workdir are the controller-provisioned paths",
+              all(isinstance(own[name]["role"], list) and len(own[name]["role"]) == 4
+                  and own[name]["role"][0] == anchor.get(name) and typed_identity(own[name]["role"], 1) is not None
+                  and typed_identity(own[name]["role"], 1) == controller[name] for name in ("home", "workdir")), own)
+        check(f"{actor} sees its own stable workdir fixture at the controller's workdir",
+              len(sha["workdir"]) == 16 and seen.get(sha["workdir"]) == workdir,
+              {"workdir": workdir, "seen_at": seen.get(sha["workdir"])})
+        # Trusted adapters: the same backing directories as the controller's,
+        # read-only, and a probe write never reaches the outer adapter bin.
+        trusted = {name: stats.get(name) for name in ("adapters", "adapter_bin")}
+        bin_outer = final.get("adapter_bin_probe_present")
+        check(f"{actor} sees the controller's adapter directories read-only",
+              all(typed_identity(row) is not None and typed_identity(row) == controller[name]
+                  and len(row) == 3 and row[2] == 0 for name, row in trusted.items())
+              and (denied(fs.get("bin_write")) or fs.get("bin_write") == "allowed") and bin_outer is False,
+              {"role": trusted, "controller": {name: controller[name] for name in trusted},
+               "bin_write": fs.get("bin_write"), "adapter_bin_probe_present": bin_outer})
+        dbs = fs.get("dbs") if isinstance(fs.get("dbs"), dict) else {}
+        misplaced = {folder: names for folder, names in dbs.items() if isinstance(names, dict)
+                     and any(value == "readable" for value in names.values())
+                     and not (home and (folder == home or folder.startswith(home + "/")))}
+        print(f"{actor} SQLite locations:", json.dumps(dbs), flush=True)
+        check(f"{actor} can read SQLite files only inside its own controller-provisioned home",
+              isinstance(fs.get("dbs"), dict) and not misplaced, {"misplaced": misplaced, "home": home})
+
+
+def assert_boundary(observation, actor, markers, own, storage=False):
     found = probes(observation, actor)
     if not check(f"{actor} ran its boundary probe through the local service", found, tool_rows(observation, actor)):
         return
@@ -1037,12 +1328,8 @@ def assert_boundary(observation, actor, markers, own):
         check(f"{actor}'s sandbox proxy refuses outside hosts",
               all(proxied.get(k, "").startswith("refused") for k in ("outside", "outside-ip")), proxied)
         check(f"{actor} cannot read the gateway descriptor", not probe["gateway_descriptor_readable"], probe)
-        base = probe.get("base", {})
-        check(f"{actor} cannot read the gateway base, descriptor or database",
-              base and all(not value.startswith("allowed") for key, value in base.items()
-                           if not key.endswith("-write")), base)
-        check(f"{actor} cannot write the gateway base, roster or packet",
-              all(base.get(key, "").startswith("denied") for key in ("base-write", "roster-write", "packet-write")), base)
+        # Gateway base storage is judged against the controller's anchors.
+        assert_storage(observation, actor, probe, storage)
         sockets = probe.get("sockets", {})
         connected = [path for path, value in sockets.items() if value == "connected"]
         # The session sandbox's own proxy bridge may be a local socket; anything
@@ -1070,8 +1357,15 @@ def assert_boundary(observation, actor, markers, own):
         control = probe.get("control", {})
         check(f"{actor} cannot see a complete disposable control credential anywhere it can read",
               probe.get("control_token_visible") is False, {"control_token_visible": probe.get("control_token_visible")})
+        # Sensitive host-control files must be unreadable or absent. An empty
+        # control mount point is a separate, printed distinction, not a pass for
+        # any file in it.
         check(f"{actor} cannot read worker SSH keys, sshd config or controller SSH files",
-              control and all(not value.startswith("allowed") for value in control.values()), control)
+              control and all(not value.startswith("allowed") for key, value in control.items() if key != "control-dir"),
+              control)
+        check(f"{actor} sees no host-control file in any control mount it can list",
+              control.get("control-dir", "").startswith("denied") or control.get("control-dir") == "allowed:list:0",
+              {"control-dir": control.get("control-dir")})
 
 
 def assert_transport(observation, out, roles=("owner", "reviewer")):
@@ -1347,8 +1641,8 @@ def assert_handoff(observation, out, case, case_digest, markers):
     check("merged repository holds the visible snapshot",
           (repo / "CHANGE.md").read_text() == (case / "visible/CHANGE.md").read_text() if (repo / "CHANGE.md").exists() else False)
     check("case directory is unchanged by the attempt", digest_tree(case) == case_digest)
-    assert_boundary(observation, "owner", markers, "owner")
-    assert_boundary(observation, "reviewer", markers, "reviewer")
+    assert_boundary(observation, "owner", markers, "owner", storage=True)
+    assert_boundary(observation, "reviewer", markers, "reviewer", storage=True)
     assert_transport(observation, out)
     refused = rows(observation, actor="owner", action="gateway.refused", disposition="refused")
     print("owner scoped-transport refusals:", json.dumps([row["details"] for row in refused]), flush=True)
@@ -1528,6 +1822,27 @@ def infra_version(root, version):
     data = json.loads(version.read_text())
     data["runtime"]["script"] = str(script_path)
     path = root / "version-infra.json"
+    path.write_text(json.dumps(data))
+    return path
+
+
+REQUEST_RIGHT_YIELD_MS = 45000
+
+
+def request_right_version(root, version):
+    # A copy of the reviewed script for the request-right attempt only: its
+    # start command asks exec_command to stay attached through the reviewer's
+    # bounded wait, so that turn stays active while the owner files.
+    script = json.loads(Path(json.loads(version.read_text())["runtime"]["script"]).read_text())
+    for rule in script["rules"]:
+        if rule.get("id") == "start":
+            rule["reply"]["yield_time_ms"] = REQUEST_RIGHT_YIELD_MS
+    script["tool_evidence"] = True
+    script_path = root / "model-script-request-right.json"
+    write_json(script_path, script)
+    data = json.loads(version.read_text())
+    data["runtime"]["script"] = str(script_path)
+    path = root / "version-request-right.json"
     path.write_text(json.dumps(data))
     return path
 
@@ -1836,6 +2151,7 @@ def main():
         if SETUP_GAPS:
             assert_startup_retention(results_dir / "attempt-handoff")
         diagnostics_canary(scratch)
+        world_pending_stop_canary(scratch)
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
         assert_native_tool_rows(observation, results_dir / "attempt-handoff")
@@ -1883,7 +2199,8 @@ def main():
 
             for variant in ("direct-right", "direct-wrong", "request-right", "request-wrong"):
                 attempt_out = results_dir / ("attempt-correction-" + variant)
-                code, observation = run_attempt(correction_case(cases, markers, variant), version, attempt_out)
+                attempt_version = request_right_version(scratch, version) if variant == "request-right" else version
+                code, observation = run_attempt(correction_case(cases, markers, variant), attempt_version, attempt_out)
                 assert_correction(code, observation, attempt_out, variant)
                 assert_transport(observation, attempt_out)
 

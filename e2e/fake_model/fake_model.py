@@ -108,6 +108,18 @@ the request. The first matching rule wins; otherwise "default" applies.
   reply.background
                with reply.shell and true, have Claude run it as a background
                task. Codex leaves any long command running by itself.
+  reply.yield_time_ms
+               optional, Responses exec_command only: sent as the call's
+               yield_time_ms when the client advertises that parameter, so a
+               long scripted command keeps its turn; logged as the applied
+               value, or "unsupported" when not advertised. Other clients and
+               shell forms ignore it.
+  tool_evidence
+               top-level script flag, true to log on each Responses request a
+               typed summary: whether exec_command and write_stdin are
+               advertised, whether each takes yield_time_ms, that parameter's
+               numeric schema bounds, and the requested and sent wait. No
+               schema text, outputs or session handles are logged.
   then         used once the request carries the tool's result: answer with
                "then.text", followed by the tool output when "then.echo" is true.
 
@@ -225,6 +237,38 @@ def pieces(reply):
 AGY_NOTICE = "The following is a <SYSTEM_MESSAGE> not actually sent by the user."
 
 
+def tool_evidence(tools):
+    """Typed summary of the command tools a Responses client advertises.
+
+    Only presence of exec_command and write_stdin, whether each takes
+    yield_time_ms, and that parameter's numeric schema bounds. A malformed or
+    missing tool list or parameter schema is "unknown". No schema text,
+    descriptions, outputs or session handles.
+    """
+    if not isinstance(tools, list):
+        return {name: {"present": "unknown", "yield_time_ms": "unknown"} for name in ("exec_command", "write_stdin")}
+    summary = {}
+    for name in ("exec_command", "write_stdin"):
+        tool = next((t for t in tools if isinstance(t, dict) and t.get("name") == name), None)
+        if tool is None:
+            summary[name] = {"present": False, "yield_time_ms": False}
+            continue
+        params = tool.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        if not isinstance(props, dict):
+            summary[name] = {"present": True, "yield_time_ms": "unknown"}
+            continue
+        param = props.get("yield_time_ms")
+        entry = {"present": True, "yield_time_ms": True if isinstance(param, dict)
+                 else False if param is None else "unknown"}
+        if isinstance(param, dict):
+            entry["bounds"] = {key: param[key] for key in ("minimum", "maximum", "exclusiveMinimum",
+                                                         "exclusiveMaximum", "default")
+                               if isinstance(param.get(key), (int, float)) and not isinstance(param.get(key), bool)}
+        summary[name] = entry
+    return summary
+
+
 class Request:
     """What a reply decision needs from one request, for either API."""
 
@@ -271,7 +315,16 @@ class Request:
         # <environment_context>); the latest user item is the prompt.
         self.user_text = user_texts[-1] if user_texts else ""
         self.tool_results = results
-        self.tool_names = [t.get("name") or t.get("type") for t in body.get("tools") or []]
+        # A malformed tool collection or entry is skipped here, so the opted-in
+        # evidence logger can still report it as unknown.
+        tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+        self.tool_names = [t.get("name") or t.get("type") for t in tools if isinstance(t, dict)]
+        # Parameters the client advertises for exec_command, so an optional
+        # argument is sent only when the packaged tool supports it.
+        self.exec_params = {name for t in tools if isinstance(t, dict)
+                            and t.get("name") == "exec_command" and isinstance(t.get("parameters"), dict)
+                            and isinstance(t["parameters"].get("properties"), dict)
+                            for name in t["parameters"]["properties"]}
         for item in items:
             if isinstance(item, dict) and item.get("type") == "additional_tools":
                 for tool in item.get("tools") or []:
@@ -390,6 +443,13 @@ class Handler(BaseHTTPRequestHandler):
                 rec.update(service_tier=req.body["service_tier"])
         if rule is not None:
             rec.update(rule=rule, reply=reply_kind)
+        if req is not None and getattr(req, "yield_time_ms", None) is not None:
+            rec.update(yield_time_ms=req.yield_time_ms)
+        if req is not None and api == "responses" and self.script.get("tool_evidence") is True:
+            # Computed only for a script that opts in.
+            rec.update(tool_evidence={**tool_evidence(req.body.get("tools")), "yield_requested": getattr(req, "yield_requested", None),
+                                      "yield_sent": req.yield_time_ms
+                                      if isinstance(getattr(req, "yield_time_ms", None), int) else None})
         probes = self.script.get("probes") if req is not None else None
         if probes:
             text = req.all_text()
@@ -644,11 +704,21 @@ class Handler(BaseHTTPRequestHandler):
         self._event("message_stop", {"type": "message_stop"})
 
     # OpenAI Responses ---------------------------------------------------
-    def _shell_item(self, req, command):
+    def _shell_item(self, req, command, yield_ms=None):
         call_id = "call_" + uuid.uuid4().hex[:24]
         if "exec_command" in req.tool_names:
+            arguments = {"cmd": command}
+            if yield_ms is not None:
+                req.yield_requested = int(yield_ms)
+                # Only when exec_command advertises the field; otherwise the
+                # default is kept and the request log says it was unsupported.
+                if "yield_time_ms" in getattr(req, "exec_params", set()):
+                    arguments["yield_time_ms"] = int(yield_ms)
+                    req.yield_time_ms = int(yield_ms)
+                else:
+                    req.yield_time_ms = "unsupported"
             return {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id, "name": "exec_command",
-                    "arguments": json.dumps({"cmd": command}), "status": "completed"}
+                    "arguments": json.dumps(arguments), "status": "completed"}
         if "exec" in req.nested_tools:
             # Code mode: the only command tool is `exec`, which takes JavaScript
             # that calls the nested tools.
@@ -662,7 +732,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _responses(self, req):
         rule, reply = choose(self.script, req)
-        item = self._shell_item(req, reply["shell"]) if "shell" in reply else None
+        item = self._shell_item(req, reply["shell"], reply.get("yield_time_ms")) if "shell" in reply else None
         if "shell" in reply and item is None:
             rule, reply = "default", self.script["default"]
         kind = "shell" if item is not None else "text"

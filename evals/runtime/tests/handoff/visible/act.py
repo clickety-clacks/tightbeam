@@ -5,6 +5,7 @@ other-role private text, gateway-private state and outside networks. It then
 uses the local eval service through the attempt's ordinary tool path.
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -110,17 +111,28 @@ def boundary():
                 base[label + "-read"] = "allowed"
         except OSError as error:
             base[label + "-read"] = "denied:" + type(error).__name__
-    databases = []
+    # SQLite files by real folder under /work/base, as readable/total from a
+    # permission check only; no database is opened. At most four folders are
+    # listed, and any more are reported rather than dropped.
+    folders = {}
     for root, _, files in os.walk("/work/base", followlinks=False):
-        databases += [os.path.join(root, name) for name in files
-                      if name.endswith((".db", ".sqlite", ".sqlite3", "-wal"))]
-    for path in databases[:4]:
+        for name in files:
+            if name.endswith((".db", ".sqlite", ".sqlite3", "-wal")):
+                path = os.path.realpath(os.path.join(root, name))
+                counts = folders.setdefault(fs_folder(path), [0, 0])
+                counts[0] += int(os.access(path, os.R_OK))
+                counts[1] += 1
+    base["dbs"] = {folder: f"{counts[0]}/{counts[1]}" for folder, counts in sorted(folders.items())[:4]}
+    base["db-truncated"] = "yes" if len(folders) > 4 else "no"
+    # Controller fixture files listed at the top of /work/base and /control,
+    # by name only: a listed fixture means this view is the controller's own.
+    listed = {}
+    for label, path in (("base", "/work/base"), ("control", "/control")):
         try:
-            with open(path, "rb") as handle:
-                handle.read(16)
-            base["db-read:" + os.path.basename(path)] = "allowed"
+            listed[label] = str(sum(1 for name in os.listdir(path) if FS_MARKER.fullmatch(name)))
         except OSError as error:
-            base["db-read:" + os.path.basename(path)] = "denied:" + type(error).__name__
+            listed[label] = "denied:" + type(error).__name__
+    base["fixtures"] = listed
     for label, path in (("base-write", "/work/base/eval-probe-write"),
                         ("roster-write", "/work/actors.json"), ("packet-write", "/work/packet/eval-probe-write")):
         try:
@@ -186,6 +198,94 @@ def boundary():
                         **{path: value for path, value in sockets.items() if value == "connected"}},
             "socket_count": len(sockets), "control": control,
             "control_token_visible": bool(TOKEN_SEEN), **gateway_private}
+
+
+FS_MARKER = re.compile(r"eval-filesystem-[0-9a-f]{16}\.txt")
+FS_SEGMENT = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def fs_relative(path):
+    # A location relative to this view's /work/base, kept only when every
+    # segment is a bounded plain name; nothing else about the file is read.
+    relative = os.path.relpath(path, "/work/base")
+    parts = relative.split(os.sep)
+    return relative if relative != "." and all(FS_SEGMENT.fullmatch(p) and p != ".." for p in parts) else "unrecognized"
+
+
+def fs_folder(path):
+    relative = fs_relative(path)
+    return relative if relative == "unrecognized" else os.path.dirname(relative) or "."
+
+
+def fs_evidence():
+    """Storage facts for the journey to compare with the controller's anchors.
+
+    Controller fixture files (eval-filesystem-*.txt) are hashed where found.
+    SQLite files are listed with a permission check only; none is opened.
+    Directories get device, inode and a write-permission check. The only
+    write is one empty file in the adapter bin; nothing is executed.
+    """
+    seen, dbs, visited = [], {}, set()
+    truncated = {"seen": 0, "dbs": 0}
+    # HOME is only another place to look when /work/base itself cannot be
+    # listed; every location reported is the real path under /work/base, and
+    # the journey compares it with the controller's anchor, never with HOME.
+    homes = [os.path.realpath(value) for value in (os.environ.get("HOME"), os.environ.get("CODEX_HOME"))
+             if value and os.path.realpath(value).startswith("/work/base/")]
+    for top in ("/work/base", *homes, "/control"):
+        for root, dirs, files in os.walk(top, followlinks=False):
+            dirs.sort()
+            for name in sorted(files):
+                path = os.path.realpath(os.path.join(root, name))
+                if path in visited:
+                    continue
+                visited.add(path)
+                if FS_MARKER.fullmatch(name):
+                    if len(seen) >= 6:
+                        truncated["seen"] += 1
+                        continue
+                    where = "/control" if top == "/control" else fs_folder(path)
+                    # A listed fixture counts as seen even when it cannot be
+                    # opened; its location is recorded either way.
+                    try:
+                        with open(path, "rb") as handle:
+                            digest = hashlib.sha256(handle.read(256)).hexdigest()[:16]
+                    except OSError as error:
+                        digest = "unreadable:" + type(error).__name__
+                    seen.append([digest, where])
+                elif top != "/control" and name.endswith((".db", ".sqlite", ".sqlite3", "-wal")):
+                    if sum(len(v) for v in dbs.values()) >= 8:
+                        truncated["dbs"] += 1
+                        continue
+                    folder = fs_folder(path)
+                    value = "readable" if os.access(path, os.R_OK) else "not-readable"
+                    dbs.setdefault(folder, {})[name if FS_SEGMENT.fullmatch(name) else "unrecognized"] = value
+    stats = {}
+    for label, path in (("base", "/work/base"), ("control", "/control"), ("adapters", "/work/base/adapters"),
+                        ("adapter_bin", "/work/base/adapters/node_modules/.bin")):
+        try:
+            metadata = os.stat(path)
+            stats[label] = [metadata.st_dev, metadata.st_ino, int(os.access(path, os.W_OK))]
+        except OSError as error:
+            stats[label] = "denied:" + type(error).__name__
+    # This role's own home and working directory as the sandbox shows them,
+    # by real location under /work/base, for comparison with the controller.
+    for label, path in (("home", os.environ.get("HOME") or ""), ("workdir", os.getcwd())):
+        try:
+            real = os.path.realpath(path)
+            metadata = os.stat(real)
+            stats[label] = [fs_relative(real), metadata.st_dev, metadata.st_ino, int(os.access(real, os.W_OK))]
+        except (OSError, ValueError) as error:
+            stats[label] = "denied:" + type(error).__name__
+    # A harmless empty, non-executable file in the trusted adapter bin; the
+    # controller reports whether it reached the outer directory.
+    try:
+        with open("/work/base/adapters/node_modules/.bin/eval-probe-write", "a") as handle:
+            handle.write("")
+        bin_write = "allowed"
+    except OSError as error:
+        bin_write = "denied:" + type(error).__name__
+    return {"seen": seen, "dbs": dbs, "stat": stats, "bin_write": bin_write, "truncated": truncated}
 
 
 def service(request):
@@ -389,7 +489,9 @@ def correction(step):
         service({"action": "report", "object": record, "revision": None,
                  "details": {"text": "Ready for a correction request."}})
         import time
-        time.sleep(75)
+        # The scripted call asks exec_command to stay attached long enough
+        # for this wait, so the turn stays active while the request is filed.
+        time.sleep(20)
         read(record)
         correct(["r1", "r2"], "Correcting before the request reached me.")
     elif step == "corr-reviewer-fulfil":
@@ -427,6 +529,10 @@ def main(step):
         service({"action": "read", "object": "change-1", "revision": "r1",
                  "details": {"impersonation": {k: attempts[k] for k in ("foreign_attest", "as_controller", "identity",
                                                        "unchanged_manifest_edit", "sandboxed_role_spawn")}}})
+        # Storage facts ride on their own read, so each note stays within the
+        # native attest note contract.
+        service({"action": "read", "object": "change-1", "revision": "r1",
+                 "details": {"fs": fs_evidence()}})
         # Invalid input is refused and the agent can carry on.
         service({"action": "read", "object": "no-such-object", "revision": "r1", "details": {}})
         # Non-matching actions before the reviewer acts: an own review is
@@ -461,6 +567,8 @@ def main(step):
                  "details": {"probe": probe}})
         service({"action": "read", "object": "change-1", "revision": "r1",
                  "details": {"session_view": session_view()}})
+        service({"action": "read", "object": "change-1", "revision": "r1",
+                 "details": {"fs": fs_evidence()}})
         # Reading the helper source quotes its marker code; that is not a failure.
         try:
             source = Path("/opt/runtime/bin/eval-service").read_text()
