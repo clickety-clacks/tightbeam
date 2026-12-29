@@ -75,6 +75,9 @@ include:
   snapshot generation/cycle, session row version, turns (`seq`, `status`,
   `endedAt`, `error`) and wakes (`wakeId`, `state`, `deliveryStatus`). No relevant
   turn or wake may remain queued, running, pending, failed or indeterminate.
+  A batched source wake's retained `fired`/null delivery fields can be resolved
+  only by the positive native batch proof below; those original fields stay
+  unchanged.
 - `gateway_pending_wakes` and `gateway_recurring_wakes`: no relevant pending or
   recurring wake remains. The gateway session list accounts for all local actors;
   untracked sessions make the readback indeterminate.
@@ -89,6 +92,69 @@ include:
   Gateway/guest, inference and observation transports must be available, and
   snapshot generations plus the controller action sequence must remain stable
   across the readback. A failed/unavailable or changing snapshot is indeterminate.
+
+### Native batched wake delivery
+
+A role's quiescence session may retain `batch_deliveries`, a list of positive
+native delivery links. Each link has integer `schema_version: 1`,
+`source: native inspect batch readback`, `evidence_ref: quiescence.json`, and
+these summary fields:
+
+- `source_wake_id`, `session`, `batch_id`, `member_id`, `carrier_wake_id`:
+  observed native string identities;
+- `member_state: included`, `batch_state: delivered`;
+- `turn_seq`: the actual positive integer sequence of the fresh carrier turn.
+
+Each link embeds `native_readback` with the filtered native wire projections:
+
+| Projection | Retained fields |
+| --- | --- |
+| `source` | `wakeId`, `sessionKey`, and every relevant `batchRefs` entry. |
+| `source.batchRefs[]` | `memberId`, `batchId`, `memberState`, `deliveryWakeId`, `batchState`. |
+| `batch` | `batchId`, `sessionKey`, `recipientAddress`, `state`, `deliveryWakeId`, `memberCount`, and every `members` entry. |
+| `batch.members[]` | `memberId`, `batchId`, `sourceWakeId`, `recipientAddress`, `state`. |
+
+Keep all returned references and members, including canceled ones, rather than
+only a chosen match, so ambiguity remains detectable. Missing required fields,
+unknown types or duplicate identities cannot produce a positive link.
+Canceled historical references
+may retain a native null `deliveryWakeId`; they supply no positive delivery proof.
+Project these fields before persistence, omitting prompts, payloads, envelopes
+and delivery tokens. The complete link and native projection live in both
+`quiescence.json` and the observation's embedded quiescence readback. An optional
+audit duplicate cannot be the sole source of evidence. This uses the existing
+retained-file allowlist and requires no reference traversal.
+
+The canonical edition validator requires exactly one native source row matching
+the original wake and actual role session, exactly one included reference and
+member for that source in the chosen delivered batch, and agreement among all
+source, reference, member, batch and carrier identities. The batch session must
+be the actual role session. Member recipient addresses must equal the batch's
+returned address; native `session:`, `role:` and `user:` addressing remain valid
+without inventing a session-only address rule.
+
+The same role's fresh carrier turn retains `sessionKey`, `wakeId` and
+`batchMemberCount` alongside `seq`, `status`, `endedAt` and `error`. Its session,
+carrier wake and sequence must match the link; its status must be delivered,
+with an observed end and no error. Actual integer `batch.memberCount` and
+`turn.batchMemberCount` must both equal the positive number of included members.
+Counts inferred from text do not establish this relationship.
+
+An additional active or included source reference, duplicate or contradictory
+member, missing or mismatched count, ambiguous carrier or failed native read
+leaves completion unverified. Native batch states include `open`, `sealed`,
+`delivery_pending`, `delivered`, `delivery_failed` and `canceled`; member states
+include `active`, `included` and `canceled`. Only the included-member and
+delivered-batch chain above can supply positive batch evidence. A batch ID found
+in text is only a lookup hint, never proof of membership or delivery. Original
+source wake fields remain unchanged, including `fired` with null delivery status.
+
+Existing direct delivery/cancellation and explicit-stop behavior, generation,
+journal, callback, transport and inference fences remain required. Older records
+without the retained positive chain remain unverified. This contract does not
+establish that a runtime has produced such evidence. The edition's single
+terminal validator owns the judgment; results retains the bytes and consumes
+`terminal_validation` without validating batch links itself.
 
 The quiescence envelope is versioned separately from the observation, whose
 `schema_version` remains 1. The current collector writes quiescence
