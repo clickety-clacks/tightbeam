@@ -108,12 +108,31 @@ defmodule Tightbeam.E2E.WorkdirOtherDiskTest do
       assert {true, _, fetched} = results["read_back"], inspect(results, pretty: true)
       assert Base.decode64!(fetched["contentBase64"]) == "report default\n", inspect(fetched)
 
+      # A sparse tmpfs advertises ample space without allocating it. The default
+      # must expose that space beyond the former 64 GiB cap, and still store
+      # and fetch the agent's report through the normal CLI flow.
+      disk = Path.join(ctx.sandbox.dir, "small-disk")
+      {:ok, sandbox} =
+        Sandbox.restart(ctx.sandbox, fn -> :ok end, [
+          {"LOOPBACK_NS_SMALL_DISK", "128g:#{disk}"}
+        ])
+
+      ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
+      results = records!(ctx, agent, work, "unlimited")
+      assert {true, _, capacity} = results["capacity"], inspect(results, pretty: true)
+      assert field(capacity, "effectiveLimitBytes") > 64 * 1024 * 1024 * 1024
+      assert {true, _, recorded} = results["record"], inspect(results, pretty: true)
+      assert recorded["custody"] == "pinned"
+      assert {true, _, fetched} = results["read_back"], inspect(results, pretty: true)
+      assert Base.decode64!(fetched["contentBase64"]) == "report unlimited\n"
+
       # A floor set higher than the whole disk is still honored.
       floor = 2 * 1024 * 1024 * 1024
 
       {:ok, sandbox} =
         Sandbox.restart(ctx.sandbox, fn -> :ok end, [
-          {"TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES", Integer.to_string(floor)}
+          {"TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES", Integer.to_string(floor)},
+          {"LOOPBACK_NS_SMALL_DISK", "1g:#{disk}"}
         ])
 
       ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
@@ -124,6 +143,20 @@ defmodule Tightbeam.E2E.WorkdirOtherDiskTest do
       assert (refused && refused["code"]) == "artifact_store_full" or
                output =~ "artifact_store_full",
              output
+
+      # An explicitly requested byte budget still constrains recording.
+      {:ok, sandbox} =
+        Sandbox.restart(ctx.sandbox, fn -> :ok end, [
+          {"TIGHTBEAM_ARTIFACT_BLOB_BUDGET_BYTES", "1"},
+          {"TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES", "0"}
+        ])
+
+      ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway}
+      results = records!(ctx, agent, work, "budget")
+      assert {true, _, capacity} = results["capacity"], inspect(results, pretty: true)
+      assert field(capacity, "effectiveLimitBytes") == 1
+      assert {false, output, _} = results["record"], inspect(results, pretty: true)
+      assert output =~ "artifact_store_full"
 
       assert_rows(ctx, rows)
     end
