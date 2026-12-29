@@ -518,3 +518,17 @@ current request status to decide what to do.
   remains responsible for recording explicit answers in Tightbeam.
 - For an uncertain revise or retract, retain the returned change operation ID
   and run `tightbeam harklight-settle --op-id <change-operation-id>`.
+
+## Artifact blob storage capacity
+
+Artifact blob storage has no default byte budget. Leaving
+`TIGHTBEAM_ARTIFACT_BLOB_BUDGET_BYTES` unset (or setting the application option
+`:artifact_blob_budget_bytes` to `nil`) leaves capacity limited by disk space.
+Set either option to a byte count to impose an explicit budget.
+
+The disk free-space floor still applies: by default it reserves the smaller of
+10 GiB and 10% of the volume. `TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_BYTES` and
+`TIGHTBEAM_ARTIFACT_BLOB_FREE_FLOOR_PERCENT` override that default; when both are
+set, the larger floor applies. Capacity reports and full-store warnings show a
+numeric effective limit derived from the remaining disk space and any explicit
+budget.

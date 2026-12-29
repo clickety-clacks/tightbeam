@@ -6,7 +6,6 @@ defmodule Tightbeam.ArtifactBlobStore do
   alias Tightbeam.{ArtifactArchive, ArtifactBlobTombstone, ErrorDiagnostic}
 
   @gib 1024 * 1024 * 1024
-  @default_budget 64 * @gib
   @default_floor_bytes 10 * @gib
   @default_floor_percent 10
   @full_notice_interval_ms 24 * 60 * 60 * 1000
@@ -22,7 +21,7 @@ defmodule Tightbeam.ArtifactBlobStore do
           name: __MODULE__,
           root: match.(:artifact_blob_root, Path.join(Path.dirname(archive), "artifact-blobs")),
           secondary_roots: secondary_roots(),
-          budget_bytes: match.(:artifact_blob_budget_bytes, @default_budget),
+          budget_bytes: match.(:artifact_blob_budget_bytes, nil),
           floor_bytes: match.(:artifact_blob_free_floor_bytes, nil),
           floor_percent: match.(:artifact_blob_free_floor_percent, nil)
         ],
@@ -102,7 +101,7 @@ defmodule Tightbeam.ArtifactBlobStore do
         secondary_roots: Keyword.get(opts, :secondary_roots, secondary_roots()),
         used: used,
         staged: 0,
-        budget: Keyword.get(opts, :budget_bytes, @default_budget),
+        budget: Keyword.get(opts, :budget_bytes),
         floor_bytes: opts[:floor_bytes],
         floor_percent: opts[:floor_percent],
         disk_space: Keyword.get(opts, :disk_space, &disk_space/1),
@@ -592,7 +591,8 @@ defmodule Tightbeam.ArtifactBlobStore do
   defp measure_capacity(state) do
     with {:ok, total, free} <- state.disk_space.(existing_directory(state.root)) do
       floor = free_floor(state, total)
-      effective = min(state.budget, state.used + state.staged + max(free - floor, 0))
+      disk_limit = state.used + state.staged + max(free - floor, 0)
+      effective = if is_nil(state.budget), do: disk_limit, else: min(state.budget, disk_limit)
 
       {:ok,
        %{

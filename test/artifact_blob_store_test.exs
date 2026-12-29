@@ -20,6 +20,46 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     %{store: store, root: root}
   end
 
+  test "unset and nil budgets use disk capacity without a default cap", ctx do
+    for budget <- [[], [budget_bytes: nil]] do
+      store =
+        start_supervised!(
+          {Store,
+           [
+             root: Path.join(ctx.root, "unlimited-#{length(budget)}"),
+             floor_bytes: 100,
+             floor_percent: 0,
+             disk_space: fn _ -> {:ok, 200_000_000_000, 100_000_000_000} end
+           ] ++ budget},
+          id: {:unlimited, budget}
+        )
+
+      assert {:ok, %{effective_limit_bytes: 99_999_999_900}} = Store.capacity(store)
+      {:ok, upload} = Store.begin_upload(store)
+      assert :ok = Store.append(store, upload, "content")
+      assert {:ok, %{custody: "pinned"}} = Store.finish(store, upload)
+    end
+  end
+
+  test "nil budget still refuses uploads that cross the disk free floor", ctx do
+    store =
+      start_supervised!(
+        {Store,
+         root: Path.join(ctx.root, "floor"),
+         budget_bytes: nil,
+         floor_bytes: 100,
+         floor_percent: 0,
+         disk_space: fn _ -> {:ok, 2_000, 102} end},
+        id: :unlimited_floor
+      )
+
+    {:ok, upload} = Store.begin_upload(store)
+    assert :ok = Store.append(store, upload, "content")
+
+    assert {:error, {:capacity, %{effective_limit_bytes: 2, free_floor_bytes: 100}}} =
+             Store.finish(store, upload)
+  end
+
   test "full store wakes Main once, repeats after 24 hours, and rearms after recovery", ctx do
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: :blob_notice_test})
     :ok = ensure_all_schemas(db)
