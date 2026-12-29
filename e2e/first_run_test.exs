@@ -238,7 +238,7 @@ end
 
 defmodule Tightbeam.E2E.FirstRunRealTest do
   # The same journey with a real Tour Guide and Main on the real Claude leg
-  # (`full` only). Here the offer checks show the behaviour: the welcome is
+  # (`real:claude:first-run` only). Here the offer checks show the behaviour: the welcome is
   # general (it names the Tour Guide and Main, asks something, and does not
   # pitch Uncle Enzo; naming it as one example of a kungfu is allowed); a goal
   # that is not software gets no offer; a software ask gets one, and so does
@@ -247,7 +247,14 @@ defmodule Tightbeam.E2E.FirstRunRealTest do
   # answers what the Tour Guide asked, so the number of turns varies: an Uncle
   # Enzo exec exists and the project-ready fact names it; the Tour Guide's link
   # opens it; and the exec answers a message sent through Chat.
-  use Tightbeam.E2E.Case, area: "first-run", source: "real", harnesses: ["claude"]
+  use ExUnit.Case,
+    async: true,
+    parameterize: Tightbeam.E2E.real_selection_parameters("claude:first-run", ["claude"])
+
+  import Tightbeam.E2E.Case
+
+  @moduletag area: "first-run"
+  @moduletag real_selection: "real:claude:first-run"
 
   alias Tightbeam.E2E.FirstRun
 

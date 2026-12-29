@@ -43,7 +43,7 @@ defmodule Tightbeam.E2E.Runner do
     if rest != [] or invalid != [] or is_nil(opts[:package]) or is_nil(opts[:select]) do
       usage(
         "usage: scripts/e2e.sh --package <candidate:RUN_ID|tag:vX.Y.Z+N|file:PATH.tgz|build:GIT_SHA> " <>
-          "--select <full|major|flag:NAME|targeted|real:codex:steer-current-turn> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
+          "--select <full|major|flag:NAME|targeted|real:codex:steer-current-turn|real:claude:smoke|real:claude:first-run|real:claude:current-models> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
           if(invalid != [] or rest != [],
             do: " (unrecognized: #{inspect(invalid ++ rest)})",
             else: ""
@@ -119,14 +119,14 @@ defmodule Tightbeam.E2E.Runner do
 
     IO.puts("e2e: selection #{selection.kind} areas #{Enum.join(selection.areas, ",")}")
 
-    # A real-provider steer selection prepares and runs its one harness's leg alone.
+    # A focused real-provider selection prepares and runs its one harness's leg alone.
     harnesses =
       if selection.kind == "real",
         do: Enum.filter(Harnesses.resolve(), &(&1.name == selection.real_harness)),
         else: Harnesses.resolve()
 
     # Scripted legs are the default for every area. Real signed-in legs run
-    # only in `full`: one real turn per harness with its test credential.
+    # in `full` or a focused explicit `real:` selection.
     # Antigravity has only the real leg.
     scripted_names =
       if selection.kind == "real",
@@ -155,7 +155,7 @@ defmodule Tightbeam.E2E.Runner do
             (source == "real" and selection.kind in ["full", "real"]) do
         status =
           with :ok <- h.available,
-               :ok <- leg_ready(source, h, scripted, run_root) do
+               :ok <- leg_ready(source, h, scripted, run_root, selection) do
             :run
           end
 
@@ -311,16 +311,20 @@ defmodule Tightbeam.E2E.Runner do
   defp previous_release(_package, _selection, _scripted, _harnesses, _run_root, _out_dir, _repo),
     do: nil
 
-  defp leg_ready("scripted", _h, {:ok, _}, _run_root), do: :ok
-  defp leg_ready("scripted", _h, {:not_run, reason}, _run_root), do: {:not_run, reason}
+  defp leg_ready("scripted", _h, {:ok, _}, _run_root, _selection), do: :ok
 
-  defp leg_ready("scripted", _h, {:error, reason}, _run_root),
+  defp leg_ready("scripted", _h, {:not_run, reason}, _run_root, _selection),
+    do: {:not_run, reason}
+
+  defp leg_ready("scripted", _h, {:error, reason}, _run_root, _selection),
     do: {:error, "the scripted model source failed to prepare: #{reason_text(reason)}"}
 
   # A real leg without a working test credential is the one kind of leg that
   # may be skipped without stopping a full run from passing.
-  defp leg_ready("real", h, _scripted, run_root) do
-    case Harnesses.real_credential(h, run_root) do
+  defp leg_ready("real", h, _scripted, run_root, selection) do
+    required_kind = if selection.real == "real:claude:smoke", do: "subscription"
+
+    case Harnesses.real_credential(h, run_root, required_kind) do
       {:ok, _kind} -> :ok
       {:not_run, reason} -> {:not_run, reason, :no_credential}
       {:error, reason} -> {:error, reason}

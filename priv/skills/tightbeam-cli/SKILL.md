@@ -428,6 +428,8 @@ IDs and values during settlement; do not restate flags for execution/retry.
 These flags require a bundled Agent and Server release that supports mementos.
 Tightbeam does not add a search command or bypass the Agent for readback.
 
+## Work item plans
+
 `work-item-plan <id> --file <path>` (or `--plan '<json-or-null>'`) replaces an
 ordered plan. Use `--current <stepId>` / `--clear-current`, or `--step <id>` with
 `--title`, `--status pending|done|failed`, `--reason` and `--confirm '<references>'`
@@ -463,3 +465,16 @@ Firehose preserves source references and confirmation times while sending null
 nullable author/summary fields. This keeps shared delivery free of per-subscriber
 database reads. Use authenticated REST readback for source descriptions permitted
 by the reader's existing scope.
+
+## Refresh satellite CLIs after deployment
+
+Run the selected packaged `tightbeam update-clients` as an admin once the gateway
+is healthy and remote sessions are idle. Same-target hosts receive the running
+CLI; other Linux/macOS arm64/aarch64 or x86_64 hosts receive the matching archive
+from its exact release tag. The command verifies SHA256SUMS, release provenance,
+package and executable target, and staged version/hash before atomic promotion,
+then reads back installed version/build. A missing exact-tag target archive or
+an untagged cross-target source build fails explicitly. Current or newer builds
+of the same version are kept. Check every host outcome; a gateway upgrade alone
+does not prove satellites were upgraded. See `docs/UPGRADE.md` for target naming
+and published-asset availability.

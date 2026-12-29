@@ -145,10 +145,10 @@ def exunit_failures(text, allow_passed=False):
             'missing completed ExUnit suite: compile errors and crashes cannot be recovered')
     require(re.fullmatch(r'(?:, \d+ skipped)?(?: \(\d+ excluded\))?', summaries[0][1]) is not None,
             'ExUnit summary contains invalid or unsupported results; only skipped and excluded are recoverable')
-    entries = re.findall(r'^  \d+\) ([^\n]+)$', text, re.M)
+    entries = re.findall(r'^ *\d+\) ([^\n]+)$', text, re.M)
     require(all(re.match(r'(?:test|doctest) ', entry) for entry in entries),
             'module or setup_all failure cannot be recovered with named tests')
-    failures = re.findall(r'^  (\d+)\) (?:test|doctest) [^\n]+\n(?:##\[error\])?\s*(test/[^\s:]+\.exs:[1-9][0-9]*)\s*$',
+    failures = re.findall(r'^ *(\d+)\) (?:test|doctest) [^\n]+\n(?:##\[error\])?\s*(test/[^\s:]+\.exs:[1-9][0-9]*)\s*$',
                           text, re.M)
     count = int(summaries[0][0])
     require([int(n) for n, _ in failures] == list(range(1, count + 1)),
