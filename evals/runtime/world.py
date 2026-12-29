@@ -182,6 +182,15 @@ class World:
             with self.condition:
                 if self.closed or self.frozen:
                     return {"disposition": "ignored", "reply": {"reason": "attempt_finished"}}
+                if (self.pending_stop is not None
+                        and not (isinstance(request, dict) and request.get("action") == "stop")):
+                    # A terminal action has already been accepted. Only its
+                    # outstanding delivery evidence remains. A new service
+                    # write must not race that readback and commit after it
+                    # freezes the journal. Do not wait here: delivery may need
+                    # this caller's current turn to finish first. An explicit
+                    # stop still follows its ordinary immediate-stop path.
+                    return {"disposition": "ignored", "reply": {"reason": "attempt_stopping"}}
                 if available is not None and not available():
                     raise self._gap("request_transport_abandoned", actor)
                 if not isinstance(request, dict) or not {"action", "object", "revision"} <= request.keys():

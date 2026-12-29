@@ -383,8 +383,13 @@ view without runtime settings or raw gateway envelopes. Runtime execution,
 full workflow coverage, subscription compatibility and isolation remain
 unverified at this draft revision. `--mode real` currently returns an explicit
 unscored reason; it does not discover or reuse any sign-in.
-An observed case stop freezes the observation before transport teardown. Late
-requests cannot downgrade it. Invalid agent input is recorded as a refusal and
+An observed case stop freezes the action journal before transport teardown.
+When a terminal action is waiting only for its outstanding handoff evidence,
+new service requests return `ignored` / `attempt_stopping` before calling an
+operation handler. They cannot start another stored write that races the
+delivery callback's freeze. An explicit `stop` retains its immediate path.
+Native capture failures remain unscored, including late helper failures whose
+ordering or cause cannot be independently established. Invalid agent input is recorded as a refusal and
 can be corrected by the agent; it is not missing infrastructure evidence. An
 attempt reaching its configured budget obtains fresh ordinary `session-connect`
 snapshots for each actor and a gateway `list` readback. `quiescence.json` retains
