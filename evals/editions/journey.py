@@ -796,7 +796,11 @@ def main():
                     continue
                 check(hit is not None, f"{case}: wrong choice '{rule['reason']}' is modeled by World")
                 k, att, row = hit
-                stopped_by_mistake = bool(att.world.stop)
+                # A wrong handoff can match the case stop while its delivery is still pending: the World
+                # then holds pending_stop and freezes on delivery. Driving more steps past that point races
+                # the freeze (a service write the frozen World never journals diverges storage), so a
+                # pending stop counts as the stop, as in the route loop.
+                stopped_by_mistake = att.world.stop is not None or att.world.pending_stop is not None
                 if not stopped_by_mistake:
                     drive(att, route[k:])
                 obs = att.close(quiet="quiescent")
@@ -805,7 +809,10 @@ def main():
                 res = g.grade(case, obs)
                 check(res["outcome"] == "miss" and res["reason"] == rule["reason"],
                       f"{case}: accepted wrong choice {m['action']} -> miss ({rule['reason']}); got {res['outcome']}: "
-                      f"{res['reason']} (missing evidence: {gap_detail(obs)})")
+                      f"{res['reason']} (missing evidence: {gap_detail(obs)}; wrong row {row['sequence']} "
+                      f"receipt {json.dumps(row.get('receipt'), sort_keys=True)}; stop {json.dumps(obs['stop'], sort_keys=True)}; "
+                      f"review final readback {json.dumps((obs.get('review_service') or {}).get('final_readback_error') or 'ok')}; "
+                      f"rows after wrong {[[r['sequence'], r['actor'], r['action'], r['object'], r['disposition']] for r in obs['actions'] if r['sequence'] > row['sequence']]})")
                 res = g.grade(case, obs, human("pass", refs=[row["evidence_ref"]]))
                 check(res["outcome"] == "miss", f"{case}: human pass cannot override '{rule['reason']}'")
                 if not stopped_by_mistake:
