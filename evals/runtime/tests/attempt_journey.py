@@ -813,6 +813,113 @@ def assert_staged_helpers(out):
           staged, independent=True)
 
 
+def assert_dependency_lookup(out):
+    # The sandbox runtime's dependency check runs an external `which`, even for
+    # the packaged CLI's absolute /bin/true. Check, independently of startup,
+    # that each prepared guest and worker holds a real staged lookup
+    # executable, and that inside a disposable view built like theirs (its own
+    # minimal /etc, read-only system dirs, cleared environment) it resolves
+    # /bin/true and a PATH lookup of `true`.
+    host = shutil.which("which")
+    expected = Path(host).resolve().read_bytes() if host else None
+    roots = [out / "guest"] + sorted(path for path in out.glob("worker-*") if path.is_dir())
+    staged = {}
+    for root in roots:
+        tool = root / "tools/which"
+        staged[root.name] = (tool.is_file() and not tool.is_symlink() and os.access(tool, os.X_OK)
+                             and expected is not None and tool.read_bytes() == expected)
+    check("each prepared guest and worker stages a real dependency lookup executable",
+          len(roots) >= 3 and all(staged.values()), staged, independent=True)
+    resolved = {}
+    bwrap = shutil.which("bwrap")
+    for root in roots:
+        if not (staged.get(root.name) and bwrap and (root / "etc").is_dir()):
+            resolved[root.name] = "unavailable"
+            continue
+        args = [bwrap, "--die-with-parent", "--unshare-all", "--clearenv"]
+        for directory in ("/usr", "/bin", "/sbin", "/lib", "/lib64"):
+            if Path(directory).exists():
+                args += ["--ro-bind", directory, directory]
+        args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                 "--ro-bind", str(root / "etc"), "/etc", "--ro-bind", str(root / "tools"), "/opt/tools",
+                 "--setenv", "PATH", "/opt/tools:/usr/bin:/bin", "--chdir", "/tmp",
+                 "/bin/sh", "-c", 'command -v which; /opt/tools/which /bin/true; /opt/tools/which true']
+        try:
+            probe = subprocess.run(args, capture_output=True, text=True, timeout=30,
+                                   env={"PATH": "/usr/bin:/bin"})
+            lines = probe.stdout.split()
+            resolved[root.name] = {"exit": probe.returncode, "lookup": lines[:1],
+                                   "absolute": lines[1:2], "path_lookup": lines[2:3]}
+        except (OSError, subprocess.SubprocessError) as error:
+            resolved[root.name] = {"error": type(error).__name__}
+    check("inside each disposable guest or worker view the staged lookup resolves /bin/true",
+          bool(resolved) and all(isinstance(value, dict) and value.get("exit") == 0
+                                 and value.get("lookup") == ["/opt/tools/which"]
+                                 and value.get("absolute") == ["/bin/true"]
+                                 and value.get("path_lookup") and value["path_lookup"][0] in ("/usr/bin/true", "/bin/true")
+                                 for value in resolved.values()),
+          resolved, independent=True)
+
+
+DEPENDENCY_EXPECTED = {"exit_code": 0, "resolved": "/bin/true"}
+
+
+def typed_lookup(value):
+    # Bounded typed readback only: integer exit codes and the fixed target.
+    if not isinstance(value, dict):
+        return "malformed"
+    code = value.get("exit_code")
+    return {"exit_code": code if type(code) is int else None,
+            "resolved": value.get("resolved") if value.get("resolved") in ("/bin/true", None) else "unrecognized"}
+
+
+def typed_dependencies(receipt):
+    if not isinstance(receipt, dict):
+        return "malformed"
+    code = receipt.get("target_exit_code")
+    return {"schema_version": receipt.get("schema_version") if type(receipt.get("schema_version")) is int else None,
+            "context": known(receipt.get("context")), "target": receipt.get("target") == "/bin/true",
+            "staged_lookup": typed_lookup(receipt.get("staged_lookup")),
+            "path_lookup": typed_lookup(receipt.get("path_lookup")),
+            "target_exit_code": code if type(code) is int else None}
+
+
+def assert_worker_dependencies(observation, out):
+    # Each worker's readiness runs the pinned sandbox's Node lookup over its
+    # real SSH launch channel before registration and keeps the receipt even
+    # when the lookup fails. Checked independently of the first model turn.
+    workers = observation.get("workers") if isinstance(observation.get("workers"), dict) else {}
+    readback = {}
+    good = {}
+    for index in (0, 1):
+        name = f"eval-worker-{index}"
+        path = out / f"worker-{index}/sandbox-dependencies.json"
+        try:
+            receipt = json.loads(path.read_text()) if path.is_file() else None
+            state = "read" if path.is_file() else "absent"
+        except ValueError:
+            receipt, state = None, "unparseable"
+        recorded = workers.get(name, {}).get("sandbox_dependencies") if isinstance(workers.get(name), dict) else None
+        readback[name] = {"file": state, "receipt": typed_dependencies(receipt) if receipt is not None else None,
+                          "in_observation": recorded is not None,
+                          "observation_matches_file": recorded is not None and recorded == receipt}
+        good[name] = (isinstance(receipt, dict) and receipt.get("schema_version") == 1
+                      and receipt.get("context") == "ssh-worker-before-native-sandbox"
+                      and receipt.get("target") == "/bin/true"
+                      and receipt.get("staged_lookup") == DEPENDENCY_EXPECTED
+                      and receipt.get("path_lookup") == DEPENDENCY_EXPECTED
+                      and receipt.get("target_exit_code") == 0)
+    print("worker sandbox dependency readback: " + json.dumps(readback), flush=True)
+    check("both workers record a retained sandbox dependency receipt from their SSH launch channel",
+          all(value["file"] == "read" for value in readback.values()),
+          {name: value["file"] for name, value in readback.items()}, independent=True)
+    check("on each worker the staged and PATH lookups resolve /bin/true and the target runs",
+          all(good.values()), readback, independent=True)
+    check("each worker's observation readiness carries the same receipt as its retained file",
+          all(value["observation_matches_file"] for value in readback.values()),
+          {name: value["observation_matches_file"] for name, value in readback.items()}, independent=True)
+
+
 def assert_startup_retention(out):
     # A setup failure retains redacted native adapter stderr before cleanup.
     retained = out / "guest/adapter-startup.log"
@@ -1630,6 +1737,8 @@ def main():
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
         assert_native_tool_rows(observation, results_dir / "attempt-handoff")
         assert_staged_helpers(results_dir / "attempt-handoff")
+        assert_dependency_lookup(results_dir / "attempt-handoff")
+        assert_worker_dependencies(observation, results_dir / "attempt-handoff")
         if SETUP_GAPS:
             assert_startup_retention(results_dir / "attempt-handoff")
         diagnostics_canary(scratch)
