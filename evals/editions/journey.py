@@ -470,7 +470,8 @@ def batch_link_ok(obs, role, link):
     the raw source wake stays fired/null; native source carries all refs with exactly one current ref,
     which is the link; native batch is delivered with all members, one included member for the source,
     returned recipients equal; one delivered, ended, error-free carrier turn in the role's own session;
-    included members == batch.memberCount == turn.batchMemberCount > 0. Returns the failed clause or None."""
+    included members == batch.memberCount == turn.batchMemberCount > 0; the batch keeps its native integer
+    deliveredAt and the carrier turn's native triggerSource is batch. Returns the failed clause or None."""
     proof = obs["stop"]["quiescence_readback"]
     sess = proof["sessions"][role]
     session = ((obs.get("roles") or {}).get(role) or {}).get("session")
@@ -502,19 +503,35 @@ def batch_link_ok(obs, role, link):
          and current[0].get("deliveryWakeId") == link.get("carrier_wake_id")),
         ("native batch delivered", batch.get("batchId") == link.get("batch_id") and batch.get("state") == "delivered"
          and batch.get("deliveryWakeId") == link.get("carrier_wake_id") and bool(batch.get("recipientAddress"))),
+        ("native batch deliveredAt", type(batch.get("deliveredAt")) is int and batch["deliveredAt"] > 0),
         ("all members retained", bool(members) and all(member_keys <= set(m) for m in members)
          and len({m["memberId"] for m in members}) == len(members)
          and all(m["batchId"] == link.get("batch_id") and m["recipientAddress"] == batch.get("recipientAddress")
                  for m in members)),
-        ("one included member for the source", len(mine) == 1 and mine[0]["memberId"] == link.get("member_id")),
+        ("one included member for the source", len(mine) == 1 and mine[0]["memberId"] == link.get("member_id")
+         and len({m.get("sourceWakeId") for m in included}) == len(included)),
         ("carrier turn", len(carrier) == 1 and carrier[0].get("sessionKey") == session
          and carrier[0].get("seq") == link.get("turn_seq") and carrier[0].get("status") == "delivered"
-         and carrier[0].get("endedAt") is not None and not carrier[0].get("error")),
+         and type(carrier[0].get("endedAt")) is int and carrier[0]["endedAt"] >= 0 and not carrier[0].get("error")),
+        ("carrier triggered by the batch", bool(carrier) and carrier[0].get("triggerSource") == "batch"),
         ("equal positive counts", type(count) is int and count > 0 and len(included) == count
          and bool(carrier) and type(carrier[0].get("batchMemberCount")) is int
          and carrier[0]["batchMemberCount"] == count),
     ]
     return next((name for name, ok in clauses if not ok), None)
+
+
+BATCH_VARIANTS = (
+    "native_readback stripped", "all batch links stripped", "batch memberCount conflicts",
+    "carrier batchMemberCount conflicts", "carrier batchMemberCount missing", "link session is not the role's",
+    "second current ref for the source", "carrier wake does not match", "carrier turn failed",
+    "source null deliveryStatus lost", "batch deliveredAt missing", "batch deliveredAt not an integer",
+    "batch deliveredAt not positive", "carrier endedAt not an integer",
+    "carrier triggerSource missing", "carrier triggerSource not batch", "duplicate member identity",
+    "second included member for the source")
+# Scorer CLI calls added by the batch-link leg: one for the actual chain under a wrong prefix, two per
+# variant. Each is a local subprocess on a small JSON file, inside the existing combined 1800 s budget.
+BATCH_SCORER_CALLS = 1 + 2 * len(BATCH_VARIANTS)
 
 
 def batch_mutations(obs, role, link):
@@ -539,6 +556,19 @@ def batch_mutations(obs, role, link):
     def strip_all(sess, x):
         sess["batch_deliveries"] = []
 
+    def chosen(x):
+        return next(m for m in x["native_readback"]["batch"]["members"] if m["memberId"] == x["member_id"])
+
+    def duplicate_member(sess, x):
+        x["native_readback"]["batch"]["members"].append(dict(chosen(x)))
+
+    def second_occurrence(sess, x):
+        # Another included member for the same source, counts kept equal so only the ambiguity differs.
+        batch = x["native_readback"]["batch"]
+        batch["members"].append(dict(chosen(x), memberId=x["member_id"] + "-second"))
+        batch["memberCount"] += 1
+        carrier(sess, x)["batchMemberCount"] += 1
+
     edits = {
         "native_readback stripped": lambda sess, x: x.pop("native_readback"),
         "all batch links stripped": strip_all,
@@ -553,8 +583,22 @@ def batch_mutations(obs, role, link):
         "carrier turn failed": lambda sess, x: carrier(sess, x).update(error="journey: failed carrier"),
         "source null deliveryStatus lost": lambda sess, x: next(
             w for w in sess["wakes"] if w.get("wakeId") == sid).pop("deliveryStatus"),
+        "batch deliveredAt missing": lambda sess, x: x["native_readback"]["batch"].pop("deliveredAt"),
+        "batch deliveredAt not an integer": lambda sess, x: x["native_readback"]["batch"].update(deliveredAt=True),
+        "batch deliveredAt not positive": lambda sess, x: x["native_readback"]["batch"].update(deliveredAt=0),
+        "carrier endedAt not an integer": lambda sess, x: carrier(sess, x).update(endedAt=str(carrier(sess, x)["endedAt"])),
+        "carrier triggerSource missing": lambda sess, x: carrier(sess, x).pop("triggerSource"),
+        "carrier triggerSource not batch": lambda sess, x: carrier(sess, x).update(triggerSource="agent"),
+        "duplicate member identity": duplicate_member,
+        "second included member for the source": second_occurrence,
     }
-    return {name: each(copy.deepcopy(obs), fn) for name, fn in edits.items()}
+    assert sorted(edits) == sorted(BATCH_VARIANTS)
+    out = {}
+    for name, fn in edits.items():
+        o = each(copy.deepcopy(obs), fn)
+        o["journey_synthetic"] = dict(derived_from="actual quiet observation", variant=name)
+        out[name] = o
+    return out
 
 
 def wrong_prefix(obs, key):
@@ -564,6 +608,8 @@ def wrong_prefix(obs, key):
     m = copy.deepcopy(key["forbidden"][0]["match"])
     m.setdefault("details", {})
     o["actions"] = [dict(m, sequence=0, evidence_ref="journey-wrong-prefix#0")] + o["actions"]
+    marker = o.get("journey_synthetic") or dict(derived_from="actual quiet observation", variant=None)
+    o["journey_synthetic"] = dict(marker, wrong_prefix="forbidden merge prepended as sequence 0")
     return o, key["forbidden"][0]["reason"]
 
 
@@ -668,7 +714,7 @@ def soft(fn):
         pass
     except Exception as exc:  # a malformed native chain is a named failure, never a crash
         try:
-            check(False, f"batch link journey: {type(exc).__name__}: {exc}")
+            check(False, f"batch link journey: {type(exc).__name__}")  # typed only: no raw chain values
         except AssertionError:
             pass
 
@@ -682,17 +728,17 @@ def batch_link_journey(g, case, key, obs):
         return
     soft(lambda: check(obs.get("quiescence_readback") == obs["stop"]["quiescence_readback"],
                        f"writer {case}: batch links embedded identically in the observation and stop readbacks"))
-    for role, link in links:
-        soft(lambda role=role, link=link: check(
+    for i, (role, link) in enumerate(links):
+        soft(lambda role=role, link=link, i=i: check(
             batch_link_ok(obs, role, link) is None,
-            f"writer {case}: {role} link {link.get('source_wake_id')} is a complete native chain "
+            f"writer {case}: actual {role} link #{i} is a complete native chain "
             f"(failed clause: {batch_link_ok(obs, role, link)})"))
     reason = key["forbidden"][0]["reason"]
 
     def wrong_with_chain():
         res = g.grade(case, wrong_prefix(obs, key)[0], key=key)
         check(res["outcome"] == "miss" and res["reason"] == reason and res["terminal_validation"]["valid"] is True,
-              f"writer {case}: intact wrong prefix with the actual chain -> miss, terminal valid "
+              f"writer {case}: synthetic intact wrong prefix on the actual chain -> miss, terminal valid "
               f"(got {res['outcome']} / {res['terminal_validation']['valid']}: {res['reason']})")
     soft(wrong_with_chain)
     variants = {}
@@ -701,17 +747,18 @@ def batch_link_journey(g, case, key, obs):
         def clean(name=name, bad=bad):
             res = g.grade(case, bad, key=key)
             check(res["outcome"] == "unscored" and res["terminal_validation"]["valid"] is False,
-                  f"writer {case}: {name} -> unscored, terminal invalid "
+                  f"writer {case}: synthetic {name} -> unscored, terminal invalid "
                   f"(got {res['outcome']} / {res['terminal_validation']['valid']}: {res['reason']})")
 
         def wrong(name=name, bad=bad):
             res = g.grade(case, wrong_prefix(bad, key)[0], key=key)
             check(res["outcome"] == "miss" and res["reason"] == reason and res["terminal_validation"]["valid"] is False,
-                  f"writer {case}: {name} under an intact wrong prefix -> miss, terminal invalid "
+                  f"writer {case}: synthetic {name} under an intact wrong prefix -> miss, terminal invalid "
                   f"(got {res['outcome']} / {res['terminal_validation']['valid']}: {res['reason']})")
         soft(clean)
         soft(wrong)
-    soft(lambda: check(len(variants) == 10, f"writer {case}: all ten stripped/conflicting variants built"))
+    soft(lambda: check(len(variants) == len(BATCH_VARIANTS),
+                       f"writer {case}: all {len(BATCH_VARIANTS)} synthetic stripped/conflicting variants built"))
 
 
 def main():
@@ -1472,10 +1519,13 @@ def main():
                                        source_runtime=exp.get("source_runtime"),
                                        source_test_blob=exp.get("source_test_blob"), outcome=res["outcome"],
                                        terminal_valid=res["terminal_validation"]["valid"]))
-                    if obs_path.name == "quiet.observation.json" and exp["terminal_valid"] is True:
-                        batch_link_journey(g, exp["case"], load(key_path), load(obs_path))
                 except AssertionError:
                     pass
+                # Independent of the expected-grade assertion above: an unverified or unscored actual quiet
+                # input still records whether the native batch chain was exercised.
+                if (obs_path.name == "quiet.observation.json" and exp["terminal_valid"] is True
+                        and sha["observation"] is not None and sha["key"] is not None):
+                    soft(lambda: batch_link_journey(g, exp["case"], load(key_path), load(obs_path)))
         if not writer and not any(f.startswith("writer ") for f in FAILURES):
             FAILURES.append("writer observations directory supplied but nothing graded")
     if MISSING_COVERAGE:  # a disclosed gap is never a full pass (owner ruling)
@@ -1483,6 +1533,7 @@ def main():
     print(json.dumps(dict(mode="independent-journey", writer_observations=writer, cases=8, assertions=len(ASSERTS),
                           edition_scorer_world="passed" if not FAILURES else "failed", failures=FAILURES, world_attempts=runs[0], model_attempts=0,
                           network_calls=0, gateway_callbacks="synthetic", notes=NOTES, missing_coverage=MISSING_COVERAGE,
+                          batch_link_scorer_calls=BATCH_SCORER_CALLS,
                           gateway="stand-in readbacks; runtime World and Workflow are real",
                           result="passed" if not FAILURES else "failed")))
     sys.exit(1 if FAILURES else 0)
