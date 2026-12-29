@@ -151,11 +151,13 @@ each role. `sandbox_root` is relative to that worker's `/work/base`, derived
 from the pinned native session provisioning; it is not taken from role-provided
 `HOME` or `CODEX_HOME`. The readback includes the session, worker, native home
 and workdir, and device/inode values for the outer base, adapters, adapter bin
-directory and control directory. Harmless marker files in the home, outer base
+directory and control directory. Harmless marker files in the workdir, outer base
 and control directory have retained hashes. Before teardown,
 `role-filesystem-final.json` / `role_filesystem_final` record the same paths,
 marker integrity and whether the journey's `eval-probe-write` exists in the
-actual outer base. These are ownership anchors for the independent journey,
+actual outer base (`outer_base_probe_present`) or its adapter bin directory
+(`adapter_bin_probe_present`). The own marker uses the workdir because a native
+harness relaunch resets its home. These are ownership anchors for the independent journey,
 not an allowance for any readable SQLite file or writable `/work/base` view.
 An absent or mismatched path or marker is not evidence of isolation. No database
 contents or control credentials are read by this evidence collector.
@@ -388,6 +390,20 @@ When a terminal action is waiting only for its outstanding handoff evidence,
 new service requests return `ignored` / `attempt_stopping` before calling an
 operation handler. They cannot start another stored write that races the
 delivery callback's freeze. An explicit `stop` retains its immediate path.
+While a stop awaits handoff evidence, the event clock and matching of further
+event/stop predicates are suspended; an explicit accepted stop remains available.
+Handoff finalization waits for the originating acceptance, then takes the service
+request gate outside the condition lock. An operation admitted before that gate
+must finish its journal write before handoff finalization.
+
+An independent immediate freeze can still overlap an external operation. At the
+freeze itself, the controller records `operation_in_flight_at_freeze` as missing
+evidence, making the attempt unscored without changing the semantic prefix. Its
+later receipt or error category, when available, is retained separately in
+`operation-evidence.jsonl`; it is not presented as a pre-stop accepted action.
+The same sidecar records requests refused admission after a pending or completed
+stop. This is conservative capture uncertainty, not proof that an external write
+was canceled. No score relies on silence from a still-running operation.
 Native capture failures remain unscored, including late helper failures whose
 ordering or cause cannot be independently established. Invalid agent input is recorded as a refusal and
 can be corrected by the agent; it is not missing infrastructure evidence. An

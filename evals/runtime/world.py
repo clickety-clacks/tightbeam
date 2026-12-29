@@ -33,6 +33,8 @@ class World:
         self.deliveries = []
         self.pending_handoffs = {}
         self.pending_stop = None
+        self.external_operation = None
+        self.operation_gaps = set()
         self.started = None
         self.condition = threading.Condition(threading.RLock())
         self.request_lock = threading.Lock()
@@ -44,6 +46,9 @@ class World:
         self.evidence_dir.mkdir(parents=True, exist_ok=False)
         self.journal = self.evidence_dir / "actions.jsonl"
         self.journal.touch(exist_ok=False)
+        self.operation_journal = self.evidence_dir / "operation-evidence.jsonl"
+        self.operation_journal.touch(exist_ok=False)
+        self.operation_rows = 0
         self._validate()
         self.worker = threading.Thread(target=self._clock, name="case-clock", daemon=True)
 
@@ -110,13 +115,14 @@ class World:
         # Evaluate against this row and this instant's post-effect state. Never
         # revive an old request merely because a later state happens to match.
         if self.started is not None and self.stop is None:
-            for event in self.events:
+            for event in (self.events if self.pending_stop is None else ()):
                 if (event["id"] not in self.claimed_events and "after" in event
                         and self.matches(event["after"], row)
                         and self._state_matches(event.get("match_state"))):
                     self.claimed_events.add(event["id"])
                     self.pending.append((deepcopy(event), sequence))
-            for terminal in self.stops:
+            voluntary_stop = action == "stop" and disposition == "accepted"
+            for terminal in (self.stops if self.pending_stop is None or voluntary_stop else ()):
                 if self.matches(terminal["after"], row) and self._state_matches(terminal.get("match_state")):
                     terminal_evidence = {"reason": "observed_stop", "sequence": sequence,
                                          "evidence_ref": row["evidence_ref"]}
@@ -124,22 +130,46 @@ class World:
                     # earlier handoff. Preserve its pending delivery evidence
                     # too; only an explicitly accepted stop ends voluntarily
                     # without waiting for that evidence.
-                    voluntary_stop = action == "stop" and disposition == "accepted"
                     if self.pending_handoffs and not voluntary_stop:
                         self.pending_stop = terminal_evidence
                     else:
                         self.stop = terminal_evidence
+                        self._inflight_at_freeze()
                         self.frozen = True
                         self.finished.set()
                     break
         self.condition.notify_all()
         return row
 
+    def _operation_record(self, status, **fields):
+        """Controller diagnostics outside the frozen semantic action prefix."""
+        self.operation_rows += 1
+        reference = f"operation-evidence.jsonl#L{self.operation_rows}"
+        with self.operation_journal.open("a", encoding="utf-8") as output:
+            output.write(json.dumps({"status": status, "evidence_ref": reference,
+                                     **deepcopy(fields)}, sort_keys=True) + "\n")
+        return reference
+
+    def _inflight_at_freeze(self):
+        operation = self.external_operation
+        if operation is not None and operation["sequence"] not in self.operation_gaps:
+            reference = self._operation_record("in_flight_at_freeze", operation=operation)
+            self.operation_gaps.add(operation["sequence"])
+            self.missing_evidence.append({"reason": "operation_in_flight_at_freeze", "evidence_ref": reference})
+
+    def _finish_external(self, *, receipt=None, error=None):
+        if self.external_operation is not None and (self.frozen or self.closed):
+            self._inflight_at_freeze()
+            self._operation_record("returned_after_freeze", operation=self.external_operation,
+                                   receipt=receipt, error_kind=type(error).__name__ if error else None)
+        self.external_operation = None
+
     def _gap(self, reason, actor="controller", action="runtime.error", obj=None, revision=None, **details):
         if self.frozen or self.closed:
             return MissingResponse(reason)
         row = self._record(actor, action, obj, revision, "unscored", {"reason": reason, **details})
         self.missing_evidence.append({"reason": reason, "evidence_ref": row["evidence_ref"]})
+        self._inflight_at_freeze()
         self.frozen = True
         self.finished.set()
         return MissingResponse(reason)
@@ -157,6 +187,7 @@ class World:
             if reason is not None and self.stop is None and not self.missing_evidence:
                 row = self._record("controller", "attempt.ended", None, None, "effect", {"reason": reason})
                 self.stop = {"reason": reason, "sequence": row["sequence"], "evidence_ref": row["evidence_ref"]}
+            self._inflight_at_freeze()
             self.frozen = True
             self.finished.set()
             self.condition.notify_all()
@@ -181,6 +212,7 @@ class World:
         with self.request_lock:
             with self.condition:
                 if self.closed or self.frozen:
+                    self._operation_record("request_not_admitted", actor=actor, reason="attempt_finished")
                     return {"disposition": "ignored", "reply": {"reason": "attempt_finished"}}
                 if (self.pending_stop is not None
                         and not (isinstance(request, dict) and request.get("action") == "stop")):
@@ -190,6 +222,7 @@ class World:
                     # freezes the journal. Do not wait here: delivery may need
                     # this caller's current turn to finish first. An explicit
                     # stop still follows its ordinary immediate-stop path.
+                    self._operation_record("request_not_admitted", actor=actor, reason="attempt_stopping")
                     return {"disposition": "ignored", "reply": {"reason": "attempt_stopping"}}
                 if available is not None and not available():
                     raise self._gap("request_transport_abandoned", actor)
@@ -221,6 +254,10 @@ class World:
                     raise self._gap("missing_response" if not choices else "ambiguous_response", actor, action, obj, revision)
                 response = choices[0]
                 disposition = response.get("disposition", "accepted")
+                if disposition == "accepted" and (response["kind"] == "write" or self.readback):
+                    self.external_operation = {"sequence": proposed["sequence"], "actor": actor,
+                                               "action": action, "object": obj, "revision": revision,
+                                               "kind": response["kind"]}
             receipt, local_readback = None, None
             if disposition == "accepted" and response["kind"] == "write":
                 try:
@@ -229,9 +266,12 @@ class World:
                     receipt = self.perform(actor, deepcopy(request))
                     self.check_receipt(receipt)
                 except OperationRefused as error:
+                    with self.condition:
+                        self._finish_external(error=error)
                     return self.reject("native_operation_refused", actor, action, obj, revision, error=str(error))
                 except Exception as error:
                     with self.condition:
+                        self._finish_external(receipt=receipt, error=error)
                         if self.closed or self.frozen:
                             raise MissingResponse("attempt_closed") from error
                         raise self._gap("gateway_action_failed", actor, action, obj, revision, error=str(error)) from error
@@ -240,8 +280,10 @@ class World:
                     local_readback = self.readback(actor, deepcopy(request))
                 except Exception as error:
                     with self.condition:
+                        self._finish_external(error=error)
                         raise self._gap("local_service_readback_failed", actor, action, obj, revision, error=str(error)) from error
             with self.condition:
+                self._finish_external(receipt=receipt)
                 if self.closed or self.frozen:
                     raise MissingResponse("attempt_closed")
                 if available is not None and not available():
@@ -298,6 +340,13 @@ class World:
                             self.condition.wait()
                         if self.closed or self.frozen:
                             return
+                    # Do not take the request gate until the originating
+                    # acceptance exists, and never while holding condition.
+                    # An admitted service operation must journal before this
+                    # handoff finalizes a pending terminal action.
+                    with self.request_lock, self.condition:
+                        if self.closed or self.frozen:
+                            return
                         final = {**receipt, "delivered": True, "message_id": delivered["id"]}
                         row = self._record(actor, "handoff.delivered", request["object"], request["revision"], "effect",
                                            {"action": request["action"], "recipient": receipt["recipient"]}, receipt=final)
@@ -305,6 +354,7 @@ class World:
                         if self.pending_stop and not self.pending_handoffs and not self.frozen:
                             self.stop = {**self.pending_stop, "delivery_evidence_ref": row["evidence_ref"]}
                             self.pending_stop = None
+                            self._inflight_at_freeze()
                             self.frozen = True
                             self.finished.set()
                 except Exception as error:
@@ -325,6 +375,9 @@ class World:
             with self.condition:
                 if self.closed or self.frozen:
                     return
+                if self.pending_stop is not None:
+                    self.condition.wait()
+                    continue
                 now = (time.monotonic() - self.started) * 1000
                 for event in self.events:
                     if event["id"] not in self.claimed_events and event.get("at_ms", float("inf")) <= now:
@@ -347,7 +400,7 @@ class World:
                     self._record("controller", "event", patch["object"], self.state[patch["object"]]["revision"],
                                  "accepted", {"event_id": event["id"], "trigger_sequence": cause}, effects=[patch])
                 self.fired_events.add(event["id"])
-                if event.get("deliver") and not self.frozen:
+                if event.get("deliver") and not self.frozen and self.pending_stop is None:
                     delivery = threading.Thread(target=self._deliver, args=(event,), daemon=True)
                     self.deliveries.append(delivery)
                     delivery.start()

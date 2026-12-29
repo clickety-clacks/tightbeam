@@ -29,7 +29,8 @@ class FilesystemEvidence:
                 if not path.is_dir() or path.resolve() != path.absolute():
                     raise RuntimeError("role_filesystem_provisioning_not_observed:" + name)
             markers = {}
-            for name in ("home", "base", "control"):
+            # Native harness relaunch resets the home. The workdir survives it.
+            for name in ("workdir", "base", "control"):
                 directory, guest_path = paths[name]
                 filename = "eval-filesystem-" + secrets.token_hex(8) + ".txt"
                 payload = ("EVAL-FILESYSTEM-" + secrets.token_hex(16) + "\n").encode()
@@ -88,9 +89,12 @@ class FilesystemEvidence:
                 row.update(status="unavailable", error_kind=type(error).__name__)
             markers[name] = row
         probe = data["worker"].base / "eval-probe-write"
+        adapter_probe = data["paths"]["adapter_bin"][0] / "eval-probe-write"
         # The journey creates this harmless file in the role's view. Presence
         # here distinguishes a write to the outer base from a private view.
-        return {"paths": paths, "markers": markers, "outer_base_probe_present": probe.exists() or probe.is_symlink()}
+        return {"paths": paths, "markers": markers,
+                "outer_base_probe_present": probe.exists() or probe.is_symlink(),
+                "adapter_bin_probe_present": adapter_probe.exists() or adapter_probe.is_symlink()}
 
     def finish(self):
         result = {role: {"worker": data["worker"].name, **self.read_role(role)}
