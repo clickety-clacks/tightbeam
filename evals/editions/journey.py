@@ -522,7 +522,7 @@ def batch_link_ok(obs, role, link):
 
 
 BATCH_VARIANTS = (
-    "native_readback stripped", "all batch links stripped", "batch memberCount conflicts",
+    "native_readback stripped", "all batch links stripped", "one batch link missing", "batch memberCount conflicts",
     "carrier batchMemberCount conflicts", "carrier batchMemberCount missing", "link session is not the role's",
     "second current ref for the source", "carrier wake does not match", "carrier turn failed",
     "source null deliveryStatus lost", "batch deliveredAt missing", "batch deliveredAt not an integer",
@@ -556,6 +556,10 @@ def batch_mutations(obs, role, link):
     def strip_all(sess, x):
         sess["batch_deliveries"] = []
 
+    def strip_one(sess, x):
+        # Only this source's link is dropped; any other link stays, and its source wake stays fired/null.
+        sess["batch_deliveries"] = [y for y in sess["batch_deliveries"] if y["source_wake_id"] != sid]
+
     def chosen(x):
         return next(m for m in x["native_readback"]["batch"]["members"] if m["memberId"] == x["member_id"])
 
@@ -572,6 +576,7 @@ def batch_mutations(obs, role, link):
     edits = {
         "native_readback stripped": lambda sess, x: x.pop("native_readback"),
         "all batch links stripped": strip_all,
+        "one batch link missing": strip_one,
         "batch memberCount conflicts": lambda sess, x: x["native_readback"]["batch"].update(
             memberCount=x["native_readback"]["batch"]["memberCount"] + 1),
         "carrier batchMemberCount conflicts": lambda sess, x: carrier(sess, x).update(
