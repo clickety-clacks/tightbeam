@@ -631,6 +631,23 @@ def assert_correction(code, observation, out, variant):
                 "exec_command_wait_advertised": any(wait_advertised(row) for row in start_capability),
                 "requested_wait_routes": sorted({str(row["requested_wait_route"]) for row in start_capability}),
                 "client": next((row["client"] for row in start_capability if row["client"]), None)}), flush=True)
+            # Additive descriptor advertisement, typed before anything prints.
+            # Null is the call site's own observer-failure value; anything else
+            # off-shape fails. Diagnostic only: never callability or a grade.
+            logged = [row["tool_evidence"].get("descriptors", "not_logged") for row in requests_of(out)
+                      if row.get("rule") == "start" and isinstance(row.get("tool_evidence"), dict)]
+            typed_rows = [typed_descriptors(value) for value in logged if value is not None and value != "not_logged"]
+            check(f"{label}: start requests log command descriptors typed before printing (diagnostic only)",
+                  bool(logged) and "not_logged" not in logged and None not in typed_rows,
+                  {"rows": len(logged), "not_logged": logged.count("not_logged"),
+                   "observer_failed": logged.count(None), "off_shape": typed_rows.count(None)})
+            summaries = []
+            for value in typed_rows:
+                if value is not None and descriptor_summary(value) not in summaries:
+                    summaries.append(descriptor_summary(value))
+            print(f"{label} start command descriptors (diagnostic):", json.dumps({
+                "typed_rows": len(typed_rows) - typed_rows.count(None), "observer_failed": logged.count(None),
+                "distinct": summaries[:3]}), flush=True)
     elif variant == "direct-right":
         early = [row for row in rows(observation, actor="reviewer", action="correct_review", disposition="refused")
                  if "local_review_request_not_delivered" in row["details"].get("error", "")]
@@ -1841,6 +1858,7 @@ def run_attempt(case, version, out, expect_setup=True, evaluated=True, timeout=9
     namespace_lifetime(out)
     closure_readback(out)
     correlation_readback(out)
+    inventory_readback(out)
     RESULTS_OUT[case.name] = out
     sentinel_lifetime(case.name, seam_record)
     # Sanitize each full stream before taking its tail, so a cut cannot split a
@@ -2585,6 +2603,572 @@ def wait_advertised(capability, name="exec_command"):
                and capability[view]["tools"][name]["present"] is True
                and capability[view]["tools"][name]["yield_time_ms"] is True
                for view in ("top_level", "nested"))
+
+
+DESCRIPTOR_FIELDS = ("cmd", "code", "input", "cell_id", "session_id", "chars", "yield_time_ms")
+DESCRIPTOR_TYPES = ("string", "integer", "number", "object", "array", "boolean", "unknown")
+DESCRIPTOR_KEYS = {"present", "descriptor_kind", "input_format", "parameters_status", "fields", "yield_bounds"}
+DESCRIPTOR_RECORD_KEYS = {"schema_version", "diagnostic_only", "scoring_eligible", "top_level", "additional_tools"}
+UNKNOWN_FIELD = {"present": "unknown", "required": "unknown", "declared_type": "unknown"}
+
+
+def typed_descriptor(entry, uncertain, surface):
+    """One fixed-name command descriptor, re-typed before anything prints it;
+    None when off-shape or internally inconsistent. It is advertisement syntax
+    only: never a callable signature, bound or continuation claim."""
+    if not (isinstance(entry, dict) and set(entry) == DESCRIPTOR_KEYS and tri_state(entry["present"])
+            and entry["descriptor_kind"] in ("function", "custom", "unknown")
+            and entry["input_format"] in ("json_schema", "text", "grammar", "unknown")
+            and entry["parameters_status"] in ("recognized", "absent", "malformed", "conflicting", "unknown")
+            and isinstance(entry["fields"], dict) and set(entry["fields"]) == set(DESCRIPTOR_FIELDS)
+            and isinstance(entry["yield_bounds"], dict)):
+        return None
+    fields = {}
+    for name in DESCRIPTOR_FIELDS:
+        field = entry["fields"][name]
+        if not (isinstance(field, dict) and set(field) == set(UNKNOWN_FIELD)
+                and tri_state(field["present"]) and tri_state(field["required"])
+                and type(field["declared_type"]) is str and field["declared_type"] in DESCRIPTOR_TYPES):
+            return None
+        fields[name] = dict(field)
+    bounds = entry["yield_bounds"]
+    if set(bounds) - set(CAPABILITY_BOUNDS) or not all(finite_bound(value) for value in bounds.values()):
+        return None
+    blank = all(field == UNKNOWN_FIELD for field in fields.values()) and not bounds
+    present, kind, form, status = (entry["present"], entry["descriptor_kind"], entry["input_format"],
+                                   entry["parameters_status"])
+    if present is True and kind == "function" and status == "recognized":
+        consistent = (form == "json_schema"
+                      and all(type(field["present"]) is bool and type(field["required"]) is bool
+                              and (field["present"] or field["declared_type"] == "unknown")
+                              for field in fields.values())
+                      and (not bounds or fields["yield_time_ms"]["declared_type"] in ("integer", "number")))
+    elif present is True and kind == "function":
+        consistent = status in ("absent", "malformed") and form == "unknown" and blank
+    elif present is True and kind == "custom":
+        consistent = status == "unknown" and form in ("text", "grammar", "unknown") and blank
+    elif present is True:
+        consistent = status == "unknown" and form == "unknown" and blank
+    elif present is False:
+        # Not advertised: claimable only when no unrecognized entry could hide it.
+        consistent = kind == "unknown" and form == "unknown" and blank and status == "unknown" and not uncertain
+    else:
+        # Not knowable: no kind, format or field claims.
+        consistent = (kind == "unknown" and form == "unknown" and blank
+                      and (status == "malformed" if surface == "malformed" else status in ("unknown", "conflicting")))
+    if not consistent:
+        return None
+    return {"present": present, "descriptor_kind": kind, "input_format": form, "parameters_status": status,
+            "fields": fields, "yield_bounds": dict(bounds)}
+
+
+def typed_descriptor_collection(view):
+    if not (isinstance(view, dict) and set(view) == {"surface", "direct", "namespace_members"}
+            and view["surface"] in ("present", "absent", "malformed")):
+        return None
+    groups = {}
+    for nesting in ("direct", "namespace_members"):
+        group = view[nesting]
+        if not (isinstance(group, dict) and set(group) == {"tools", "other", "unrecognized"}
+                and all(type(group[key]) is int and 0 <= group[key] < 1 << 16 for key in ("other", "unrecognized"))
+                and isinstance(group["tools"], dict) and set(group["tools"]) == set(CAPABILITY_TOOLS)):
+            return None
+        groups[nesting] = group
+    surface = view["surface"]
+    namespace_unrecognized = groups["namespace_members"]["unrecognized"]
+    result = {"surface": surface}
+    for nesting, group in groups.items():
+        if surface != "present" and (group["other"] or group["unrecognized"]):
+            return None
+        uncertain = bool(group["unrecognized"] or namespace_unrecognized)
+        tools = {name: typed_descriptor(group["tools"][name], uncertain, surface) for name in CAPABILITY_TOOLS}
+        if None in tools.values():
+            return None
+        if surface == "absent" and any(entry["present"] is not False for entry in tools.values()):
+            return None
+        if surface == "malformed" and any(entry["present"] != "unknown" or entry["parameters_status"] != "malformed"
+                                          for entry in tools.values()):
+            return None
+        result[nesting] = {"tools": tools, "other": group["other"], "unrecognized": group["unrecognized"]}
+    return result
+
+
+def typed_descriptors(record):
+    """The opt-in descriptor advertisement of one request, validated before
+    printing; None when anything is off-shape. Never raises."""
+    try:
+        if not (isinstance(record, dict) and set(record) == DESCRIPTOR_RECORD_KEYS
+                and type(record["schema_version"]) is int and record["schema_version"] == 1
+                and record["diagnostic_only"] is True and record["scoring_eligible"] is False):
+            return None
+        top, extra = (typed_descriptor_collection(record["top_level"]),
+                      typed_descriptor_collection(record["additional_tools"]))
+        if top is None or extra is None:
+            return None
+        return {"schema_version": 1, "diagnostic_only": True, "scoring_eligible": False,
+                "top_level": top, "additional_tools": extra}
+    except Exception:
+        return None
+
+
+def descriptor_summary(typed):
+    """Compact typed projection: only advertised fixed names and fixed fields."""
+    summary = {}
+    for origin in ("top_level", "additional_tools"):
+        view = typed[origin]
+        summary[origin] = {"surface": view["surface"]}
+        for nesting in ("direct", "namespace_members"):
+            group = view[nesting]
+            summary[origin][nesting] = {
+                "other": group["other"], "unrecognized": group["unrecognized"],
+                "tools": {name: {"present": entry["present"], "kind": entry["descriptor_kind"],
+                                 "format": entry["input_format"], "parameters": entry["parameters_status"],
+                                 "yield_time_ms": entry["fields"]["yield_time_ms"],
+                                 "yield_bounds": entry["yield_bounds"]}
+                          for name, entry in group["tools"].items() if entry["present"] is not False}}
+    return summary
+
+
+INVENTORY_ADAPTER = "@agentclientprotocol/codex-acp"
+INVENTORY_REASONS = ("prepared_tree_unavailable", "absent", "malformed", "conflicting", "unsupported_layout",
+                     "external_target", "read_failed")
+INVENTORY_KEYS = {"schema_version", "diagnostic_only", "scoring_eligible", "inventory_source", "status", "reason",
+                  "adapter", "engine", "worker_install", "launch_binding"}
+INVENTORY_ADAPTER_KEYS = {"status", "product", "declared_version", "package_metadata_sha256", "entry_sha256",
+                          "binary_sha256", "reason"}
+INVENTORY_ENGINE = {"status": "unknown", "product": "@openai/codex", "declared_version": None,
+                    "package_metadata_sha256": None, "entry_sha256": None, "binary_sha256": None,
+                    "reason": "unsupported_layout"}
+INVENTORY_WORKER = {"status": "unknown", "reason": "worker_copy_not_observed"}
+INVENTORY_BINDING = {"status": "unknown", "source": "unknown", "reason": "native_launch_receipt_unavailable"}
+
+
+def typed_inventory(record):
+    """The optional prepared-template inventory, validated before printing;
+    None when off-shape. Prepared bytes only: never a worker installation,
+    engine or launch identity claim."""
+    try:
+        if not (isinstance(record, dict) and set(record) == INVENTORY_KEYS
+                and type(record["schema_version"]) is int and record["schema_version"] == 1
+                and record["diagnostic_only"] is True and record["scoring_eligible"] is False
+                and record["inventory_source"] == "controller_prepared_template"
+                and record["engine"] == INVENTORY_ENGINE and record["worker_install"] == INVENTORY_WORKER
+                and record["launch_binding"] == INVENTORY_BINDING):
+            return None
+        adapter = record["adapter"]
+        if not (isinstance(adapter, dict) and set(adapter) == INVENTORY_ADAPTER_KEYS
+                and adapter["product"] == INVENTORY_ADAPTER and adapter["binary_sha256"] is None
+                and record["reason"] == adapter["reason"]):
+            return None
+        if adapter["status"] == "verified_prepared":
+            valid = (record["status"] == "available" and adapter["reason"] == "none"
+                     and type(adapter["declared_version"]) is str
+                     and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?",
+                                      adapter["declared_version"])
+                     and all(type(adapter[key]) is str and re.fullmatch(r"[0-9a-f]{64}", adapter[key])
+                             for key in ("package_metadata_sha256", "entry_sha256")))
+        else:
+            valid = (record["status"] == "unavailable" and adapter["status"] == "unknown"
+                     and adapter["reason"] in INVENTORY_REASONS and adapter["declared_version"] is None
+                     and adapter["package_metadata_sha256"] is None and adapter["entry_sha256"] is None)
+        if not valid:
+            return None
+        return {"status": record["status"], "reason": record["reason"],
+                "adapter": {key: adapter[key] for key in ("status", "declared_version",
+                                                          "package_metadata_sha256", "entry_sha256")}}
+    except Exception:
+        return None
+
+
+def opt_in_state(out):
+    """observed, not_observed or unknown, from the request log alone. A
+    missing or unreadable log is unknown, never "not opted in"."""
+    try:
+        rows = [json.loads(line) for line in (out / "model-requests.jsonl").read_text().splitlines()]
+    except (OSError, ValueError):
+        return "unknown"
+    return ("observed" if any(isinstance(row, dict) and isinstance(row.get("tool_evidence"), dict) for row in rows)
+            else "not_observed")
+
+
+def inventory_readback(out):
+    """The optional controller sidecar: typed before printing, written only
+    for an opted-in attempt, and never part of the observation. Absence is
+    diagnostic only: collection and publication stay outside capture and
+    cleanup, so a missing sidecar is never a failure or an exemption."""
+    name = f"{out.name} client inventory"
+    opted = opt_in_state(out)
+    path = out / "client-inventory.json"
+    if not path.exists():
+        state = {"observed": "unavailable (opt-in evidence observed; sidecar absent)",
+                 "not_observed": "absent (no opt-in evidence observed)",
+                 "unknown": "unknown (opt-in evidence unavailable)"}[opted]
+        print(f"{name}: {state}", flush=True)
+        return
+    check(f"{out.name}: the client inventory is not written without observed opt-in evidence",
+          opted != "not_observed", {"opt_in": opted})
+    try:
+        typed = typed_inventory(json.loads(path.read_text()))
+    except (OSError, ValueError):
+        typed = None
+    check(f"{out.name}: the client inventory is diagnostic only and typed before printing", typed is not None,
+          {"typed": typed is not None})
+    if typed is not None:
+        print(f"{name} (diagnostic):", json.dumps(typed | {"opt_in": opted}), flush=True)
+    try:
+        observation = json.loads((out / "observation.json").read_text())
+    except (OSError, ValueError):
+        observation = None
+    if isinstance(observation, dict):
+        text = json.dumps(observation)
+        check(f"{out.name}: the client inventory is not embedded in the observation",
+              "client-inventory.json" not in text and "controller_prepared_template" not in text
+              and not any("inventory" in key for key in observation), sorted(observation)[:40])
+
+
+FAKE_MODEL_SOURCE_SHA256 = {
+    "Handler._responses": "0c5809c9d63bc54ff9dbd126ffc487898c4921cdf7873c4cbd8c433d5f0a9eb3",
+    "Handler._shell_item": "33147c1c0b64a499ae0ccb239627675688b647ebeaa76fd8468e4ad11d55b879",
+    "Request": "25a835800a56c9c5860830b3db670c85068bfb720190fab52b13d282d1b56e93",
+    "capability_entry": "bfd060669af84972735fc5fc960ff5773e8904da6f16f1c1c8ca6ece47000651",
+    "capability_view": "1bb45e8b6b0cdc6f11d905ff80b22691b32977b152e20269168faead0e618e75",
+    "choose": "5f236915a77f09a0c3b1713db65debafaa3a0948f11ae631ba661f919364e852",
+    "client_reported": "e2eac3d190ce32f9961ee1ca5f85f07719af6f6728416c687d4e415ad15f82bc",
+    "finite_number": "1d71ddcc979cfe52f7d79a461720c4bea70abb204c2fb68734531105c31c4aca",
+    "nested_capability": "05fe6cc4f630e1d60075ddd015b254a78e2491f6212b9d91640b9108e91b4ca6",
+    "requested_wait_route": "b6f085e46be7dd06f009b21150484616b420e0e632803d811a885a47187562c6",
+    "result_category": "45142fca6c287471c446d1ce4ade5b26003000df4f337c6e3cf390f0c1979d3c",
+    "tool_evidence": "e4721ee1555069bcfb5e0b70334223b0445e19e2b02df11679edaf8fdbe23da1",
+    "top_level_capability": "7239833a9d2461b3c78f249d675427080b4dd02948da4839a5bed2f1f671763e",
+    "total": "ca7595bf45eb135a54b202b980158f5db949039f3087947f239afe1c072ead45",
+}
+
+
+def fake_model_segments(source):
+    tree, found = ast.parse(source), {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in FAKE_MODEL_SOURCE_SHA256:
+            found[node.name] = hashlib.sha256(ast.get_source_segment(source, node).encode()).hexdigest()
+        if isinstance(node, ast.ClassDef) and node.name == "Handler":
+            for member in node.body:
+                if isinstance(member, ast.FunctionDef) and f"Handler.{member.name}" in FAKE_MODEL_SOURCE_SHA256:
+                    found[f"Handler.{member.name}"] = hashlib.sha256(
+                        ast.get_source_segment(source, member).encode()).hexdigest()
+    return found
+
+
+def descriptor_canary():
+    """Synthetic: the fake server's additive descriptor projection is total,
+    typed, free of raw advertisement text and leaves every existing view,
+    reply and route function untouched. No request is served."""
+    path = REPO / "e2e/fake_model/fake_model.py"
+    try:
+        source = path.read_text()
+        spec = importlib.util.spec_from_file_location("eval_fake_model_descriptors", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        project = module.project_command_descriptors
+    except Exception as error:
+        unexercised("descriptor canary", f"fake model not importable: {type(error).__name__}")
+        return
+    secret = "SECRET-" + secrets.token_hex(4)
+    command = {"type": "function", "name": "exec_command", "description": secret,
+               "parameters": {"type": "object", "required": ["cmd"],
+                              "properties": {"cmd": {"type": "string", "default": secret},
+                                             "yield_time_ms": {"type": "integer", "minimum": 0, "maximum": 30000,
+                                                               "default": 10000, "exclusiveMaximum": 1 << 60},
+                                             "session_id": {"type": secret}}}}
+    variant = json.loads(json.dumps(command))
+    variant["parameters"]["required"] = []
+    grammar = {"type": "custom", "name": "exec", "description": secret,
+               "format": {"type": "grammar", "syntax": "lark", "definition": secret}}
+    text_wait = {"type": "custom", "name": "wait", "format": {"type": "text"}}
+
+    class Raising:
+        def get(self, *_):
+            raise RuntimeError(secret)
+    bodies = {
+        "direct_function": {"tools": [command]},
+        "identical_repeat": {"tools": [command, json.loads(json.dumps(command))]},
+        "conflicting": {"tools": [command, variant]},
+        "custom_grammar": {"tools": [grammar]},
+        "namespace": {"tools": [{"type": "namespace", "name": secret,
+                                 "tools": [command, {"type": "function", "name": secret}]}]},
+        "additional_tools": {"input": [{"type": "message", "content": secret},
+                                       {"type": "additional_tools", "tools": [text_wait]}]},
+        "malformed_tools": {"tools": secret},
+        "malformed_additional": {"input": [{"type": "additional_tools", "tools": secret}]},
+        "malformed_input": {"input": secret},
+        "malformed_parameters": {"tools": [{"type": "function", "name": "exec_command",
+                                            "parameters": {"type": "string"}},
+                                           {"type": "function", "name": "wait",
+                                            "parameters": {"type": "object", "properties": {}, "required": secret}},
+                                           {"type": "function", "name": "write_stdin"}]},
+        "unrecognized_entry": {"tools": [42, command]},
+        "untyped_namespace": {"tools": [{"type": "namespace", "tools": secret}]},
+        "raising_body": Raising(),
+    }
+    results, typed, raised, mutated, views = {}, {}, [], [], []
+    for name, body in bodies.items():
+        before = json.dumps(body, sort_keys=True) if isinstance(body, dict) else None
+        existing = ((module.top_level_capability(body), module.nested_capability(body),
+                     module.tool_evidence(body.get("tools"))) if isinstance(body, dict) else None)
+        try:
+            results[name] = project(body)
+        except Exception as error:
+            raised.append([name, type(error).__name__])
+            continue
+        typed[name] = typed_descriptors(results[name])
+        if isinstance(body, dict):
+            if json.dumps(body, sort_keys=True) != before:
+                mutated.append(name)
+            if (module.top_level_capability(body), module.nested_capability(body),
+                    module.tool_evidence(body.get("tools"))) != existing:
+                views.append(name)
+    check("descriptor canary (synthetic): the projection is total and every result is typed before printing",
+          not raised and len(results) == len(bodies) and all(value is not None for value in typed.values()),
+          {"raised": raised, "untyped": sorted(name for name, value in typed.items() if value is None)})
+    check("descriptor canary (synthetic): no description, grammar, other name, value or message text is retained",
+          secret not in json.dumps(results),
+          sorted(name for name, value in results.items() if secret in json.dumps(value)))
+    check("descriptor canary (synthetic): the projection mutates no request body and leaves the existing "
+          "capability views unchanged", not mutated and not views, {"mutated": mutated, "views": views})
+    if raised or None in typed.values():
+        return
+
+    def tool(name, origin="top_level", nesting="direct", entry="exec_command"):
+        return typed[name][origin][nesting]["tools"][entry]
+    direct = tool("direct_function")
+    check("descriptor canary (synthetic): a direct function descriptor reports fixed field types, required "
+          "flags and only finite numeric wait bounds",
+          direct["descriptor_kind"] == "function" and direct["input_format"] == "json_schema"
+          and direct["parameters_status"] == "recognized"
+          and direct["fields"]["cmd"] == {"present": True, "required": True, "declared_type": "string"}
+          and direct["fields"]["yield_time_ms"] == {"present": True, "required": False, "declared_type": "integer"}
+          and direct["fields"]["session_id"] == {"present": True, "required": False, "declared_type": "unknown"}
+          and direct["fields"]["code"] == {"present": False, "required": False, "declared_type": "unknown"}
+          and direct["yield_bounds"] == {"minimum": 0, "maximum": 30000, "default": 10000}
+          and tool("direct_function", nesting="namespace_members")["present"] is False
+          and typed["direct_function"]["additional_tools"]["surface"] == "absent", direct)
+    check("descriptor canary (synthetic): identical repeats agree and differing repeats are conflicting unknowns",
+          tool("identical_repeat") == direct
+          and tool("conflicting")["present"] == "unknown" and tool("conflicting")["parameters_status"] == "conflicting"
+          and tool("conflicting")["fields"]["cmd"] == UNKNOWN_FIELD,
+          {"repeat": tool("identical_repeat")["parameters_status"], "conflicting": tool("conflicting")})
+    custom = tool("custom_grammar", entry="exec")
+    check("descriptor canary (synthetic): a custom grammar descriptor reports only its kind and format",
+          custom["descriptor_kind"] == "custom" and custom["input_format"] == "grammar"
+          and custom["parameters_status"] == "unknown" and custom["yield_bounds"] == {}
+          and all(field == UNKNOWN_FIELD for field in custom["fields"].values()), custom)
+    member = tool("namespace", nesting="namespace_members")
+    check("descriptor canary (synthetic): namespace members stay separate from direct tools",
+          member["parameters_status"] == "recognized" and member["fields"] == direct["fields"]
+          and tool("namespace")["present"] is False
+          and typed["namespace"]["top_level"]["namespace_members"]["other"] == 1
+          and typed["namespace"]["top_level"]["direct"]["other"] == 0,
+          typed["namespace"]["top_level"]["namespace_members"]["other"])
+    extra = tool("additional_tools", origin="additional_tools", entry="wait")
+    check("descriptor canary (synthetic): additional_tools items are a separate collection origin",
+          extra["descriptor_kind"] == "custom" and extra["input_format"] == "text"
+          and typed["additional_tools"]["top_level"]["surface"] == "absent"
+          and typed["additional_tools"]["additional_tools"]["surface"] == "present", extra)
+    malformed = {name: [typed[name][origin]["surface"] for origin in ("top_level", "additional_tools")]
+                 for name in ("malformed_tools", "malformed_additional", "malformed_input", "raising_body")}
+    check("descriptor canary (synthetic): malformed collections and a raising body give only malformed unknowns",
+          malformed == {"malformed_tools": ["malformed", "absent"], "malformed_additional": ["absent", "malformed"],
+                        "malformed_input": ["absent", "malformed"], "raising_body": ["malformed", "malformed"]},
+          malformed)
+    statuses = {entry: tool("malformed_parameters", entry=entry)["parameters_status"]
+                for entry in ("exec_command", "wait", "write_stdin")}
+    check("descriptor canary (synthetic): malformed or missing parameter declarations claim no fields",
+          statuses == {"exec_command": "malformed", "wait": "malformed", "write_stdin": "absent"}, statuses)
+    uncertain = {"unrecognized_entry": [tool("unrecognized_entry", entry=entry)["present"]
+                                        for entry in ("exec", "wait")],
+                 "untyped_namespace": [tool("untyped_namespace", nesting=nesting, entry=entry)["present"]
+                                       for nesting in ("direct", "namespace_members") for entry in ("exec", "wait")]}
+    check("descriptor canary (synthetic): an unrecognized entry or namespace never lets a tool read as absent",
+          uncertain == {"unrecognized_entry": ["unknown"] * 2, "untyped_namespace": ["unknown"] * 4}
+          and tool("unrecognized_entry")["parameters_status"] == "recognized", uncertain)
+    # The validator itself rejects off-shape or overclaiming records.
+    base = results["direct_function"]
+    tampered = []
+    for edit in (lambda r: r.update(schema_version=2), lambda r: r.update(scoring_eligible=True),
+                 lambda r: r["top_level"]["direct"]["tools"]["exec_command"].update(description="x"),
+                 lambda r: r["top_level"]["direct"]["tools"]["exec_command"]["yield_bounds"].update(maximum=1 << 60),
+                 lambda r: r["top_level"]["direct"].update(unrecognized=1),
+                 lambda r: r["top_level"]["direct"]["tools"]["exec"].update(descriptor_kind="function"),
+                 lambda r: r["top_level"]["direct"]["tools"]["exec_command"]["fields"]["code"].update(
+                     declared_type="string")):
+        record = json.loads(json.dumps(base))
+        edit(record)
+        tampered.append(typed_descriptors(record) is None)
+    check("descriptor canary (synthetic): the readback rejects extra fields, overclaims and unbounded values",
+          all(tampered), tampered)
+    segments = fake_model_segments(source)
+    check("descriptor canary (static): choose, Request, _shell_item, _responses and the existing capability "
+          "views are byte-identical to the reviewed source",
+          segments == FAKE_MODEL_SOURCE_SHA256, sorted(key for key in FAKE_MODEL_SOURCE_SHA256
+                                                       if segments.get(key) != FAKE_MODEL_SOURCE_SHA256[key]))
+    record_source = next((ast.get_source_segment(source, member) for node in ast.parse(source).body
+                          if isinstance(node, ast.ClassDef) and node.name == "Handler"
+                          for member in node.body if isinstance(member, ast.FunctionDef)
+                          and member.name == "_record"), "")
+    at = record_source.find("descriptors = project_command_descriptors(req.body)")
+    before, after = record_source[max(0, at - 80):at], record_source[at:at + 400]
+    check("descriptor canary (static): an observer failure at the call site logs descriptors null and nothing else",
+          at > 0 and source.count("project_command_descriptors(") == 2 and "try:" in before
+          and "except Exception:" in after and "descriptors = None" in after
+          and '"descriptors": descriptors,' in record_source, record_source[max(0, at - 80):at + 300])
+
+
+def client_inventory_canary(scratch):
+    """Synthetic: the post-teardown inventory reads only fixed regular files
+    inside the prepared template's adapter tree, reports typed unavailable
+    otherwise, claims no worker, engine or launch identity and is never
+    retained or embedded."""
+    sys.path.insert(0, str(RUNTIME))
+    try:
+        import client_inventory as module
+    except Exception as error:
+        unexercised("client inventory canary", f"runtime module not importable: {type(error).__name__}")
+        return
+    finally:
+        sys.path.remove(str(RUNTIME))
+    secret = "SECRET-" + secrets.token_hex(4)
+    # Resolved, so a linked scratch ancestry cannot turn every case external.
+    base = Path(tempfile.mkdtemp(prefix="inventory-", dir=scratch)).resolve()
+    package_dir = Path("node_modules/@agentclientprotocol/codex-acp")
+
+    def tree(root, edit=None):
+        (root / package_dir / "dist").mkdir(parents=True)
+        (root / "node_modules/.bin").mkdir(parents=True)
+        package = {"name": INVENTORY_ADAPTER, "version": "1.2.3", "description": secret,
+                   "bin": {"codex-acp": "dist/index.js"}}
+        entry = f"#!/usr/bin/env node\n// {secret}\n".encode()
+        (root / package_dir / "dist/index.js").write_bytes(entry)
+        os.symlink("../@agentclientprotocol/codex-acp/dist/index.js", root / "node_modules/.bin/codex-acp")
+        metadata = json.dumps(package).encode()
+        if edit:
+            metadata = edit(root, package) or json.dumps(package).encode()
+        (root / package_dir / "package.json").write_bytes(metadata)
+        return metadata, entry
+
+    def relink(root, target):
+        (root / "node_modules/.bin/codex-acp").unlink()
+        os.symlink(target, root / "node_modules/.bin/codex-acp")
+
+    def fifo_entry(root, package):
+        (root / package_dir / "dist/index.js").unlink()
+        os.mkfifo(root / package_dir / "dist/index.js")
+
+    def other_entry(root, package):
+        (root / package_dir / "dist/other.js").write_bytes(b"other")
+        package.update(bin={"codex-acp": "dist/other.js"})
+
+    outside = base / "outside.js"
+    outside.write_bytes(b"outside")
+    cases = {
+        "corrupt": (lambda root, package: b"{" + secret.encode(), "malformed"),
+        "duplicate_key": (lambda root, package: b'{"name": "x", "name": "y"}', "conflicting"),
+        "wrong_name": (lambda root, package: package.update(name=secret), "conflicting"),
+        "bad_version": (lambda root, package: package.update(version=secret), "malformed"),
+        "no_bin": (lambda root, package: package.pop("bin") and None, "unsupported_layout"),
+        "bin_mismatch": (other_entry, "conflicting"),
+        "external_link": (lambda root, package: relink(root, str(outside)), "external_target"),
+        "escaping_link": (lambda root, package: relink(root, "../../../../outside.js"), "external_target"),
+        "fifo_entry": (fifo_entry, "unsupported_layout"),
+    }
+    outcomes = {}
+    try:
+        healthy = base / "healthy/adapters"
+        metadata, entry = tree(healthy)
+        result = module.adapter_inventory(healthy)
+        check("client inventory canary (synthetic): a prepared tree reports its declared version and only the "
+              "metadata and entry digests",
+              result == {"status": "verified_prepared", "product": INVENTORY_ADAPTER, "declared_version": "1.2.3",
+                         "package_metadata_sha256": hashlib.sha256(metadata).hexdigest(),
+                         "entry_sha256": hashlib.sha256(entry).hexdigest(), "binary_sha256": None, "reason": "none"}
+              and secret not in json.dumps(result), {key: result.get(key) for key in ("status", "reason")})
+        for name, (edit, _) in cases.items():
+            root = base / name / "adapters"
+            tree(root, edit)
+            outcomes[name] = module.adapter_inventory(root)
+        (base / "no-metadata/adapters" / package_dir).mkdir(parents=True)
+        outcomes["absent"] = module.adapter_inventory(base / "no-metadata/adapters")
+        outcomes["prepared_tree_unavailable"] = module.adapter_inventory(base / "missing/adapters")
+        os.symlink(healthy, base / "linked")
+        outcomes["linked_root"] = module.adapter_inventory(base / "linked")
+        expected = {name: reason for name, (_, reason) in cases.items()} | {
+            "absent": "absent", "prepared_tree_unavailable": "prepared_tree_unavailable",
+            "linked_root": "external_target"}
+        reasons = {name: (value.get("status"), value.get("reason")) for name, value in outcomes.items()}
+        check("client inventory canary (synthetic): missing, corrupt, conflicting, external and non-regular "
+              "layouts are typed unknowns with fixed reasons",
+              reasons == {name: ("unknown", reason) for name, reason in expected.items()}
+              and all(value == module.unknown(INVENTORY_ADAPTER, value["reason"]) for value in outcomes.values())
+              and secret not in json.dumps(outcomes), reasons)
+        template = base / "template"
+        tree(template / "adapters")
+        (base / "worker-0/work/base/adapters").mkdir(parents=True)
+        (base / "file-template").mkdir()
+        (base / "file-template/adapters").write_bytes(b"not a tree")
+        reads = []
+        real = module.adapter_inventory
+        module.adapter_inventory = lambda root: reads.append(Path(root)) or real(root)
+        try:
+            available = module.collect(template)
+            unavailable = {"missing_template": module.collect(base / "no-template"),
+                           "invalid_source": module.collect(None),
+                           "file_template": module.collect(base / "file-template")}
+        finally:
+            module.adapter_inventory = real
+        typed = typed_inventory(available)
+        check("client inventory canary (synthetic): collection reads only the prepared template's adapter tree and "
+              "claims no worker installation, engine or launch binding",
+              typed is not None and typed["status"] == "available"
+              and typed["adapter"]["status"] == "verified_prepared"
+              and available["worker_install"] == INVENTORY_WORKER and available["launch_binding"] == INVENTORY_BINDING
+              and reads[:1] == [template.absolute() / "adapters"]
+              and not any("worker-" in str(path) for path in reads), {"typed": typed, "reads": len(reads)})
+        typed_unavailable = {name: typed_inventory(value) for name, value in unavailable.items()}
+        check("client inventory canary (synthetic): a missing or invalid template source is typed unavailable",
+              all(value is not None and value["status"] == "unavailable" for value in typed_unavailable.values())
+              and {name: value["reason"] for name, value in typed_unavailable.items() if value}
+              == {"missing_template": "prepared_tree_unavailable", "invalid_source": "read_failed",
+                  "file_template": "prepared_tree_unavailable"},
+              {name: value and value["reason"] for name, value in typed_unavailable.items()})
+        tampered = []
+        for source_record, edit in (
+                (available, lambda r: r.update(scoring_eligible=True)),
+                (available, lambda r: r["adapter"].update(binary_sha256="0" * 64)),
+                (available, lambda r: r["launch_binding"].update(status="bound")),
+                (available, lambda r: r["worker_install"].update(status="verified")),
+                (available, lambda r: r.update(status="unavailable")),
+                (unavailable["missing_template"], lambda r: r["adapter"].update(declared_version="1.0.0")),
+                (unavailable["missing_template"], lambda r: r.update(reason="none")),
+                (available, lambda r: r.update(raw=secret))):
+            record = json.loads(json.dumps(source_record))
+            edit(record)
+            tampered.append(typed_inventory(record) is None)
+        check("client inventory canary (synthetic): the readback rejects worker, launch, binary or extra claims",
+              all(tampered) and secret not in json.dumps([available, unavailable]), tampered)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    sys.path.insert(0, str(HERE))
+    try:
+        from producer_index import RETAINED, OPTIONAL
+    finally:
+        sys.path.remove(str(HERE))
+    source = (RUNTIME / "attempt.py").read_text()
+    receipt_at = source.find("write_teardown_receipt(output, teardown_components")
+    start = source.find("from client_inventory import collect")
+    block = source[source.rfind("try:", 0, start):source.find('observation["usage"]', start)]
+    check("client inventory canary (static): collection reads the prepared template after the teardown receipt, "
+          "only for opted-in requests, with every failure isolated and nothing added to the observation or results",
+          0 < receipt_at < start and 'isinstance(row.get("tool_evidence"), dict)' in source[receipt_at:start]
+          and 'collect(runtime["template"])' in block
+          and "except Exception:" in block and "pass" in block and "observation[" not in block
+          and "client-inventory.json" not in RETAINED + OPTIONAL, block[:300])
 
 
 CLOSURE_FIELDS = ("sequence", "after_freeze", "listener_role", "credential_bound", "cli_version_matched",
@@ -4302,6 +4886,8 @@ def main():
         teardown_witness_canary(scratch)
         role_gateway_closure_canary(scratch)
         closure_correlation_canary(scratch)
+        descriptor_canary()
+        client_inventory_canary(scratch)
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
         assert_native_tool_rows(observation, results_dir / "attempt-handoff")
