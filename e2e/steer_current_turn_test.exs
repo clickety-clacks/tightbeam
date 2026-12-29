@@ -59,14 +59,19 @@ defmodule Tightbeam.E2E.Steer do
   app-server`) and their versions, so a run records which Codex steered.
   """
   def report_codex_binaries(_ctx) do
-    {out, _} = System.cmd("pgrep", ["-a", "-f", "codex.* app-server"])
+    {out, status} = System.cmd("ps", ["-axww", "-o", "pid=,command="], stderr_to_stdout: true)
+    if status != 0, do: raise("ps exited with status #{status}")
 
     # Evidence only: what it cannot read it says, and it never fails a test.
-    out
-    |> String.split("\n", trim: true)
-    |> Enum.map(fn line ->
-      line |> String.split(" ", trim: true) |> tl() |> Enum.take_while(&(&1 != "app-server"))
-    end)
+    commands =
+      for line <- String.split(out, "\n", trim: true),
+          [_pid, bin | args] <- [String.split(line)],
+          String.contains?(Path.basename(bin), "codex"),
+          "app-server" in args do
+        [bin | Enum.take_while(args, &(&1 != "app-server"))]
+      end
+
+    commands
     |> Enum.uniq()
     |> Enum.each(fn [bin | args] = command ->
       version =
@@ -79,6 +84,8 @@ defmodule Tightbeam.E2E.Steer do
 
       IO.puts("e2e: codex binary #{version} (#{Enum.map_join(command, " ", &Path.basename/1)})")
     end)
+  rescue
+    error -> IO.puts("e2e: codex binary evidence unavailable (#{Exception.message(error)})")
   end
 end
 
