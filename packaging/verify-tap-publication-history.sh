@@ -34,9 +34,12 @@ jq -e --arg base "$base" --arg landed "$landed" --argjson commit "$commit" '
 
 for other in $(jq -r --arg landed "$landed" --arg topic "$(jq -r '.parents[1].sha // ""' <<< "$commit")" '
   .commits[].sha | select(. != $landed and . != $topic)' <<< "$comparison"); do
-  gh api "$repo/commits/$other" |
+  # Every page of the changed-file list; GitHub stops listing at 3000 files.
+  gh api --paginate --slurp "$repo/commits/$other" |
     jq -e --arg other "$other" '
-      .sha == $other and all(.files[]; .filename != "Formula/tightbeam.rb"
+      length > 0 and all(.[]; .sha == $other)
+      and ([.[].files[]] | length) < 3000
+      and all(.[].files[]; .filename != "Formula/tightbeam.rb"
         and .previous_filename != "Formula/tightbeam.rb")
     ' >/dev/null
 done

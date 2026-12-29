@@ -64,6 +64,51 @@ defmodule Tightbeam.TapPublicationHistoryTest do
     assert status != 0
   end
 
+  @tag :tmp_dir
+  test "refuses another commit that renames our formula away", %{tmp_dir: dir} do
+    stray = %{
+      commit(@stray, [@base], [])
+      | "files" => [
+          %{
+            "filename" => "Formula/old-tightbeam.rb",
+            "previous_filename" => "Formula/tightbeam.rb",
+            "status" => "renamed"
+          }
+        ]
+    }
+
+    ours = commit(@ours, [@stray], "Formula/tightbeam.rb")
+    assert {_, status} = verify(dir, [stray, ours])
+    assert status != 0
+  end
+
+  @tag :tmp_dir
+  test "refuses another commit that changes our formula on a later page", %{tmp_dir: dir} do
+    stray = commit(@stray, [@base], "Formula/harklight-agent.rb")
+    ours = commit(@ours, [@stray], "Formula/tightbeam.rb")
+    pages = [stray, commit(@stray, [@base], "Formula/tightbeam.rb")]
+
+    assert {_, status} = verify(dir, [stray, ours], %{}, %{@stray => pages})
+    assert status != 0
+  end
+
+  @tag :tmp_dir
+  test "refuses another commit at the changed-file listing limit", %{tmp_dir: dir} do
+    files = for n <- 1..3000, do: "Formula/other-#{n}.rb"
+    stray = commit(@stray, [@base], files)
+    ours = commit(@ours, [@stray], "Formula/tightbeam.rb")
+    assert {_, status} = verify(dir, [stray, ours])
+    assert status != 0
+  end
+
+  @tag :tmp_dir
+  test "refuses when another commit cannot be read", %{tmp_dir: dir} do
+    stray = commit(@stray, [@base], "Formula/harklight-agent.rb")
+    ours = commit(@ours, [@stray], "Formula/tightbeam.rb")
+    assert {_, status} = verify(dir, [stray, ours], %{}, %{@stray => :missing})
+    assert status != 0
+  end
+
   defp other_formula do
     [
       commit(@other_topic, [@base], "Formula/harklight-agent.rb"),
@@ -79,7 +124,7 @@ defmodule Tightbeam.TapPublicationHistoryTest do
     }
   end
 
-  defp verify(dir, commits, overrides \\ %{}) do
+  defp verify(dir, commits, overrides \\ %{}, pages \\ %{}) do
     count = length(commits)
 
     comparison =
@@ -100,16 +145,28 @@ defmodule Tightbeam.TapPublicationHistoryTest do
     landed = List.last(commits)["sha"]
     repo = "repos/clickety-clacks/homebrew-tap"
     write_fixture(dir, "#{repo}/compare/#{@base}...#{landed}", comparison)
-    Enum.each(commits, &write_fixture(dir, "#{repo}/commits/#{&1["sha"]}", &1))
+    for commit <- commits do
+      path = "#{repo}/commits/#{commit["sha"]}"
+
+      case Map.get(pages, commit["sha"]) do
+        :missing -> :ok
+        nil -> write_fixture(dir, path, commit)
+        list -> write_fixture(dir, path, list, ".pages.json")
+      end
+    end
 
     gh = Path.join(dir, "gh")
 
     File.write!(gh, """
     #!/bin/sh
     [ "$1" = api ] || exit 2
-    file="#{dir}/$(printf '%s' "$2" | tr '/.' '__').json"
-    [ -f "$file" ] || { echo "no fixture for $2" >&2; exit 1; }
-    cat "$file"
+    shift
+    pages=
+    while [ "${1#--}" != "$1" ]; do pages=1; shift; done
+    file="#{dir}/$(printf '%s' "$1" | tr '/.' '__')"
+    if [ -n "$pages" ] && [ -f "$file.pages.json" ]; then cat "$file.pages.json"; exit; fi
+    [ -f "$file.json" ] || { echo "no fixture for $1" >&2; exit 1; }
+    if [ -n "$pages" ]; then printf '['; cat "$file.json"; printf ']'; else cat "$file.json"; fi
     """)
 
     File.chmod!(gh, 0o755)
@@ -120,8 +177,8 @@ defmodule Tightbeam.TapPublicationHistoryTest do
     )
   end
 
-  defp write_fixture(dir, path, body) do
-    name = String.replace(path, ["/", "."], "_") <> ".json"
+  defp write_fixture(dir, path, body, suffix \\ ".json") do
+    name = String.replace(path, ["/", "."], "_") <> suffix
     File.write!(Path.join(dir, name), JSON.encode!(body))
   end
 end
