@@ -2332,6 +2332,10 @@ def teardown_witness_canary(scratch):
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for fd in inherited:
             os.close(fd)
+        # Register the launched process with the witness first, as the
+        # runtime's own launch does; a faulted prepare has already closed the
+        # binding, so the loop below would otherwise never name the process.
+        witness.bind(process)
         deadline = time.monotonic() + 10
         while (time.monotonic() < deadline and witness.pidfd is None and not witness.binding_closed
                and process.poll() is None):
