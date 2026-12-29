@@ -258,7 +258,9 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
                     reason = ("deadline_pending_work" if readback["status"] == "pending"
                               else "deadline_indeterminate_work")
                     if len(step) > 2 and step[2] == "legacy":
-                        world._gap(reason, quiescence_readback=readback)
+                        # The private journal helper requires the same lock as runtime callers.
+                        with world.condition:
+                            world._gap(reason, quiescence_readback=readback)
                         incomplete = dict(reason=reason, kind="incomplete", quiescence_readback=readback)
                     else:
                         row = world.observe("controller", "attempt.incomplete", None, None, "effect",
