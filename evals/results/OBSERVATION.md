@@ -111,7 +111,7 @@ Each link embeds `native_readback` with the filtered native wire projections:
 | --- | --- |
 | `source` | `wakeId`, `sessionKey`, and every relevant `batchRefs` entry. |
 | `source.batchRefs[]` | `memberId`, `batchId`, `memberState`, `deliveryWakeId`, `batchState`. |
-| `batch` | `batchId`, `sessionKey`, `recipientAddress`, `state`, `deliveryWakeId`, `memberCount`, and every `members` entry. |
+| `batch` | `batchId`, `sessionKey`, `recipientAddress`, `state`, `deliveryWakeId`, `deliveredAt`, `memberCount`, and every `members` entry. |
 | `batch.members[]` | `memberId`, `batchId`, `sourceWakeId`, `recipientAddress`, `state`. |
 
 Keep all returned references and members, including canceled ones, rather than
@@ -119,6 +119,10 @@ only a chosen match, so ambiguity remains detectable. Missing required fields,
 unknown types or duplicate identities cannot produce a positive link.
 Canceled historical references
 may retain a native null `deliveryWakeId`; they supply no positive delivery proof.
+The required native `batch.deliveredAt` projection is null or an actual
+nonnegative integer, excluding booleans. A positive delivery link requires an
+actual integer greater than zero; absent, null, zero or malformed timestamps
+provide no positive proof. Retain link `schema_version: 1` for this envelope.
 Project these fields before persistence, omitting prompts, payloads, envelopes
 and delivery tokens. The complete link and native projection live in both
 `quiescence.json` and the observation's embedded quiescence readback. An optional
@@ -133,11 +137,13 @@ be the actual role session. Member recipient addresses must equal the batch's
 returned address; native `session:`, `role:` and `user:` addressing remain valid
 without inventing a session-only address rule.
 
-The same role's fresh carrier turn retains `sessionKey`, `wakeId` and
-`batchMemberCount` alongside `seq`, `status`, `endedAt` and `error`. Its session,
-carrier wake and sequence must match the link; its status must be delivered,
-with an observed end and no error. Actual integer `batch.memberCount` and
-`turn.batchMemberCount` must both equal the positive number of included members.
+The same role's fresh carrier turn retains `sessionKey`, `wakeId`,
+`triggerSource` and `batchMemberCount` alongside `seq`, `status`, `endedAt` and
+`error`. Its session, carrier wake and sequence must match the link;
+`triggerSource` must equal `batch`, and its status must be delivered, with an
+actual nonnegative integer `endedAt` and no error. Actual integer
+`batch.memberCount` and `turn.batchMemberCount` must both equal the positive
+number of included members.
 Counts inferred from text do not establish this relationship.
 
 An additional active or included source reference, duplicate or contradictory
