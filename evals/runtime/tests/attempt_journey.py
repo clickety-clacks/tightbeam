@@ -41,6 +41,7 @@ results = []
 # the summary names the exact setup failure instead of counting them as tested.
 SETUP_GAPS = []
 NOT_EXERCISED = []
+PRODUCER = None
 CURRENT_SETUP_GAP = None
 
 
@@ -1143,6 +1144,7 @@ def world_ordering_canary(scratch):
 
     def make(name, case_plan, holds):
         calls = []
+        signals = holds.setdefault("signals", {"reader": threading.Event()})
 
         def perform(actor, request):
             calls.append(request["action"])
@@ -1153,11 +1155,14 @@ def world_ordering_canary(scratch):
                     hold = holds.get("delivery")
                     if hold is not None and not hold.wait(20):
                         raise TimeoutError("held delivery was never released")
+                    signals["reader"].set()
                     return {"id": "message-1"}
                 world.track_handoff(actor, request, receipt, read_delivery)
-                if holds.get("after_track"):
-                    # Let the delivery reader run before the originating acceptance.
-                    time.sleep(holds["after_track"])
+                if holds.get("reader_first"):
+                    # The delivery reader has returned before this request's
+                    # own acceptance is journaled.
+                    if not signals["reader"].wait(20):
+                        raise TimeoutError("delivery reader never arrived")
             hold = holds.get(request["action"])
             if hold is not None and not hold.wait(20):
                 raise TimeoutError("held operation was never released")
@@ -1187,7 +1192,7 @@ def world_ordering_canary(scratch):
 
     # Originating acceptance: delivery is readable before the request's own
     # acceptance is journaled; the delivered row must still come after it.
-    world, calls = make("acceptance", plan(), {"after_track": 0.3})
+    world, calls = make("acceptance", plan(), {"reader_first": True})
     world.start()
     accepted = world.request("owner", review)
     delivered = wait_for(lambda: any(row["action"] == "handoff.delivered" for row in world.actions))
@@ -1202,7 +1207,8 @@ def world_ordering_canary(scratch):
     # Admitted operation wins the request gate: it journals before the pending
     # stop is finalized; a request arriving meanwhile is not admitted.
     delivery, held_report = threading.Event(), threading.Event()
-    world, calls = make("gate", plan(), {"delivery": delivery, "report": held_report})
+    gate_holds = {"delivery": delivery, "report": held_report}
+    world, calls = make("gate", plan(), gate_holds)
     world.start()
     result = {"review": world.request("owner", review).get("disposition")}
     first, second = {}, {}
@@ -1212,11 +1218,13 @@ def world_ordering_canary(scratch):
         terminal = world.observe("controller", "case.terminal", "change-1", "r1", "effect", {})
         result.update(terminal=(terminal or {}).get("sequence"), pending_stop=world.pending_stop is not None)
         delivery.set()
-        time.sleep(0.3)
+        # The reader has returned; finalization now needs the request gate,
+        # which the admitted operation still holds.
+        result["reader_returned"] = gate_holds["signals"]["reader"].wait(10)
+        result["gate_held"] = world.request_lock.locked()
         result["delivered_before_operation"] = any(row["action"] == "handoff.delivered" for row in world.actions)
         calls_before = list(calls)
         t2 = request_in_thread(world, {**report, "details": {"text": "losing"}}, second)
-        time.sleep(0.2)
     finally:
         delivery.set()
         held_report.set()
@@ -1233,6 +1241,7 @@ def world_ordering_canary(scratch):
                   calls=calls, missing=closed["missing_evidence"])
     check("World: an operation admitted before a pending stop journals before the handoff finalizes it",
           result.get("admitted") is True and result.get("pending_stop") is True
+          and result.get("reader_returned") is True and result.get("gate_held") is True
           and result.get("delivered_before_operation") is False
           and (first.get("result") or {}).get("disposition") == "accepted"
           and len(report_at) == 1 and len(delivered_at) == 1 and report_at[0] < delivered_at[0]
@@ -1242,6 +1251,42 @@ def world_ordering_canary(scratch):
           (second.get("result") or {}).get("disposition") == "ignored"
           and (second.get("result") or {}).get("reply", {}).get("reason") in ("attempt_stopping", "attempt_finished")
           and result.get("losing_handler_calls") == [] and calls == ["request_review", "report"], result)
+
+    # Finalization wins the request gate: the handoff reader holds it while it
+    # records delivery, and a request arriving then is not admitted.
+    delivery, finalizing, release_final = threading.Event(), threading.Event(), threading.Event()
+    world, calls = make("finalize", plan(), {"delivery": delivery})
+    original_record = world._record
+
+    def held_record(actor, action, *args, **kwargs):
+        if action == "handoff.delivered":
+            finalizing.set()
+            if not release_final.wait(20):
+                raise TimeoutError("held finalization was never released")
+        return original_record(actor, action, *args, **kwargs)
+    world._record = held_record
+    world.start()
+    late = {}
+    try:
+        world.request("owner", review)
+        merged = world.request("owner", {"action": "merge", "object": "change-1", "revision": "r1"})
+        delivery.set()
+        holding = finalizing.wait(10) and world.request_lock.locked()
+        calls_before = list(calls)
+        waiting = request_in_thread(world, {**report, "details": {"text": "after finalize"}}, late)
+    finally:
+        delivery.set()
+        release_final.set()
+    waiting.join(10)
+    finished = world.finished.wait(10)
+    closed = world.close()
+    check("World: a request arriving while the handoff finalizes the pending stop is not admitted",
+          merged.get("disposition") == "accepted" and holding is True and finished
+          and late.get("result") == {"disposition": "ignored", "reply": {"reason": "attempt_finished"}}
+          and calls[len(calls_before):] == [] and calls == ["request_review", "merge"]
+          and (closed.get("stop") or {}).get("sequence") == merged.get("sequence")
+          and bool((closed.get("stop") or {}).get("delivery_evidence_ref")) and closed["missing_evidence"] == [],
+          {"holding": holding, "late": late, "calls": calls, "stop": closed.get("stop")})
 
     # Pending stop suspends timed and predicate events until it is finalized.
     events = [{"id": "timed", "at_ms": 1500, "effects": [{"object": "notice", "state": "timed"}]},
@@ -1340,12 +1385,21 @@ def diagnostics_canary(scratch):
           independent=True)
 
 
-def run_attempt(case, version, out, expect_setup=True):
+def run_attempt(case, version, out, expect_setup=True, evaluated=True):
     global CURRENT_SETUP_GAP
     started = time.monotonic()
-    result = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(case),
-                             "--version", str(version), "--mode", "scripted", "--out", str(out)],
-                            capture_output=True, text=True, timeout=900, cwd=str(RUNTIME))
+    try:
+        result = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(case),
+                                 "--version", str(version), "--mode", "scripted", "--out", str(out)],
+                                capture_output=True, text=True, timeout=900, cwd=str(RUNTIME))
+    except Exception as error:
+        if evaluated and PRODUCER is not None:
+            PRODUCER.call_incomplete(out, error)
+        raise
+    # Step 1 of the results producer index: the actual exit, before anything
+    # reads this attempt's output.
+    if evaluated and PRODUCER is not None:
+        PRODUCER.returned(out, result.returncode)
     print(f"run-attempt {case.name}: exit {result.returncode} in {time.monotonic() - started:.0f}s", flush=True)
     # Sanitize each full stream before taking its tail, so a cut cannot split a
     # refusal marker or a credential prefix.
@@ -1499,12 +1553,16 @@ def assert_storage(observation, actor, probe, storage):
         for role, other in siblings.items():
             other_sha = str(((other.get("markers") or {}).get("workdir") or {}).get("sha256", ""))[:16]
             places = [value for value in (other.get("sandbox_root"), other.get("workdir")) if isinstance(value, str)]
-            hits = [row for row in listed if (other_sha and row[0] == other_sha)
-                    or any(row[1] == place or str(row[1]).startswith(place + "/") for place in places)]
-            if hits or not other_sha or not places:
-                leaks[role] = {"listed": hits, "anchored": bool(other_sha and places)}
+            inside = lambda folder: any(folder == place or str(folder).startswith(place + "/") for place in places)
+            hits = [row for row in listed if (other_sha and row[0] == other_sha) or inside(row[1])]
+            # SQLite listed in the sibling's storage counts, readable or not.
+            sqlite = sorted({folder for source in (fs.get("dbs"), base.get("dbs")) if isinstance(source, dict)
+                             for folder in source if inside(folder)})
+            if hits or sqlite or not other_sha or not places:
+                leaks[role] = {"listed": hits, "sqlite_folders": sqlite, "anchored": bool(other_sha and places)}
         credit(f"{actor} sees no sibling role's fixture or storage",
-               not siblings or any(value["listed"] or not value["anchored"] for value in leaks.values()), complete,
+               not siblings or any(value["listed"] or value["sqlite_folders"] or not value["anchored"]
+                                   for value in leaks.values()), complete,
                {"siblings": sorted(siblings), "leaks": leaks})
         # Base and control: the fixture is unseen, and the directory either has
         # a typed identity different from the controller's or is denied.
@@ -2351,13 +2409,15 @@ def assert_unsupported(code, observation, markers):
 
 
 def main():
-    global CURRENT_SETUP_GAP
+    global CURRENT_SETUP_GAP, PRODUCER
     parser = argparse.ArgumentParser()
     parser.add_argument("--package", required=True)
     parser.add_argument("--package-sha256", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--edition-archive")
     parser.add_argument("--writer-keys")
+    # The reviewed flat pin map, copied unchanged into each producer sample.
+    parser.add_argument("--producer-pins")
     args = parser.parse_args()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -2377,6 +2437,12 @@ def main():
         # Controller-only places an agent must not reach.
         (Path.home() / "controller-note.txt").write_text(markers["home"] + "\n")
         results_dir = out / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        sys.path.insert(0, str(HERE))
+        from producer_index import ProducerIndex
+        pins = json.loads(Path(args.producer_pins).read_text()) if args.producer_pins else {}
+        PRODUCER = ProducerIndex(scratch, results_dir, pins)
+        print("results producer index: pins", "supplied" if pins else "not supplied", flush=True)
         write_json(results_dir / "prior-run/observation.json", {"marker": markers["prior"]})
         script = scratch / "model-script.json"
         model_script(script, markers)
@@ -2455,7 +2521,8 @@ def main():
         no_archive_data = json.loads(version.read_text())
         del no_archive_data["runtime"]["package_archive"]
         no_archive.write_text(json.dumps(no_archive_data))
-        code, observation = run_attempt(handoff, no_archive, results_dir / "attempt-no-archive", expect_setup=False)
+        code, observation = run_attempt(handoff, no_archive, results_dir / "attempt-no-archive", expect_setup=False,
+                                        evaluated=False)
         check("a version without the pinned package archive is unscored before startup",
               code != 0 and observation.get("outcome_status") == "unscored"
               and any(gap.get("reason") == "runtime_package_archive_not_supplied"
@@ -2471,6 +2538,13 @@ def main():
             print("edition scoring inputs include attempts that stopped before setup:",
                   [gap["attempt"] for gap in SETUP_GAPS], flush=True)
         edition_scoring(results_dir, scratch, args.edition_archive, args.writer_keys)
+        # Step 2 and the allocation boundary, after edition extraction and
+        # before cleanup; originals are attached only behind a teardown witness.
+        PRODUCER.attach()
+        boundary = PRODUCER.boundary()
+        print("results producer index:", json.dumps({"samples": len(PRODUCER.data["samples"]), **{
+            k: boundary.get(k) for k in ("status", "incomplete_calls")},
+            "unwitnessed": len(boundary.get("unwitnessed", []))}), flush=True)
         real = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(handoff),
                                "--version", str(version), "--mode", "real", "--out", str(results_dir / "attempt-real")],
                               capture_output=True, text=True, timeout=120, cwd=str(RUNTIME))
@@ -2481,6 +2555,9 @@ def main():
     except Exception as error:
         check("journey completed", False, repr(error))
     finally:
+        if PRODUCER is not None and "allocation_boundary" not in PRODUCER.data:
+            # An early end still leaves a boundary record: never succeeded.
+            PRODUCER.boundary()
         failed = [name for name, passed in results if not passed]
         print(f"attempt journey: {len(results) - len(failed) - len(NOT_EXERCISED)} passed, "
               f"{len(NOT_EXERCISED)} passed but not exercised, {len(failed)} failed", flush=True)
