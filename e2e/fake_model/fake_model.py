@@ -122,8 +122,17 @@ the request. The first matching rule wins; otherwise "default" applies.
                also logs the command route the reply used (exec_command,
                code-mode exec, shell, or none) and the category of the
                latest tool result in the request (running session, exited
-               with a code, or other). No schema text, outputs or session
-               handles are logged.
+               with a code, or other). It adds separate typed capability
+               views of the top-level tools and of the tools a code-mode
+               client lists in additional_tools input items, each for the
+               fixed names exec, exec_command, write_stdin and wait only:
+               present, whether it takes yield_time_ms, and finite numeric
+               bounds. A malformed, conflicting or unrecognized structure is
+               "unknown", never absence. It also logs the route a scripted
+               wait was requested on and, when the User-Agent carries an
+               allowlisted Codex product token, that client-reported
+               version. No schema text, other tool names, headers, outputs
+               or session handles are logged.
   then         used once the request carries the tool's result: answer with
                "then.text", followed by the tool output when "then.echo" is true.
 
@@ -145,6 +154,7 @@ names, the rule applied, the reply kind and the probes found.
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import sys
@@ -272,6 +282,127 @@ def tool_evidence(tools):
                                if isinstance(param.get(key), (int, float)) and not isinstance(param.get(key), bool)}
         summary[name] = entry
     return summary
+
+
+# Typed capability views for the opt-in evidence. Only these names are
+# reported; any other tool is counted, never named.
+CAPABILITY_TOOLS = ("exec", "exec_command", "write_stdin", "wait")
+BOUND_KEYS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "default")
+CLIENT_TOKEN = re.compile(r"^(codex_cli_rs|codex_exec)/(\d{1,4}\.\d{1,4}\.\d{1,4})(?=[\s;(]|$)")
+
+
+def finite_number(value):
+    """A JSON number that is finite and exactly representable; never raises."""
+    if type(value) is int:
+        return -(1 << 53) <= value <= 1 << 53
+    return type(value) is float and math.isfinite(value)
+
+
+def capability_entry(tool):
+    params = tool.get("parameters")
+    props = params.get("properties") if isinstance(params, dict) else None
+    if not isinstance(props, dict):
+        return {"present": True, "yield_time_ms": "unknown"}
+    if "yield_time_ms" not in props:
+        return {"present": True, "yield_time_ms": False}
+    param = props["yield_time_ms"]
+    # Only a plain numeric schema is an advertisement; anything else is unknown.
+    if not isinstance(param, dict) or param.get("type") not in ("integer", "number"):
+        return {"present": True, "yield_time_ms": "unknown"}
+    return {"present": True, "yield_time_ms": True,
+            "bounds": {key: param[key] for key in BOUND_KEYS if finite_number(param.get(key))}}
+
+
+def capability_view(tools, surface):
+    """One collection's fixed-allowlist view. Absence is reported only for a
+    well-formed collection with no unrecognized entry; identical repeats
+    count once and differing ones are conflicting, so unknown."""
+    if surface == "malformed":
+        return {"surface": surface, "tools": {name: {"present": "unknown"} for name in CAPABILITY_TOOLS},
+                "other": 0, "unrecognized": 0}
+    named, other, unrecognized = {}, 0, 0
+    for tool in tools:
+        name = tool.get("name") if isinstance(tool, dict) else None
+        if isinstance(name, str) and name in CAPABILITY_TOOLS:
+            try:
+                named.setdefault(name, set()).add(json.dumps(tool, sort_keys=True))
+            except (TypeError, ValueError):
+                named.setdefault(name, set()).update(("", "unencodable"))
+        elif isinstance(name, str) or (isinstance(tool, dict) and name is None and isinstance(tool.get("type"), str)):
+            other += 1
+        else:
+            unrecognized += 1
+    view = {}
+    for name in CAPABILITY_TOOLS:
+        found = named.get(name)
+        if found and len(found) > 1:
+            view[name] = {"present": "unknown", "reason": "conflicting"}
+        elif found:
+            view[name] = capability_entry(json.loads(next(iter(found))))
+        else:
+            view[name] = {"present": "unknown" if unrecognized else False}
+    return {"surface": surface, "tools": view, "other": other, "unrecognized": unrecognized}
+
+
+def total(view):
+    """Diagnostics never raise: any failure is a malformed, all-unknown view."""
+    def guarded(body):
+        try:
+            return view(body)
+        except Exception:
+            return capability_view([], "malformed")
+    return guarded
+
+
+@total
+def top_level_capability(body):
+    tools = body.get("tools")
+    if tools is None:
+        return capability_view([], "absent")
+    return capability_view(tools, "present") if isinstance(tools, list) else capability_view([], "malformed")
+
+
+@total
+def nested_capability(body):
+    """The tools a code-mode client lists in additional_tools input items."""
+    items = body.get("input")
+    groups = [item for item in items if isinstance(item, dict) and item.get("type") == "additional_tools"] \
+        if isinstance(items, list) else []
+    if not groups:
+        return capability_view([], "absent")
+    tools = []
+    for group in groups:
+        listed = group.get("tools")
+        if not isinstance(listed, list):
+            return capability_view([], "malformed")
+        for tool in listed:
+            inner = tool.get("tools") if isinstance(tool, dict) else None
+            if inner is None:
+                tools.append(tool)
+            elif isinstance(inner, list):
+                tools.extend(inner)
+            else:
+                return capability_view([], "malformed")
+    return capability_view(tools, "present")
+
+
+def client_reported(user_agent):
+    """Only an anchored allowlisted Codex product token; client-reported,
+    not an identification of the packaged client."""
+    try:
+        match = CLIENT_TOKEN.match(user_agent) if isinstance(user_agent, str) else None
+        return {"product": match.group(1), "version": match.group(2), "source": "client_reported"} if match else None
+    except Exception:
+        return None
+
+
+def requested_wait_route(req, reply_wait):
+    """The route the reply took when its script asked for a wait. Reads the
+    reply's own field only; nothing is converted, sent or changed."""
+    try:
+        return req.command_route if reply_wait is not None else None
+    except Exception:
+        return None
 
 
 # The exec_command result framing: header lines before an "Output:" line
@@ -499,7 +630,11 @@ class Handler(BaseHTTPRequestHandler):
                                       "yield_sent": req.yield_time_ms
                                       if isinstance(getattr(req, "yield_time_ms", None), int) else None,
                                       "command_route": req.command_route,
-                                      "last_result": result_category(req)})
+                                      "last_result": result_category(req),
+                                      "top_level": top_level_capability(req.body),
+                                      "nested": nested_capability(req.body),
+                                      "requested_wait_route": requested_wait_route(req, getattr(req, "reply_wait", None)),
+                                      "client": client_reported(self.headers.get("user-agent"))})
         probes = self.script.get("probes") if req is not None else None
         if probes:
             text = req.all_text()
@@ -785,6 +920,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _responses(self, req):
         rule, reply = choose(self.script, req)
+        # Evidence only: whether the chosen reply asked for a wait, read as is.
+        req.reply_wait = reply.get("yield_time_ms") if "shell" in reply else None
         item = self._shell_item(req, reply["shell"], reply.get("yield_time_ms")) if "shell" in reply else None
         if "shell" in reply and item is None:
             rule, reply = "default", self.script["default"]

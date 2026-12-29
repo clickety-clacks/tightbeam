@@ -57,7 +57,7 @@ class Guest:
         self.base.mkdir(parents=True)
         self.runtime_dir = self.root / "runtime"
         (self.runtime_dir / "bin").mkdir(parents=True)
-        for relative in ("inside.py", "worker_inside.py", "bin/eval-service", "native_records.py"):
+        for relative in ("inside.py", "worker_inside.py", "bin/eval-service", "native_records.py", "closure_correlation.py"):
             shutil.copy2(runtime_source / relative, self.runtime_dir / relative)
         self.tools = self.root / "tools"
         self.tools.mkdir()

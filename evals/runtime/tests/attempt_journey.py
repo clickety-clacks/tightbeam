@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import re
 import os
 from pathlib import Path
@@ -579,7 +580,10 @@ def assert_correction(code, observation, out, variant):
                        **{key: (row.get("tool_evidence") or {}).get(key)
                           for key in ("command_route", "yield_requested", "yield_sent", "last_result")},
                        "exec_command_yield_param": ((row.get("tool_evidence") or {}).get("exec_command") or {})
-                       .get("yield_time_ms")}
+                       .get("yield_time_ms"),
+                       "capability": typed_capability(row.get("tool_evidence"))
+                       if isinstance(row.get("tool_evidence"), dict) and "top_level" in row["tool_evidence"]
+                       else "not_logged"}
                       for row in requests_of(out) if row.get("rule") is not None]
             print(f"{label} scripted request routes:", json.dumps(routes[:24]), flush=True)
             check(f"{label}: the scripted start sends the wait as an advertised exec_command argument",
@@ -612,7 +616,19 @@ def assert_correction(code, observation, out, variant):
             evidence = [row["tool_evidence"] for row in requests_of(out) if row.get("rule") == "start"
                         and "reviewer" in row.get("probes", []) and isinstance(row.get("tool_evidence"), dict)]
             check(f"{label}: advertised command tools and wait bounds are recorded (evidence only)",
-                  bool(evidence), {"reviewer_start_tool_evidence": evidence[:2]})
+                  bool(evidence) and all(typed_capability(row) is not None for row in evidence),
+                  {"reviewer_start_tool_evidence": [typed_capability(row) for row in evidence[:2]]})
+            # Diagnostic, never a pass condition: whether any start request
+            # cleanly advertised a wait parameter on exec_command, top-level or
+            # nested. Advertisement only: no bound or continuation is implied.
+            start_capability = [row["capability"] for row in routes if row["rule"] == "start"
+                                and isinstance(row["capability"], dict)]
+            print(f"{label} start wait capability (diagnostic):", json.dumps({
+                "typed_rows": len(start_capability),
+                "off_shape_rows": sum(1 for row in routes if row["rule"] == "start" and row["capability"] is None),
+                "exec_command_wait_advertised": any(wait_advertised(row) for row in start_capability),
+                "requested_wait_routes": sorted({str(row["requested_wait_route"]) for row in start_capability}),
+                "client": next((row["client"] for row in start_capability if row["client"]), None)}), flush=True)
     elif variant == "direct-right":
         early = [row for row in rows(observation, actor="reviewer", action="correct_review", disposition="refused")
                  if "local_review_request_not_delivered" in row["details"].get("error", "")]
@@ -2088,6 +2104,109 @@ def role_gateway_closure_canary(scratch):
           "except Exception:" in block and '"reason": "closure_evidence_unavailable"' in block
           and '"scoring_eligible": False' in block and "cleanup_evidence" not in block
           and "missing_evidence" not in block, block[:300])
+
+
+CAPABILITY_TOOLS = ("exec", "exec_command", "write_stdin", "wait")
+CAPABILITY_BOUNDS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "default")
+COMMAND_ROUTES = ("exec_command", "code_mode_exec", "shell", None)
+
+
+def tri_state(value):
+    """Strictly True, False or the exact string "unknown"; numbers never count."""
+    return value is True or value is False or (type(value) is str and value == "unknown")
+
+
+def finite_bound(value):
+    if type(value) is int:
+        return -(1 << 53) <= value <= 1 << 53
+    return type(value) is float and math.isfinite(value)
+
+
+def consistent_surface(view):
+    """An absent view lists nothing, a malformed one only unknowns, and no
+    view with unrecognized entries may report a tool as absent."""
+    entries = [view["tools"][name] for name in CAPABILITY_TOOLS]
+    if not all(isinstance(entry, dict) for entry in entries):
+        return False
+    if view["surface"] == "absent":
+        return not view["other"] and not view["unrecognized"] and all(
+            set(entry) == {"present"} and entry["present"] is False for entry in entries)
+    if view["surface"] == "malformed":
+        return not view["other"] and not view["unrecognized"] and all(
+            set(entry) == {"present"} and type(entry["present"]) is str and entry["present"] == "unknown"
+            for entry in entries)
+    return not (view["unrecognized"] and any(entry.get("present") is False for entry in entries))
+
+
+def typed_capability_view(view):
+    """One fake-server capability view, re-typed before anything prints it,
+    or None when off-shape. "unknown" stays unknown: it is never support."""
+    if not (isinstance(view, dict) and set(view) == {"surface", "tools", "other", "unrecognized"}
+            and view["surface"] in ("present", "absent", "malformed")
+            and all(type(view[key]) is int and 0 <= view[key] < 1 << 16 for key in ("other", "unrecognized"))
+            and isinstance(view["tools"], dict) and set(view["tools"]) == set(CAPABILITY_TOOLS)):
+        return None
+    if not consistent_surface(view):
+        return None
+    tools = {}
+    for name in CAPABILITY_TOOLS:
+        entry = view["tools"][name]
+        if not isinstance(entry, dict) or not tri_state(entry.get("present")):
+            return None
+        if entry["present"] is not True:
+            if (set(entry) - {"present", "reason"}
+                    or ("reason" in entry and (entry["present"] != "unknown" or entry["reason"] != "conflicting"))):
+                return None
+            tools[name] = {"present": entry["present"]}
+            continue
+        if set(entry) - {"present", "yield_time_ms", "bounds"} or not tri_state(entry.get("yield_time_ms")):
+            return None
+        bounds = entry.get("bounds", {})
+        if (entry["yield_time_ms"] is not True and "bounds" in entry) or not isinstance(bounds, dict) \
+                or set(bounds) - set(CAPABILITY_BOUNDS) \
+                or not all(finite_bound(value) for value in bounds.values()):
+            return None
+        tools[name] = {"present": True, "yield_time_ms": entry["yield_time_ms"],
+                       **({"bounds": dict(bounds)} if entry["yield_time_ms"] is True else {})}
+    return {"surface": view["surface"], "tools": tools, "other": view["other"], "unrecognized": view["unrecognized"]}
+
+
+def typed_capability(evidence):
+    """The opt-in capability evidence of one request, validated field by field
+    before printing; None when any field is off-shape. Never raises."""
+    try:
+        return typed_capability_fields(evidence)
+    except Exception:
+        return None
+
+
+def typed_capability_fields(evidence):
+    if not isinstance(evidence, dict):
+        return None
+    top, nested = typed_capability_view(evidence.get("top_level")), typed_capability_view(evidence.get("nested"))
+    route, client = evidence.get("requested_wait_route"), evidence.get("client")
+    if top is None or nested is None or route not in COMMAND_ROUTES:
+        return None
+    if client is not None and not (isinstance(client, dict) and set(client) == {"product", "version", "source"}
+                                   and client["product"] in ("codex_cli_rs", "codex_exec")
+                                   and client["source"] == "client_reported" and isinstance(client["version"], str)
+                                   and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", client["version"])):
+        return None
+    return {"top_level": top, "nested": nested, "requested_wait_route": route,
+            "client": dict(client) if client else None}
+
+
+def wait_advertised(capability, name="exec_command"):
+    """True only for a clean advertisement: a present, well-formed view with no
+    unrecognized entry, the tool present, and yield_time_ms explicitly True.
+    It says the parameter is advertised; it claims no bound or continuation
+    support. Unknown is never an advertisement."""
+    if capability is None:
+        return False
+    return any(capability[view]["surface"] == "present" and capability[view]["unrecognized"] == 0
+               and capability[view]["tools"][name]["present"] is True
+               and capability[view]["tools"][name]["yield_time_ms"] is True
+               for view in ("top_level", "nested"))
 
 
 CLOSURE_FIELDS = ("sequence", "after_freeze", "listener_role", "credential_bound", "cli_version_matched",

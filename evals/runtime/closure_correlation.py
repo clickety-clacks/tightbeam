@@ -67,8 +67,10 @@ def client_claims(texts):
                         or claim["code"] != "eval_boundary_closed" or claim["operation"] != "cli.attest"):
                     malformed = True
                 else:
-                    # Native rawOutput/content can repeat the same representation.
-                    # Copies across distinct native rows remain ambiguous below.
+                    # Within one representation a repeat is ambiguous, even if
+                    # both copies carry identical fields.
+                    if claim["request"] in claims:
+                        malformed = True
                     claims.add(claim["request"])
             except Exception:
                 malformed = True
@@ -84,9 +86,16 @@ def correlate(server, native, actors, observation, output_strings, helper_invoca
                     and all(type(seq) is int for seq in sequences)
                     and [seq for seq in sequences if seq <= stop] == list(range(1, stop + 1)))
     reports = []
+    native_complete = set(native) == set(actors)
     for actor, capture in native.items():
         for row in capture["rows"]:
-            claims, malformed = client_claims(output_strings([row["rawOutput"], row["content"]]))
+            # Native rawOutput and content may mirror one another. Deduplicate
+            # across those two representations only, preserving ambiguity in
+            # either representation and across distinct native rows.
+            raw_claims, raw_malformed = client_claims(output_strings(row["rawOutput"]))
+            content_claims, content_malformed = client_claims(output_strings(row["content"]))
+            claims = raw_claims | content_claims
+            malformed = raw_malformed or content_malformed
             if not claims and not malformed:
                 continue
             reports.append({"actor": actor, "row": row, "claims": claims, "malformed": malformed,
@@ -107,7 +116,7 @@ def correlate(server, native, actors, observation, output_strings, helper_invoca
             complete = (row["status"] in ("completed", "failed") and type(row["endedAt"]) is int
                         and row["endedAt"] >= 0 and not row["truncated"] and row["rawInput"] is not None)
             bound = (actor in actors and match["actor"] == actor and row["sessionKey"] == actors[actor]["session"])
-            eligible = (not server.get("unavailable") and prefix_order and complete and bound
+            eligible = (native_complete and not server.get("unavailable") and prefix_order and complete and bound
                         and request["credential_bound"] and request["cli_version_matched"]
                         and request["after_freeze"] and request["method"] == "POST"
                         and request["route"] == "dispatch" and request["response"] == "write_returned"
@@ -120,8 +129,8 @@ def correlate(server, native, actors, observation, output_strings, helper_invoca
         result.append(entry)
     return {"schema_version": 1, "source": "controller closure and native tool diagnostic comparison",
             "diagnostic_only": True, "scoring_eligible": False,
-            "status": "unverified" if server.get("unavailable") or set(native) != set(actors) else "recorded",
+            "status": "unverified" if server.get("unavailable") or not native_complete else "recorded",
             "prefix_order_confirmed": prefix_order,
             "prefix_capture_complete": not bool(observation.get("missing_evidence")),
             "requests": result, "native_claim_rows": len(reports),
-            "native_capture_available": set(native) == set(actors)}
+            "native_capture_available": native_complete}
