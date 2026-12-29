@@ -430,11 +430,29 @@ links with `native_readback.source` (including every batch reference) and
 `native_readback.batch` (including every member and the native member count).
 Source, reference, included member, delivered batch, recipient and carrier
 identities must agree; the batch and turn counts must equal the included-member
-count. Competing active memberships, conflicting reads or missing fields leave
+count. The native batch must have a positive integer `deliveredAt`, and the
+carrier turn must retain `triggerSource = batch`. Missing legacy fields cannot
+establish a positive link. Competing active memberships, conflicting reads or missing fields leave
 delivery indeterminate. Prompt batch IDs are lookup hints only. Raw inspect
 responses are never retained: prompts, payloads, envelopes and tokens are omitted
 before the typed evidence enters `quiescence.json` and the embedded observation.
 The existing transport, callback, generation and action-prefix fences still apply.
+
+The controller writes `teardown-witness.json` separately from case scoring.
+Every planned worker and gateway gets a component entry, including partial
+startup. A started component needs its owned launcher return and a pollable
+exit from the live, identity-checked namespace-init pidfd; the binding includes
+before/after parent, starttime, PID namespace and namespace PID 1 identity.
+This covers only the component's bwrap PID namespace, not unrelated controller
+processes. The existing default namespace-init mode and cleanup paths remain.
+No launch is credited only from the controller's own not-invoked or clean spawn
+failure state; an interrupted launch is unverified. Process end and cleanup are
+separate facts. Any unknown makes this witness unverified without changing the
+case outcome. The isolated journey must still validate actual descendant
+lifetime on the allocation's kernel, including partial-start and negative cases.
+The test-only producer index records actual subprocess return codes before
+parsing outputs and requires these witnesses before admitting original samples
+to the results integration leg; it never infers teardown from `complete`.
 
 Only a conclusive empty-work readback completes with `stop.reason` equal to
 `observed_exhaustion`, `stop.kind` equal to `exhaustion`, and a

@@ -10,8 +10,10 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import time
 
 from diagnostics import retain_adapter_stderr
+from teardown import NamespaceWitness
 
 
 class BoundaryUnavailable(Exception):
@@ -43,7 +45,8 @@ def stage_visible(case_dir, packet, destination):
 
 
 class Guest:
-    def __init__(self, root, package, template, runtime_dir, channels, model):
+    def __init__(self, root, package, template, runtime_dir, channels, model, witness=None):
+        self.witness = witness if witness is not None else NamespaceWitness('gateway')
         self.root = Path(root)
         self.package = Path(package).resolve()
         runtime_source = Path(runtime_dir).resolve()
@@ -153,26 +156,44 @@ supports_websockets = false
             args += ["--setenv", key, value]
         return args + ["/usr/bin/python3", "/opt/runtime/inside.py"]
 
-    def start(self):
+    def start(self, seconds=180):
+        self.boot_deadline = time.monotonic() + seconds
         self.log = (self.root / "gateway.log").open("wb")
+        inherited = ()
         try:
-            self.process = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL,
-                                            stdout=self.log, stderr=subprocess.STDOUT,
-                                            start_new_session=True,
-                                            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+            command, inherited = self.witness.prepare(self.command())
+            self.witness.calling()
+            try:
+                self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                                stdout=self.log, stderr=subprocess.STDOUT,
+                                                start_new_session=True, pass_fds=inherited,
+                                                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+            except BaseException as error:
+                self.witness.spawn_failed(error)
+                raise
         except BaseException:
             self.log.close()
             raise
+        finally:
+            for fd in inherited:
+                os.close(fd)
+        # Failure to observe the binding affects only the results custody leg.
+        self.witness.bind(self.process, self.boot_deadline)
 
     def close(self):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-        if self.log:
-            self.log.close()
-        if self.retain_startup_failure:
-            retain_adapter_stderr(self.base, self.root / "adapter-startup.log", self.cli_token)
+        deadline = time.monotonic() + 15
+        try:
+            if self.process and self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    # Do not add an unbounded wait after the existing deadline.
+                    self.process.wait(timeout=max(0, deadline - time.monotonic()))
+        finally:
+            self.witness.finish(self.process, deadline)
+            if self.log:
+                self.log.close()
+            if self.retain_startup_failure:
+                retain_adapter_stderr(self.base, self.root / "adapter-startup.log", self.cli_token)

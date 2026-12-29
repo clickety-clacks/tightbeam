@@ -67,7 +67,7 @@ class LocalGateway:
             conn.close()
 
     def ready(self, seconds):
-        deadline = time.monotonic() + seconds
+        deadline = min(self.guest.boot_deadline, time.monotonic() + seconds)
         while time.monotonic() < deadline:
             if self.guest.process.poll() is not None:
                 raise RuntimeError("isolated gateway exited during boot; see gateway.log")

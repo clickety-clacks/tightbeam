@@ -44,11 +44,11 @@ class Channel:
 
 
 class Worker(Guest):
-    def __init__(self, root, package, template, runtime_dir, channels, model, index, controller):
+    def __init__(self, root, package, template, runtime_dir, channels, model, index, controller, witness=None):
         self.index, self.name = index, f"eval-worker-{index}"
         channels = Path(channels) / self.name
         channels.mkdir()
-        super().__init__(root, package, template, runtime_dir, channels, model)
+        super().__init__(root, package, template, runtime_dir, channels, model, witness=witness)
         (self.base / "homes/eval").rename(self.base / "homes" / self.name)
         self.control = self.root / "control"
         self.control.mkdir(mode=0o700)
@@ -111,7 +111,7 @@ class Worker(Guest):
         return result.stdout
 
     def ready(self, seconds):
-        deadline = time.monotonic() + seconds
+        deadline = min(self.boot_deadline, time.monotonic() + seconds)
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 raise RuntimeError("disposable SSH worker exited during boot")

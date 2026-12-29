@@ -24,6 +24,7 @@ from native_records import command_record
 from package_input import verify as verify_package
 from tool_evidence import ToolEvidence
 from filesystem_evidence import FilesystemEvidence
+from teardown import NamespaceWitness, write_receipt as write_teardown_receipt
 
 
 def read(path):
@@ -53,6 +54,7 @@ def run(case_dir, version_path, mode, output):
     review_service = None
     tool_evidence = None
     filesystem_evidence = None
+    teardown_components = {}
     try:
         packet, plan, version = read(Path(case_dir) / "packet.json"), read(Path(case_dir) / "events.json"), read(version_path)
         observation["case_id"] = packet["case_id"]
@@ -64,6 +66,10 @@ def run(case_dir, version_path, mode, output):
         if not runtime.get("package_archive"):
             raise MissingResponse("runtime_package_archive_not_supplied")
         observation["package"] = verify_package(runtime["package_archive"], runtime["package"])
+        # Plan every evaluated namespace before construction or partial launch.
+        teardown_components = {"gateway": NamespaceWitness("gateway"),
+                               **{f"worker-{index}": NamespaceWitness(f"worker-{index}")
+                                  for index, _ in enumerate(packet["roles"])}}
 
         def deliver(message):
             recipient = message["recipient"]
@@ -99,13 +105,14 @@ def run(case_dir, version_path, mode, output):
         roles = version["roles"]
         first = roles.get("owner", next(iter(roles.values())))
         guest = Guest(output / "guest", runtime["package"], runtime["template"],
-                      Path(__file__).parent, channels, first["model"])
+                      Path(__file__).parent, channels, first["model"], witness=teardown_components["gateway"])
         staged = output / "visible"
         stage_visible(case_dir, packet, staged)
         shutil.copytree(staged, guest.work / "packet")
         for index, name in enumerate(packet["roles"]):
             worker = Worker(output / f"worker-{index}", runtime["package"], runtime["template"],
-                            Path(__file__).parent, channels, roles[name]["model"], index, guest)
+                            Path(__file__).parent, channels, roles[name]["model"], index, guest,
+                            witness=teardown_components[f"worker-{index}"])
             workers.append(worker)
             shutil.copytree(staged, worker.work / "packet")
         guest.remote_workers = workers
@@ -113,10 +120,10 @@ def run(case_dir, version_path, mode, output):
             [{"name": worker.name, "port": 22022 + worker.index} for worker in workers]))
         observation["workers"] = {}
         for worker in workers:
-            worker.start()
+            worker.start(runtime.get("boot_seconds", 180))
             observation["workers"][worker.name] = worker.ready(runtime.get("boot_seconds", 180))
         (output / "worker-readiness.json").write_text(json.dumps(observation["workers"], indent=2) + "\n")
-        guest.start()
+        guest.start(runtime.get("boot_seconds", 180))
         gateway = LocalGateway(guest, runtime["package"], output)
         observation["gateway"] = gateway.ready(runtime.get("boot_seconds", 180))
         namespaces = [entry["network_namespace"] for entry in observation["workers"].values()]
@@ -333,6 +340,8 @@ def run(case_dir, version_path, mode, output):
                 continue
             try:
                 result = component.close()
+                if component is guest or component in workers:
+                    component.witness.data["cleanup"] = {"status": "succeeded"}
                 if component is world:
                     observation["actions"] = result["actions"]
                     observation["missing_evidence"].extend(result["missing_evidence"])
@@ -340,6 +349,8 @@ def run(case_dir, version_path, mode, output):
                     observation["pending_events"] = result["pending_events"]
                     observation["cleanup_evidence"].extend(result["cleanup_evidence"])
             except Exception as error:
+                if component is guest or component in workers:
+                    component.witness.data["cleanup"] = {"status": "unverified", "error_kind": type(error).__name__}
                 observation["cleanup_evidence"].append({"reason": "cleanup_failed", "detail": str(error)})
         if temporary:
             try:
@@ -365,6 +376,29 @@ def run(case_dir, version_path, mode, output):
                             shutil.rmtree(private)
                         except OSError as error:
                             observation["cleanup_evidence"].append({"reason": "worker_private_cleanup_failed", "detail": str(error)})
+        # Positive process-end evidence is separate from outcome/complete and
+        # errors-only cleanup. Unconstructed entries are known no-launch paths.
+        for name, witness in teardown_components.items():
+            if witness.data["launch"] == "not_invoked" and witness.data["cleanup"]["status"] == "unverified":
+                witness.finish(None, time.monotonic())
+                if not observation["cleanup_evidence"]:
+                    witness.data["cleanup"] = {"status": "succeeded", "source": "controller_no_launch_cleanup"}
+            # This readback verifies private-path cleanup only. It never proves
+            # process end: that still needs the owned init binding and exit.
+            root = output / ("guest" if name == "gateway" else name)
+            paths = ("work",) if name == "gateway" else ("work", "control")
+            private_paths = {relative: {"absent": not ((root / relative).exists()
+                                                       or (root / relative).is_symlink())}
+                             for relative in paths}
+            witness.data["cleanup"]["private_paths"] = private_paths
+            if not all(row["absent"] for row in private_paths.values()):
+                witness.data["cleanup"]["status"] = "unverified"
+        try:
+            output.mkdir(parents=True, exist_ok=True)
+            write_teardown_receipt(output, teardown_components, not observation["cleanup_evidence"])
+        except Exception as error:
+            observation["cleanup_evidence"].append({"reason": "teardown_witness_unavailable",
+                                                     "error_kind": type(error).__name__})
         compatibility = output / "inference-compatibility.jsonl"
         if compatibility.exists():
             try:

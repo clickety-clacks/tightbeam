@@ -42,7 +42,7 @@ def readback(gateway, actors, watchers, world, service, inference, guest, eviden
             proof["sessions"][name] = {
                 "snapshot_generation": snapshot["generation"], "snapshot_cycle": snapshot["cycle"],
                 "row_version": snapshot["sessions"][0]["rowVersion"],
-                "turns": [{key: row[key] for key in ("seq", "status", "endedAt", "error", "sessionKey", "wakeId", "batchMemberCount")}
+                "turns": [{key: row[key] for key in ("seq", "status", "endedAt", "error", "sessionKey", "wakeId", "batchMemberCount", "triggerSource")}
                           for row in snapshot["turns"]],
                 "batch_deliveries": batch_links,
                 "wakes": [{key: row[key] for key in ("wakeId", "state", "deliveryStatus")} for row in snapshot["wakes"]]}

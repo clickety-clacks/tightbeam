@@ -57,6 +57,10 @@ def project(result):
     batch = {key: text(raw[key]) for key in ("batchId", "sessionKey", "recipientAddress", "state")}
     carrier = raw["deliveryWakeId"]
     batch["deliveryWakeId"] = None if carrier is None else text(carrier)
+    delivered_at = raw["deliveredAt"]
+    if delivered_at is not None and (type(delivered_at) is not int or delivered_at < 0):
+        raise BatchEvidenceUnavailable("batch_delivery_time_invalid")
+    batch["deliveredAt"] = delivered_at
     # Non-delivered batches may have no included members yet. They are retained
     # only as projections and can never form a positive delivery link.
     count = raw["memberCount"]
@@ -83,7 +87,8 @@ def link(source, batch, wake, turns, session):
     """Return a positive join, never a replacement for the raw wake status."""
     if (wake["state"] != "fired" or wake["deliveryStatus"] is not None
             or source["wakeId"] != wake["wakeId"] or source["sessionKey"] != session
-            or batch["sessionKey"] != session or batch["state"] != "delivered"):
+            or batch["sessionKey"] != session or batch["state"] != "delivered"
+            or type(batch["deliveredAt"]) is not int or batch["deliveredAt"] <= 0):
         return None
     active = [ref for ref in source["batchRefs"] if ref["memberState"] in ("active", "included")]
     if len(active) != 1:
@@ -108,6 +113,7 @@ def link(source, batch, wake, turns, session):
         return None
     turn = carriers[0]
     if (turn.get("sessionKey") != session or turn["status"] != "delivered"
+            or turn.get("triggerSource") != "batch"
             or type(turn["endedAt"]) is not int or turn["endedAt"] < 0 or turn["error"]
             or type(turn.get("batchMemberCount")) is not int
             or turn["batchMemberCount"] != batch["memberCount"]):
