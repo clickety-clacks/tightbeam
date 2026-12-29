@@ -643,6 +643,11 @@ pub enum Command {
         assignment_id: Option<String>,
         brief: String,
     },
+    WorkItemPlan {
+        identity: Identity,
+        work_item_id: String,
+        edit: serde_json::Value,
+    },
     WorkItemUpdate {
         identity: Identity,
         work_item_id: String,
@@ -1547,6 +1552,18 @@ COMMANDS:
       coordination card for that owner. Reuse an open card on the item, or
       select it explicitly with --assignment <assignmentId>. Closed and
       iceboxed items do not receive a card.
+  work-item-plan <workItemId> --plan '<plan-or-null>' | --file <path>
+    Replace the ordered plan. Steps have stable id, title, status (pending/done/failed),
+    optional failureReason and confirmations; currentStepId names a step or is null.
+  work-item-plan <workItemId> --current <stepId> | --clear-current
+  work-item-plan <workItemId> --step <id> [--title <text>] [--status pending|done|failed]
+    [--reason <text>] [--confirm '<source-reference-array>']
+    Confirmation references contain only sourceType (attest/conditionFact/decisionRequest)
+    and sourceId. Positive attest kinds: reviewed-clean, verified, merged, release-approved.
+    Human choice/answer values: approve, allow, yes, accept, confirmed; statute allow also
+    qualifies after consumption. Decisions link by assignment or context.workItemId.
+    Trusted positive process facts qualify; notes, self-confirmation and rationale do not.
+    Changing a claim clears inherited confirmations; preserve ids when reordering.
   work-item-update <workItemId> [--title "<title>"] [--spec-ref <name>]
                    [--spec-sha256 <hex>] [--clear-spec-ref] [--delivery-owner <sessionKey> | --clear-delivery-owner] [--priority <0..8>]
       Patch an item's title, governing spec, delivery owner, or priority. Omitted fields
@@ -2165,6 +2182,7 @@ fn opens_entry(line: &str, command: &str) -> bool {
 }
 
 const BOOLEAN_FLAGS: &[&str] = &[
+    "clear-current",
     "no-notices",
     "abort",
     "admin",
@@ -3139,8 +3157,8 @@ pub(crate) fn parse_with_input(
 }
 
 fn stdin_object(input: &mut dyn std::io::Read) -> Result<serde_json::Value, String> {
-    let value: serde_json::Value = serde_json::from_reader(input)
-        .map_err(|_| "expected one JSON object on stdin")?;
+    let value: serde_json::Value =
+        serde_json::from_reader(input).map_err(|_| "expected one JSON object on stdin")?;
     if value.is_object() {
         Ok(value)
     } else {
@@ -3378,10 +3396,8 @@ fn parse_flags(
                     "--predicate/--after-turn cannot be combined with --when-fact".to_owned(),
                 );
             }
-            let plain_immediate = after_ms.is_none()
-                && at.is_none()
-                && cron.is_none()
-                && assignment_id.is_none();
+            let plain_immediate =
+                after_ms.is_none() && at.is_none() && cron.is_none() && assignment_id.is_none();
             let idempotency_key = if condition_kind.is_some() || wait || plain_immediate {
                 nonempty(flags, "key")
             } else {
@@ -4938,7 +4954,10 @@ fn parse_flags(
         "harklight-briefings-catchup" => {
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
-                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "limit" | "rule")
+                    !matches!(
+                        flag.as_str(),
+                        "as" | "as-user" | "as-process" | "limit" | "rule"
+                    )
                 })
                 || parsed.duplicates.contains("limit")
                 || parsed.duplicates.contains("rule")
@@ -5197,6 +5216,74 @@ fn parse_flags(
                 delivery_owner,
                 assignment_id,
                 brief,
+            })
+        }
+        "work-item-plan" => {
+            let usage = "usage: tightbeam work-item-plan <workItemId> (--plan '<plan-or-null>' | --file <path> | --current <stepId> | --clear-current | --step <id> [--title <text>] [--status pending|done|failed] [--reason <text>] [--confirm '<source-reference-array>'])";
+            if parsed.positional.len() != 2 || !parsed.missing_values.is_empty() {
+                return Err(usage.to_owned());
+            }
+            let replacement = flags.contains_key("plan") || flags.contains_key("file");
+            let focused = [
+                "step",
+                "current",
+                "clear-current",
+                "title",
+                "status",
+                "reason",
+                "confirm",
+            ]
+            .iter()
+            .any(|flag| flags.contains_key(*flag));
+            if replacement && focused
+                || flags.contains_key("current") && flags.contains_key("clear-current")
+            {
+                return Err(usage.to_owned());
+            }
+            let mut edit = serde_json::Map::new();
+            if flags.contains_key("plan") || flags.contains_key("file") {
+                if flags.contains_key("plan") && flags.contains_key("file") {
+                    return Err(usage.to_owned());
+                }
+                let raw = if let Some(path) = flags.get("file") {
+                    std::fs::read_to_string(path).map_err(|e| e.to_string())?
+                } else {
+                    flags.get("plan").unwrap().clone()
+                };
+                let plan: serde_json::Value =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                edit.insert("plan".to_owned(), plan);
+            } else {
+                let mut patch = serde_json::Map::new();
+                for (flag, field) in [
+                    ("current", "currentStepId"),
+                    ("step", "stepId"),
+                    ("title", "title"),
+                    ("status", "status"),
+                    ("reason", "failureReason"),
+                ] {
+                    if let Some(value) = flags.get(flag) {
+                        patch.insert(field.to_owned(), value.clone().into());
+                    }
+                }
+                if flags.contains_key("clear-current") {
+                    patch.insert("currentStepId".to_owned(), serde_json::Value::Null);
+                }
+                if let Some(value) = flags.get("confirm") {
+                    patch.insert(
+                        "confirmations".to_owned(),
+                        serde_json::from_str(value).map_err(|e| e.to_string())?,
+                    );
+                }
+                if patch.is_empty() {
+                    return Err(usage.to_owned());
+                }
+                edit.insert("planPatch".to_owned(), patch.into());
+            }
+            Ok(Command::WorkItemPlan {
+                identity: identity(flags)?,
+                work_item_id: parsed.positional[1].clone(),
+                edit: edit.into(),
             })
         }
         "work-item-update" => {
@@ -6295,10 +6382,9 @@ fn parse_tune(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
 
     if flags.contains_key("account") {
         let account = required("account")?;
-        if flags
-            .keys()
-            .any(|name| !["session", "account", "as", "as-user", "as-process"].contains(&name.as_str()))
-        {
+        if flags.keys().any(|name| {
+            !["session", "account", "as", "as-user", "as-process"].contains(&name.as_str())
+        }) {
             return Err("--account is mutually exclusive with the other tune settings".to_owned());
         }
         return Ok(Command::Tune {
@@ -6416,7 +6502,9 @@ fn validate_account_flags(
         return Err(format!("{verb} reads accept --as-user or --as-process"));
     }
     if !parsed.duplicates.is_empty() || !parsed.missing_values.is_empty() {
-        return Err(format!("{verb} does not accept repeated options or options missing values"));
+        return Err(format!(
+            "{verb} does not accept repeated options or options missing values"
+        ));
     }
     for flag in ["as", "as-user", "as-process"] {
         if let Some(value) = parsed.flags.get(flag) {
@@ -6958,8 +7046,15 @@ mod tests {
         }
         for provider in ["opencode-go", "antigravity"] {
             assert!(
-                parse(strings(&["onboard", provider, "--account", "new", "--label", "Second"]))
-                    .is_ok(),
+                parse(strings(&[
+                    "onboard",
+                    provider,
+                    "--account",
+                    "new",
+                    "--label",
+                    "Second"
+                ]))
+                .is_ok(),
                 "{provider}"
             );
         }

@@ -173,3 +173,9 @@ estimate. This is one run, not a latency guarantee. The focused source suite
 passed 53 tests, including live-versus-bootstrap parity after opener
 acceptance. The measured compiled source is the formatted production tree
 published with this change; subsequent documentation edits do not affect it.
+
+Work-item plan and confirmation edits use `work_item.updated` with the existing
+work-item row version and `refs.workItemId`. The payload includes the optional
+`plan` projection; no plan is null. See [work item plans](work-item-plans.md)
+for the REST search, write API and confirmation source contract. Legacy partial
+payloads and reconnect recovery retain the existing readback behavior.

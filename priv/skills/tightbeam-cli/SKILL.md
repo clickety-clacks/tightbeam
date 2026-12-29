@@ -428,6 +428,44 @@ IDs and values during settlement; do not restate flags for execution/retry.
 These flags require a bundled Agent and Server release that supports mementos.
 Tightbeam does not add a search command or bypass the Agent for readback.
 
+## Work item plans
+
+`work-item-plan <id> --file <path>` (or `--plan '<json-or-null>'`) replaces an
+ordered plan. Use `--current <stepId>` / `--clear-current`, or `--step <id>` with
+`--title`, `--status pending|done|failed`, `--reason` and `--confirm '<references>'`
+for focused edits. Confirmation references contain only sourceType/sourceId;
+source types are attest, conditionFact and decisionRequest. The gateway resolves
+independent positive evidence on the same work item. Keep step IDs when reordering;
+a changed claim clears inherited confirmations. Plan edits use the existing
+work-item-update API and appear on work-item get/list and Firehose projections.
+
+Positive confirmation sources use these recorded signals: an independent `attest`
+verdict of `reviewed-clean`, `verified`, `merged` or `release-approved`; a process
+condition fact with a positive check outcome, merged state or published release;
+or a human `decisionRequest` choice/answer of `approve`, `allow`, `yes`, `accept`
+or `confirmed` (case-insensitive). A human statute `allow` ruling also qualifies,
+including after consumption. Decisions must name this work item through their
+assignment or `context.workItemId`; conflicting associations do not qualify.
+A legitimate relay qualifies when the durable decision records the human as its
+author. Relay identity alone and agent-written rationale are not human approval.
+Free-form replies have no inferred positive meaning: record a positive choice or
+exact affirmative answer through the existing authenticated decision path.
+The source reference and confirmation time preserve the seal on readback; when
+source detail is outside the reader's existing scope, nullable author/summary
+fields are null. This does not grant access to the underlying source.
+
+Automated condition facts additionally require gateway-recorded provenance of an
+authenticated process or the substrate, captured in the fact's own transaction.
+A process-shaped origin label alone does not qualify. Older facts without that
+provenance stay unsealed; reference a genuinely independent `verified` attest
+for the outcome instead. New negative review/verification conclusions supersede
+older positive conclusions in the same verdict family.
+
+Firehose preserves source references and confirmation times while sending null
+nullable author/summary fields. This keeps shared delivery free of per-subscriber
+database reads. Use authenticated REST readback for source descriptions permitted
+by the reader's existing scope.
+
 ## Refresh satellite CLIs after deployment
 
 Run the selected packaged `tightbeam update-clients` as an admin once the gateway

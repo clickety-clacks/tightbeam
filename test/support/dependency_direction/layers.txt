@@ -106,6 +106,7 @@ coordination Tightbeam.WaitLinks
 coordination Tightbeam.WaitReason
 coordination Tightbeam.WorkItemCoverage
 coordination Tightbeam.WorkItemIndicators
+coordination Tightbeam.WorkItemPlans
 coordination Tightbeam.WorkItemSummary
 coordination Tightbeam.WorkItemWaits
 coordination Tightbeam.WorkItems

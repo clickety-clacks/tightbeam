@@ -88,13 +88,44 @@ defmodule Tightbeam.ConditionFacts do
     ON condition_facts (ownerUserId, kind, scope, id);
   """
 
+  @provenance_ddl """
+  CREATE TABLE condition_fact_provenance (
+    factId INTEGER PRIMARY KEY REFERENCES condition_facts(id) ON DELETE CASCADE,
+    actorKind TEXT NOT NULL CHECK(actorKind IN ('session','user','process','substrate')),
+    actorId TEXT NOT NULL
+  )
+  """
+
   @filing_index """
   CREATE UNIQUE INDEX IF NOT EXISTS condition_facts_decision_request_filed
     ON condition_facts (scope) WHERE kind = 'decision-request-filed'
   """
 
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
-  def ensure_schema(db \\ DB), do: DB.execute(db, @ddl)
+  def ensure_schema(db \\ DB) do
+    with :ok <- DB.execute(db, @ddl) do
+      case DB.transaction(db, fn txn ->
+             case Txn.q(
+                    txn,
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='condition_fact_provenance'"
+                  ) do
+               [] ->
+                 Txn.q(txn, @provenance_ddl)
+
+               [[sql]] ->
+                 normalize = fn text -> text |> String.replace(~r/\s+/, " ") |> String.trim() end
+
+                 if normalize.(sql) != normalize.(@provenance_ddl),
+                   do: raise(DB.Error, message: "incompatible condition_fact_provenance schema")
+             end
+
+             :ok
+           end) do
+        {:ok, :ok} -> :ok
+        {:error, error} -> raise error
+      end
+    end
+  end
 
   @doc false
   def ensure_filing_index(db), do: DB.execute(db, @filing_index)
@@ -457,6 +488,28 @@ defmodule Tightbeam.ConditionFacts do
     end
 
     [[fact_id]] = Txn.q(txn, "SELECT last_insert_rowid()")
+
+    actor =
+      case input[:principal] do
+        {kind, id} when kind in [:session, :user, :process] and is_binary(id) ->
+          {Atom.to_string(kind), id}
+
+        nil when origin == "process:tightbeam" ->
+          {"substrate", "tightbeam"}
+
+        _ ->
+          nil
+      end
+
+    if actor do
+      {kind, id} = actor
+
+      Txn.q(
+        txn,
+        "INSERT INTO condition_fact_provenance(factId,actorKind,actorId) VALUES (?1,?2,?3)",
+        [fact_id, kind, id]
+      )
+    end
 
     if kind == "obligation-consequence-changed" and not is_nil(input[:payload]) do
       payload = input[:payload]

@@ -28,3 +28,47 @@ observe the configured running target and dispatch a symptom check. Several
 requests may share a build while requiring separate answers. Publication and a
 running-build observation do not establish recovery; read the verifier’s verdict
 and report before recording the next action.
+
+## Keep the ticket's expected steps current
+
+Write the steps you expect to take in the work item's plan. Choose plain names
+that describe this outcome; the substrate does not impose a software workflow.
+Keep stable step IDs as the plan changes, move its current step as work advances,
+and freely add, reorder, revise or remove steps when the expected route changes.
+Mark done steps and failed steps, explaining a failure when useful. Keep the plan
+on the governing ticket so the person reading it can see what you expect next.
+
+Report progress promptly without waiting for a seal. Attach durable, independent
+positive evidence when it exists: a separate review verdict, a trusted passed
+check, merge or release observation, or the human's positive reply. Reference the
+source, letting the gateway resolve who confirmed what and when. Your own note,
+file, verdict or completion report cannot independently seal your claim. A plan
+is your expectation and progress report; evidence and assignment completion keep
+their own meanings.
+
+Positive confirmation sources use these recorded signals: an independent `attest`
+verdict of `reviewed-clean`, `verified`, `merged` or `release-approved`; a process
+condition fact with a positive check outcome, merged state or published release;
+or a human `decisionRequest` choice/answer of `approve`, `allow`, `yes`, `accept`
+or `confirmed` (case-insensitive). A human statute `allow` ruling also qualifies,
+including after consumption. Decisions must name this work item through their
+assignment or `context.workItemId`; conflicting associations do not qualify.
+A legitimate relay qualifies when the durable decision records the human as its
+author. Relay identity alone and agent-written rationale are not human approval.
+Free-form replies have no inferred positive meaning: record a positive choice or
+exact affirmative answer through the existing authenticated decision path.
+The source reference and confirmation time preserve the seal on readback; when
+source detail is outside the reader's existing scope, nullable author/summary
+fields are null. This does not grant access to the underlying source.
+
+Automated condition facts additionally require gateway-recorded provenance of an
+authenticated process or the substrate, captured in the fact's own transaction.
+A process-shaped origin label alone does not qualify. Older facts without that
+provenance stay unsealed; reference a genuinely independent `verified` attest
+for the outcome instead. New negative review/verification conclusions supersede
+older positive conclusions in the same verdict family.
+
+Firehose preserves source references and confirmation times while sending null
+nullable author/summary fields. This keeps shared delivery free of per-subscriber
+database reads. Use authenticated REST readback for source descriptions permitted
+by the reader's existing scope.

@@ -363,6 +363,7 @@ defmodule Tightbeam.StateResources do
   @item_complex_types %{
     {"wakes", "waitOn"} => :json,
     {"work items", "waiting"} => :json,
+    {"work items", "plan"} => :json,
     {"work items", "activeTurnSeqs"} => {:array, :positive_integer, :preserve},
     {"work items", "holders"} => {:array, :string, :sort},
     {"work items", "attestCounts"} => :json,
@@ -452,6 +453,85 @@ defmodule Tightbeam.StateResources do
     {"kungfu", "status"} => ~w(available installed)
   }
 
+  def scope_work_item_plan_rows(db, rows, principal),
+    do: Enum.map(rows, &scope_work_item_plan(db, &1, principal))
+
+  def scope_work_item_plan(_db, item, nil), do: item
+
+  # An owner's empty plan carries no source details to authorize. Preserve the
+  # existing no-plan response path without another user read after a write.
+  def scope_work_item_plan(_db, %{plan: nil, ownerUserId: id} = item, {:user, id}),
+    do: item
+
+  def scope_work_item_plan(db, item, {kind, id}),
+    do: scope_work_item_plan(db, item, work_item_plan_reader(db, {kind, id}))
+
+  def scope_work_item_plan(db, item, principal) do
+    key = if Map.has_key?(item, :plan), do: :plan, else: "plan"
+    owner = item[:ownerUserId] || item[:owner_user_id] || item["ownerUserId"]
+
+    cond do
+      not Map.has_key?(item, key) ->
+        item
+
+      principal.is_admin or principal.kind == "session" or
+          (principal.kind == "user" and is_binary(principal.id) and owner == principal.id) ->
+        Map.update!(item, key, &scope_work_item_plan_descriptions(db, &1, principal))
+
+      true ->
+        Map.delete(item, key)
+    end
+  end
+
+  def work_item_plan_reader(db, {:user, id}) do
+    user = Tightbeam.Devices.user(db, id)
+    %{kind: "user", id: id, is_admin: not is_nil(user) and user.is_admin}
+  end
+
+  def work_item_plan_reader(_db, {kind, id}),
+    do: %{kind: Atom.to_string(kind), id: id, is_admin: kind == :process}
+
+  defp scope_work_item_plan_descriptions(_db, nil, _principal), do: nil
+
+  defp scope_work_item_plan_descriptions(db, plan, principal) do
+    Map.update!(plan, "steps", fn steps ->
+      Enum.map(steps, fn step ->
+        Map.update!(step, "confirmations", fn confirmations ->
+          Enum.map(confirmations, fn confirmation ->
+            if work_item_plan_source_visible?(db, confirmation, principal) do
+              confirmation
+            else
+              Map.merge(confirmation, %{
+                "confirmedBySession" => nil,
+                "confirmedByUser" => nil,
+                "confirmedByProcess" => nil,
+                "summary" => nil
+              })
+            end
+          end)
+        end)
+      end)
+    end)
+  end
+
+  defp work_item_plan_source_visible?(nil, _ref, _principal), do: false
+
+  defp work_item_plan_source_visible?(db, ref, principal) do
+    {resource, row} =
+      case ref["sourceType"] do
+        "attest" ->
+          {"attests", query_attest(db, ref["sourceId"])}
+
+        "conditionFact" ->
+          {"condition facts", query_condition_fact(db, ref["sourceId"])}
+
+        "decisionRequest" ->
+          {"decision requests", Tightbeam.Escalation.raw_by_id(db, ref["sourceId"])}
+      end
+
+    Tightbeam.StateVisibility.core_detail_visible?(db, resource, row, principal)
+  end
+
   def query_work_item(db, selection, call) do
     {id, filters} = if is_map(selection), do: {nil, selection}, else: {selection, %{}}
     id_filter = if is_binary(id), do: "wi.id = ?1", else: "(?1 IS NULL OR wi.id = ?1)"
@@ -516,6 +596,7 @@ defmodule Tightbeam.StateResources do
         )
       end)
 
+    rows = if principal, do: scope_work_item_plan_rows(db, rows, principal), else: rows
     if is_map(selection), do: rows, else: List.first(rows)
   end
 
@@ -593,6 +674,7 @@ defmodule Tightbeam.StateResources do
              page.rows
              |> Enum.map(&work_item_query_row/1)
              |> then(&WorkItemSummary.attach_many(txn, &1))
+             |> then(&scope_work_item_plan_rows(txn, &1, principal))
              |> attach_active_turns(query, Map.get(call, :include_active_turn, false))
 
            %{page | rows: rows}
@@ -673,12 +755,13 @@ defmodule Tightbeam.StateResources do
         Enum.map(rows, fn row ->
           WorkItemSummary.attach_fields(row, Map.fetch!(fields_by_id, row.id))
         end)
+        |> then(&Tightbeam.WorkItemPlans.attach_many(txn, &1))
 
       _ ->
         if Map.get(call, :include_work_item_summary, not is_map(selection)) do
           WorkItemSummary.attach_many(txn, rows)
         else
-          rows
+          Tightbeam.WorkItemPlans.attach_many(txn, rows)
         end
     end
   end
@@ -2024,6 +2107,40 @@ defmodule Tightbeam.StateResources do
       end)
       |> then(&append_in_filter(where, params, "wi.isBug", &1))
 
+    {where, params} =
+      Enum.reduce(Map.get(filters, "q", []), {where, params}, fn q, query ->
+        Regex.scan(~r/\b(?:issue|pr)\s*#?\d+\b|#\d+\b|[^\s]+/iu, q)
+        |> Enum.reduce(query, fn [word], {where, params} ->
+          case Regex.named_captures(~r/^(?:(?<kind>issue|pr)\s*#?|#)(?<number>\d+)$/i, word) do
+            nil ->
+              {where <>
+                 " AND (instr(lower(wi.id),lower(?)) > 0 OR instr(lower(wi.title),lower(?)) > 0 " <>
+                 "OR EXISTS (SELECT 1 FROM work_item_bodies b WHERE b.workItemId=wi.id AND instr(lower(b.body),lower(?)) > 0) " <>
+                 "OR EXISTS (SELECT 1 FROM work_item_plans p, json_each(p.document,'$.steps') step WHERE p.workItemId=wi.id AND instr(lower(json_extract(step.value,'$.title')),lower(?)) > 0) " <>
+                 "OR EXISTS (SELECT 1 FROM assignments a JOIN memento_current m ON m.recordKind='assignment' AND m.recordId=a.id WHERE a.workItemId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0) " <>
+                 "OR EXISTS (SELECT 1 FROM memento_current m WHERE m.recordKind='work_item' AND m.recordId=wi.id AND instr(lower(m.valueJson),lower(?)) > 0))",
+               params ++ List.duplicate(word, 6)}
+
+            %{"kind" => kind, "number" => number} ->
+              paths =
+                case String.downcase(kind) do
+                  "issue" -> ["/issues/"]
+                  "pr" -> ["/pull/"]
+                  "" -> ["/issues/", "/pull/"]
+                end
+
+              links = Enum.map_join(paths, " OR ", fn _ -> "rtrim(ref.atom,'/') GLOB ?" end)
+
+              {where <>
+                 " AND EXISTS (SELECT 1 FROM memento_current m, json_tree(m.valueJson) ref " <>
+                 "WHERE ref.type='text' AND (ref.atom LIKE 'https://%' OR ref.atom LIKE 'http://%') " <>
+                 "AND ((m.recordKind='work_item' AND m.recordId=wi.id) OR (m.recordKind='assignment' AND EXISTS " <>
+                 "(SELECT 1 FROM assignments a WHERE a.id=m.recordId AND a.workItemId=wi.id))) " <>
+                 "AND (" <> links <> "))", params ++ Enum.map(paths, &("*" <> &1 <> number))}
+          end
+        end)
+      end)
+
     holder_keys = Map.get(filters, "holderKey", [])
 
     if holder_keys == [] do
@@ -2854,8 +2971,10 @@ defmodule Tightbeam.StateResources do
   defp conditional_fields!("wakes", fields, _item),
     do: fields ++ ["waitOn"]
 
-  defp conditional_fields!("work items", fields, %{"activeTurnSeqs" => _}),
-    do: fields ++ ["activeTurnSeqs"]
+  defp conditional_fields!("work items", fields, item) do
+    fields = if Map.has_key?(item, "plan"), do: fields, else: List.delete(fields, "plan")
+    if Map.has_key?(item, "activeTurnSeqs"), do: fields ++ ["activeTurnSeqs"], else: fields
+  end
 
   defp conditional_fields!("artifacts", fields, %{"custody" => _}),
     do: fields ++ ["custody"]

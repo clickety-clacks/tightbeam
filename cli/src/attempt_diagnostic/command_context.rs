@@ -142,6 +142,7 @@ impl CommandContext {
             }
             WorkItemCreate { .. } => ("cli.work_item_create", DispatchPath),
             WorkItemHandoff { .. } => ("cli.work_item_handoff", DispatchPath),
+            WorkItemPlan { .. } => ("cli.work_item_plan", DispatchPath),
             WorkItemUpdate { .. } => ("cli.work_item_update", DispatchPath),
             WorkItemWait { .. } => ("cli.work_item_wait", DispatchPath),
             WorkItemWaitWithdraw { .. } => ("cli.work_item_wait_withdraw", DispatchPath),
@@ -563,6 +564,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | ReopenAssignment { .. }
         | WorkItemWait { .. }
         | WorkItemWaitWithdraw { .. }
+        | WorkItemPlan { .. }
         | WorkItemUpdate { .. }
         | Attend { .. }
         | WorkItemIcebox { .. }

@@ -91,7 +91,8 @@ defmodule Tightbeam.WorkItems do
   def ensure_schema(db \\ Tightbeam.DB) do
     with :ok <- DB.execute(db, @ddl),
          :ok <- DB.execute(db, @priority_ddl),
-         :ok <- Tightbeam.WorkItemWaits.ensure_schema(db) do
+         :ok <- Tightbeam.WorkItemWaits.ensure_schema(db),
+         :ok <- Tightbeam.WorkItemPlans.ensure_schema(db) do
       :ok
     end
   end
@@ -232,10 +233,10 @@ defmodule Tightbeam.WorkItems do
                 on_routing_wake_scheduled(call).(routing_wake)
               end)
 
-          handler_summary_work_item(db, item) |> then(&Mementos.attach(db, "work_item", &1))
+          handler_summary_work_item(db, item, call) |> then(&Mementos.attach(db, "work_item", &1))
 
         {:replayed, item} ->
-          handler_summary_work_item(db, item) |> then(&Mementos.attach(db, "work_item", &1))
+          handler_summary_work_item(db, item, call) |> then(&Mementos.attach(db, "work_item", &1))
       end
     end
   rescue
@@ -299,7 +300,8 @@ defmodule Tightbeam.WorkItems do
             do: best_effort(:on_work_item_change, fn -> on_change(call).(item.id, "metadata") end)
 
           result =
-            handler_summary_work_item(db, item) |> then(&Mementos.attach(db, "work_item", &1))
+            handler_summary_work_item(db, item, call)
+            |> then(&Mementos.attach(db, "work_item", &1))
 
           if Map.has_key?(call.params, :body) or Map.get(call.params, :clear_body, false),
             do: %{workItem: result, bodyUpdate: body_update_descriptor(item, changed?)},
@@ -405,7 +407,7 @@ defmodule Tightbeam.WorkItems do
           end
 
           %{
-            workItem: Mementos.attach(db, "work_item", handler_summary_work_item(db, item)),
+            workItem: Mementos.attach(db, "work_item", handler_summary_work_item(db, item, call)),
             created: created?,
             wakeScheduled: true
           }
@@ -657,10 +659,18 @@ defmodule Tightbeam.WorkItems do
 
       item ->
         result =
-          if Map.has_key?(params, :body) or Map.get(params, :clear_body, false) do
-            update_body_in_txn(txn, item, params)
-          else
-            update_metadata_in_txn(txn, item, params)
+          cond do
+            Tightbeam.WorkItemPlans.editing?(params) ->
+              case Tightbeam.WorkItemPlans.update_in_txn(txn, item, params) do
+                {:plan_updated, true} -> {:updated, fetch_in_txn(txn, item.id), true}
+                result -> result
+              end
+
+            Map.has_key?(params, :body) or Map.get(params, :clear_body, false) ->
+              update_body_in_txn(txn, item, params)
+
+            true ->
+              update_metadata_in_txn(txn, item, params)
           end
 
         case result do
@@ -996,7 +1006,7 @@ defmodule Tightbeam.WorkItems do
 
           %{
             ok: true,
-            workItem: Mementos.attach(db, "work_item", handler_summary_work_item(db, item))
+            workItem: Mementos.attach(db, "work_item", handler_summary_work_item(db, item, call))
           }
 
         error ->
@@ -1426,7 +1436,7 @@ defmodule Tightbeam.WorkItems do
 
         item ->
           %{
-            workItem: Mementos.attach(db, "work_item", handler_detail_work_item(db, item)),
+            workItem: Mementos.attach(db, "work_item", handler_detail_work_item(db, item, call)),
             assignments: Tightbeam.Assignments.__for_work_item__(db, item.id)
           }
           |> then(fn result ->
@@ -1781,6 +1791,13 @@ defmodule Tightbeam.WorkItems do
           Txn.q(txn, "SELECT #{columns()} FROM work_items ORDER BY createdAt DESC, id DESC")
           |> Enum.map(&work_item/1)
           |> then(&WorkItemSummary.attach_handler_rows(txn, &1))
+          |> then(
+            &StateResources.scope_work_item_plan_rows(
+              txn,
+              &1,
+              StateResources.work_item_plan_reader(txn, call.principal)
+            )
+          )
           |> Enum.map(&public_summary/1)
         end)
 
@@ -2097,15 +2114,29 @@ defmodule Tightbeam.WorkItems do
     }
   end
 
-  defp handler_summary_work_item(db, item) do
+  defp handler_summary_work_item(db, item, call) do
     item
     |> then(&WorkItemSummary.attach_handler_row(db, &1))
+    |> then(
+      &StateResources.scope_work_item_plan(
+        db,
+        &1,
+        call.principal
+      )
+    )
     |> public_summary()
   end
 
-  defp handler_detail_work_item(db, item) do
+  defp handler_detail_work_item(db, item, call) do
     item
     |> then(&WorkItemSummary.attach_handler_row(db, &1))
+    |> then(
+      &StateResources.scope_work_item_plan(
+        db,
+        &1,
+        call.principal
+      )
+    )
     |> public_detail_work_item()
   end
 
