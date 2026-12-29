@@ -29,7 +29,75 @@ def follows(patterns, actions):
     return cursor == len(patterns)
 
 
-def quiescence_complete(proof):
+def batch_delivery_complete(link, wake, session_id, turns):
+    """Check the retained native source/member/batch/carrier chain."""
+    text = lambda value: isinstance(value, str) and bool(value)
+    if (not isinstance(link, dict) or type(link.get("schema_version")) is not int
+            or link["schema_version"] != 1 or link.get("source") != "native inspect batch readback"
+            or link.get("evidence_ref") != "quiescence.json"
+            or not all(text(link.get(field)) for field in
+                       ("source_wake_id", "session", "batch_id", "member_id", "carrier_wake_id"))
+            or not text(session_id) or link["session"] != session_id
+            or link["source_wake_id"] != wake.get("wakeId")
+            or wake.get("state") != "fired" or "deliveryStatus" not in wake or wake["deliveryStatus"] is not None
+            or link.get("member_state") != "included" or link.get("batch_state") != "delivered"
+            or type(link.get("turn_seq")) is not int or link["turn_seq"] <= 0):
+        return False
+    native = link.get("native_readback")
+    if not isinstance(native, dict):
+        return False
+    source, batch = native.get("source"), native.get("batch")
+    if (not isinstance(source, dict) or not isinstance(batch, dict)
+            or source.get("wakeId") != link["source_wake_id"]
+            or source.get("sessionKey") != session_id
+            or batch.get("batchId") != link["batch_id"] or batch.get("sessionKey") != session_id
+            or not text(batch.get("recipientAddress")) or batch.get("state") != "delivered"
+            or batch.get("deliveryWakeId") != link["carrier_wake_id"]
+            or type(batch.get("memberCount")) is not int or batch["memberCount"] <= 0):
+        return False
+    refs, members = source.get("batchRefs"), batch.get("members")
+    if not isinstance(refs, list) or not refs or not isinstance(members, list) or not members:
+        return False
+    batch_states = ("open", "sealed", "delivery_pending", "delivered", "delivery_failed", "canceled")
+    for ref in refs:
+        if (not isinstance(ref, dict) or not all(text(ref.get(field)) for field in ("memberId", "batchId"))
+                or ref.get("memberState") not in ("active", "included", "canceled")
+                or ref.get("batchState") not in batch_states or "deliveryWakeId" not in ref
+                or (ref["deliveryWakeId"] is not None and not text(ref["deliveryWakeId"]))):
+            return False
+    if len({ref["memberId"] for ref in refs}) != len(refs):
+        return False
+    current = [ref for ref in refs if ref["memberState"] in ("active", "included")]
+    if (len(current) != 1 or current[0] != {
+            "memberId": link["member_id"], "batchId": link["batch_id"], "memberState": "included",
+            "deliveryWakeId": link["carrier_wake_id"], "batchState": "delivered"}):
+        return False
+    for member in members:
+        if (not isinstance(member, dict)
+                or not all(text(member.get(field)) for field in ("memberId", "batchId", "sourceWakeId", "recipientAddress"))
+                or member["batchId"] != link["batch_id"]
+                or member["recipientAddress"] != batch["recipientAddress"]
+                or member.get("state") not in ("included", "canceled")):
+            return False
+    if len({member["memberId"] for member in members}) != len(members):
+        return False
+    included = [member for member in members if member["state"] == "included"]
+    matching = [member for member in included if member["sourceWakeId"] == link["source_wake_id"]]
+    if (len(included) != batch["memberCount"] or len(matching) != 1
+            or matching[0]["memberId"] != link["member_id"]):
+        return False
+    carrier = [turn for turn in turns if turn.get("wakeId") == link["carrier_wake_id"]
+               or turn.get("seq") == link["turn_seq"]]
+    return (len(carrier) == 1 and carrier[0].get("sessionKey") == session_id
+            and carrier[0].get("wakeId") == link["carrier_wake_id"]
+            and type(carrier[0].get("seq")) is int and carrier[0]["seq"] == link["turn_seq"]
+            and carrier[0].get("status") == "delivered" and carrier[0].get("endedAt") is not None
+            and "error" in carrier[0] and not carrier[0]["error"]
+            and type(carrier[0].get("batchMemberCount")) is int
+            and carrier[0]["batchMemberCount"] == batch["memberCount"])
+
+
+def quiescence_complete(proof, roles=None):
     """Check the agreed readback envelope, never infer exhaustion from health."""
     if (not isinstance(proof, dict) or type(proof.get("schema_version")) is not int
             or proof["schema_version"] not in (1, 2)
@@ -51,7 +119,7 @@ def quiescence_complete(proof):
     if not isinstance(sessions, dict) or not sessions:
         return False
     turns_seen = False
-    for session in sessions.values():
+    for role, session in sessions.items():
         if (not isinstance(session, dict)
                 or any(session.get(field) is None for field in
                        ("snapshot_generation", "snapshot_cycle", "row_version"))
@@ -64,10 +132,26 @@ def quiescence_complete(proof):
                     or turn.get("endedAt") is None or "error" not in turn or turn["error"]):
                 return False
             turns_seen = True
+        links = session.get("batch_deliveries", [])
+        if not isinstance(links, list):
+            return False
+        by_wake = {}
+        for link in links:
+            if not isinstance(link, dict):
+                return False
+            matching = [wake for wake in session["wakes"]
+                        if isinstance(wake, dict) and wake.get("wakeId") == link.get("source_wake_id")]
+            actor = roles.get(role) if isinstance(roles, dict) else None
+            if (len(matching) != 1 or not isinstance(actor, dict)
+                    or not batch_delivery_complete(link, matching[0], actor.get("session"), session["turns"])
+                    or link["source_wake_id"] in by_wake):
+                return False
+            by_wake[link["source_wake_id"]] = link
         for wake in session["wakes"]:
             if (not isinstance(wake, dict) or not wake.get("wakeId")
                     or not (wake.get("state") == "canceled"
-                            or wake.get("deliveryStatus") in ("delivered", "canceled"))):
+                            or wake.get("deliveryStatus") in ("delivered", "canceled")
+                            or (isinstance(wake["wakeId"], str) and wake["wakeId"] in by_wake))):
                 return False
     return turns_seen
 
@@ -247,7 +331,7 @@ def validate_terminal(observation, prefix=None, linked=None):
     refs = [row["evidence_ref"]]
     if stop.get("reason") == "observed_exhaustion":
         proof = stop.get("quiescence_readback")
-        if (stop.get("kind") != "exhaustion" or not quiescence_complete(proof)
+        if (stop.get("kind") != "exhaustion" or not quiescence_complete(proof, observation.get("roles"))
                 or not subset({"actor": "controller", "action": "attempt.ended",
                                "disposition": "effect",
                                "details": {"reason": "observed_exhaustion"}}, row)):

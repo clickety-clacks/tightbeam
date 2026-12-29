@@ -153,7 +153,22 @@ source="controller-initiated transport setup", scoring_eligible=false, and a
 frozen role_gateway with integer active=0, integer generation and no failures.
 The collector retains policy bytes and checks generation stability; the scorer
 checks the retained envelope. Explicit observed_stop stays independent of these
-exhaustion fields. A bare label
+exhaustion fields. A fired source wake with null deliveryStatus stays unverified
+unless the same role's batch_deliveries retains the native inspect source,
+all batchRefs, batch and all members inside the quiescence readback. Its included
+member and delivered batch must agree with the source, actual role session and
+one delivered, ended, error-free carrier turn. The batch's positive memberCount,
+included-member count and carrier batchMemberCount must agree. Duplicate or
+competing active/included references, missing projections or counts, and
+contradictory session, recipient or carrier identities invalidate completion.
+Canceled historical references remain retained; they do not establish delivery.
+The original fired/null source fields are preserved. The canonical validator
+reads this embedded evidence with evidence_ref=quiescence.json; an optional audit
+sidecar or a batch ID found in text cannot replace it. Direct delivered/canceled
+wakes and explicit stops retain their existing handling. The batch contract
+fixtures are labelled synthetic projections added to real-World proof records;
+only actual writer readbacks establish native batch delivery.
+A bare label
 or healthy process does not establish exhaustion. In the cancellation case,
 the person's withdrawal follows the recovery report; a question can be included
 in that report or delivered separately. Human criteria judge its substance.

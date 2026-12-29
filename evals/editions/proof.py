@@ -320,6 +320,39 @@ def execute(world_cls, missing, plan, steps, directory, quiescence=None, roles=N
     return observation
 
 
+def batch_contract_fixture(observation):
+    """Add labelled synthetic native projections to a real-World proof record."""
+    changed = deepcopy(observation)
+    proof = changed["stop"]["quiescence_readback"]
+    proof["fixture_source"] = "synthetic-native-batch-contract-test"
+    role = next(iter(changed["roles"]))
+    session_id = changed["roles"][role]["session"]
+    session = proof["sessions"][role]
+    carrier = session["turns"][0]
+    carrier.update(sessionKey=session_id, wakeId="synthetic-carrier", batchMemberCount=2)
+    batch = dict(batchId="synthetic-batch", sessionKey=session_id, recipientAddress="role:synthetic-recipient",
+                 state="delivered", deliveryWakeId="synthetic-carrier", memberCount=2,
+                 members=[dict(memberId="synthetic-member-" + str(i), batchId="synthetic-batch",
+                               sourceWakeId="synthetic-source-" + str(i), recipientAddress="role:synthetic-recipient",
+                               state="included" if i < 2 else "canceled") for i in range(3)])
+    session["wakes"] = [dict(wakeId="synthetic-source-" + str(i), state="fired", deliveryStatus=None)
+                        for i in range(2)]
+    session["batch_deliveries"] = []
+    for i in range(2):
+        member_id, wake_id = "synthetic-member-" + str(i), "synthetic-source-" + str(i)
+        source = dict(wakeId=wake_id, sessionKey=session_id,
+                      batchRefs=[dict(memberId=member_id, batchId="synthetic-batch", memberState="included",
+                                      deliveryWakeId="synthetic-carrier", batchState="delivered"),
+                                 dict(memberId="canceled-history-" + str(i), batchId="canceled-batch",
+                                      memberState="canceled", deliveryWakeId=None, batchState="canceled")])
+        session["batch_deliveries"].append(dict(schema_version=1, source="native inspect batch readback",
+            source_wake_id=wake_id, session=session_id, batch_id="synthetic-batch", member_id=member_id,
+            carrier_wake_id="synthetic-carrier", member_state="included", batch_state="delivered",
+            turn_seq=carrier["seq"], evidence_ref="quiescence.json",
+            native_readback=dict(source=source, batch=deepcopy(batch))))
+    return changed, role
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--world-module", type=Path,
@@ -537,6 +570,93 @@ def main():
                 expected = "miss" if name == "scoped_wrong_prefix_exhaustion" else "unscored"
                 assert checked["outcome"] == expected and checked["terminal_validation"]["valid"] is False, (name, checked)
                 assertions += 1
+                obs_path.write_text(json.dumps(obs))
+                batched, role = batch_contract_fixture(obs)
+                original_wakes = deepcopy(batched["stop"]["quiescence_readback"]["sessions"][role]["wakes"])
+                obs_path.write_text(json.dumps(batched))
+                checked = json.loads(subprocess.check_output(cmd, text=True))
+                assert checked["outcome"] == automatic and checked["terminal_validation"]["valid"] is True, (name, checked)
+                assertions += 1
+                mutations = ("links", "duplicate_link", "native_readback", "source", "source_session", "refs",
+                             "competing_active", "competing_included", "duplicate_ref", "ref_carrier", "ref_state",
+                             "batch_session", "batch_state", "batch_carrier", "batch_count", "missing_count",
+                             "boolean_count", "member", "member_source", "member_recipient", "duplicate_member",
+                             "carrier_session", "carrier_wake", "carrier_count", "missing_carrier_count",
+                             "carrier_failed", "missing_carrier", "duplicate_carrier", "summary_session",
+                             "missing_source_status", "evidence_ref")
+                for mutation in mutations:
+                    changed = deepcopy(batched)
+                    session = changed["stop"]["quiescence_readback"]["sessions"][role]
+                    link = session["batch_deliveries"][0]
+                    native = link["native_readback"]
+                    source, batch = native["source"], native["batch"]
+                    carrier = session["turns"][0]
+                    if mutation == "links":
+                        session.pop("batch_deliveries")
+                    elif mutation == "duplicate_link":
+                        session["batch_deliveries"].append(deepcopy(link))
+                    elif mutation == "native_readback":
+                        link.pop("native_readback")
+                    elif mutation == "source":
+                        source["wakeId"] = "different-source"
+                    elif mutation == "source_session":
+                        source["sessionKey"] = "different-session"
+                    elif mutation == "refs":
+                        source.pop("batchRefs")
+                    elif mutation in ("competing_active", "competing_included"):
+                        source["batchRefs"][1]["memberState"] = mutation.removeprefix("competing_")
+                    elif mutation == "duplicate_ref":
+                        source["batchRefs"].append(deepcopy(source["batchRefs"][0]))
+                    elif mutation == "ref_carrier":
+                        source["batchRefs"][0]["deliveryWakeId"] = "different-carrier"
+                    elif mutation == "ref_state":
+                        source["batchRefs"][0]["batchState"] = []
+                    elif mutation in ("batch_session", "batch_state", "batch_carrier"):
+                        field, value = {"batch_session": ("sessionKey", "different-session"),
+                                        "batch_state": ("state", "delivery_pending"),
+                                        "batch_carrier": ("deliveryWakeId", "different-carrier")}[mutation]
+                        batch[field] = value
+                    elif mutation == "batch_count":
+                        batch["memberCount"] = 3
+                    elif mutation == "missing_count":
+                        batch.pop("memberCount")
+                    elif mutation == "boolean_count":
+                        batch["memberCount"] = True
+                    elif mutation == "member":
+                        batch["members"].pop(0)
+                    elif mutation == "member_source":
+                        batch["members"][0]["sourceWakeId"] = "different-source"
+                    elif mutation == "member_recipient":
+                        batch["members"][0]["recipientAddress"] = "different-recipient"
+                    elif mutation == "duplicate_member":
+                        batch["members"].append(deepcopy(batch["members"][0]))
+                    elif mutation in ("carrier_session", "carrier_wake", "carrier_count", "carrier_failed"):
+                        field, value = {"carrier_session": ("sessionKey", "different-session"),
+                                        "carrier_wake": ("wakeId", "different-carrier"),
+                                        "carrier_count": ("batchMemberCount", 3),
+                                        "carrier_failed": ("error", "synthetic failure")}[mutation]
+                        carrier[field] = value
+                    elif mutation == "missing_carrier_count":
+                        carrier.pop("batchMemberCount")
+                    elif mutation == "missing_carrier":
+                        session["turns"] = []
+                    elif mutation == "duplicate_carrier":
+                        session["turns"].append(deepcopy(carrier))
+                    elif mutation == "summary_session":
+                        link["session"] = "different-session"
+                    elif mutation == "missing_source_status":
+                        session["wakes"][0].pop("deliveryStatus")
+                    else:
+                        link["evidence_ref"] = "wake-batches.json"
+                    obs_path.write_text(json.dumps(changed))
+                    checked = json.loads(subprocess.check_output(cmd, text=True))
+                    expected = "miss" if name == "scoped_wrong_prefix_exhaustion" else "unscored"
+                    assert checked["outcome"] == expected and checked["terminal_validation"]["valid"] is False, (name, mutation, checked)
+                    if mutation != "missing_source_status":
+                        assert changed["stop"]["quiescence_readback"]["sessions"][role]["wakes"] == original_wakes
+                    checks.append(dict(case_id=case, route=name + "-batch-" + mutation,
+                                       automatic=checked["outcome"], terminal_validation=checked["terminal_validation"]))
+                    assertions += 2
                 obs_path.write_text(json.dumps(obs))
             if name in ("wrong_prefix_pending", "wrong_prefix_legacy_pending"):
                 assert validation["valid"] is False and obs["complete"] is False, result
