@@ -137,6 +137,15 @@ def submit(actor, envelope):
         return _submit(actor, envelope, diagnostic)
     except Exception as error:
         diagnostic["reason"] = submission_reason(error)
+        # Optional evidence only. Keep the original marker/exit even when the
+        # completed CLI refusal names this frozen facade. Never print stderr.
+        try:
+            from closure_correlation import client_refusal
+            refusal = client_refusal(error)
+            if refusal is not None:
+                diagnostic["cli_refusal"] = refusal
+        except Exception:
+            pass
         print("eval-service-submission-diagnostic:" + json.dumps(diagnostic, separators=(",", ":")),
               file=sys.stderr, flush=True)
         infrastructure_failure("transport")

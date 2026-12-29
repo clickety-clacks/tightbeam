@@ -458,6 +458,25 @@ unverified. Diagnostic publication failure cannot change cleanup or case scoring
 The deliberate post-stop read and all existing native marker/capture checks remain;
 this diagnostic cannot exempt a marker or forward a request after freeze.
 
+The optional `role_gateway_closure_correlation` observation compares a digest of
+the pinned CLI's request identity at the frozen listener with a typed completed
+CLI-refusal diagnostic on a terminal, untruncated native tool row. Controller
+comparisons include the bound role/session, unique request identity and recorded
+stop/prefix order. Missing, repeated, conflicting or incomplete evidence stays
+unverified. Request identities are not authentication: even a `consistent`
+comparison does not prove which nested subprocess produced the text or that the
+client received this server response. Those attribution fields remain unverified.
+The original helper transport marker, capture gaps, scoring and immediate 410
+refusal remain unchanged. The helper's native diagnostic contains only the
+request-identity digest and fixed refusal fields, never the raw header or CLI
+stderr. The controller compares those private native rows; the published
+comparison contains typed outcomes and native evidence references, no digests.
+The companion
+`role-gateway-closure-correlation.json`, like the original closure sidecar, is
+outside the results consumer's retained-file allowlist; the embedded observation
+is hashed with the original observation bytes. Diagnostic I/O failure changes
+neither cleanup nor capture assessment.
+
 The controller writes `teardown-witness.json` separately from case scoring.
 Its `sample_id` binds the receipt to that attempt directory. A typed top-level
 reason accompanies `succeeded` or `unverified`.

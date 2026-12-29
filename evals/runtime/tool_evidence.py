@@ -95,6 +95,7 @@ class ToolEvidence:
         self.lock = threading.Lock()
         self.reads = []
         self.failures = []
+        self.correlation_rows = {}
 
     def _rows(self, session):
         path = "/api/sessions/" + quote(session, safe="") + "/tool-calls"
@@ -146,6 +147,7 @@ class ToolEvidence:
             try:
                 rows = self._rows(self.actors[actor]["session"])
                 (self.evidence / ref).write_text(json.dumps(rows, indent=2) + "\n")
+                self.correlation_rows[actor] = {"rows": rows, "evidence_ref": ref}
                 receipt.update(status="read", rows=len(rows),
                                completed=sum(row["status"] in ("completed", "failed") for row in rows),
                                pending=sum(row["endedAt"] is None for row in rows),
@@ -172,6 +174,7 @@ class ToolEvidence:
                                          "tool_call_id": row["id"], "turn_seq": row["turnSeq"],
                                          "invocation": invocation, "evidence_ref": ref})
             except Exception as error:
+                self.correlation_rows.pop(actor, None)
                 receipt.update(status="unavailable", error_kind=type(error).__name__)
                 failures.append({"reason": "native_tool_results_unavailable", "actor": actor,
                                  "phase": phase, "error_kind": type(error).__name__})
@@ -184,6 +187,13 @@ class ToolEvidence:
                            for row in self.failures):
                     self.failures.append(failure)
             return failures
+
+    def closure_correlation(self, server, observation):
+        # No new native read, and no changes to marker failures or capture.
+        from closure_correlation import correlate
+        with self.lock:
+            return correlate(server, self.correlation_rows, self.actors, observation,
+                             output_strings, helper_invocation)
 
     def snapshot(self):
         with self.lock:

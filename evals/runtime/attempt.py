@@ -362,6 +362,14 @@ def run(case_dir, version_path, mode, output):
             except Exception:
                 observation["role_gateway_closure"] = {"schema_version": 1, "diagnostic_only": True,
                     "scoring_eligible": False, "status": "unverified", "reason": "closure_evidence_unavailable"}
+            try:
+                correlation = tool_evidence.closure_correlation(role_gateway.correlation_snapshot(), observation)
+                (output / "role-gateway-closure-correlation.json").write_text(json.dumps(correlation, indent=2) + "\n")
+                observation["role_gateway_closure_correlation"] = correlation
+            except Exception:
+                observation["role_gateway_closure_correlation"] = {"schema_version": 1,
+                    "diagnostic_only": True, "scoring_eligible": False, "status": "unverified",
+                    "reason": "closure_correlation_unavailable"}
         if temporary:
             try:
                 temporary.cleanup()
