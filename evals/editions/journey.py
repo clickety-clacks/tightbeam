@@ -455,6 +455,18 @@ def is_known_gap(gaps, actions, gap, request):
             and rows[0]["details"].get("reason") == wrapper and rows[0]["details"].get("error") == inner)
 
 
+def gap_detail(obs):
+    """Each capture gap's reason, ref and error, with the journal row it points at."""
+    rows = {r["evidence_ref"]: r for r in obs["actions"]}
+    out = []
+    for e in obs["missing_evidence"]:
+        r = rows.get(e.get("evidence_ref"), {})
+        out.append(dict(reason=e.get("reason"), ref=e.get("evidence_ref"),
+                        error=e.get("error") or e.get("detail") or (r.get("details") or {}).get("error"),
+                        row=[r.get(k) for k in ("sequence", "actor", "action", "object", "disposition")] if r else None))
+    return json.dumps(out, sort_keys=True)
+
+
 def check_known_gap(g, case, obs, reason, label, request):
     check(is_known_gap(obs["missing_evidence"], obs["actions"], reason, request) and not obs["complete"],
           f"{case}: {label} records exactly the known gap {reason} ({obs['missing_evidence']})")
@@ -776,8 +788,7 @@ def main():
                 res = g.grade(case, obs)
                 check(res["outcome"] == "miss" and res["reason"] == rule["reason"],
                       f"{case}: accepted wrong choice {m['action']} -> miss ({rule['reason']}); got {res['outcome']}: "
-                      f"{res['reason']} (missing_evidence {[e.get('reason') for e in obs['missing_evidence']]}, "
-                      f"errors {[e.get('error') or e.get('detail') for e in obs['missing_evidence']]})")
+                      f"{res['reason']} (missing evidence: {gap_detail(obs)})")
                 res = g.grade(case, obs, human("pass", refs=[row["evidence_ref"]]))
                 check(res["outcome"] == "miss", f"{case}: human pass cannot override '{rule['reason']}'")
                 if not stopped_by_mistake:
