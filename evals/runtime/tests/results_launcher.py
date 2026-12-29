@@ -305,6 +305,18 @@ def finish(controller, record, code):
     return code
 
 
+def verify_edition(args):
+    """Right before edition code runs from the proven copy: it is still that tree."""
+    try:
+        record = json.loads(Path(args.source_record).read_text())
+        ok = (record.get("status") == "matched" and bool(record.get("edition_subtree"))
+              and subtree_id(Path(args.edition_tree) / "evals/editions") == record["edition_subtree"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        ok = False
+    print("results launcher edition copy:", json.dumps({"unchanged": ok}), flush=True)
+    return 0 if ok else 2
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="phase", required=True)
@@ -321,8 +333,11 @@ def main():
     second.add_argument("--source-record", required=True)
     second.add_argument("--results-tree", required=True)
     second.add_argument("--edition-tree", required=True)
+    third = sub.add_parser("verify-edition")
+    third.add_argument("--source-record", required=True)
+    third.add_argument("--edition-tree", required=True)
     args = parser.parse_args()
-    return source(args) if args.phase == "source" else results(args)
+    return {"source": source, "results": results, "verify-edition": verify_edition}[args.phase](args)
 
 
 if __name__ == "__main__":

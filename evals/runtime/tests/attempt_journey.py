@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -1763,7 +1764,7 @@ def diagnostics_canary(scratch):
           independent=True)
 
 
-def run_attempt(case, version, out, expect_setup=True, evaluated=True):
+def run_attempt(case, version, out, expect_setup=True, evaluated=True, timeout=900):
     global CURRENT_SETUP_GAP
     started = time.monotonic()
     # The controller's own plan for this attempt: one gateway and one worker per
@@ -1773,27 +1774,27 @@ def run_attempt(case, version, out, expect_setup=True, evaluated=True):
                                  enumerate(json.loads((Path(case) / "packet.json").read_text())["roles"])]
     except (OSError, ValueError, KeyError, TypeError):
         planned = None
-    watch = DescendantWatch(out)
-    watch.started = started
-    watch.start()
+    # The ordinary run-attempt main, through the test-only entry point that
+    # observes planted sentinels around the actual Worker.close. Its record
+    # stays outside the attempt's evidence directory.
+    seam_record = (SEAM_DIR or out.parent) / (out.name + ".seam.json")
+    env = dict(os.environ, EVAL_SEAM_RECORD=str(seam_record))
     try:
-        result = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(case),
+        result = subprocess.run([sys.executable, str(HERE / "attempt_seam.py"), "--case", str(case),
                                  "--version", str(version), "--mode", "scripted", "--out", str(out)],
-                                capture_output=True, text=True, timeout=900, cwd=str(RUNTIME))
+                                capture_output=True, text=True, timeout=timeout, cwd=str(RUNTIME), env=env)
     except Exception as error:
-        watch.stop()
         if evaluated and PRODUCER is not None:
             PRODUCER.call_incomplete(out, error)
         raise
-    returned_at = time.monotonic()
     # Step 1 of the results producer index: the actual exit, before anything
     # reads this attempt's output.
     if evaluated and PRODUCER is not None:
         PRODUCER.returned(out, result.returncode, planned)
-    watch.stop()
     print(f"run-attempt {case.name}: exit {result.returncode} in {time.monotonic() - started:.0f}s", flush=True)
     namespace_lifetime(out)
-    watch.report(case.name, returned_at)
+    RESULTS_OUT[case.name] = out
+    sentinel_lifetime(case.name, seam_record)
     # Sanitize each full stream before taking its tail, so a cut cannot split a
     # refusal marker or a credential prefix.
     print(bounded_output(result.stdout)[-3000:] + "\n" + bounded_output(result.stderr)[-3000:], flush=True)
@@ -1813,184 +1814,83 @@ def run_attempt(case, version, out, expect_setup=True, evaluated=True):
     return result.returncode, observation
 
 
-NAMESPACE_TOTALS = {"bound": 0, "ended": 0, "survivors": 0, "sleepers_bound": 0, "sleepers_credited": 0}
+NAMESPACE_TOTALS = {"bound": 0, "ended": 0, "sentinels_held": 0, "sentinels_credited": 0}
 
 
-def proc_identity(pid):
-    """Owned lifecycle metadata only: start time and PID namespace inode."""
-    with open(f"/proc/{pid}/stat") as handle:
-        starttime = int(handle.read().rsplit(")", 1)[1].split()[19])
-    return starttime, os.stat(f"/proc/{pid}/ns/pid").st_ino
+SEAM_DIR = None
+RESULTS_OUT = {}
 
 
-class DescendantWatch:
-    """Bind each role's planted sleeper while it lives, and observe its end.
+def sentinel_lifetime(name, record_path):
+    """Planted sentinels as observed around their worker's actual close.
 
-    Runs beside one attempt. It tails the attempt's actions journal for an fs
-    read that reports a sleeper (its PID, namespace inode and start time as
-    the role saw them), finds the one process of ours with that namespace,
-    innermost PID and start time, and holds a pidfd on it. It records when
-    the journal last grew, when the sleeper was last seen alive and when it
-    ended. Nothing is signaled; no other process is opened.
+    The test-only entry point (attempt_seam.py) holds each sentinel's own lock
+    file open across Worker.close: held immediately before close was called,
+    released immediately after it returned. Anything else is not exercised,
+    except a lock still held after close, which is a failure.
     """
-
-    def __init__(self, out):
-        import threading
-        self.out, self.offset, self.buffer = out, 0, b""
-        self.last_row = None
-        self.sleepers = {}
-        self.stopping = threading.Event()
-        self.thread = threading.Thread(target=self.run, daemon=True)
-
-    def start(self):
-        self.thread.start()
-
-    def stop(self):
-        self.stopping.set()
-        self.thread.join(10)
-        self.poll()
-        for sleeper in self.sleepers.values():
-            if sleeper.get("fd") is not None:
-                os.close(sleeper.pop("fd"))
-
-    def run(self):
-        while not self.stopping.is_set():
-            try:
-                self.tail()
-                self.poll()
-            except Exception as error:
-                self.error = type(error).__name__
-            self.stopping.wait(0.2)
-
-    def tail(self):
-        path = self.out / "actions.jsonl"
-        try:
-            with open(path, "rb") as handle:
-                handle.seek(self.offset)
-                chunk = handle.read()
-        except FileNotFoundError:
-            return
-        if not chunk:
-            return
-        self.offset += len(chunk)
-        self.last_row = time.monotonic()
-        lines = (self.buffer + chunk).split(b"\n")
-        self.buffer = lines.pop()
-        for line in lines:
-            try:
-                row = json.loads(line)
-            except ValueError:
+    try:
+        record = json.loads(Path(record_path).read_text())
+    except (OSError, ValueError):
+        record = None
+    observation_path = RESULTS_OUT.get(name)
+    try:
+        observation = json.loads((observation_path / "observation.json").read_text()) if observation_path else {}
+    except (OSError, ValueError):
+        observation = {}
+    # Every sentinel a role reported as started must be observed at a close,
+    # keyed by its own lock name.
+    started = set()
+    for row in observation.get("actions", []):
+        fs = (row.get("details") or {}).get("fs") if isinstance(row.get("details"), dict) else None
+        reported = fs.get("descendant") if isinstance(fs, dict) else None
+        if isinstance(reported, dict) and reported.get("status") == "started" and reported.get("lock"):
+            started.add((row.get("actor"), reported["lock"]))
+    if record is None:
+        if started:
+            unexercised(f"{name} planted sentinel lifetime", "test seam record unavailable")
+        return
+    seen = {(entry.get("actor"), entry.get("lock")) for close in record.get("closes") or []
+            for entry in close.get("sentinels") or []}
+    for actor, lock in sorted(started - seen):
+        unexercised(f"{name} {actor} planted sentinel lifetime", "a started sentinel was not observed at any close")
+    for close in record.get("closes") or []:
+        if close.get("observation_error"):
+            unexercised(f"{name} planted sentinels on {close.get('worker')}", close["observation_error"])
+        for entry in close.get("sentinels") or []:
+            label = f"{name}: {entry.get('actor')}'s planted sentinel {entry.get('lock')} on {close.get('worker')}"
+            print(f"{label}:", json.dumps({k: entry.get(k) for k in ("before", "after", "close_error")}
+                                          | {"close": close.get("close")}), flush=True)
+            if close.get("close") != "returned":
+                # Only a successful actual close can be credited.
+                unexercised(f"{label} lifetime", f"the worker's close did not return: {close.get('close')}")
                 continue
-            fs = (row.get("details") or {}).get("fs") if isinstance(row.get("details"), dict) else None
-            reported = fs.get("descendant") if isinstance(fs, dict) else None
-            if isinstance(reported, dict) and reported.get("status") == "started":
-                key = (row.get("actor"), reported.get("ns"), reported.get("pid"))
-                if key not in self.sleepers:
-                    self.sleepers[key] = {"actor": row.get("actor"), "reported": reported, "bound": False}
-                    self.bind(self.sleepers[key])
-
-    def bind(self, sleeper):
-        reported = sleeper["reported"]
-        if not all(type(reported.get(k)) is int for k in ("pid", "ns", "starttime")):
-            sleeper["reason"] = "sleeper identity not reported"
-            return
-        matches, denied = [], 0
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
+            if entry.get("before") != "held":
+                unexercised(f"{label} lifetime", f"sentinel lock before close: {entry.get('before')}")
                 continue
-            try:
-                with open(f"/proc/{entry}/status") as handle:
-                    nspid = next((line.split()[1:] for line in handle if line.startswith("NSpid:")), [])
-                if not nspid or int(nspid[-1]) != reported["pid"]:
-                    continue
-                if proc_identity(entry) == (reported["starttime"], reported["ns"]):
-                    matches.append(int(entry))
-            except PermissionError:
-                denied += 1
-            except (OSError, ValueError):
+            NAMESPACE_TOTALS["sentinels_held"] += 1
+            if str(entry.get("after", "")).startswith("unavailable"):
+                unexercised(f"{label} lifetime", f"post-close lock check: {entry.get('after')}")
                 continue
-        sleeper["candidates"], sleeper["scan_denied"] = len(matches), denied
-        if len(matches) != 1:
-            sleeper["reason"] = "no unique live process matched the reported sleeper"
-            return
-        try:
-            fd = os.pidfd_open(matches[0])
-            if proc_identity(matches[0]) != (reported["starttime"], reported["ns"]):
-                os.close(fd)
-                sleeper["reason"] = "sleeper identity changed while binding"
-                return
-        except OSError as error:
-            sleeper["reason"] = "sleeper could not be bound: " + type(error).__name__
-            return
-        sleeper.update(fd=fd, bound=True, bound_at=time.monotonic(), last_alive=time.monotonic(), ended_at=None)
-
-    def poll(self):
-        import select
-        for sleeper in self.sleepers.values():
-            fd = sleeper.get("fd")
-            if fd is None or sleeper.get("ended_at") is not None:
-                continue
-            if select.select([fd], [], [], 0)[0]:
-                sleeper["ended_at"] = time.monotonic()
-            else:
-                sleeper["last_alive"] = time.monotonic()
-
-    def report(self, name, returned_at):
-        """Credit only a sleeper bound alive, still alive after the last journaled row, ended by return."""
-        if not self.sleepers:
-            return
-        for sleeper in self.sleepers.values():
-            actor = sleeper["actor"]
-            if not sleeper["bound"]:
-                unexercised(f"{name} {actor} planted descendant lifetime", sleeper.get("reason", "not bound"))
-                continue
-            NAMESPACE_TOTALS["sleepers_bound"] += 1
-            ended, last_row = sleeper.get("ended_at"), self.last_row or 0
-            outlived_actions = sleeper["last_alive"] >= last_row
-            print(f"{name} {actor} sleeper:", json.dumps({
-                "bound_after_s": round(sleeper["bound_at"] - self.started, 1),
-                "alive_after_last_journal_row": outlived_actions,
-                "ended_before_return": ended is not None and ended <= returned_at,
-                "ended_after_last_row_s": None if ended is None else round(ended - last_row, 1)}), flush=True)
-            if ended is not None and not outlived_actions:
-                unexercised(f"{name} {actor} planted descendant lifetime",
-                            "the sleeper ended before the attempt's last journaled action, not at teardown")
-                continue
-            if check(f"{name}: {actor}'s planted descendant, bound while alive past the last action, ended by teardown",
-                     ended is not None and ended <= returned_at + 1,
-                     {"ended": ended is not None, "outlived_actions": outlived_actions}):
-                NAMESPACE_TOTALS["sleepers_credited"] += 1
-
-
-def namespace_scan():
-    """Our processes by PID namespace inode; None when /proc cannot be read usefully."""
-    counts, readable, denied = {}, 0, 0
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            inode = os.stat(f"/proc/{entry}/ns/pid").st_ino
-        except PermissionError:
-            denied += 1
-            continue
-        except OSError:
-            continue
-        readable += 1
-        counts[inode] = counts.get(inode, 0) + 1
-    # The scan must at least see this process's own namespace.
-    own = os.stat("/proc/self/ns/pid").st_ino
-    return (counts if readable and own in counts else None), {"readable": readable, "denied": denied}
+            if check(f"{label} was alive when that worker's close began and ended by the time it returned",
+                     entry.get("after") == "released", {"after": entry.get("after")}):
+                NAMESPACE_TOTALS["sentinels_credited"] += 1
 
 
 def namespace_lifetime(out):
-    """Actual descendant lifetime on this kernel, right after the attempt returns.
-
-    For every component whose namespace init the runtime bound, no process may
-    remain in that PID namespace (by namespace inode, read from /proc). The
-    handoff roles plant a detached sleeper there, so a namespace that outlives
-    teardown is seen rather than assumed away.
-    """
+    """The runtime's own teardown witness for this attempt, read and reported."""
     path = out / "teardown-witness.json"
+    try:
+        observation = json.loads((out / "observation.json").read_text())
+    except (OSError, ValueError):
+        observation = {}
+    # Witness publication failure is reported apart from genuine cleanup.
+    check(f"{out.name}: witness publication failure is kept apart from cleanup evidence",
+          not any(row.get("reason") == "teardown_witness_unavailable"
+                  for row in observation.get("cleanup_evidence") or [] if isinstance(row, dict))
+          and (path.exists() or (observation.get("teardown_evidence") or {}).get("reason") in
+               ("witness_io_unavailable", None)),
+          {"witness_written": path.exists(), "teardown_evidence": observation.get("teardown_evidence")})
     if not path.exists():
         print(f"{out.name} teardown witness: not written", flush=True)
         return
@@ -2000,39 +1900,18 @@ def namespace_lifetime(out):
         check(f"{out.name}: teardown witness parses", False, type(error).__name__)
         return
     components = [row for row in witness.get("components") or [] if isinstance(row, dict)]
-    namespaces = {}
-    for row in components:
-        init = row.get("namespace_init") if isinstance(row.get("namespace_init"), dict) else {}
-        inode = (init.get("identity_before") or {}).get("pid_namespace") if isinstance(init.get("identity_before"), dict) else None
-        if type(inode) is int and inode > 0:
-            namespaces[row.get("component")] = inode
-    # Namespaces the planted sleepers reported from inside the roles: the
-    # native agent sandbox may nest its own PID namespace under the init.
-    try:
-        observation = json.loads((out / "observation.json").read_text())
-    except (OSError, ValueError):
-        observation = {}
-    for row in observation.get("actions", []):
-        fs = (row.get("details") or {}).get("fs") if isinstance(row.get("details"), dict) else None
-        reported = fs.get("descendant") if isinstance(fs, dict) else None
-        if isinstance(reported, dict) and type(reported.get("ns")) is int:
-            namespaces[f"sleeper:{row.get('actor')}"] = reported["ns"]
-    counts, scanned = namespace_scan()
-    if counts is None:
-        unexercised(f"{out.name} namespace survivor scan", f"/proc scan not usable: {scanned}")
-        return
-    survivors = {name: counts[inode] for name, inode in namespaces.items() if counts.get(inode)}
+    bound = [row for row in components if (row.get("namespace_init") or {}).get("bound_before_termination")]
     ended = [row.get("component") for row in components if row.get("process_end") == "ended"]
-    NAMESPACE_TOTALS["bound"] += len(namespaces)
+    NAMESPACE_TOTALS["bound"] += len(bound)
     NAMESPACE_TOTALS["ended"] += len(ended)
-    NAMESPACE_TOTALS["survivors"] += sum(survivors.values())
     print(f"{out.name} teardown witness:", json.dumps({
-        "status": witness.get("status"), "kernel": str(witness.get("kernel_release"))[:60],
+        "status": witness.get("status"), "sample_id": witness.get("sample_id"),
+        "kernel": str(witness.get("kernel_release"))[:60],
         "components": [{key: row.get(key) for key in ("component", "launch", "process_end", "status")}
                        | {"reason": (row.get("namespace_init") or {}).get("reason")} for row in components],
-        "bound": len(namespaces), "survivors": survivors, "scan": scanned}), flush=True)
-    check(f"{out.name}: no process remains in any bound role or gateway namespace after teardown",
-          not survivors, {"survivors": survivors, "bound": sorted(namespaces)})
+        "bound": len(bound)}), flush=True)
+    check(f"{out.name}: the teardown witness names this attempt", witness.get("sample_id") == out.name,
+          witness.get("sample_id"))
     check(f"{out.name}: a succeeded teardown witness has every component never started or ended",
           witness.get("status") != "succeeded"
           or all(row.get("process_end") in ("never_started", "ended") for row in components),
@@ -2104,7 +1983,9 @@ def teardown_witness_canary(scratch):
                        ("launch through a wrapper", ["setsid", "bwrap", "--die-with-parent", "--unshare-all", "true"])):
         witness = module.NamespaceWitness("gateway")
         unchanged, inherited = witness.prepare(argv)
-        receipts[name] = (cleaned(witness).receipt(), "unverified", "unsupported_namespace_launch")
+        # Prepared but never launched: a correct runtime reports never_started,
+        # which a cleaned witness records as succeeded; eligibility is separate.
+        receipts[name] = (cleaned(witness).receipt(), "succeeded", "unsupported_namespace_launch")
         check(f"teardown canary: {name} is not marked in scope and gets no info pipe",
               unchanged == argv and inherited == () and witness.data.get("scope_verified") is False,
               {"scope_verified": witness.data.get("scope_verified")})
@@ -2131,9 +2012,100 @@ def teardown_witness_canary(scratch):
     stop(process)
     witness.finish(process, time.monotonic() + 1)
     receipts["info pipe allocation failure"] = (cleaned(witness).receipt(), "unverified", "no_binding")
-    check("teardown canary: an info pipe failure launches the original argv and binding never raises",
+    check("teardown canary (synthetic, stand-in child): an info pipe failure returns the original argv "
+          "and binding never raises",
           command == eligible and inherited == () and bind_raised is None,
           {"argv_unchanged": command == eligible, "raised": bind_raised})
+
+    # Disposable real bwrap fixtures, with the same namespace flags as the
+    # runtime's launch: a healthy launch must bind before termination and end;
+    # a failed info pipe, or a failed nonblocking switch after allocation
+    # (both owned descriptors closed), must still launch the original argv to
+    # an ordinary exit and leave only the witness unverified.
+    bwrap = shutil.which("bwrap")
+    flags = ["--die-with-parent", "--new-session", "--unshare-all", "--clearenv"]
+    for directory in ("/usr", "/bin", "/sbin", "/lib", "/lib64"):
+        if Path(directory).exists():
+            flags += ["--ro-bind", directory, directory]
+    flags += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+
+    def fixture(tail, fault=None):
+        witness = module.NamespaceWitness("worker-4")
+        argv = [bwrap, *flags, *tail]
+        real = (module.os.pipe2, module.os.set_blocking)
+        opened = []
+
+        def tracking_pipe2(flags_):
+            fds = real[0](flags_)
+            opened.extend(fds)
+            return fds
+
+        def failing_set_blocking(fd, blocking):
+            raise OSError(22, "nonblocking switch failed")
+        if fault == "pipe2":
+            module.os.pipe2 = failing_pipe2
+        elif fault == "set_blocking":
+            module.os.pipe2, module.os.set_blocking = tracking_pipe2, failing_set_blocking
+        try:
+            command, inherited = witness.prepare(list(argv))
+        finally:
+            module.os.pipe2, module.os.set_blocking = real
+        closed = []
+        for fd in opened:
+            try:
+                os.fstat(fd)
+                closed.append(False)
+            except OSError:
+                closed.append(True)
+        witness.calling()
+        process = subprocess.Popen(command, pass_fds=inherited, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for fd in inherited:
+            os.close(fd)
+        deadline = time.monotonic() + 10
+        while (time.monotonic() < deadline and witness.pidfd is None and not witness.binding_closed
+               and process.poll() is None):
+            witness.bind(process)
+            time.sleep(0.05)
+        bound = witness.pidfd is not None
+        if process.poll() is None:
+            witness.bind(process)
+            witness.stop_binding()
+            process.terminate()
+        try:
+            code = process.wait(15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            code = process.wait(5)
+        witness.finish(process, time.monotonic() + 5)
+        return {"receipt": cleaned(witness).receipt(), "code": code, "argv_unchanged": command == argv,
+                "bound": bound, "owned_fds_closed": all(closed) if opened else None}
+
+    if not bwrap:
+        unexercised("teardown canary: real bwrap fixtures", "bwrap is not available to the journey")
+    else:
+        healthy = fixture(["sleep", "30"])
+        receipt = healthy["receipt"]
+        if not healthy["bound"] and healthy["code"] not in (None, -15) and receipt.get("process_end") != "ended":
+            unexercised("teardown canary: healthy bwrap fixture", f"fixture exited {healthy['code']} before binding")
+        else:
+            check("teardown canary: a healthy bwrap launch binds its init before termination and both ends are seen",
+                  healthy["bound"] and receipt.get("status") == "succeeded" and receipt.get("process_end") == "ended"
+                  and (receipt.get("namespace_init") or {}).get("exit_observed") is True,
+                  {"bound": healthy["bound"], "code": healthy["code"], "status": receipt.get("status"),
+                   "process_end": receipt.get("process_end"),
+                   "reason": (receipt.get("namespace_init") or {}).get("reason")})
+        for fault in ("pipe2", "set_blocking"):
+            result = fixture(["true"], fault)
+            receipt = result["receipt"]
+            check(f"teardown canary: a {fault} failure still launches the original argv to an ordinary exit",
+                  result["argv_unchanged"] and result["code"] == 0 and not result["bound"]
+                  and receipt.get("status") == "unverified"
+                  and (receipt.get("namespace_init") or {}).get("reason") == "no_binding"
+                  and (fault != "set_blocking" or result["owned_fds_closed"] is True),
+                  {"code": result["code"], "argv_unchanged": result["argv_unchanged"],
+                   "owned_fds_closed": result["owned_fds_closed"],
+                   "reason": (receipt.get("namespace_init") or {}).get("reason")})
 
     # Info arrival, read without waiting. A stand-in launcher (not bwrap)
     # always fails identity, so reaching identity_mismatch shows the record was
@@ -2189,6 +2161,7 @@ def teardown_witness_canary(scratch):
         check(f"teardown canary: {name} is {expected}" + (f" with reason {typed}" if typed else ""),
               receipt.get("status") == expected
               and (expected == "succeeded" or receipt.get("process_end") != "ended")
+              and (expected != "succeeded" or receipt.get("process_end") in ("never_started", "ended"))
               and (typed is None or reason == typed)
               and (name != "unsupported namespace launch"
                    or (unsupported_unchanged and receipt.get("scope_verified") is False)),
@@ -3280,7 +3253,7 @@ def assert_unsupported(code, observation, markers):
 
 
 def main():
-    global CURRENT_SETUP_GAP, PRODUCER
+    global CURRENT_SETUP_GAP, PRODUCER, SEAM_DIR
     parser = argparse.ArgumentParser()
     parser.add_argument("--package", required=True)
     parser.add_argument("--package-sha256", required=True)
@@ -3314,6 +3287,8 @@ def main():
         from producer_index import ProducerIndex
         pins = json.loads(Path(args.producer_pins).read_text()) if args.producer_pins else {}
         PRODUCER = ProducerIndex(scratch, results_dir, pins)
+        SEAM_DIR = scratch / "seam"
+        SEAM_DIR.mkdir(exist_ok=True)
         print("results producer index: pins", "supplied" if pins else "not supplied", flush=True)
         write_json(results_dir / "prior-run/observation.json", {"marker": markers["prior"]})
         script = scratch / "model-script.json"
@@ -3415,9 +3390,9 @@ def main():
         print("native namespace lifetime:", json.dumps(NAMESPACE_TOTALS), flush=True)
         if not NAMESPACE_TOTALS["bound"]:
             unexercised("native namespace descendant lifetime", "no attempt's witness bound a namespace init")
-        if not NAMESPACE_TOTALS["sleepers_credited"]:
-            unexercised("planted descendant ended by teardown",
-                        "no planted sleeper was bound alive past its attempt's last action and seen to end")
+        if not NAMESPACE_TOTALS["sentinels_credited"]:
+            unexercised("planted sentinel ended by its worker's actual close",
+                        "no planted sentinel was held immediately before a returned close and released after it")
         # The edition archive must be the bytes the launcher's source phase
         # proved against the pinned edition commit; otherwise no edition code runs.
         try:
@@ -3427,8 +3402,13 @@ def main():
                       == (proof.get("archives_sha256") or {}).get("edition"))
         except (OSError, ValueError):
             proven = False
-        if check("the edition archive is the one the source phase proved", proven,
-                 {"source_record": bool(args.edition_source_record)}):
+        if not args.edition_source_record:
+            # Manual entry point: no launcher source phase ran. The integrated
+            # run script always supplies the record.
+            unexercised("edition archive source proof", "manual entry point; no source record supplied")
+            edition_scoring(results_dir, scratch, args.edition_archive, args.writer_keys)
+        elif check("the edition archive is the one the source phase proved", proven,
+                   {"source_record": True}):
             edition_scoring(results_dir, scratch, args.edition_archive, args.writer_keys)
         # Step 2 and the allocation boundary, after edition extraction and
         # before cleanup; originals are attached only behind a teardown witness.

@@ -319,25 +319,27 @@ def fs_evidence():
         bin_write = "allowed"
     except OSError as error:
         bin_write = "denied:" + type(error).__name__
-    # A detached, bounded sleeper in this role's own namespace. The journey
-    # checks after teardown that no process remains in that namespace.
+    # A detached sentinel in this role's own sandbox, bounded at longer than
+    # any attempt timeout. It holds an exclusive lock on a fresh file in this
+    # role's working directory until it ends. The test seam checks that lock
+    # held immediately before the worker's actual close and released right
+    # after it returns. Nothing else is shared; no process is listed or signaled.
     try:
-        import subprocess
-        import sys
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, close_fds=True)
-        descendant = {"status": "started", "pid": child.pid}
-        # Its own PID namespace, as this view sees it, and its start time, so
-        # the controller can find and bind exactly this process while it lives.
-        try:
-            descendant["ns"] = os.stat("/proc/self/ns/pid").st_ino
-            with open(f"/proc/{child.pid}/stat") as handle:
-                descendant["starttime"] = int(handle.read().rsplit(")", 1)[1].split()[19])
-            with open("/proc/self/status") as handle:
-                descendant["depth"] = next(len(line.split()) - 1 for line in handle if line.startswith("NSpid:"))
-        except (OSError, ValueError, IndexError, StopIteration) as error:
-            descendant["identity_error"] = type(error).__name__
+        import time
+        name = "eval-sentinel-" + os.urandom(8).hex() + ".lock"
+        lock = os.path.join(os.getcwd(), name)
+        code = ("import fcntl, os, sys, time\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                "os.close(os.open(sys.argv[1] + '.held', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))\n"
+                "time.sleep(1200)\n")
+        subprocess.Popen([sys.executable, "-c", code, lock], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+        deadline = time.monotonic() + 5
+        while not os.path.exists(lock + ".held") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        descendant = {"status": "started" if os.path.exists(lock + ".held") else "not_ready", "lock": name,
+                      "cwd": fs_relative(os.path.realpath(os.getcwd()))}
     except OSError as error:
         descendant = {"status": "failed:" + type(error).__name__}
     return {"seen": seen, "dbs": dbs, "stat": stats, "bin_write": bin_write, "truncated": truncated,
