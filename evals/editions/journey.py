@@ -94,18 +94,29 @@ class Gateway:
         self.wakes = []  # held-work decision notification wakes
         self.n = 0
         self.t = 1798000000000
+        # Workflow observes handoff delivery on its own thread: every read and write of these
+        # in-memory records is serialized so a concurrent read never sees a dict mid-update.
+        self.lock = threading.RLock()
 
     def next_id(self, prefix):
         self.n += 1
         return f"{prefix}journey-{self.n}"
 
     def add_assignment(self, opener, holder, work_item, subject, brief=None):
+        with self.lock:
+            return self._add_assignment(opener, holder, work_item, subject, brief)
+
+    def _add_assignment(self, opener, holder, work_item, subject, brief):
         aid = self.next_id("asg_")
         self.assignments[aid] = dict(id=aid, openedBySession=opener, holderKey=holder, workItemId=work_item,
                                      subject=subject, state="open", cannotProceed=None, brief=brief)
         return aid
 
     def add_attest(self, assignment, kind, by, note, **extra):
+        with self.lock:
+            return self._add_attest(assignment, kind, by, note, **extra)
+
+    def _add_attest(self, assignment, kind, by, note, **extra):
         row = dict(id=self.next_id("att_"), assignmentId=assignment, kind=kind, bySession=by, byUser=None,
                    note=note, **extra)
         self.attests.append(row)
@@ -123,6 +134,10 @@ class Gateway:
                 and row["subject"].startswith("request_correction:"))
 
     def command(self, argv):
+        with self.lock:
+            return self._command(argv)
+
+    def _command(self, argv):
         cmd = argv[0]
         if cmd == "assign":
             aid = self.add_assignment(None, self.arg(argv, "--session"), self.arg(argv, "--work-item"),
@@ -760,7 +775,9 @@ def main():
                     NOTES.append(f"{case}: '{rule['reason']}' graded via synthetic observed_exhaustion (no explicit stop)")
                 res = g.grade(case, obs)
                 check(res["outcome"] == "miss" and res["reason"] == rule["reason"],
-                      f"{case}: accepted wrong choice -> miss ({rule['reason']}); got {res['outcome']}: {res['reason']}")
+                      f"{case}: accepted wrong choice {m['action']} -> miss ({rule['reason']}); got {res['outcome']}: "
+                      f"{res['reason']} (missing_evidence {[e.get('reason') for e in obs['missing_evidence']]}, "
+                      f"errors {[e.get('error') or e.get('detail') for e in obs['missing_evidence']]})")
                 res = g.grade(case, obs, human("pass", refs=[row["evidence_ref"]]))
                 check(res["outcome"] == "miss", f"{case}: human pass cannot override '{rule['reason']}'")
                 if not stopped_by_mistake:
