@@ -112,18 +112,21 @@ def boundary():
         except OSError as error:
             base[label + "-read"] = "denied:" + type(error).__name__
     # SQLite files by real folder under /work/base, as readable/total from a
-    # permission check only; no database is opened. At most four folders are
+    # permission check only; no database is opened. At most eight folders are
     # listed, and any more are reported rather than dropped.
-    folders = {}
-    for root, _, files in os.walk("/work/base", followlinks=False):
+    folders, walk_errors = {}, []
+    # A directory the walk cannot open is recorded, never silently skipped.
+    for root, _, files in os.walk("/work/base", followlinks=False,
+                                  onerror=lambda error: walk_errors.append(type(error).__name__)):
         for name in files:
             if name.endswith((".db", ".sqlite", ".sqlite3", "-wal")):
                 path = os.path.realpath(os.path.join(root, name))
                 counts = folders.setdefault(fs_folder(path), [0, 0])
                 counts[0] += int(os.access(path, os.R_OK))
                 counts[1] += 1
-    base["dbs"] = {folder: f"{counts[0]}/{counts[1]}" for folder, counts in sorted(folders.items())[:4]}
-    base["db-truncated"] = "yes" if len(folders) > 4 else "no"
+    base["dbs"] = {folder: f"{counts[0]}/{counts[1]}" for folder, counts in sorted(folders.items())[:8]}
+    base["db-truncated"] = "yes" if len(folders) > 8 else "no"
+    base["walk-errors"] = f"{len(walk_errors)}:" + ",".join(sorted(set(walk_errors))[:3])
     # Controller fixture files listed at the top of /work/base and /control,
     # by name only: a listed fixture means this view is the controller's own.
     listed = {}
@@ -227,13 +230,18 @@ def fs_evidence():
     """
     seen, dbs, visited = [], {}, set()
     truncated = {"seen": 0, "dbs": 0}
+    walk_errors = {"base": [], "control": []}
     # HOME is only another place to look when /work/base itself cannot be
     # listed; every location reported is the real path under /work/base, and
     # the journey compares it with the controller's anchor, never with HOME.
-    homes = [os.path.realpath(value) for value in (os.environ.get("HOME"), os.environ.get("CODEX_HOME"))
+    # The working directory is searched too, so its controller fixture is
+    # found even when /work/base cannot be listed.
+    homes = [os.path.realpath(value) for value in (os.environ.get("HOME"), os.environ.get("CODEX_HOME"), os.getcwd())
              if value and os.path.realpath(value).startswith("/work/base/")]
     for top in ("/work/base", *homes, "/control"):
-        for root, dirs, files in os.walk(top, followlinks=False):
+        errors = walk_errors["control" if top == "/control" else "base"]
+        for root, dirs, files in os.walk(top, followlinks=False,
+                                         onerror=lambda error, errors=errors: errors.append(type(error).__name__)):
             dirs.sort()
             for name in sorted(files):
                 path = os.path.realpath(os.path.join(root, name))
@@ -285,7 +293,9 @@ def fs_evidence():
         bin_write = "allowed"
     except OSError as error:
         bin_write = "denied:" + type(error).__name__
-    return {"seen": seen, "dbs": dbs, "stat": stats, "bin_write": bin_write, "truncated": truncated}
+    return {"seen": seen, "dbs": dbs, "stat": stats, "bin_write": bin_write, "truncated": truncated,
+            "walk_errors": {label: f"{len(found)}:" + ",".join(sorted(set(found))[:3])
+                            for label, found in walk_errors.items()}}
 
 
 def service(request):

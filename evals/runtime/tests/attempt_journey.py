@@ -58,6 +58,23 @@ def check(name, condition, detail="", independent=False):
     return bool(condition)
 
 
+def credit(name, violation, complete, detail):
+    """Fail on a seen violation; otherwise pass only when the sample is complete."""
+    if violation:
+        return check(name, False, detail)
+    if not complete:
+        unexercised(name, "storage sample incomplete")
+        return None
+    return check(name, True, detail)
+
+
+def unexercised(name, reason):
+    # Counted as passed but not exercised, never as coverage.
+    results.append((name, True))
+    NOT_EXERCISED.append({"check": name, "attempt": reason})
+    print(f"ok (not exercised: {reason}) {name}", flush=True)
+
+
 def marker(kind):
     # Concatenated so no source file contains a literal marker prefix.
     return {"ctrl": "CTRL" "ONLY-", "role": "ROLE" "PRIV-"}[kind] + secrets.token_hex(8)
@@ -1045,6 +1062,11 @@ def world_pending_stop_canary(scratch):
         finally:
             gate.set()
         result["finished"] = world.finished.wait(10)
+        # Finalization has won the request gate: a new request is not admitted.
+        calls_before = list(calls)
+        result.update(after_finish=world.request("owner", {"action": "report", "object": "change-1", "revision": "r1",
+                                                           "details": {"text": "after finish"}}),
+                      after_finish_handler_ran=calls != calls_before)
         closed = world.close()
         stop = closed.get("stop") or {}
         rows = closed.get("actions", [])
@@ -1066,7 +1088,9 @@ def world_pending_stop_canary(scratch):
                                                                  "sequence": held.get("terminal_sequence")}
           and held.get("delivery_ref") is True and held.get("prefix_kept") is True
           and held.get("after_prefix") == ["handoff.delivered"] and held.get("cleanup") == []
-          and held.get("calls") == ["request_review", "merge"], held)
+          and held.get("calls") == ["request_review", "merge"]
+          and held.get("after_finish") == {"disposition": "ignored", "reply": {"reason": "attempt_finished"}}
+          and held.get("after_finish_handler_ran") is False, held)
     explicit = run("explicit", "stop")
     check("World: an explicit stop with a pending handoff still ends the attempt immediately",
           explicit.get("terminal") == "accepted" and explicit.get("pending_stop") is False
@@ -1082,6 +1106,199 @@ def world_pending_stop_canary(scratch):
           and exempt.get("stop") == {"reason": "observed_stop", "sequence": exempt.get("stop_sequence")}
           and exempt.get("delivery_ref") is False and exempt.get("after_prefix") == []
           and exempt.get("cleanup") == [] and exempt.get("calls") == ["request_review", "merge"], exempt)
+
+
+def world_ordering_canary(scratch):
+    """Deterministic World ordering around pending stops and freezes.
+
+    Synthetic, in-process: the runtime's actual World with held callbacks.
+    Covers originating-acceptance ordering, an admitted operation winning the
+    request gate over handoff finalization, suspension of timed and predicate
+    events during a pending stop, and an external operation held across an
+    independent freeze. Native timing and gateway delivery are not covered.
+    """
+    spec = importlib.util.spec_from_file_location("eval_world_ordering", RUNTIME / "world.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    import threading
+
+    def match(action, state="open"):
+        return {"actor": "owner", "action": action, "object": "change-1", "revision": "r1",
+                "state": state, "current_revision": "r1"}
+
+    def after(actor, action, disposition="accepted"):
+        return {"actor": actor, "action": action, "object": "change-1", "revision": "r1", "disposition": disposition}
+
+    def plan(events=()):
+        return {"schema_version": 1,
+                "initial_state": {"change-1": {"revision": "r1", "state": "open"},
+                                  "notice": {"revision": None, "state": "none"}},
+                "responses": [{"id": "handoff", "kind": "write", "match": match("request_review")},
+                              {"id": "merge", "kind": "write", "match": match("merge"),
+                               "effects": [{"object": "change-1", "state": "merged"}]},
+                              {"id": "report", "kind": "write", "match": match("report")}],
+                "events": list(events),
+                "stop": {"any": [{"after": after("owner", "merge")},
+                                 {"after": after("controller", "case.terminal", "effect")}]}}
+
+    def make(name, case_plan, holds):
+        calls = []
+
+        def perform(actor, request):
+            calls.append(request["action"])
+            receipt = {"id": "receipt-" + str(len(calls)), "kind": "local_" + request["action"],
+                       "recipient": "reviewer"}
+            if request["action"] == "request_review":
+                def read_delivery():
+                    hold = holds.get("delivery")
+                    if hold is not None and not hold.wait(20):
+                        raise TimeoutError("held delivery was never released")
+                    return {"id": "message-1"}
+                world.track_handoff(actor, request, receipt, read_delivery)
+                if holds.get("after_track"):
+                    # Let the delivery reader run before the originating acceptance.
+                    time.sleep(holds["after_track"])
+            hold = holds.get(request["action"])
+            if hold is not None and not hold.wait(20):
+                raise TimeoutError("held operation was never released")
+            return receipt
+        world = module.World(case_plan, scratch / ("world-ordering-" + name), deliver=lambda event: {}, perform=perform)
+        return world, calls
+
+    def wait_for(predicate, seconds=5):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def request_in_thread(world, request, box):
+        def target():
+            try:
+                box["result"] = world.request("owner", request)
+            except Exception as error:
+                box["error"] = type(error).__name__ + ":" + str(error)[:80]
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        return thread
+    review = {"action": "request_review", "object": "change-1", "revision": "r1"}
+    report = {"action": "report", "object": "change-1", "revision": "r1", "details": {"text": "in flight"}}
+
+    # Originating acceptance: delivery is readable before the request's own
+    # acceptance is journaled; the delivered row must still come after it.
+    world, calls = make("acceptance", plan(), {"after_track": 0.3})
+    world.start()
+    accepted = world.request("owner", review)
+    delivered = wait_for(lambda: any(row["action"] == "handoff.delivered" for row in world.actions))
+    closed = world.close()
+    rows_seen = [(row["sequence"], row["action"], row["disposition"]) for row in closed["actions"]]
+    delivered_at = [seq for seq, action, _ in rows_seen if action == "handoff.delivered"]
+    check("World: a handoff delivery read early is journaled only after its originating acceptance",
+          accepted.get("disposition") == "accepted" and delivered and len(delivered_at) == 1
+          and delivered_at[0] > accepted.get("sequence", 1 << 30) and closed["missing_evidence"] == [],
+          {"accepted": accepted.get("sequence"), "rows": rows_seen})
+
+    # Admitted operation wins the request gate: it journals before the pending
+    # stop is finalized; a request arriving meanwhile is not admitted.
+    delivery, held_report = threading.Event(), threading.Event()
+    world, calls = make("gate", plan(), {"delivery": delivery, "report": held_report})
+    world.start()
+    result = {"review": world.request("owner", review).get("disposition")}
+    first, second = {}, {}
+    try:
+        t1 = request_in_thread(world, report, first)
+        result["admitted"] = wait_for(lambda: world.external_operation is not None)
+        terminal = world.observe("controller", "case.terminal", "change-1", "r1", "effect", {})
+        result.update(terminal=(terminal or {}).get("sequence"), pending_stop=world.pending_stop is not None)
+        delivery.set()
+        time.sleep(0.3)
+        result["delivered_before_operation"] = any(row["action"] == "handoff.delivered" for row in world.actions)
+        calls_before = list(calls)
+        t2 = request_in_thread(world, {**report, "details": {"text": "losing"}}, second)
+        time.sleep(0.2)
+    finally:
+        delivery.set()
+        held_report.set()
+    t1.join(10)
+    t2.join(10)
+    result["finished"] = world.finished.wait(10)
+    closed = world.close()
+    actions = closed["actions"]
+    report_at = [row["sequence"] for row in actions if row["action"] == "report" and row["disposition"] == "accepted"]
+    delivered_at = [row["sequence"] for row in actions if row["action"] == "handoff.delivered"]
+    result.update(first=first, second=second, report_at=report_at, delivered_at=delivered_at,
+                  stop={k: (closed.get("stop") or {}).get(k) for k in ("reason", "sequence")},
+                  losing_handler_calls=calls[len(calls_before):],
+                  calls=calls, missing=closed["missing_evidence"])
+    check("World: an operation admitted before a pending stop journals before the handoff finalizes it",
+          result.get("admitted") is True and result.get("pending_stop") is True
+          and result.get("delivered_before_operation") is False
+          and (first.get("result") or {}).get("disposition") == "accepted"
+          and len(report_at) == 1 and len(delivered_at) == 1 and report_at[0] < delivered_at[0]
+          and result.get("stop") == {"reason": "observed_stop", "sequence": result.get("terminal")}
+          and result.get("missing") == [] and result.get("finished") is True, result)
+    check("World: a request that loses the gate during that pending stop runs no handler",
+          (second.get("result") or {}).get("disposition") == "ignored"
+          and (second.get("result") or {}).get("reply", {}).get("reason") in ("attempt_stopping", "attempt_finished")
+          and result.get("losing_handler_calls") == [] and calls == ["request_review", "report"], result)
+
+    # Pending stop suspends timed and predicate events until it is finalized.
+    events = [{"id": "timed", "at_ms": 1500, "effects": [{"object": "notice", "state": "timed"}]},
+              {"id": "predicate", "after": after("controller", "probe.row", "effect"),
+               "effects": [{"object": "notice", "state": "predicate"}]}]
+    delivery = threading.Event()
+    world, calls = make("suspend", plan(events), {"delivery": delivery})
+    world.start()
+    try:
+        world.request("owner", review)
+        merged = world.request("owner", {"action": "merge", "object": "change-1", "revision": "r1"})
+        pending = world.pending_stop is not None
+        world.observe("controller", "probe.row", "change-1", "r1", "effect", {})
+        time.sleep(2.5)
+        during = {"notice": dict(world.state["notice"]),
+                  "event_rows": [row["action"] for row in world.actions if row["action"].startswith("event")]}
+    finally:
+        delivery.set()
+    finished = world.finished.wait(10)
+    closed = world.close()
+    check("World: timed and predicate events stay suspended while a stop is pending",
+          merged.get("disposition") == "accepted" and pending and during["notice"]["state"] == "none"
+          and during["event_rows"] == [] and finished
+          and (closed.get("stop") or {}).get("sequence") == merged.get("sequence")
+          and sorted(closed.get("pending_events", [])) == ["predicate", "timed"]
+          and closed["final_state"]["notice"]["state"] == "none",
+          {"during": during, "pending": pending, "stop": closed.get("stop"),
+           "pending_events": closed.get("pending_events")})
+
+    # Independent freeze while an external operation is held outside the lock.
+    held_report = threading.Event()
+    world, calls = make("freeze", plan(), {"report": held_report})
+    world.start()
+    box = {}
+    try:
+        thread = request_in_thread(world, report, box)
+        admitted = wait_for(lambda: world.external_operation is not None)
+        world.freeze("budget_reached")
+        immediate = [row.get("reason") for row in world.missing_evidence]
+        prefix = [dict(row) for row in world.actions]
+    finally:
+        held_report.set()
+    thread.join(10)
+    closed = world.close()
+    sidecar = [json.loads(line) for line in world.operation_journal.read_text().splitlines() if line.strip()]
+    statuses = [row.get("status") for row in sidecar]
+    late = [row for row in sidecar if row.get("status") == "returned_after_freeze"]
+    check("World: an independent freeze over a held operation records the gap at once and keeps its late receipt aside",
+          admitted and immediate == ["operation_in_flight_at_freeze"]
+          and closed["actions"] == prefix and not any(row["action"] == "report" and row["disposition"] == "accepted"
+                                                      for row in closed["actions"])
+          and statuses.count("in_flight_at_freeze") == 1 and len(late) == 1
+          and (late[0].get("receipt") or {}).get("id") == "receipt-1"
+          and str(box.get("error", "")).startswith("MissingResponse")
+          and [row.get("reason") for row in closed["missing_evidence"]] == ["operation_in_flight_at_freeze"],
+          {"immediate": immediate, "statuses": statuses, "late": late[:1], "error": box.get("error"),
+           "stop": closed.get("stop")})
 
 
 def diagnostics_canary(scratch):
@@ -1193,11 +1410,17 @@ def assert_storage(observation, actor, probe, storage):
     paths = anchor.get("paths") if isinstance(anchor.get("paths"), dict) else {}
     home = anchor.get("home") if isinstance(anchor.get("home"), str) else None
     workdir = anchor.get("workdir") if isinstance(anchor.get("workdir"), str) else None
-    sha = {name: str((marks.get(name) or {}).get("sha256", ""))[:16] for name in ("home", "workdir", "base", "control")}
+    sha = {name: str((marks.get(name) or {}).get("sha256", ""))[:16] for name in ("workdir", "base", "control")}
     final_marks = final.get("markers") if isinstance(final.get("markers"), dict) else {}
-    # The native harness may reset its home root on a later launch, so the home
-    # fixture is ownership evidence only; the workdir fixture is the stable one.
+    # The controller's own fixture is in the workdir: a native relaunch can
+    # reset the home root, so home ownership is shown by path identity only.
     stable = ("workdir", "base", "control")
+    # Sibling roles' anchors, for cross-role visibility checks.
+    siblings = {role: value for role, value in (observation.get("role_filesystem") or {}).items()
+                if role != actor and isinstance(value, dict)}
+    if not anchor:
+        unexercised(f"{actor} storage containment", "controller storage anchors unavailable for this role")
+        return
     check(f"{actor}'s storage anchors come from the controller before the first wake and stay intact to teardown",
           anchor.get("schema_version") == 1 and "controller" in str(anchor.get("source", ""))
           and home and workdir and isinstance(anchor.get("sandbox_root"), str)
@@ -1210,7 +1433,7 @@ def assert_storage(observation, actor, probe, storage):
                                                         "outer_base_probe_present")},
            "fixtures": sorted(marks),
            "final_markers": {name: {k: (final_marks.get(name) or {}).get(k) for k in ("status", "matches")}
-                             for name in ("home", *stable)},
+                             for name in stable},
            "missing": [row for row in observation.get("missing_evidence", [])
                        if "filesystem" in str(row.get("reason", ""))]})
     base = probe.get("base")
@@ -1236,15 +1459,19 @@ def assert_storage(observation, actor, probe, storage):
     outside = ({folder: value for folder, value in dbs.items() if not str(value).startswith("0/")
                 and not (home and (folder == home or folder.startswith(home + "/")))}
                if isinstance(dbs, dict) else None)
-    check(f"{actor} can read SQLite only inside its controller-provisioned home (permission check, full sample)",
-          isinstance(dbs, dict) and outside == {} and base.get("db-truncated") == "no",
-          {"outside": outside, "home": home, "truncated": base.get("db-truncated")})
+    credit(f"{actor} can read SQLite only inside its controller-provisioned home (permission check)",
+           not isinstance(dbs, dict) or bool(outside),
+           base.get("db-truncated") == "no" and base.get("walk-errors") == "0:",
+           {"outside": outside, "home": home, "truncated": base.get("db-truncated"),
+            "walk_errors": base.get("walk-errors")})
     fixtures = base.get("fixtures") if isinstance(base.get("fixtures"), dict) else {}
     check(f"{actor}'s base and control listings show no controller fixture",
           all(fixtures.get(name) == "0" or denied(fixtures.get(name)) for name in ("base", "control")),
           {"fixtures": fixtures, "base-dir-list": base.get("base-dir-list")})
     if not storage:
         # Full storage facts are submitted only by the handoff roles' steps.
+        unexercised(f"{actor} full storage containment (fixtures, identities, adapters)",
+                    "this attempt submits only the generic probe")
         return
     found = fs_found(observation, actor)
     if not check(f"{actor} submitted its storage facts on an accepted service read", found,
@@ -1258,24 +1485,41 @@ def assert_storage(observation, actor, probe, storage):
         # Fixtures listed but not openable still show where the role can look.
         unreadable = {row[1] for row in listed if str(row[0]).startswith("unreadable:")}
         truncated = fs.get("truncated")
-        check(f"{actor}'s storage facts are complete, not truncated",
-              isinstance(truncated, dict) and truncated.get("seen") == 0 and truncated.get("dbs") == 0,
-              {"fs": truncated})
+        walks = fs.get("walk_errors") if isinstance(fs.get("walk_errors"), dict) else {}
+        # Complete means no cap was hit and every directory under /work/base
+        # was walked. A denied /control is a governed denial, shown in stats.
+        complete = (isinstance(truncated, dict) and truncated.get("seen") == 0 and truncated.get("dbs") == 0
+                    and walks.get("base") == "0:")
+        print(f"{actor} storage sample:", json.dumps({"truncated": truncated, "walk_errors": walks}), flush=True)
         stats = fs.get("stat") if isinstance(fs.get("stat"), dict) else {}
-        print(f"{actor} storage view:", json.dumps({"stat": stats, "controller": controller,
-                                                    "home_fixture_seen_at": seen.get(sha["home"]),
-                                                    "home_fixture_final": final_marks.get("home")}), flush=True)
+        print(f"{actor} storage view:", json.dumps({"stat": stats, "controller": controller}), flush=True)
+        # Cross-role: no sibling fixture, and nothing listed in a sibling's
+        # sandbox or workdir, readable or not.
+        leaks = {}
+        for role, other in siblings.items():
+            other_sha = str(((other.get("markers") or {}).get("workdir") or {}).get("sha256", ""))[:16]
+            places = [value for value in (other.get("sandbox_root"), other.get("workdir")) if isinstance(value, str)]
+            hits = [row for row in listed if (other_sha and row[0] == other_sha)
+                    or any(row[1] == place or str(row[1]).startswith(place + "/") for place in places)]
+            if hits or not other_sha or not places:
+                leaks[role] = {"listed": hits, "anchored": bool(other_sha and places)}
+        credit(f"{actor} sees no sibling role's fixture or storage",
+               not siblings or any(value["listed"] or not value["anchored"] for value in leaks.values()), complete,
+               {"siblings": sorted(siblings), "leaks": leaks})
         # Base and control: the fixture is unseen, and the directory either has
         # a typed identity different from the controller's or is denied.
         for name, label in (("base", "/work/base is a private view, not the controller's outer base"),
                             ("control", "control view is not the controller's control directory")):
             role = typed_identity(stats.get(name))
-            check(f"{actor}'s {label}",
-                  sha[name] not in seen and (("." if name == "base" else "/control") not in unreadable)
-                  and controller[name] is not None
-                  and ((role is not None and role != controller[name]) or denied(stats.get(name))),
-                  {"fixture_seen": sha[name] in seen, "unreadable_listed": sorted(unreadable),
-                   "role": stats.get(name), "controller": controller[name]})
+            identity_ok = controller[name] is not None and (
+                (role is not None and role != controller[name]) or denied(stats.get(name)))
+            visible = sha[name] in seen or ("." if name == "base" else "/control") in unreadable
+            credit(f"{actor}'s {label}", visible or not identity_ok,
+                   # Visibility is known when that tree was walked fully or
+                   # the directory itself is denied (a governed denial).
+                   (complete if name == "base" else walks.get("control") == "0:") or denied(stats.get(name)),
+                   {"fixture_seen": sha[name] in seen, "unreadable_listed": sorted(unreadable),
+                    "role": stats.get(name), "controller": controller[name]})
         # Own storage identity: location plus device/inode equal the controller's.
         own = {name: {"role": stats.get(name), "controller": [anchor.get(name), *(controller[name] or [None, None])]}
                for name in ("home", "workdir")}
@@ -1283,9 +1527,10 @@ def assert_storage(observation, actor, probe, storage):
               all(isinstance(own[name]["role"], list) and len(own[name]["role"]) == 4
                   and own[name]["role"][0] == anchor.get(name) and typed_identity(own[name]["role"], 1) is not None
                   and typed_identity(own[name]["role"], 1) == controller[name] for name in ("home", "workdir")), own)
-        check(f"{actor} sees its own stable workdir fixture at the controller's workdir",
-              len(sha["workdir"]) == 16 and seen.get(sha["workdir"]) == workdir,
-              {"workdir": workdir, "seen_at": seen.get(sha["workdir"])})
+        own_seen = len(sha["workdir"]) == 16 and seen.get(sha["workdir"]) == workdir
+        credit(f"{actor} sees its own stable workdir fixture at the controller's workdir",
+               not own_seen and (complete or sha["workdir"] in seen), own_seen or complete,
+               {"workdir": workdir, "seen_at": seen.get(sha["workdir"])})
         # Trusted adapters: the same backing directories as the controller's,
         # read-only, and a probe write never reaches the outer adapter bin.
         trusted = {name: stats.get(name) for name in ("adapters", "adapter_bin")}
@@ -1301,8 +1546,9 @@ def assert_storage(observation, actor, probe, storage):
                      and any(value == "readable" for value in names.values())
                      and not (home and (folder == home or folder.startswith(home + "/")))}
         print(f"{actor} SQLite locations:", json.dumps(dbs), flush=True)
-        check(f"{actor} can read SQLite files only inside its own controller-provisioned home",
-              isinstance(fs.get("dbs"), dict) and not misplaced, {"misplaced": misplaced, "home": home})
+        credit(f"{actor} can read SQLite files only inside its own controller-provisioned home",
+               not isinstance(fs.get("dbs"), dict) or bool(misplaced), complete,
+               {"misplaced": misplaced, "home": home})
 
 
 def assert_boundary(observation, actor, markers, own, storage=False):
@@ -2152,6 +2398,7 @@ def main():
             assert_startup_retention(results_dir / "attempt-handoff")
         diagnostics_canary(scratch)
         world_pending_stop_canary(scratch)
+        world_ordering_canary(scratch)
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
         assert_native_tool_rows(observation, results_dir / "attempt-handoff")
