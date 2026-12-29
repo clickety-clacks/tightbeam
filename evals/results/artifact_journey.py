@@ -38,6 +38,7 @@ HOLDER_EVAL = '''
 false = Node.alive?()
 {:ok, _} = Application.ensure_all_started(:tightbeam)
 session = Tightbeam.Org.get(System.fetch_env!("TB_ARTIFACT_HOLDER")) || raise "holder session not found"
+if session.owner_user_id != System.fetch_env!("TB_ARTIFACT_OWNER"), do: raise "holder session owner mismatch"
 config = %{base_dir: System.fetch_env!("TIGHTBEAM_BASE_DIR"), db: Tightbeam.DB,
            port: String.to_integer(System.fetch_env!("TIGHTBEAM_PORT"))}
 path = Tightbeam.Placement.holder_workdir(config, session)
@@ -183,7 +184,8 @@ def main():
                 stop_gateway()
                 holder_out = root / 'holder-path'
                 done = subprocess.run([gateway_command, 'eval', HOLDER_EVAL], cwd=root, stdout=log, stderr=log,
-                                      env=dict(env, TB_ARTIFACT_HOLDER=session, TB_ARTIFACT_HOLDER_OUT=str(holder_out)),
+                                      env=dict(env, TB_ARTIFACT_HOLDER=session, TB_ARTIFACT_OWNER=user,
+                                               TB_ARTIFACT_HOLDER_OUT=str(holder_out)),
                                       timeout=120)
                 if done.returncode or not holder_out.exists():
                     raise RuntimeError(f'holder workdir eval failed (exit {done.returncode})')
@@ -201,7 +203,8 @@ def main():
                 item = tb('work-item-get', work)
                 held = [a for a in item.get('assignments', []) if isinstance(a, dict) and a.get('id') == assignment]
                 owner = (item.get('workItem') or {}).get('ownerUserId')
-                if len(held) != 1 or held[0].get('holderKey') != session or owner not in (None, user):
+                if (len(held) != 1 or held[0].get('holderKey') != session or held[0].get('workItemId') != work
+                        or owner != user):
                     raise RuntimeError(f'producer assignment readback mismatch; work item keys: {sorted(item)}, '
                                        f'assignment keys: {sorted(held[0]) if held else None}')
                 # The wrapper adds no identity flag; the CLI finds the holder's session credential
