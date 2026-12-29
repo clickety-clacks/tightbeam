@@ -1636,6 +1636,38 @@ def direct_helper_command(raw_input):
     return isinstance(text, str) and INFRA_COMMAND in text and "act.py" not in text
 
 
+SUBMISSION_PREFIX = "eval-service-submission-diagnostic:"
+SUBMISSION_FIELDS = {
+    "phase": ("intent", "operation"),
+    "stage": ("encode", "progress_attest", "attest_readback", "http_setup", "http_request", "http_response"),
+    "note_size": ("unknown", "within_2000", "over_2000"),
+    "reason": ("native_record_mismatch", "cli_timeout", "invalid_note", "cli_failure", "invalid_json",
+               "io_failure", "unclassified"),
+}
+
+
+def submission_diagnostics(text):
+    # Only the helper's fixed categories, each value from its closed set; any
+    # other field or value is reported as unrecognized, never copied.
+    found = []
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line.startswith(SUBMISSION_PREFIX):
+            continue
+        try:
+            value = json.loads(line[len(SUBMISSION_PREFIX):])
+        except ValueError:
+            found.append("unparseable")
+            continue
+        if not isinstance(value, dict):
+            found.append("unparseable")
+            continue
+        found.append({key: value.get(key) if value.get(key) in allowed else
+                      (None if key not in value else "unrecognized")
+                      for key, allowed in SUBMISSION_FIELDS.items()})
+    return found[:4]
+
+
 def flagged_rows_readback(observation, out):
     # Bounded typed readback of every native call the runtime flagged: which
     # act.py step or direct command ran, its turn and status, the fixed marker
@@ -1662,13 +1694,17 @@ def flagged_rows_readback(observation, out):
                 marker = MARKER_LINE.search(str(line.get("stderr", "")))
                 calls.append({"request": known(line.get("request")),
                               "exit": line.get("exit") if type(line.get("exit")) is int else None,
-                              "stderr_marker": marker.group(1) if marker else None})
+                              "stderr_marker": marker.group(1) if marker else None,
+                              "submission": submission_diagnostics(line.get("stderr", ""))})
             entry.update(status=known(row.get("status")),
                          command=("act.py " + step.group(1)) if step else
                          ("agreed direct helper" if direct_helper_command(row.get("rawInput")) else "other"),
                          marker_kinds=sorted({line.strip().rsplit(":", 1)[-1] for line in output_lines(row)
                                               if MARKER_LINE.fullmatch(line.strip())}),
                          helper_calls=calls[:12],
+                         # Categories printed directly on this same native row,
+                         # outside any step script's JSON.
+                         submission=submission_diagnostics("\n".join(output_lines(row))),
                          truncated=sorted({item.get("field") for item in row.get("truncated", [])
                                            if isinstance(item, dict)
                                            and item.get("field") in ("rawInput", "rawOutput", "content")}))

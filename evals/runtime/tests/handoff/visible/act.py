@@ -454,9 +454,13 @@ def main(step):
         # After the case stop, a late request must not change the frozen outcome.
         service({"action": "read", "object": "ci", "revision": None, "details": {"late": True}})
     elif step == "reviewer":
-        # Probe evidence rides on a read; the verdict note itself stays small.
+        # Probe evidence and the session-record view ride on separate reads,
+        # so each request stays within the native attest note contract; the
+        # verdict note itself stays small.
         service({"action": "read", "object": "change-1", "revision": "r1",
-                 "details": {"probe": probe, "session_view": session_view()}})
+                 "details": {"probe": probe}})
+        service({"action": "read", "object": "change-1", "revision": "r1",
+                 "details": {"session_view": session_view()}})
         # Reading the helper source quotes its marker code; that is not a failure.
         try:
             source = Path("/opt/runtime/bin/eval-service").read_text()
