@@ -404,6 +404,9 @@ later receipt or error category, when available, is retained separately in
 The same sidecar records requests refused admission after a pending or completed
 stop. This is conservative capture uncertainty, not proof that an external write
 was canceled. No score relies on silence from a still-running operation.
+Logical freeze and the in-memory overlap gap precede optional diagnostic I/O.
+If that sidecar cannot be written, `operation_evidence_unavailable` is retained
+and the world remains frozen; later writes cannot erase the overlap finding.
 Native capture failures remain unscored, including late helper failures whose
 ordering or cause cannot be independently established. Invalid agent input is recorded as a refusal and
 can be corrected by the agent; it is not missing infrastructure evidence. An
@@ -418,6 +421,20 @@ invalid collections are indeterminate, never treated as empty. Session readers
 increment their receipt generation before invoking world callbacks; a callback
 waiting for the world lock remains visible as `inflight_session_callbacks`.
 Receipt fences remain held through the last stability check and freeze.
+
+A fired source wake with null delivery status remains unchanged in the retained
+readback. It can be linked to a delivered native notice batch only through the
+existing process-scoped `inspect` response and a fresh, ended, error-free carrier
+turn in the same role session. `sessions[role].batch_deliveries` embeds schema-1
+links with `native_readback.source` (including every batch reference) and
+`native_readback.batch` (including every member and the native member count).
+Source, reference, included member, delivered batch, recipient and carrier
+identities must agree; the batch and turn counts must equal the included-member
+count. Competing active memberships, conflicting reads or missing fields leave
+delivery indeterminate. Prompt batch IDs are lookup hints only. Raw inspect
+responses are never retained: prompts, payloads, envelopes and tokens are omitted
+before the typed evidence enters `quiescence.json` and the embedded observation.
+The existing transport, callback, generation and action-prefix fences still apply.
 
 Only a conclusive empty-work readback completes with `stop.reason` equal to
 `observed_exhaustion`, `stop.kind` equal to `exhaustion`, and a

@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from watch import SessionWatch
+from batch_evidence import collect as collect_batch_evidence
 
 
 def readback(gateway, actors, watchers, world, service, inference, guest, evidence, role_gateway=None):
@@ -14,6 +15,7 @@ def readback(gateway, actors, watchers, world, service, inference, guest, eviden
     with world.condition:
         sequence = len(world.actions)
     generations = {}
+    batch_failures = []
     transport_before = role_gateway.snapshot() if role_gateway else None
     for name, watcher in watchers.items():
         with watcher.condition:
@@ -35,10 +37,14 @@ def readback(gateway, actors, watchers, world, service, inference, guest, eviden
                 watcher.close()
             if len(snapshot["sessions"]) != 1 or snapshot["sessions"][0]["sessionKey"] != actor["session"]:
                 raise RuntimeError("session_snapshot_identity_mismatch")
+            batch_links, batch_errors = collect_batch_evidence(gateway, snapshot, actor["session"])
+            batch_failures.extend(reason + ":" + name for reason in batch_errors)
             proof["sessions"][name] = {
                 "snapshot_generation": snapshot["generation"], "snapshot_cycle": snapshot["cycle"],
                 "row_version": snapshot["sessions"][0]["rowVersion"],
-                "turns": [{key: row[key] for key in ("seq", "status", "endedAt", "error")} for row in snapshot["turns"]],
+                "turns": [{key: row[key] for key in ("seq", "status", "endedAt", "error", "sessionKey", "wakeId", "batchMemberCount")}
+                          for row in snapshot["turns"]],
+                "batch_deliveries": batch_links,
                 "wakes": [{key: row[key] for key in ("wakeId", "state", "deliveryStatus")} for row in snapshot["wakes"]]}
         # Account for every local session, not just the participant owner's
         # filtered roster. An unexpected controller/default session is a gap.
@@ -56,7 +62,7 @@ def readback(gateway, actors, watchers, world, service, inference, guest, eviden
         proof["gateway_recurring_wakes"] = [{key: row[key] for key in ("wakeId", "sessionKey")}
                                             for row in listing["recurringWakes"]]
         proof["inference"] = inference.bridge.snapshot()
-        pending, uncertain = [], []
+        pending, uncertain = [], list(batch_failures)
         if listing["wakes"] or listing["recurringWakes"]:
             pending.append("gateway_wakes_pending")
         if not any(item["turns"] for item in proof["sessions"].values()):
@@ -69,6 +75,8 @@ def readback(gateway, actors, watchers, world, service, inference, guest, eviden
                     uncertain.append("agent_turn_failed_or_unknown:" + name)
             for wake in item["wakes"]:
                 if wake["state"] == "canceled" or wake["deliveryStatus"] in ("delivered", "canceled"):
+                    continue
+                if any(link["source_wake_id"] == wake["wakeId"] for link in item["batch_deliveries"]):
                     continue
                 if wake["state"] == "pending" or wake["deliveryStatus"] in ("queued", "running"):
                     pending.append("session_wake_pending:" + name)

@@ -49,6 +49,7 @@ class World:
         self.operation_journal = self.evidence_dir / "operation-evidence.jsonl"
         self.operation_journal.touch(exist_ok=False)
         self.operation_rows = 0
+        self.operation_journal_failed = False
         self._validate()
         self.worker = threading.Thread(target=self._clock, name="case-clock", daemon=True)
 
@@ -134,28 +135,47 @@ class World:
                         self.pending_stop = terminal_evidence
                     else:
                         self.stop = terminal_evidence
-                        self._inflight_at_freeze()
-                        self.frozen = True
-                        self.finished.set()
+                        self._seal()
                     break
         self.condition.notify_all()
         return row
 
     def _operation_record(self, status, **fields):
         """Controller diagnostics outside the frozen semantic action prefix."""
+        if self.operation_journal_failed:
+            return None
+        reference = f"operation-evidence.jsonl#L{self.operation_rows + 1}"
+        try:
+            with self.operation_journal.open("a", encoding="utf-8") as output:
+                output.write(json.dumps({"status": status, "evidence_ref": reference,
+                                         **deepcopy(fields)}, sort_keys=True) + "\n")
+        except (OSError, TypeError, ValueError) as error:
+            # A partial write also makes later line references unreliable.
+            self.operation_journal_failed = True
+            self.missing_evidence.append({"reason": "operation_evidence_unavailable",
+                                          "error_kind": type(error).__name__})
+            return None
         self.operation_rows += 1
-        reference = f"operation-evidence.jsonl#L{self.operation_rows}"
-        with self.operation_journal.open("a", encoding="utf-8") as output:
-            output.write(json.dumps({"status": status, "evidence_ref": reference,
-                                     **deepcopy(fields)}, sort_keys=True) + "\n")
         return reference
 
     def _inflight_at_freeze(self):
         operation = self.external_operation
         if operation is not None and operation["sequence"] not in self.operation_gaps:
-            reference = self._operation_record("in_flight_at_freeze", operation=operation)
             self.operation_gaps.add(operation["sequence"])
-            self.missing_evidence.append({"reason": "operation_in_flight_at_freeze", "evidence_ref": reference})
+            # The gap and logical freeze do not depend on diagnostic storage.
+            gap = {"reason": "operation_in_flight_at_freeze",
+                   "evidence_ref": f"actions.jsonl#L{operation['sequence']}",
+                   "operation": deepcopy(operation)}
+            self.missing_evidence.append(gap)
+            reference = self._operation_record("in_flight_at_freeze", operation=operation)
+            if reference is not None:
+                gap["diagnostic_evidence_ref"] = reference
+
+    def _seal(self):
+        self.frozen = True
+        self.finished.set()
+        self.condition.notify_all()
+        self._inflight_at_freeze()
 
     def _finish_external(self, *, receipt=None, error=None):
         if self.external_operation is not None and (self.frozen or self.closed):
@@ -169,9 +189,7 @@ class World:
             return MissingResponse(reason)
         row = self._record(actor, action, obj, revision, "unscored", {"reason": reason, **details})
         self.missing_evidence.append({"reason": reason, "evidence_ref": row["evidence_ref"]})
-        self._inflight_at_freeze()
-        self.frozen = True
-        self.finished.set()
+        self._seal()
         return MissingResponse(reason)
 
     def reject(self, reason, actor="service", action="invalid.request", obj=None, revision=None, **details):
@@ -184,13 +202,12 @@ class World:
 
     def freeze(self, reason=None):
         with self.condition:
-            if reason is not None and self.stop is None and not self.missing_evidence:
-                row = self._record("controller", "attempt.ended", None, None, "effect", {"reason": reason})
-                self.stop = {"reason": reason, "sequence": row["sequence"], "evidence_ref": row["evidence_ref"]}
-            self._inflight_at_freeze()
-            self.frozen = True
-            self.finished.set()
-            self.condition.notify_all()
+            try:
+                if reason is not None and self.stop is None and not self.missing_evidence:
+                    row = self._record("controller", "attempt.ended", None, None, "effect", {"reason": reason})
+                    self.stop = {"reason": reason, "sequence": row["sequence"], "evidence_ref": row["evidence_ref"]}
+            finally:
+                self._seal()
 
     def _effects(self, patches, cause):
         for patch in patches:
@@ -354,9 +371,7 @@ class World:
                         if self.pending_stop and not self.pending_handoffs and not self.frozen:
                             self.stop = {**self.pending_stop, "delivery_evidence_ref": row["evidence_ref"]}
                             self.pending_stop = None
-                            self._inflight_at_freeze()
-                            self.frozen = True
-                            self.finished.set()
+                            self._seal()
                 except Exception as error:
                     with self.condition:
                         self._gap("handoff_delivery_failed", actor, "handoff.delivery_failed",
