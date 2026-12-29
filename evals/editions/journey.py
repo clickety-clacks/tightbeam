@@ -38,6 +38,9 @@ V1 = EDITIONS / "v1"
 SCORE = EDITIONS / "score.py"
 ASSERTS = []
 NOTES = []
+# Key routes that end without an explicit stop (the cancellation event is their last step). Only these
+# close on a synthetic quiescent readback; every other route must reach an explicit observed stop.
+STOPLESS_ROUTES = {("case-07", 3), ("case-07", 4)}
 MISSING_COVERAGE = []  # key routes/rules the runtime did not serve: disclosed, never counted as tested
 FAILURES = []
 
@@ -509,6 +512,8 @@ def main():
     check(edition["repetitions"] == 6, "edition: six repetitions per case")
     check([c["id"] for c in edition["cases"]] == [f"case-{n:02d}" for n in range(1, 9)], "edition: eight cases in order")
     check(bool(edition.get("gaps")), "edition: coverage gaps published")
+    check(all(i < len(load(V1 / c / "key.json")["paths"]) for c, i in STOPLESS_ROUTES),
+          "edition: every stopless-route allowlist entry names an existing key route")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -565,8 +570,9 @@ def main():
             for i, path in enumerate(key["paths"]):
                 att = attempt(case, plan, packet)
                 ok = drive(att, path)
-                # A route that ends without an explicit stop closes on a quiescent readback (exhaustion).
-                obs = att.close(quiet="quiescent")
+                stopless = (case, i) in STOPLESS_ROUTES
+                reached = att.world.stop is not None or att.world.pending_stop is not None
+                obs = att.close(quiet="quiescent" if stopless else "pending")
                 gap = known_gap(case, path)
                 if gap and not ok:
                     # Not served natively: only the exact disclosed gap is acceptable.
@@ -575,9 +581,12 @@ def main():
                 # Served (including a formerly unsupported route now served): grade normally.
                 served.append(path)
                 check(ok, f"{case}: route {i} served by World")
-                check(obs["complete"] and (obs["stop"] or {}).get("reason") in ("observed_stop", "observed_exhaustion"),
-                      f"{case}: route {i} reaches an observed stop or exhaustion ({obs['stop']}, gaps {obs['missing_evidence']})")
-                if obs["stop"]["reason"] == "observed_exhaustion":
+                check(reached is not stopless,
+                      f"{case}: route {i} explicit-stop status matches the stopless allowlist (stop reached: {reached})")
+                want = "observed_exhaustion" if stopless else "observed_stop"
+                check(obs["complete"] and (obs["stop"] or {}).get("reason") == want,
+                      f"{case}: route {i} reaches {want} ({obs['stop']}, gaps {obs['missing_evidence']})")
+                if stopless:
                     NOTES.append(f"{case}: route {i} has no explicit stop; graded on a synthetic quiescent readback")
                 res = g.grade(case, obs)
                 # A handoff followed by a later key action must be delivered before that action;
@@ -660,7 +669,7 @@ def main():
                     continue
                 att = attempt(case, plan, packet)
                 check(drive(att, path), f"{case}: route {i} handoff served")
-                obs = att.close(quiet="quiescent")
+                obs = att.close(quiet="quiescent" if (case, i) in STOPLESS_ROUTES else "pending")
                 delivered = [r for r in obs["actions"] if r["action"] == "handoff.delivered"]
                 for d in delivered:
                     origin = [r for r in obs["actions"] if r["disposition"] == "accepted" and r["sequence"] < d["sequence"]
