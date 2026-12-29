@@ -134,7 +134,9 @@ def readback_fixture(world, module, directory, roles, flavor):
             return dict(generation=1, cycle=1,
                         sessions=[dict(sessionKey=self.session, rowVersion=1)],
                         turns=[dict(seq=1, status="running" if flavor == "pending" else "delivered",
-                                    endedAt=None if flavor == "pending" else 1, error=None)],
+                                    endedAt=None if flavor == "pending" else 1, error=None,
+                                    sessionKey=self.session, wakeId="synthetic-direct-wake",
+                                    batchMemberCount=None, triggerSource="process")],
                         wakes=[])
 
         def close(self):
