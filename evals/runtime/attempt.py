@@ -136,9 +136,11 @@ def run(case_dir, version_path, mode, output):
         for index, (name, visible) in enumerate(packet["roles"].items()):
             worker = workers[index]
             registration = gateway.register_worker(worker.name)
-            if registration["host"]["name"] != worker.name:
-                raise MissingResponse("worker_registration_not_observed")
             observation["workers"][worker.name]["registration"] = registration
+            registered = registration.get("host") if isinstance(registration, dict) else None
+            if (not isinstance(registered, dict) or registered.get("host") != worker.name
+                    or type(registered.get("rowVersion")) is not int):
+                raise MissingResponse("worker_registration_not_observed")
             worker.controller_endpoint()
             settings = roles[name]
             role_file = f"/work/role-input/{index}.txt"

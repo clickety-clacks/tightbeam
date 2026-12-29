@@ -515,3 +515,8 @@ expected work item, holder and author where applicable. The tool and controller
 share this reader. The HTTP bootstrap first removes the HTTP `result` envelope;
 ordinary CLI calls have already removed it. An unknown shape retains keys-only
 diagnostics and stays unscored, rather than choosing an unrelated ID.
+
+Native `register-host` returns a `host` projection with fields `host` and
+`rowVersion`; it does not return `host.name`. Worker setup retains the original
+registration receipt before validating that identity and version. A missing or
+mismatched projection is `worker_registration_not_observed` and remains unscored.
