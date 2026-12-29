@@ -9,10 +9,16 @@ and the shell then runs nothing else.
 
 `results` runs after the journey, inside the same allocation. It reads the
 producer index first. Unless the allocation boundary is affirmatively
-succeeded, it hashes nothing further and does not invoke the driver. Otherwise
+succeeded, it hashes nothing further, does not invoke the driver and exits 3
+(UNEXERCISED), which is never success. Otherwise
 it checks the edition, key archive, package and results pins against the staged
 bytes, records every comparison, and invokes the reviewed driver with its exact
-flags only when all nine launcher pins match.
+flags only when all nine launcher pins match. A driver exit other than 0 is
+reported as failure (1), so it can never read as UNEXERCISED.
+
+`gate-check` is the compact negative check of that custody gate: a missing,
+malformed, non-object, boundary-less or not-succeeded index each exits UNEXERCISED with
+no input hashed or read and no driver run.
 
 Git object proofs: a staged raw commit object hashes to the pinned revision and
 names the pinned tree; staged raw tree objects hash to the ids named by their
@@ -36,6 +42,7 @@ LAUNCHER_PINS = ("runtime_revision", "runtime_tree", "runtime_test_sha256", "pro
 ALL_PINS = LAUNCHER_PINS + ("scorer_sha256", "writer_metadata_sha256", "absent_metadata_sha256",
                             "results_sha256", "integration_driver_sha256", "integration_adapter_sha256")
 HERE = Path(__file__).resolve().parent
+UNEXERCISED = 3  # distinct from success (0) and failure (1, 2)
 GIT_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 
 
@@ -210,13 +217,13 @@ def results(args):
     try:
         index = json.loads(index_path.read_text())
         boundary = (index.get("allocation_boundary") or {}).get("status")
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, AttributeError) as error:
         boundary, record["index_error_kind"] = None, type(error).__name__
     record["allocation_boundary"] = boundary
     if boundary != "succeeded":
         # No key, archive or original is hashed or read before the custody boundary.
         record.update(status="unexercised", reason="allocation teardown not affirmatively witnessed")
-        return finish(controller, record, 0)
+        return finish(controller, record, UNEXERCISED)
     try:
         source_record = json.loads(Path(args.source_record).read_text())
         bound = {"source_matched": source_record.get("status") == "matched",
@@ -292,17 +299,61 @@ def results(args):
     # can carry key-bearing paths and is not kept.
     record.update(status="driver_ran", driver_exit=driver.returncode,
                   driver=driver_summary(controller / "results-integration-receipt.json", driver.stdout))
-    return finish(controller, record, driver.returncode)
+    return finish(controller, record, 0 if driver.returncode == 0 else 1)
 
 
 def finish(controller, record, code):
-    (controller / "results-launcher-check.json").write_text(json.dumps(record, indent=2) + "\n")
+    try:
+        (controller / "results-launcher-check.json").write_text(json.dumps(record, indent=2) + "\n")
+    except OSError as error:
+        # An early journey end can leave no controller directory; the typed
+        # status and exit code still stand.
+        record["record_write_error_kind"] = type(error).__name__
     print("results launcher:", json.dumps({k: record.get(k) for k in
                                            ("status", "reason", "allocation_boundary", "source_binding", "checks",
                                             "pre_execution", "edition_copy_unchanged", "driver_exit",
                                             "driver")}),
           flush=True)
     return code
+
+
+def gate_check(args):
+    """Negative custody gate: unwitnessed allocations never reach inputs or the driver."""
+    touched = []
+    def refuse(*call, **_):
+        touched.append(getattr(call[0], "__name__", "call") if call else "call")
+        raise AssertionError("custody gate crossed")
+    saved = {name: globals()[name] for name in ("sha256", "extract", "subtree_id")}
+    saved_run = subprocess.run
+    outcomes = {}
+    indexes = {"missing": None, "malformed": "{", "no_boundary": "{}", "not_an_object": "[]",
+               "unavailable": json.dumps({"allocation_boundary": {"status": "unavailable"}}),
+               "inconsistent": json.dumps({"allocation_boundary": {"status": "inconsistent"}})}
+    try:
+        globals().update({name: refuse for name in saved})
+        subprocess.run = refuse
+        for name, text in indexes.items():
+            with tempfile.TemporaryDirectory() as scratch:
+                out = Path(scratch) / "journey"
+                if text is not None:
+                    (out / "controller").mkdir(parents=True)
+                    (out / "controller/results-producer-index.json").write_text(text)
+                missing = Path(scratch) / "must-not-be-read"
+                probe = argparse.Namespace(pins=str(missing / "pins.json"), inputs=str(missing),
+                                           journey_out=str(out), source_record=str(missing / "source.json"),
+                                           results_tree=str(missing / "results"), edition_tree=str(missing / "edition"))
+                before = len(touched)
+                try:
+                    code = results(probe)
+                except AssertionError:
+                    code = None
+                outcomes[name] = code == UNEXERCISED and len(touched) == before
+    finally:
+        globals().update(saved)
+        subprocess.run = saved_run
+    ok = all(outcomes.values()) and not touched
+    print("results launcher custody gate check:", json.dumps({"passed": ok, "cases": outcomes}), flush=True)
+    return 0 if ok else 1
 
 
 def verify_edition(args):
@@ -336,8 +387,10 @@ def main():
     third = sub.add_parser("verify-edition")
     third.add_argument("--source-record", required=True)
     third.add_argument("--edition-tree", required=True)
+    sub.add_parser("gate-check")
     args = parser.parse_args()
-    return {"source": source, "results": results, "verify-edition": verify_edition}[args.phase](args)
+    return {"source": source, "results": results, "verify-edition": verify_edition,
+            "gate-check": gate_check}[args.phase](args)
 
 
 if __name__ == "__main__":
