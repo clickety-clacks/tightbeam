@@ -157,7 +157,10 @@ exhaustion fields. A fired source wake with null deliveryStatus stays unverified
 unless the same role's batch_deliveries retains the native inspect source,
 all batchRefs, batch and all members inside the quiescence readback. Its included
 member and delivered batch must agree with the source, actual role session and
-one delivered, ended, error-free carrier turn. The batch's positive memberCount,
+one delivered, ended, error-free carrier turn with triggerSource=batch. The
+batch must retain its native positive integer deliveredAt. Missing historical
+batch fields do not supply positive proof; they leave the fired/null wake
+unverified. The batch-link schema remains version 1. The batch's positive memberCount,
 included-member count and carrier batchMemberCount must agree. Duplicate or
 competing active/included references, missing projections or counts, and
 contradictory session, recipient or carrier identities invalidate completion.

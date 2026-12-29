@@ -53,6 +53,7 @@ def batch_delivery_complete(link, wake, session_id, turns):
             or batch.get("batchId") != link["batch_id"] or batch.get("sessionKey") != session_id
             or not text(batch.get("recipientAddress")) or batch.get("state") != "delivered"
             or batch.get("deliveryWakeId") != link["carrier_wake_id"]
+            or type(batch.get("deliveredAt")) is not int or batch["deliveredAt"] <= 0
             or type(batch.get("memberCount")) is not int or batch["memberCount"] <= 0):
         return False
     refs, members = source.get("batchRefs"), batch.get("members")
@@ -82,6 +83,8 @@ def batch_delivery_complete(link, wake, session_id, turns):
     if len({member["memberId"] for member in members}) != len(members):
         return False
     included = [member for member in members if member["state"] == "included"]
+    if len({member["sourceWakeId"] for member in included}) != len(included):
+        return False
     matching = [member for member in included if member["sourceWakeId"] == link["source_wake_id"]]
     if (len(included) != batch["memberCount"] or len(matching) != 1
             or matching[0]["memberId"] != link["member_id"]):
@@ -91,7 +94,9 @@ def batch_delivery_complete(link, wake, session_id, turns):
     return (len(carrier) == 1 and carrier[0].get("sessionKey") == session_id
             and carrier[0].get("wakeId") == link["carrier_wake_id"]
             and type(carrier[0].get("seq")) is int and carrier[0]["seq"] == link["turn_seq"]
-            and carrier[0].get("status") == "delivered" and carrier[0].get("endedAt") is not None
+            and carrier[0].get("triggerSource") == "batch"
+            and carrier[0].get("status") == "delivered"
+            and type(carrier[0].get("endedAt")) is int and carrier[0]["endedAt"] >= 0
             and "error" in carrier[0] and not carrier[0]["error"]
             and type(carrier[0].get("batchMemberCount")) is int
             and carrier[0]["batchMemberCount"] == batch["memberCount"])

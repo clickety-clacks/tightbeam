@@ -329,9 +329,9 @@ def batch_contract_fixture(observation):
     session_id = changed["roles"][role]["session"]
     session = proof["sessions"][role]
     carrier = session["turns"][0]
-    carrier.update(sessionKey=session_id, wakeId="synthetic-carrier", batchMemberCount=2)
+    carrier.update(sessionKey=session_id, wakeId="synthetic-carrier", triggerSource="batch", batchMemberCount=2)
     batch = dict(batchId="synthetic-batch", sessionKey=session_id, recipientAddress="role:synthetic-recipient",
-                 state="delivered", deliveryWakeId="synthetic-carrier", memberCount=2,
+                 state="delivered", deliveredAt=1, deliveryWakeId="synthetic-carrier", memberCount=2,
                  members=[dict(memberId="synthetic-member-" + str(i), batchId="synthetic-batch",
                                sourceWakeId="synthetic-source-" + str(i), recipientAddress="role:synthetic-recipient",
                                state="included" if i < 2 else "canceled") for i in range(3)])
@@ -577,13 +577,15 @@ def main():
                 checked = json.loads(subprocess.check_output(cmd, text=True))
                 assert checked["outcome"] == automatic and checked["terminal_validation"]["valid"] is True, (name, checked)
                 assertions += 1
-                mutations = ("links", "duplicate_link", "native_readback", "source", "source_session", "refs",
+                mutations = ("links", "one_link_missing", "duplicate_link", "native_readback", "source", "source_session", "refs",
                              "competing_active", "competing_included", "duplicate_ref", "ref_carrier", "ref_state",
                              "batch_session", "batch_state", "batch_carrier", "batch_count", "missing_count",
                              "boolean_count", "member", "member_source", "member_recipient", "duplicate_member",
                              "carrier_session", "carrier_wake", "carrier_count", "missing_carrier_count",
-                             "carrier_failed", "missing_carrier", "duplicate_carrier", "summary_session",
-                             "missing_source_status", "evidence_ref")
+                             "carrier_failed", "carrier_end", "missing_carrier", "duplicate_carrier", "summary_session",
+                             "missing_source_status", "missing_delivered_at", "malformed_delivered_at",
+                             "null_delivered_at", "zero_delivered_at", "negative_delivered_at",
+                             "duplicate_other_source", "missing_trigger_source", "wrong_trigger_source", "evidence_ref")
                 for mutation in mutations:
                     changed = deepcopy(batched)
                     session = changed["stop"]["quiescence_readback"]["sessions"][role]
@@ -593,6 +595,8 @@ def main():
                     carrier = session["turns"][0]
                     if mutation == "links":
                         session.pop("batch_deliveries")
+                    elif mutation == "one_link_missing":
+                        session["batch_deliveries"].pop()
                     elif mutation == "duplicate_link":
                         session["batch_deliveries"].append(deepcopy(link))
                     elif mutation == "native_readback":
@@ -630,6 +634,15 @@ def main():
                         batch["members"][0]["recipientAddress"] = "different-recipient"
                     elif mutation == "duplicate_member":
                         batch["members"].append(deepcopy(batch["members"][0]))
+                    elif mutation == "duplicate_other_source":
+                        # Only source 0 is in this snapshot; another included
+                        # source still cannot occur twice inside its native batch.
+                        session["wakes"].pop()
+                        session["batch_deliveries"].pop()
+                        duplicate = deepcopy(batch["members"][1])
+                        duplicate["memberId"] = "different-member-same-source"
+                        batch["members"].append(duplicate)
+                        batch["memberCount"] = carrier["batchMemberCount"] = 3
                     elif mutation in ("carrier_session", "carrier_wake", "carrier_count", "carrier_failed"):
                         field, value = {"carrier_session": ("sessionKey", "different-session"),
                                         "carrier_wake": ("wakeId", "different-carrier"),
@@ -638,12 +651,28 @@ def main():
                         carrier[field] = value
                     elif mutation == "missing_carrier_count":
                         carrier.pop("batchMemberCount")
+                    elif mutation == "carrier_end":
+                        carrier["endedAt"] = True
                     elif mutation == "missing_carrier":
                         session["turns"] = []
                     elif mutation == "duplicate_carrier":
                         session["turns"].append(deepcopy(carrier))
                     elif mutation == "summary_session":
                         link["session"] = "different-session"
+                    elif mutation == "missing_delivered_at":
+                        batch.pop("deliveredAt")
+                    elif mutation == "malformed_delivered_at":
+                        batch["deliveredAt"] = True
+                    elif mutation == "null_delivered_at":
+                        batch["deliveredAt"] = None
+                    elif mutation == "zero_delivered_at":
+                        batch["deliveredAt"] = 0
+                    elif mutation == "negative_delivered_at":
+                        batch["deliveredAt"] = -1
+                    elif mutation == "missing_trigger_source":
+                        carrier.pop("triggerSource")
+                    elif mutation == "wrong_trigger_source":
+                        carrier["triggerSource"] = "agent"
                     elif mutation == "missing_source_status":
                         session["wakes"][0].pop("deliveryStatus")
                     else:
@@ -652,7 +681,7 @@ def main():
                     checked = json.loads(subprocess.check_output(cmd, text=True))
                     expected = "miss" if name == "scoped_wrong_prefix_exhaustion" else "unscored"
                     assert checked["outcome"] == expected and checked["terminal_validation"]["valid"] is False, (name, mutation, checked)
-                    if mutation != "missing_source_status":
+                    if mutation not in ("missing_source_status", "duplicate_other_source"):
                         assert changed["stop"]["quiescence_readback"]["sessions"][role]["wakes"] == original_wakes
                     checks.append(dict(case_id=case, route=name + "-batch-" + mutation,
                                        automatic=checked["outcome"], terminal_validation=checked["terminal_validation"]))
