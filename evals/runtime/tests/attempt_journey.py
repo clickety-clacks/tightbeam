@@ -28,6 +28,8 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -1805,6 +1807,7 @@ def run_attempt(case, version, out, expect_setup=True, evaluated=True, timeout=9
         PRODUCER.returned(out, result.returncode, planned)
     print(f"run-attempt {case.name}: exit {result.returncode} in {time.monotonic() - started:.0f}s", flush=True)
     namespace_lifetime(out)
+    closure_readback(out)
     RESULTS_OUT[case.name] = out
     sentinel_lifetime(case.name, seam_record)
     # Sanitize each full stream before taking its tail, so a cut cannot split a
@@ -1928,6 +1931,188 @@ def namespace_lifetime(out):
           witness.get("status") != "succeeded"
           or all(row.get("process_end") in ("never_started", "ended") for row in components),
           [row.get("process_end") for row in components])
+
+
+def role_gateway_closure_canary(scratch):
+    """Synthetic: the frozen RoleGateway listener's diagnostic closure record.
+
+    A real Handler on a real Unix listener, with a stand-in gateway that
+    records any forwarding attempt. No eval gateway, worker, role state or
+    key-bearing mount is involved; every row printed is labelled synthetic.
+    """
+    import socket
+    sys.path.insert(0, str(RUNTIME))
+    try:
+        import role_gateway as module
+    except Exception as error:
+        unexercised("role gateway closure canary", f"runtime module not importable: {type(error).__name__}")
+        return
+    finally:
+        sys.path.remove(str(RUNTIME))
+    forwarded = []
+
+    class StandIn:
+        port = 9  # never contacted: a frozen request must not be forwarded
+
+        def command(self, argv):
+            forwarded.append(argv[:1])
+            raise AssertionError("frozen request reached the gateway")
+
+    def boundary(directory, roles):
+        gate = object.__new__(module.RoleGateway)
+        gate.gateway, gate.directory, gate.evidence = StandIn(), directory, directory
+        gate.actors = {role: {"session": "s-" + role, "assignment": "a-" + role, "work_item": "w", "owner": "o"}
+                       for role in roles}
+        gate.condition = threading.Condition()
+        gate.active = gate.generation = 0
+        gate.frozen, gate.failures, gate.bindings, gate.servers, gate.on_refusal = False, [], {}, [], None
+        gate.closure_stop_sequence, gate.closure_requests, gate.closure_unavailable = None, [], False
+        gate.audit = (directory / "role-gateway.jsonl").open("x")
+        for index, role in enumerate(roles):
+            (directory / f"eval-worker-{index}").mkdir()
+            gate.start(role, index)
+        return gate
+
+    def send(directory, index, headers, body=b"", declared=None):
+        """Headers plus a partial body: a server that read the body would wait."""
+        lines = ["POST /agent/dispatch HTTP/1.0",
+                 f"Content-Length: {declared if declared is not None else len(body)}"] + headers
+        started = time.monotonic()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(10)
+            client.connect(str(directory / f"eval-worker-{index}" / "gateway.sock"))
+            client.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+            reply = b""
+            try:
+                while chunk := client.recv(4096):
+                    reply += chunk
+            except OSError:
+                pass
+        status = reply.split(b" ", 2)[1].decode() if reply.startswith(b"HTTP/") else None
+        return status, round(time.monotonic() - started, 3)
+
+    good, cli = "Bearer canary-" + secrets.token_hex(8), f"x-tightbeam-cli-version: {module.CLI_VERSION}"
+    # A short base keeps the Unix socket paths within the platform limit.
+    directory = Path(tempfile.mkdtemp(prefix="eval-closure-"))
+    gate = boundary(directory, ["owner", "reviewer"])
+    try:
+        gate.bindings["owner"] = {"fingerprint": hashlib.sha256(good.encode()).hexdigest(), "receipt_id": "r"}
+        gate.freeze(75)
+        gate.freeze(99)
+        outcomes = {
+            "bound": send(directory, 0, [f"Authorization: {good}", cli], b"{", declared=1 << 20),
+            "mismatched": send(directory, 0, ["Authorization: Bearer other", cli]),
+            "duplicate_auth": send(directory, 0, [f"Authorization: {good}", f"Authorization: {good}", cli]),
+            "unbound_listener": send(directory, 1, [f"Authorization: {good}", cli]),
+            "cli_mismatch": send(directory, 0, [f"Authorization: {good}", "x-tightbeam-cli-version: 0"]),
+        }
+        snapshot = gate.closure_snapshot()
+        rows = snapshot["requests"]
+        print("role gateway closure canary (synthetic):", json.dumps({"outcomes": outcomes, "snapshot": snapshot}),
+              flush=True)
+        check("closure canary (synthetic): every frozen request is refused 410 without reading the declared body",
+              all(status == "410" and elapsed < 5 for status, elapsed in outcomes.values()), outcomes)
+        check("closure canary (synthetic): nothing is forwarded to the gateway after freeze", not forwarded,
+              forwarded)
+        check("closure canary (synthetic): only the listener's own established binding is credential_bound",
+              [row["credential_bound"] for row in rows] == [True, False, False, False, True]
+              and [row["listener_role"] for row in rows] == ["owner", "owner", "owner", "reviewer", "owner"]
+              and [row["cli_version_matched"] for row in rows] == [True, True, True, True, False],
+              rows)
+        check("closure canary (synthetic): the record is diagnostic only, typed and free of request content",
+              snapshot.get("diagnostic_only") is True and snapshot.get("scoring_eligible") is False
+              and snapshot.get("coverage") == "observed_requests_only" and snapshot.get("status") == "recorded"
+              and all(set(row) == {"sequence", "after_freeze", "listener_role", "credential_bound",
+                                   "cli_version_matched", "method", "route", "status", "reason", "response"}
+                      and row["route"] == "dispatch" and row["response"] == "write_returned" for row in rows)
+              and [row["sequence"] for row in rows] == [2, 3, 4, 5, 6]
+              and good not in json.dumps(snapshot) and "canary-" not in json.dumps(snapshot),
+              {key: snapshot.get(key) for key in ("diagnostic_only", "scoring_eligible", "coverage", "status")})
+        check("closure canary (synthetic): the first freeze's stop is kept and a later freeze cannot replace it",
+              snapshot.get("freeze") == {"sequence": 1, "stop_sequence": 75}, snapshot.get("freeze"))
+        # Observation failure: the refusal is unchanged and the record says unverified.
+        real = gate.closed_request
+
+        def failing(*_):
+            raise RuntimeError("observation failed")
+        gate.closed_request = failing
+        try:
+            failed = send(directory, 0, [f"Authorization: {good}", cli])
+        finally:
+            gate.closed_request = real
+        after = gate.closure_snapshot()
+        check("closure canary (synthetic): an observation failure keeps the 410 and leaves the record unverified",
+              failed[0] == "410" and after.get("status") == "unverified" and len(after["requests"]) == len(rows),
+              {"status": failed, "record": after.get("status")})
+    finally:
+        for server in gate.servers:
+            server.shutdown()
+            server.server_close()
+        gate.audit.close()
+        shutil.rmtree(directory, ignore_errors=True)
+    # A response write that fails is recorded as write_failed, never as delivered.
+    gate = object.__new__(module.RoleGateway)
+    gate.condition, gate.bindings, gate.frozen = threading.Condition(), {}, True
+    gate.closure_stop_sequence, gate.closure_requests, gate.closure_unavailable = None, [], False
+    row = gate.closed_request("owner", "POST", "/agent/dispatch", [], [])
+    gate.closed_response(row, False)
+    record = gate.closure_snapshot()
+    check("closure canary (synthetic): a failed response write is write_failed and the record unverified",
+          record["requests"][0]["response"] == "write_failed" and record["status"] == "unverified",
+          record["requests"][0])
+    # A freeze with no stop keeps null; a later stop cannot backfill it.
+    gate = object.__new__(module.RoleGateway)
+    gate.condition, gate.frozen = threading.Condition(), False
+    gate.closure_stop_sequence, gate.closure_requests, gate.closure_unavailable = None, [], False
+    gate.freeze()
+    gate.freeze(42)
+    check("closure canary (synthetic): a first freeze without a stop keeps stop_sequence null",
+          gate.closure_snapshot()["freeze"] == {"sequence": 1, "stop_sequence": None},
+          gate.closure_snapshot()["freeze"])
+    # Publication: a snapshot or write failure yields only the typed fallback,
+    # outside cleanup and missing evidence. Checked on the runtime source.
+    source = (RUNTIME / "attempt.py").read_text()
+    block = source[source.find("closure = role_gateway.closure_snapshot()"):].split("if temporary:")[0]
+    check("closure canary (static): a closure publication failure records only the typed unverified fallback",
+          "except Exception:" in block and '"reason": "closure_evidence_unavailable"' in block
+          and '"scoring_eligible": False' in block and "cleanup_evidence" not in block
+          and "missing_evidence" not in block, block[:300])
+
+
+CLOSURE_FIELDS = ("sequence", "after_freeze", "listener_role", "credential_bound", "cli_version_matched",
+                  "method", "route", "status", "reason", "response")
+
+
+def closure_readback(out):
+    """Native: the frozen-request diagnostic, fixed fields only. It never
+    changes scoring, capture or missing-evidence assertions."""
+    try:
+        observation = json.loads((out / "observation.json").read_text())
+    except (OSError, ValueError):
+        return
+    closure = observation.get("role_gateway_closure")
+    if closure is None:
+        print(f"{out.name} role gateway closure: absent", flush=True)
+        return
+    rows = [row for row in closure.get("requests") or [] if isinstance(row, dict)]
+    print(f"{out.name} role gateway closure:", json.dumps({
+        **{key: closure.get(key) for key in ("status", "reason", "coverage", "diagnostic_only", "scoring_eligible",
+                                             "freeze")},
+        "requests": [{key: row.get(key) for key in CLOSURE_FIELDS} for row in rows[:12]],
+        "request_count": len(rows)}), flush=True)
+    try:
+        published = json.loads((out / "role-gateway-closure.json").read_text())
+    except (OSError, ValueError):
+        published = None
+    stop = (observation.get("stop") or {}).get("sequence")
+    check(f"{out.name}: the role gateway closure record is diagnostic only and typed",
+          closure.get("diagnostic_only") is True and closure.get("scoring_eligible") is False
+          and (closure.get("reason") == "closure_evidence_unavailable"
+               or (closure.get("coverage") == "observed_requests_only" and published == closure
+                   and all(set(row) == set(CLOSURE_FIELDS) and row.get("status") == 410 for row in rows)
+                   and (closure.get("freeze") or {}).get("stop_sequence") in (None, stop))),
+          {"status": closure.get("status"), "published_matches": published == closure,
+           "stop": stop, "freeze": closure.get("freeze")})
 
 
 def teardown_witness_canary(scratch):
@@ -3337,6 +3522,7 @@ def main():
         world_ordering_canary(scratch)
         batch_evidence_canary()
         teardown_witness_canary(scratch)
+        role_gateway_closure_canary(scratch)
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
         assert_native_tool_rows(observation, results_dir / "attempt-handoff")
