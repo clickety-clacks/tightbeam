@@ -107,10 +107,16 @@ def main():
                 with urllib.request.urlopen(request, timeout=20) as response:
                     device = json.load(response)
                 user = device['userId']
-                # Ask the normal client API to materialize its Main session without a turn.
-                request = urllib.request.Request(origin + '/api/streams', headers={'Authorization': 'Bearer ' + device['token']})
+                # Setup's own route ensures the device user's Main session and seeds its
+                # first-run records; it evaluates no turn.
+                request = urllib.request.Request(origin + '/api/setup/main-session', data=b'{}',
+                    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + device['token']})
                 with urllib.request.urlopen(request, timeout=20) as response:
-                    response.read()
+                    ensured = json.load(response)
+                session = ensured.get('sessionKey') if isinstance(ensured, dict) else None
+                if not isinstance(session, str) or not session:
+                    raise RuntimeError('main-session reply has no sessionKey; keys: ' +
+                                       str(sorted(ensured) if isinstance(ensured, dict) else type(ensured).__name__))
                 def checked(argv):
                     done = subprocess.run(argv, env=env, cwd=root, capture_output=True)
                     if done.returncode:
@@ -119,18 +125,34 @@ def main():
                     return done.stdout
                 def tb(*argv):
                     return json.loads(checked([executable, *argv, '--as-user', user]))
+                def record_id(result, kind):
+                    value = result.get('id') if isinstance(result.get('id'), str) else (result.get(kind) or {}).get('id')
+                    if not isinstance(value, str) or not value:
+                        raise RuntimeError(f'{kind} result has no id; keys: {sorted(result)}')
+                    return value
+                # The gateway's own CLI listing must contain the returned key; owner fields,
+                # when the record carries them, must name the device user.
                 listing = tb('list')
-                session = next(s['sessionKey'] for s in listing['sessions'] if s.get('ownerUserId') == user)
-                work = tb('work-item-create', '--title', 'Evaluation history')['id']
-                assignment = tb('assign', '--session', session, '--subject', 'Run evidence',
-                                '--work-item', work, '--effect-kind', 'evidence')['id']
+                sessions = listing.get('sessions', []) if isinstance(listing, dict) else []
+                entry = next((s for s in sessions if isinstance(s, dict) and s.get('sessionKey') == session), None)
+                owner_fields = {} if entry is None else {k: entry[k] for k in ('ownerUserId', 'origin') if k in entry}
+                if entry is None or any(v not in (user, 'user:' + user) for v in owner_fields.values()):
+                    raise RuntimeError(f'Main session {session} not listed for its user; list keys: '
+                                       f'{sorted(listing) if isinstance(listing, dict) else None}, sessions: {len(sessions)}, '
+                                       f'record keys: {sorted(entry) if entry else None}, owner fields: {owner_fields}')
+                work = record_id(tb('work-item-create', '--title', 'Evaluation history'), 'workItem')
+                assignment = record_id(tb('assign', '--session', session, '--subject', 'Run evidence',
+                                          '--work-item', work, '--effect-kind', 'evidence'), 'assignment')
                 run = saved_run(root)
                 request = urllib.request.Request(origin + '/agent/dispatch',
                     data=json.dumps({'verb': 'role-create', 'asUser': user,
                                      'params': {'name': 'artifact-proof', 'bind': session}}).encode(),
                     headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + device['token']})
                 with urllib.request.urlopen(request, timeout=20) as response:
-                    response.read()
+                    role = json.load(response)
+                if not isinstance(role, dict) or 'code' in role or 'error' in role:
+                    raise RuntimeError('role-create refused: ' + (json.dumps({k: role.get(k) for k in ('code', 'error')})
+                                                                if isinstance(role, dict) else type(role).__name__))
                 # Wrapper supplies attribution, with no token or credential in the saved bundle.
                 wrapper = root / 'cli-wrapper'
                 wrapper.write_text('#!/bin/sh\nexec ' + __import__('shlex').quote(executable) +
