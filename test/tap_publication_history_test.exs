@@ -145,6 +145,7 @@ defmodule Tightbeam.TapPublicationHistoryTest do
     landed = List.last(commits)["sha"]
     repo = "repos/clickety-clacks/homebrew-tap"
     write_fixture(dir, "#{repo}/compare/#{@base}...#{landed}", comparison)
+
     for commit <- commits do
       path = "#{repo}/commits/#{commit["sha"]}"
 
@@ -164,7 +165,10 @@ defmodule Tightbeam.TapPublicationHistoryTest do
     pages=
     while [ "${1#--}" != "$1" ]; do pages=1; shift; done
     file="#{dir}/$(printf '%s' "$1" | tr '/.' '__')"
-    if [ -n "$pages" ] && [ -f "$file.pages.json" ]; then cat "$file.pages.json"; exit; fi
+    if [ -f "$file.pages.json" ]; then
+      if [ -n "$pages" ]; then cat "$file.pages.json"; else jq '.[0]' "$file.pages.json"; fi
+      exit
+    fi
     [ -f "$file.json" ] || { echo "no fixture for $1" >&2; exit 1; }
     if [ -n "$pages" ]; then printf '['; cat "$file.json"; printf ']'; else cat "$file.json"; fi
     """)
