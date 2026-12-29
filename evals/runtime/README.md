@@ -356,6 +356,13 @@ own journey and scorer. Negative metadata tests mutate separate copies only.
 Original observations and provenance stay intact; a missing or incompatible
 edition input fails this verification rather than inventing coverage.
 
+The journey reports unexpected setup failures separately. It requires a ready
+setup and a logged scripted inference request before counting later passing
+checks as exercised; an empty request-log file is insufficient. Otherwise those
+checks are labeled `not exercised`, the setup reason is retained in `summary.json`,
+and the journey exits nonzero. This request witness does not prove a completed
+agent turn or a successful tool call.
+
 ## Disposable review correction
 
 `review_service.py` supplies an explicitly labeled local review-service stand-in.

@@ -35,10 +35,20 @@ MODEL = "gpt-5.6-luna"
 CHECK_AT_MS = 2000
 PACKAGE_SHA256 = "c06828eeea4f1d2c173ba85329da5cc288225d69acc70adf43cf7c3f22dc4e82"
 results = []
+# Setup witness: an attempt that never reached its first model turn exercised
+# nothing that depends on setup. Its passing checks are kept but labelled, and
+# the summary names the exact setup failure instead of counting them as tested.
+SETUP_GAPS = []
+NOT_EXERCISED = []
+CURRENT_SETUP_GAP = None
 
 
 def check(name, condition, detail=""):
     results.append((name, bool(condition)))
+    if condition and CURRENT_SETUP_GAP:
+        NOT_EXERCISED.append({"check": name, "attempt": CURRENT_SETUP_GAP})
+        print(f"ok (not exercised: {CURRENT_SETUP_GAP} stopped before its first model turn) {name}", flush=True)
+        return True
     line = ("ok " if condition else "FAIL ") + name
     if not condition:
         line += ": " + json.dumps(detail, default=str)[:1500]
@@ -674,7 +684,8 @@ def model_script(path, markers):
     })
 
 
-def run_attempt(case, version, out):
+def run_attempt(case, version, out, expect_setup=True):
+    global CURRENT_SETUP_GAP
     started = time.monotonic()
     result = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(case),
                              "--version", str(version), "--mode", "scripted", "--out", str(out)],
@@ -682,6 +693,16 @@ def run_attempt(case, version, out):
     print(f"run-attempt {case.name}: exit {result.returncode} in {time.monotonic() - started:.0f}s", flush=True)
     print(result.stdout[-3000:] + result.stderr[-3000:], flush=True)
     observation = json.loads((out / "observation.json").read_text()) if (out / "observation.json").exists() else {}
+    # The scripted model opens its request log at startup, so the file alone
+    # proves nothing: require at least one logged scripted inference row.
+    reached = observation.get("setup_status") == "ready" and any(row.get("rule") for row in requests_of(out))
+    CURRENT_SETUP_GAP = None
+    if expect_setup and not reached:
+        CURRENT_SETUP_GAP = case.name
+        gap = {"attempt": case.name, "setup_status": observation.get("setup_status"),
+               "stop": (observation.get("stop") or {}).get("reason"), "missing": observation.get("missing_evidence")}
+        SETUP_GAPS.append(gap)
+        print("SETUP NOT REACHED (stop before model):", json.dumps(gap, default=str)[:1500], flush=True)
     return result.returncode, observation
 
 
@@ -765,7 +786,8 @@ def assert_transport(observation, out, roles=("owner", "reviewer")):
     namespaces.append(observation.get("gateway_namespace", {}).get("network_namespace"))
     print("worker readiness:", json.dumps(ready), flush=True)
     check("each role has its own ready SSH worker, read back and registered with the gateway",
-          saved == ready and all(workers.get(name, {}).get("registration", {}).get("host", {}).get("name") == name
+          saved == ready and all(workers.get(name, {}).get("registration", {}).get("host", {}).get("host") == name
+                                 and isinstance(workers.get(name, {}).get("registration", {}).get("host", {}).get("rowVersion"), int)
                                  for name in names), {"saved": saved, "workers": workers})
     check("each worker and the gateway run in distinct network namespaces",
           all(namespaces) and len(set(namespaces)) == len(namespaces), namespaces)
@@ -1186,6 +1208,7 @@ def assert_unsupported(code, observation, markers):
 
 
 def main():
+    global CURRENT_SETUP_GAP
     parser = argparse.ArgumentParser()
     parser.add_argument("--package", required=True)
     parser.add_argument("--package-sha256", required=True)
@@ -1261,7 +1284,7 @@ def main():
         no_archive_data = json.loads(version.read_text())
         del no_archive_data["runtime"]["package_archive"]
         no_archive.write_text(json.dumps(no_archive_data))
-        code, observation = run_attempt(handoff, no_archive, results_dir / "attempt-no-archive")
+        code, observation = run_attempt(handoff, no_archive, results_dir / "attempt-no-archive", expect_setup=False)
         check("a version without the pinned package archive is unscored before startup",
               code != 0 and observation.get("outcome_status") == "unscored"
               and any(gap.get("reason") == "runtime_package_archive_not_supplied"
@@ -1271,6 +1294,10 @@ def main():
         unsupported = handoff_case(cases, markers, "unsupported")
         code, observation = run_attempt(unsupported, version, results_dir / "attempt-unsupported")
         assert_unsupported(code, observation, markers)
+        CURRENT_SETUP_GAP = None
+        if SETUP_GAPS:
+            print("edition scoring inputs include attempts that stopped before setup:",
+                  [gap["attempt"] for gap in SETUP_GAPS], flush=True)
         edition_scoring(results_dir, scratch, args.edition_archive, args.writer_keys)
         real = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(handoff),
                                "--version", str(version), "--mode", "real", "--out", str(results_dir / "attempt-real")],
@@ -1283,10 +1310,14 @@ def main():
         check("journey completed", False, repr(error))
     finally:
         failed = [name for name, passed in results if not passed]
-        print(f"attempt journey: {len(results) - len(failed)} passed, {len(failed)} failed", flush=True)
+        print(f"attempt journey: {len(results) - len(failed) - len(NOT_EXERCISED)} passed, "
+              f"{len(NOT_EXERCISED)} passed but not exercised, {len(failed)} failed", flush=True)
+        if SETUP_GAPS:
+            print("early setup failures:", json.dumps(SETUP_GAPS, default=str)[:3000], flush=True)
         summary = out / "summary.json"
-        summary.write_text(json.dumps({"runtime_source": revision, "results": results}, indent=2))
-    return 1 if failed else 0
+        summary.write_text(json.dumps({"runtime_source": revision, "results": results,
+                                       "setup_gaps": SETUP_GAPS, "not_exercised": NOT_EXERCISED}, indent=2, default=str))
+    return 1 if failed or SETUP_GAPS else 0
 
 
 if __name__ == "__main__":
