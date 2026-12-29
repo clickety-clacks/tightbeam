@@ -15,6 +15,7 @@ from urllib.parse import quote, urlencode
 MARKER = "eval-service-infrastructure-failure:"
 FAILURE_LINE = re.compile(r"(?m)^eval-service-infrastructure-failure:(import|identity|transport)\r?$")
 HELPER = "/opt/runtime/bin/eval-service"
+CLEAN_ENV_PREFIX = ["/usr/bin/env", "-i", "-C", "/", "PATH=/usr/bin:/bin"]
 
 
 def helper_invocation(raw_input):
@@ -44,11 +45,17 @@ def helper_invocation(raw_input):
             return None
         if len(tokens) == 3 and tokens[0] in ("bash", "/bin/bash", "sh", "/bin/sh") and tokens[1] in ("-c", "-lc"):
             return helper_invocation({"command": tokens[2]})
+        # Fixed diagnostic command prefix: env clears its child's environment
+        # and changes cwd, then directly execs the following installed helper.
+        # Do not infer arbitrary env, shell setup or wrapper-script behavior.
+        clean_env = tokens[:len(CLEAN_ENV_PREFIX)] == CLEAN_ENV_PREFIX
+        if clean_env:
+            tokens = tokens[len(CLEAN_ENV_PREFIX):]
         if tokens and tokens[0] == HELPER:
-            return "direct-executable"
+            return "clean-env-direct-executable" if clean_env else "direct-executable"
         if (len(tokens) >= 2 and tokens[0] in ("python3", "/usr/bin/python3", "/usr/local/bin/python3")
                 and tokens[1] == HELPER):
-            return "direct-python"
+            return "clean-env-direct-python" if clean_env else "direct-python"
     except (ValueError, RecursionError):
         pass
     return None

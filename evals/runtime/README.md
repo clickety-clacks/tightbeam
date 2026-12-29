@@ -240,6 +240,12 @@ The independent journey's installed-helper failure fixture removes its child
 process environment inside the existing role sandbox. No runtime fault hook is
 installed. Its native result must identify the invocation and the helper's own
 marker, while ordinary refusals and helper-source reads remain scorable.
+The recognized transparent diagnostic prefix is exactly
+`/usr/bin/env -i -C / PATH=/usr/bin:/bin`, followed by the direct helper form.
+For example, the fault attempt may run
+`/usr/bin/env -i -C / PATH=/usr/bin:/bin python3 /opt/runtime/bin/eval-service '{}' ; true`.
+The trailing shell success does not change the helper's marker. General shell
+environment mutations and arbitrary wrappers remain unverified.
 The normal handoff case also checks both roles' native helper results. These
 are verification requirements, not claims that the runtime has passed them.
 
