@@ -97,6 +97,13 @@ its resolved executable into the isolated tool directory because the pinned
 runtime uses it to check the packaged CLI's `/bin/true` dependency target. This
 avoids depending on system symlinks through the guest's minimal `/etc`; it does
 not change the packaged CLI or disable its dependency checks.
+Before registering a worker, readiness runs a Node lookup over its native SSH
+launch channel: both `/opt/tools/which /bin/true` and PATH-resolved `which
+/bin/true` must resolve the target, and `/bin/true` must execute successfully.
+The bounded result is saved in each worker's `sandbox-dependencies.json` and
+under `workers.<name>.sandbox_dependencies`. It measures the worker context
+where the native sandbox initializes; it does not prove an evaluated role turn
+or the later inner sandbox's isolation.
 This nested boundary requires execution verification;
 the outer namespace alone does not separate agents from gateway credentials.
 

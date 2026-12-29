@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 
-from guest import Guest
+from guest import BoundaryUnavailable, Guest
 from inside import pump
 
 
@@ -123,11 +123,39 @@ class Worker(Guest):
                     if digest != expected:
                         raise RuntimeError("worker_native_cli_digest_mismatch")
                     receipt["native_cli_sha256"] = digest
+                    receipt["sandbox_dependencies"] = self.dependency_readback()
                     return receipt
             except (RuntimeError, OSError):
                 # External daemon startup, not an agent or completion poll.
                 time.sleep(0.1)
         raise RuntimeError("disposable SSH worker unavailable")
+
+    def dependency_readback(self):
+        # The packaged sandbox starts its Node dependency checker on this SSH
+        # worker, before constructing the inner agent sandbox. Use the same
+        # inherited PATH and Node spawnSync lookup, without a model or credentials.
+        script = r'''
+const {spawnSync} = require('node:child_process');
+function lookup(command) {
+  const result = spawnSync(command, ['/bin/true'], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1000
+  });
+  return {exit_code: result.status,
+    resolved: result.stdout?.trim() === '/bin/true' ? '/bin/true' : null};
+}
+const target = spawnSync('/bin/true', [], {stdio: 'ignore', timeout: 1000});
+console.log(JSON.stringify({schema_version: 1,
+  context: 'ssh-worker-before-native-sandbox', target: '/bin/true',
+  staged_lookup: lookup('/opt/tools/which'), path_lookup: lookup('which'),
+  target_exit_code: target.status}));
+'''
+        receipt = json.loads(self.ssh(shlex.join(["node", "-e", script])))
+        (self.root / "sandbox-dependencies.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        expected = {"exit_code": 0, "resolved": "/bin/true"}
+        if (receipt.get("staged_lookup") != expected or receipt.get("path_lookup") != expected
+                or receipt.get("target_exit_code") != 0):
+            raise BoundaryUnavailable("worker_sandbox_dependency_lookup_failed")
+        return receipt
 
     def controller_endpoint(self):
         # Native registration provisions a host endpoint. Keep that trusted
