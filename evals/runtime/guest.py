@@ -60,8 +60,14 @@ class Guest:
         self.tools.mkdir()
         # Prepared user-space toolchains can live outside /usr in the pool guest.
         # Copy only the executables needed at runtime, never their host homes.
-        for tool in ("node", "bwrap"):
+        # sandbox-runtime's Node dependency check invokes `which`, even for
+        # the packaged CLI's absolute /bin/true lookup. Resolve and copy it:
+        # a system symlink may depend on /etc/alternatives, which this guest's
+        # deliberately minimal /etc does not expose.
+        for tool in ("node", "bwrap", "which"):
             source = shutil.which(tool)
+            if tool == "which" and not source:
+                raise BoundaryUnavailable("sandbox dependency lookup requires which")
             if source:
                 shutil.copy2(Path(source).resolve(), self.tools / tool)
         self.process = None

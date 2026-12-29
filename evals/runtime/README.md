@@ -92,7 +92,12 @@ instructions are separate files; each role's manifest grants only its own file.
 Handoff briefs contain the requesting agent's details, not recipient instructions. Gateway
 database/configuration and sibling session files are not granted. The prepared
 template must include the package's supported sandbox runtime dependency at
-`adapters/sandbox-runtime`. This nested boundary requires execution verification;
+`adapters/sandbox-runtime`. The allocation must supply `which`: the runner copies
+its resolved executable into the isolated tool directory because the pinned
+runtime uses it to check the packaged CLI's `/bin/true` dependency target. This
+avoids depending on system symlinks through the guest's minimal `/etc`; it does
+not change the packaged CLI or disable its dependency checks.
+This nested boundary requires execution verification;
 the outer namespace alone does not separate agents from gateway credentials.
 
 Before waking any evaluated role, the controller publishes ordinary gateway
