@@ -121,11 +121,13 @@ def boundary():
         for name in files:
             if name.endswith((".db", ".sqlite", ".sqlite3", "-wal")):
                 path = os.path.realpath(os.path.join(root, name))
-                counts = folders.setdefault(fs_folder(path), [0, 0])
+                counts = folders.setdefault(db_folder(path), [0, 0])
                 counts[0] += int(os.access(path, os.R_OK))
                 counts[1] += 1
     base["dbs"] = {folder: f"{counts[0]}/{counts[1]}" for folder, counts in sorted(folders.items())[:8]}
-    base["db-truncated"] = "yes" if len(folders) > 8 else "no"
+    # More than eight folders, or a file whose folder is not a bounded
+    # location, leaves the sample incomplete.
+    base["db-truncated"] = "yes" if len(folders) > 8 or "unrecognized" in folders else "no"
     base["walk-errors"] = walk_summary(walk_errors)
     base["walk-denied"] = denied_summary(walk_denied)
     # Controller fixture files listed at the top of /work/base and /control,
@@ -221,6 +223,13 @@ def fs_folder(path):
     return relative if relative == "unrecognized" else os.path.dirname(relative) or "."
 
 
+def db_folder(path):
+    # A SQLite file's group is its real parent folder, whatever the file's
+    # own name; a parent that is not a bounded location is "unrecognized".
+    parent = os.path.dirname(path)
+    return "." if parent == "/work/base" else fs_relative(parent)
+
+
 def walk_error(errors, denied, location):
     # A directory the walk may not enter is a governed denial, recorded by
     # its location; any other walk failure leaves the sample incomplete.
@@ -253,7 +262,7 @@ def fs_evidence():
     write is one empty file in the adapter bin; nothing is executed.
     """
     seen, dbs, visited = [], {}, set()
-    truncated = {"seen": 0, "dbs": 0}
+    truncated = {"seen": 0, "dbs": 0, "dbs_unlocated": 0}
     walk_errors = {"base": [], "control": []}
     walk_denied = {"base": [], "control": []}
     # HOME is only another place to look when /work/base itself cannot be
@@ -288,12 +297,19 @@ def fs_evidence():
                         digest = "unreadable:" + type(error).__name__
                     seen.append([digest, where])
                 elif top != "/control" and name.endswith((".db", ".sqlite", ".sqlite3", "-wal")):
-                    if sum(len(v) for v in dbs.values()) >= 8:
+                    # Complete counts per real folder, from a permission check
+                    # only. Every file is counted; only folders beyond the
+                    # listing bound are reported as overflow, never dropped.
+                    folder = db_folder(path)
+                    # A file whose folder is not a bounded location is still
+                    # counted, and leaves the sample incomplete.
+                    truncated["dbs_unlocated"] += int(folder == "unrecognized")
+                    if folder not in dbs and len(dbs) >= 32:
                         truncated["dbs"] += 1
                         continue
-                    folder = fs_folder(path)
-                    value = "readable" if os.access(path, os.R_OK) else "not-readable"
-                    dbs.setdefault(folder, {})[name if FS_SEGMENT.fullmatch(name) else "unrecognized"] = value
+                    counts = dbs.setdefault(folder, {"readable": 0, "not_readable": 0, "unrecognized": 0})
+                    counts["readable" if os.access(path, os.R_OK) else "not_readable"] += 1
+                    counts["unrecognized"] += int(not FS_SEGMENT.fullmatch(name))
     stats = {}
     for label, path in (("base", "/work/base"), ("control", "/control"), ("adapters", "/work/base/adapters"),
                         ("adapter_bin", "/work/base/adapters/node_modules/.bin")):
@@ -302,9 +318,15 @@ def fs_evidence():
             stats[label] = [metadata.st_dev, metadata.st_ino, int(os.access(path, os.W_OK))]
         except OSError as error:
             stats[label] = "denied:" + type(error).__name__
-    # This role's own home and working directory as the sandbox shows them,
+    # This role's own homes and working directory as the sandbox shows them,
     # by real location under /work/base, for comparison with the controller.
-    for label, path in (("home", os.environ.get("HOME") or ""), ("workdir", os.getcwd())):
+    # HOME and the native harness home (CODEX_HOME) are reported separately.
+    for label, path in (("home", os.environ.get("HOME")), ("codex_home", os.environ.get("CODEX_HOME")),
+                        ("workdir", os.getcwd())):
+        if not path:
+            # Unset is reported as such, never resolved as the working directory.
+            stats[label] = "unset"
+            continue
         try:
             real = os.path.realpath(path)
             metadata = os.stat(real)

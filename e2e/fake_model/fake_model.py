@@ -118,8 +118,12 @@ the request. The first matching rule wins; otherwise "default" applies.
                top-level script flag, true to log on each Responses request a
                typed summary: whether exec_command and write_stdin are
                advertised, whether each takes yield_time_ms, that parameter's
-               numeric schema bounds, and the requested and sent wait. No
-               schema text, outputs or session handles are logged.
+               numeric schema bounds, and the requested and sent wait. It
+               also logs the command route the reply used (exec_command,
+               code-mode exec, shell, or none) and the category of the
+               latest tool result in the request (running session, exited
+               with a code, or other). No schema text, outputs or session
+               handles are logged.
   then         used once the request carries the tool's result: answer with
                "then.text", followed by the tool output when "then.echo" is true.
 
@@ -142,6 +146,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -269,6 +274,45 @@ def tool_evidence(tools):
     return summary
 
 
+# The exec_command result framing: header lines before an "Output:" line
+# within the first twelve. Only an anchored header line counts, and only
+# when that delimiter is present; anything else, including the command's
+# own output, is "other".
+RUNNING_SESSION = re.compile(r"Process running with session ID \d{1,12}")
+EXITED = re.compile(r"Process exited with code (-?\d{1,3})")
+
+
+def result_category(req):
+    """The latest tool result's kind only: a still-running session, an exit
+    code in -255..255, or other. No output text or session handle is kept,
+    and nothing here raises."""
+    try:
+        if not req.tool_results:
+            return None
+        header, framed = [], False
+        for line in str(req.tool_results[-1]).splitlines()[:12]:
+            if line.strip() == "Output:":
+                framed = True
+                break
+            header.append(line.strip())
+        category = "other"
+        if not framed:
+            # Without the "Output:" delimiter nothing is known to be framing,
+            # so no line is read as an exit or session.
+            header = []
+        for line in header:
+            if RUNNING_SESSION.fullmatch(line):
+                category = "running_session"
+                break
+            match = EXITED.fullmatch(line)
+            if match and -255 <= int(match.group(1)) <= 255:
+                category = f"exited:{int(match.group(1))}"
+                break
+        return {"item": req.last_result_kind, "category": category}
+    except Exception:
+        return {"item": None, "category": "other"}
+
+
 class Request:
     """What a reply decision needs from one request, for either API."""
 
@@ -277,6 +321,8 @@ class Request:
         self.body = body
         self.model = body.get("model")
         self.nested_tools = []
+        self.command_route = None
+        self.last_result_kind = None
         getattr(self, "_" + api)(body)
 
     def _anthropic(self, body):
@@ -308,9 +354,11 @@ class Request:
             kind = item.get("type")
             if kind in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
                 results.append(stringify(item.get("output")))
+                self.last_result_kind = kind
             elif item.get("role") == "user" and kind in (None, "message"):
                 user_texts.append(text_of(item.get("content")))
                 results = []
+                self.last_result_kind = None
         # Tightbeam and codex add context messages as user items (for example
         # <environment_context>); the latest user item is the prompt.
         self.user_text = user_texts[-1] if user_texts else ""
@@ -449,7 +497,9 @@ class Handler(BaseHTTPRequestHandler):
             # Computed only for a script that opts in.
             rec.update(tool_evidence={**tool_evidence(req.body.get("tools")), "yield_requested": getattr(req, "yield_requested", None),
                                       "yield_sent": req.yield_time_ms
-                                      if isinstance(getattr(req, "yield_time_ms", None), int) else None})
+                                      if isinstance(getattr(req, "yield_time_ms", None), int) else None,
+                                      "command_route": req.command_route,
+                                      "last_result": result_category(req)})
         probes = self.script.get("probes") if req is not None else None
         if probes:
             text = req.all_text()
@@ -707,6 +757,7 @@ class Handler(BaseHTTPRequestHandler):
     def _shell_item(self, req, command, yield_ms=None):
         call_id = "call_" + uuid.uuid4().hex[:24]
         if "exec_command" in req.tool_names:
+            req.command_route = "exec_command"
             arguments = {"cmd": command}
             if yield_ms is not None:
                 req.yield_requested = int(yield_ms)
@@ -722,10 +773,12 @@ class Handler(BaseHTTPRequestHandler):
         if "exec" in req.nested_tools:
             # Code mode: the only command tool is `exec`, which takes JavaScript
             # that calls the nested tools.
+            req.command_route = "code_mode_exec"
             source = "const r = await tools.exec_command({cmd: %s});\ntext(JSON.stringify(r));" % json.dumps(command)
             return {"type": "custom_tool_call", "id": "ctc_" + call_id, "call_id": call_id, "name": "exec",
                     "input": source, "status": "completed"}
         if "shell" in req.tool_names:
+            req.command_route = "shell"
             return {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id, "name": "shell",
                     "arguments": json.dumps({"command": ["bash", "-lc", command]}), "status": "completed"}
         return None

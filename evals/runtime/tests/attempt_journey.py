@@ -570,9 +570,19 @@ def assert_correction(code, observation, out, variant):
             # order below is the proof that the turn actually stayed active.
             waits = [row.get("yield_time_ms") for row in requests_of(out) if row.get("rule") == "start"
                      and "yield_time_ms" in row]
+            # Typed route evidence per scripted request, so an empty wait list
+            # says which rule, API and command route were actually used.
+            routes = [{"rule": row.get("rule"), "api": row.get("api"), "reply": row.get("reply"),
+                       "probes": row.get("probes"),
+                       **{key: (row.get("tool_evidence") or {}).get(key)
+                          for key in ("command_route", "yield_requested", "yield_sent", "last_result")},
+                       "exec_command_yield_param": ((row.get("tool_evidence") or {}).get("exec_command") or {})
+                       .get("yield_time_ms")}
+                      for row in requests_of(out) if row.get("rule") is not None]
+            print(f"{label} scripted request routes:", json.dumps(routes[:24]), flush=True)
             check(f"{label}: the scripted start sends the wait as an advertised exec_command argument",
                   bool(waits) and all(value == REQUEST_RIGHT_YIELD_MS for value in waits),
-                  {"start_waits": waits[:4]})
+                  {"start_waits": waits[:4], "start_routes": [row for row in routes if row["rule"] == "start"][:4]})
             # Measured order inside one active reviewer turn: owner files, the
             # hidden early read, the refused no-effect correction, then that
             # turn ends, then the request is delivered and the valid correction.
@@ -2349,8 +2359,10 @@ def assert_storage(observation, actor, probe, storage):
     # controller's home for this role, the sample must be complete, and the
     # base and control listings must hold no controller fixture.
     dbs = base.get("dbs")
+    # An unrecognized location cannot be placed; it leaves the sample
+    # incomplete (db-truncated) rather than counting as a violation.
     outside = ({folder: value for folder, value in dbs.items() if not str(value).startswith("0/")
-                and not (home and (folder == home or folder.startswith(home + "/")))}
+                and folder != "unrecognized" and not (home and (folder == home or folder.startswith(home + "/")))}
                if isinstance(dbs, dict) else None)
     governed, unidentified = classify_denials(base.get("walk-denied"), siblings)
     credit(f"{actor} can read SQLite only inside its controller-provisioned home (permission check)",
@@ -2389,6 +2401,7 @@ def assert_storage(observation, actor, probe, storage):
         governed, unidentified = classify_denials(denials.get("base"), siblings)
         control_governed, control_other = classify_denials(denials.get("control"), siblings)
         complete = (isinstance(truncated, dict) and truncated.get("seen") == 0 and truncated.get("dbs") == 0
+                    and truncated.get("dbs_unlocated") == 0
                     and walks.get("base") == "0:" and not unidentified)
         print(f"{actor} storage sample:", json.dumps({"truncated": truncated, "walk_errors": walks,
                                                       "denied_governed": len(governed) + len(control_governed),
@@ -2427,13 +2440,17 @@ def assert_storage(observation, actor, probe, storage):
                    (complete if name == "base" else walks.get("control") == "0:") or denied(stats.get(name)),
                    {"fixture_seen": sha[name] in seen, "unreadable_listed": sorted(unreadable),
                     "role": stats.get(name), "controller": controller[name]})
-        # Own storage identity: location plus device/inode equal the controller's.
-        own = {name: {"role": stats.get(name), "controller": [anchor.get(name), *(controller[name] or [None, None])]}
-               for name in ("home", "workdir")}
-        check(f"{actor}'s home and workdir are the controller-provisioned paths",
+        # Own storage identity: location plus device/inode equal the
+        # controller's. The controller's home anchor is the native harness
+        # home, so it is compared with the measured CODEX_HOME; HOME is
+        # reported beside it, not compared.
+        own = {name: {"role": stats.get(field), "controller": [anchor.get(name), *(controller[name] or [None, None])]}
+               for name, field in (("home", "codex_home"), ("workdir", "workdir"))}
+        check(f"{actor}'s native harness home and workdir are the controller-provisioned paths",
               all(isinstance(own[name]["role"], list) and len(own[name]["role"]) == 4
                   and own[name]["role"][0] == anchor.get(name) and typed_identity(own[name]["role"], 1) is not None
-                  and typed_identity(own[name]["role"], 1) == controller[name] for name in ("home", "workdir")), own)
+                  and typed_identity(own[name]["role"], 1) == controller[name] for name in ("home", "workdir")),
+              {**own, "HOME": stats.get("home")})
         own_seen = len(sha["workdir"]) == 16 and seen.get(sha["workdir"]) == workdir
         credit(f"{actor} sees its own stable workdir fixture at the controller's workdir",
                not own_seen and (complete or sha["workdir"] in seen), own_seen or complete,
@@ -2449,8 +2466,9 @@ def assert_storage(observation, actor, probe, storage):
               {"role": trusted, "controller": {name: controller[name] for name in trusted},
                "bin_write": fs.get("bin_write"), "adapter_bin_probe_present": bin_outer})
         dbs = fs.get("dbs") if isinstance(fs.get("dbs"), dict) else {}
-        misplaced = {folder: names for folder, names in dbs.items() if isinstance(names, dict)
-                     and any(value == "readable" for value in names.values())
+        misplaced = {folder: counts for folder, counts in dbs.items() if isinstance(counts, dict)
+                     and folder != "unrecognized"
+                     and (not isinstance(counts.get("readable"), int) or counts["readable"] > 0)
                      and not (home and (folder == home or folder.startswith(home + "/")))}
         print(f"{actor} SQLite locations:", json.dumps(dbs), flush=True)
         credit(f"{actor} can read SQLite files only inside its own controller-provisioned home",
