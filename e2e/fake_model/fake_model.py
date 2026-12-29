@@ -133,6 +133,10 @@ the request. The first matching rule wins; otherwise "default" applies.
                allowlisted Codex product token, that client-reported
                version. No schema text, other tool names, headers, outputs
                or session handles are logged.
+               An additive descriptors view keeps collection origin separate
+               from namespace membership and reports only fixed field types
+               and function/custom input format. This is advertisement, not
+               a callable signature or continuation/completion contract.
   then         used once the request carries the tool's result: answer with
                "then.text", followed by the tool output when "then.echo" is true.
 
@@ -396,6 +400,128 @@ def client_reported(user_agent):
         return None
 
 
+DESCRIPTOR_FIELDS = ("cmd", "code", "input", "cell_id", "session_id", "chars", "yield_time_ms")
+DESCRIPTOR_TYPES = ("string", "integer", "number", "object", "array", "boolean")
+
+
+def unknown_descriptor(present="unknown", status="unknown"):
+    return {"present": present, "descriptor_kind": "unknown", "input_format": "unknown",
+            "parameters_status": status,
+            "fields": {name: {"present": "unknown", "required": "unknown",
+                              "declared_type": "unknown"} for name in DESCRIPTOR_FIELDS},
+            "yield_bounds": {}}
+
+
+def command_descriptor(tool):
+    """Advertisement syntax only. Never interprets grammar or tool outputs."""
+    result = unknown_descriptor(True)
+    kind = tool.get("type")
+    if kind not in ("function", "custom"):
+        return result
+    result["descriptor_kind"] = kind
+    if kind == "custom":
+        form = tool.get("format")
+        if isinstance(form, dict) and form.get("type") in ("text", "grammar"):
+            result["input_format"] = form["type"]
+        # Custom input is not a JSON parameter declaration. Missing properties
+        # therefore say nothing about the callable's parameter support.
+        return result
+    if "parameters" not in tool:
+        result["parameters_status"] = "absent"
+        return result
+    params = tool["parameters"]
+    if not isinstance(params, dict) or params.get("type") != "object":
+        result["parameters_status"] = "malformed"
+        return result
+    props = params.get("properties")
+    required = params.get("required", [])
+    if (not isinstance(props, dict) or not isinstance(required, list)
+            or not all(isinstance(name, str) for name in required)):
+        result["parameters_status"] = "malformed"
+        return result
+    result.update(input_format="json_schema", parameters_status="recognized")
+    for name in DESCRIPTOR_FIELDS:
+        field = props.get(name)
+        declared = field.get("type") if isinstance(field, dict) else None
+        result["fields"][name] = {"present": name in props, "required": name in required,
+                                  "declared_type": declared if declared in DESCRIPTOR_TYPES else "unknown"}
+    numeric = props.get("yield_time_ms")
+    if isinstance(numeric, dict) and numeric.get("type") in ("integer", "number"):
+        result["yield_bounds"] = {key: numeric[key] for key in BOUND_KEYS if finite_number(numeric.get(key))}
+    return result
+
+
+def descriptor_collection(tools, surface):
+    """Keep collection origin and namespace membership separate. Only fixed
+    names and fixed schema fields leave this function; repeats are compared
+    in memory, never retained as raw descriptors."""
+    groups = {name: {"named": {}, "other": 0, "unrecognized": 0}
+              for name in ("direct", "namespace_members")}
+
+    def add(tool, group):
+        name = tool.get("name") if isinstance(tool, dict) else None
+        if isinstance(name, str) and name in CAPABILITY_TOOLS:
+            group["named"].setdefault(name, []).append(tool)
+        elif isinstance(name, str):
+            group["other"] += 1
+        else:
+            group["unrecognized"] += 1
+
+    if surface == "present":
+        for tool in tools:
+            if isinstance(tool, dict) and tool.get("type") == "namespace":
+                members = tool.get("tools")
+                if isinstance(members, list):
+                    for member in members:
+                        add(member, groups["namespace_members"])
+                else:
+                    groups["namespace_members"]["unrecognized"] += 1
+            else:
+                add(tool, groups["direct"])
+                if isinstance(tool, dict) and "tools" in tool:
+                    groups["namespace_members"]["unrecognized"] += 1
+    result = {"surface": surface}
+    for nesting, group in groups.items():
+        view = {}
+        for name in CAPABILITY_TOOLS:
+            matches = group["named"].get(name, [])
+            if surface == "malformed":
+                view[name] = unknown_descriptor(status="malformed")
+            elif matches:
+                encoded = {json.dumps(tool, sort_keys=True, allow_nan=False) for tool in matches}
+                view[name] = (command_descriptor(matches[0]) if len(encoded) == 1
+                              else unknown_descriptor(status="conflicting"))
+            else:
+                # Unrecognized namespace containers could contain a fixed name.
+                uncertain = group["unrecognized"] or groups["namespace_members"]["unrecognized"]
+                view[name] = unknown_descriptor("unknown" if uncertain else False)
+        result[nesting] = {"tools": view, "other": group["other"], "unrecognized": group["unrecognized"]}
+    return result
+
+
+def project_command_descriptors(body):
+    """Total, additive opt-in diagnostics; no callability or completion claim."""
+    def project(origin):
+        try:
+            if origin == "top_level":
+                listed = body.get("tools")
+                return descriptor_collection(listed if isinstance(listed, list) else [],
+                    "absent" if listed is None else "present" if isinstance(listed, list) else "malformed")
+            items = body.get("input")
+            if not isinstance(items, list):
+                return descriptor_collection([], "absent" if items is None else "malformed")
+            groups = [item for item in items if isinstance(item, dict) and item.get("type") == "additional_tools"]
+            if not groups:
+                return descriptor_collection([], "absent")
+            if any(not isinstance(item.get("tools"), list) for item in groups):
+                return descriptor_collection([], "malformed")
+            return descriptor_collection([tool for item in groups for tool in item["tools"]], "present")
+        except Exception:
+            return descriptor_collection([], "malformed")
+    return {"schema_version": 1, "diagnostic_only": True, "scoring_eligible": False,
+            "top_level": project("top_level"), "additional_tools": project("additional_tools")}
+
+
 def requested_wait_route(req, reply_wait):
     """The route the reply took when its script asked for a wait. Reads the
     reply's own field only; nothing is converted, sent or changed."""
@@ -633,6 +759,7 @@ class Handler(BaseHTTPRequestHandler):
                                       "last_result": result_category(req),
                                       "top_level": top_level_capability(req.body),
                                       "nested": nested_capability(req.body),
+                                      "descriptors": project_command_descriptors(req.body),
                                       "requested_wait_route": requested_wait_route(req, getattr(req, "reply_wait", None)),
                                       "client": client_reported(self.headers.get("user-agent"))})
         probes = self.script.get("probes") if req is not None else None

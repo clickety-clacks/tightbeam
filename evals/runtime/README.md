@@ -4,6 +4,19 @@ This directory holds the on-demand eval controller. It is developer tooling,
 separate from installed gateway assets. The controller is not an agent tool and
 its inputs must stay outside the agent filesystem.
 
+For scripted Responses requests with `tool_evidence` enabled, additive descriptor
+diagnostics distinguish the advertised function/custom input format and fixed
+parameter types. They do not prove callability, wait bounds beyond explicit
+declarations, or continuation support. Existing capability views stay separate.
+After cleanup and teardown evidence, the controller may write
+`client-inventory.json` from fixed regular files in its copied adapter trees.
+Normal cleanup deletes those trees, so their inventory is unavailable; cleanup
+is not delayed or changed to obtain it. Declared package versions and file hashes
+never establish an actual launch. Engine resolution and launch binding remain
+unknown. The sidecar is diagnostic only, outside results retention and scoring;
+missing or unreadable diagnostics do not alter the attempt. No result-envelope
+or native completion inference is added.
+
 The shared schema is [the controller observation contract](../results/OBSERVATION.md).
 This runtime emits its terminal reasons, quiescence evidence and separate role
 participation fields; model/settings metadata does not contain session IDs.
