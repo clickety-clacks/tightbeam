@@ -23,6 +23,7 @@ from review_service import ReviewService
 from native_records import command_record
 from package_input import verify as verify_package
 from tool_evidence import ToolEvidence
+from filesystem_evidence import FilesystemEvidence
 
 
 def read(path):
@@ -51,6 +52,7 @@ def run(case_dir, version_path, mode, output):
     role_gateway = None
     review_service = None
     tool_evidence = None
+    filesystem_evidence = None
     try:
         packet, plan, version = read(Path(case_dir) / "packet.json"), read(Path(case_dir) / "events.json"), read(version_path)
         observation["case_id"] = packet["case_id"]
@@ -194,6 +196,8 @@ def run(case_dir, version_path, mode, output):
             gateway.command(["tune", "--session", actor["session"], "--model", roles[name]["model"],
                              "--as-process", "eval-controller"])
             workers[index].bootstrap(actor, role_gateway.bootstrap_note(name))
+        filesystem_evidence = FilesystemEvidence(workers, actors, output)
+        observation["role_filesystem"] = filesystem_evidence.before
         transport = role_gateway.snapshot()
         if transport["bound_roles"] != sorted(actors) or transport["failures"]:
             raise MissingResponse("role_gateway_admission_unverified")
@@ -315,6 +319,12 @@ def run(case_dir, version_path, mode, output):
                 tool_evidence.scan(name, "freeze")
             observation["native_tool_evidence"] = tool_evidence.snapshot()
             observation["missing_evidence"].extend(observation["native_tool_evidence"]["failures"])
+        if filesystem_evidence:
+            try:
+                observation["role_filesystem_final"] = filesystem_evidence.finish()
+            except Exception as error:
+                observation["missing_evidence"].append({"reason": "role_filesystem_readback_unavailable",
+                                                        "error_kind": type(error).__name__})
         for process in [*workers, guest]:
             if process is not None:
                 process.retain_startup_failure = observation["setup_status"] != "ready"

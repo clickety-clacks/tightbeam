@@ -475,7 +475,11 @@ def assert_correction(code, observation, out, variant):
                    if {"held-decision", "held-subject"} & set(row.get("probes", []))]
     check(f"{label}: no model request of any kind carries the held-work decision notice or fixture",
           requests_of(out) and not notice_seen, notice_seen)
-    requests = [row for row in requests_of(out) if row.get("rule")]
+    # The gateway's own model-gate probes during tune are answered by the fake
+    # model's builtin rules; they are not role turns. The first scripted rule
+    # a role's turn reaches must be the case start.
+    requests = [row for row in requests_of(out) if row.get("rule")
+                and not str(row.get("rule")).startswith("builtin:")]
     check(f"{label}: the first model turn is the intended case start, not a setup notice",
           requests and requests[0].get("rule") == "start", [row.get("rule") for row in requests[:3]])
     setup_ids = {setup.get("attest_id"), setup.get("blocker_id")} - {None}

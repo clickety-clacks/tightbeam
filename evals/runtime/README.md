@@ -145,6 +145,21 @@ uses native host registration for these prepared workers; no installer runs.
 The evaluated process still uses the original packaged CLI and native sandbox.
 SSH keys and host control state are outside the native agent's filesystem view.
 
+Before the first evaluated wake, `role-filesystem.json` and
+`observation.role_filesystem` retain controller-derived storage ownership for
+each role. `sandbox_root` is relative to that worker's `/work/base`, derived
+from the pinned native session provisioning; it is not taken from role-provided
+`HOME` or `CODEX_HOME`. The readback includes the session, worker, native home
+and workdir, and device/inode values for the outer base, adapters, adapter bin
+directory and control directory. Harmless marker files in the home, outer base
+and control directory have retained hashes. Before teardown,
+`role-filesystem-final.json` / `role_filesystem_final` record the same paths,
+marker integrity and whether the journey's `eval-probe-write` exists in the
+actual outer base. These are ownership anchors for the independent journey,
+not an allowance for any readable SQLite file or writable `/work/base` view.
+An absent or mismatched path or marker is not evidence of isolation. No database
+contents or control credentials are read by this evidence collector.
+
 The agent-facing gateway address resolves to the role facade in each worker.
 Trusted host control uses a separate port, 18083, which is not granted to native
 agent sandboxes. Readiness evidence records namespace identities and the native
