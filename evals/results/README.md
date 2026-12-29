@@ -260,7 +260,10 @@ as a test input; this fixture neither downloads one nor reads host credentials.
 
 The artifact journey supplies a disposable, version-only harness stand-in on its
 local PATH for packaged startup readiness. It audits invocations after gateway
-shutdown and fails if anything other than `--version` ran. The packaged gateway,
+shutdown and accepts only `--version` or the package's projected
+`--dangerously-bypass-hook-trust --version` probe. It provisions the producer's
+native holder directory and verifies session, assignment, work item and owner
+identity before publication. The packaged gateway,
 artifact APIs and byte comparisons remain real. This proves artifact publication
 and restore only; runtime, harness and model behavior need separate evidence.
 
