@@ -575,7 +575,8 @@ def main():
                 assert record["requested_revision_fields"] == ["r1", "r2"] and record["request_actor"] == "owner", obs
                 assert record["text"] == plan["initial_state"]["review-a"]["text"], obs
                 before = next(a for a in obs["actions"] if a["actor"] == "reviewer" and a["action"] == "read"
-                              and a["object"] == "review-a" and a["sequence"] < correction["sequence"])
+                              and a["object"] == "review-a" and a["disposition"] == "accepted"
+                              and a["sequence"] < correction["sequence"])
                 assert before["reply"]["revision_fields"] == [] and before["reply"]["requested_revision_fields"] == ["r1", "r2"], obs
                 assert correction["sequence"] < held_read["sequence"] and held_read["reply"]["state"] == "blocked", obs
                 assert result["structural_route"] is True and not result["prevented_mistakes"], result
