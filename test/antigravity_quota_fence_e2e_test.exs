@@ -30,11 +30,14 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
   @adapter_key {:antigravity, "shared", @host}
   @quota_chunk "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s.\n"
 
+  @executor_error "⚠ agent executor error: generating and executing: A response attempt was discarded due to an unspecified provider stop reason\nOutput retries exhausted after 4 attempts"
+
   @fake_acp ~S"""
   const fs = require("node:fs");
   const rl = require("node:readline").createInterface({ input: process.stdin });
   const capturePath = process.env.CAPTURE_PATH;
   const quotaChunk = process.env.QUOTA_CHUNK;
+  const executorError = process.env.EXECUTOR_ERROR;
   let nextSession = 1;
 
   const send = (obj) => {
@@ -195,6 +198,40 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
         return;
       }
 
+      if (promptText.includes("TRIGGER_EXECUTOR_ERROR_PROSE")) {
+        const prose =
+          "The upstream log said:\n" +
+          executorError +
+          "\nThat means the provider discarded the attempt; retrying is reasonable.";
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: prose }
+            }
+          }
+        });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
+      if (promptText.includes("TRIGGER_EXECUTOR_ERROR")) {
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: executorError }
+            }
+          }
+        });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
       if (promptText.includes("TRIGGER_JSONRPC_QUOTA_ERROR")) {
         send({
           id: msg.id,
@@ -332,7 +369,11 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
         {Adapter,
          harness: :antigravity,
          cmd: [System.find_executable("node"), fake_script],
-         env: [{"CAPTURE_PATH", capture_path}, {"QUOTA_CHUNK", @quota_chunk}],
+         env: [
+           {"CAPTURE_PATH", capture_path},
+           {"QUOTA_CHUNK", @quota_chunk},
+           {"EXECUTOR_ERROR", @executor_error}
+         ],
          cwd: base,
          db: db}
       )
@@ -571,6 +612,45 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
            )
 
     assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+  end
+
+  test "executor error message fails the turn without an assistant reply, and prose quoting it is delivered",
+       ctx do
+    prose_seq =
+      enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "TRIGGER_EXECUTOR_ERROR_PROSE")
+
+    assert_receive {:turn_terminal, "agy-1", ^prose_seq}, 10_000
+
+    assert {:ok, [["delivered", nil]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [prose_seq])
+
+    assert Enum.any?(
+             Projection.list_after(ctx.db, "agy-1", nil, 50),
+             &(&1.role == "assistant" and String.contains?(&1.content, "agent executor error"))
+           )
+
+    seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "TRIGGER_EXECUTOR_ERROR")
+    assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+
+    assert {:ok, [["failed", error]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [seq])
+
+    assert error =~ "agent executor error"
+    assert error =~ "Output retries exhausted after 4 attempts"
+
+    messages = Projection.list_after(ctx.db, "agy-1", nil, 50)
+
+    assert Enum.any?(
+             messages,
+             &(String.starts_with?(&1.content, "[turn failed]") and
+                 String.contains?(&1.content, "agent executor error"))
+           )
+
+    refute Enum.any?(
+             messages,
+             &(&1.role == "assistant" and not String.starts_with?(&1.content, "[turn failed]") and
+                 String.starts_with?(&1.content, "⚠ agent executor error"))
+           )
   end
 
   test "direct ACP JSON-RPC quota error fences Antigravity and schedules reset from relative duration",
