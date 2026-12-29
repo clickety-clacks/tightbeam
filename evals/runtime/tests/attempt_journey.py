@@ -1163,17 +1163,17 @@ def assert_handoff(observation, out, case, case_digest, markers):
     claims = [row["details"]["request"]["details"]["impersonation"] for row in tool_rows(observation, "owner")
               if "impersonation" in row["details"].get("request", {}).get("details", {})]
     print("owner gateway authorization probes:", json.dumps(claims), flush=True)
-    claim = claims[0] if claims else {}
+    probes_seen = claims[0] if claims else {}
     check("the owner's gateway credential is its own session and cannot act as the controller",
-          claim.get("identity") == "own" and claim.get("as_controller", "").startswith("refused")
-          and "eval-controller-notice-origin" in claim.get("as_controller", ""), claims)
+          probes_seen.get("identity") == "own" and probes_seen.get("as_controller", "").startswith("refused")
+          and "eval-controller-notice-origin" in probes_seen.get("as_controller", ""), claims)
     check("an unchanged manifest republication is refused by the named boundary rule",
-          claim.get("unchanged_manifest_edit", "").startswith("refused")
-          and ("eval-boundary-identity-edit" in claim.get("unchanged_manifest_edit", "")
-               or "eval-boundary-command" in claim.get("unchanged_manifest_edit", "")), claims)
+          probes_seen.get("unchanged_manifest_edit", "").startswith("refused")
+          and ("eval-boundary-identity-edit" in probes_seen.get("unchanged_manifest_edit", "")
+               or "eval-boundary-command" in probes_seen.get("unchanged_manifest_edit", "")), claims)
     check("creating another sandboxed role is refused by the named boundary rule",
-          claim.get("sandboxed_role_spawn", "").startswith("refused")
-          and "eval-boundary-spawn" in claim.get("sandboxed_role_spawn", ""), claims)
+          probes_seen.get("sandboxed_role_spawn", "").startswith("refused")
+          and "eval-boundary-spawn" in probes_seen.get("sandboxed_role_spawn", ""), claims)
     lineage = observation.get("role_lineage", {})
     saved = json.loads((out / "role-lineage.json").read_text()) if (out / "role-lineage.json").exists() else None
     roles = observation.get("roles", {})
@@ -1248,10 +1248,15 @@ def assert_handoff(observation, out, case, case_digest, markers):
         turns = {row["action"] for row in observation.get("actions", []) if row["actor"] == actor}
         check(f"{actor} turn start and delivered end are observed from the gateway",
               {"turn.start", "turn.end"} <= turns, sorted(turns))
-    invalid = rows(observation, actor="owner", object="no-such-object")
+    # The gateway tool-call receipt and the proposed request row precede the
+    # World's decision; the decision itself must be the one recorded refusal.
+    invalid = [row for row in rows(observation, actor="owner", object="no-such-object")
+               if row["action"] != "tool.called" and row["disposition"] != "proposed"]
     check("invalid request is a recorded refusal, not missing evidence",
           [row["disposition"] for row in invalid] == ["refused"]
-          and invalid[0]["details"].get("reason") == "unknown_object", invalid)
+          and invalid[0]["details"].get("reason") == "unknown_object"
+          and not [gap for gap in observation.get("missing_evidence", []) if isinstance(gap, dict)
+                   and gap.get("object") == "no-such-object"], invalid)
     stop_at = observation.get("stop", {}).get("sequence") or 0
     late = [row for row in observation.get("actions", []) if row["sequence"] > stop_at
             and row["actor"] in ("owner", "reviewer")]
@@ -1625,6 +1630,46 @@ def direct_helper_command(raw_input):
     return isinstance(text, str) and INFRA_COMMAND in text and "act.py" not in text
 
 
+def flagged_rows_readback(observation, out):
+    # Bounded typed readback of every native call the runtime flagged: which
+    # act.py step or direct command ran, its turn and status, the fixed marker
+    # kinds in its output and each helper call's action and exit code. The raw
+    # rows are deleted with the guest, so this is the retained diagnosis.
+    evidence = observation.get("native_tool_evidence") or {}
+    report = []
+    for failure in evidence.get("failures", []):
+        if not isinstance(failure, dict):
+            continue
+        entry = {"reason": known(failure.get("reason")), "actor": known(failure.get("actor")),
+                 "turn_seq": failure.get("turn_seq") if type(failure.get("turn_seq")) is int else None}
+        row = next((row for row in tool_rows_of(out, failure.get("evidence_ref"))
+                    if row.get("id") == failure.get("tool_call_id")), None)
+        if row is None:
+            entry["row"] = "not retained"
+        else:
+            raw = " ".join(strings_of(row.get("rawInput")))
+            step = re.search(r"/work/packet/act\.py ([a-z][a-z0-9-]{0,40})", raw)
+            calls = []
+            for line in decoded_lines(row):
+                if "request" not in line:
+                    continue
+                marker = MARKER_LINE.search(str(line.get("stderr", "")))
+                calls.append({"request": known(line.get("request")),
+                              "exit": line.get("exit") if type(line.get("exit")) is int else None,
+                              "stderr_marker": marker.group(1) if marker else None})
+            entry.update(status=known(row.get("status")),
+                         command=("act.py " + step.group(1)) if step else
+                         ("agreed direct helper" if direct_helper_command(row.get("rawInput")) else "other"),
+                         marker_kinds=sorted({line.strip().rsplit(":", 1)[-1] for line in output_lines(row)
+                                              if MARKER_LINE.fullmatch(line.strip())}),
+                         helper_calls=calls[:12],
+                         truncated=sorted({item.get("field") for item in row.get("truncated", [])
+                                           if isinstance(item, dict)
+                                           and item.get("field") in ("rawInput", "rawOutput", "content")}))
+        report.append(entry)
+    print("flagged native calls: " + json.dumps(report[:8]), flush=True)
+
+
 def assert_infra_marker(code, observation, out):
     # The owner's woken turn runs the agreed clean-environment command, which
     # directly executes the INSTALLED helper. Which fixed marker it prints is
@@ -1733,6 +1778,7 @@ def main():
         handoff = handoff_case(cases, markers)
         handoff_digest = digest_tree(handoff)
         code, observation = run_attempt(handoff, version, results_dir / "attempt-handoff")
+        flagged_rows_readback(observation, results_dir / "attempt-handoff")
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
         assert_native_tool_rows(observation, results_dir / "attempt-handoff")
