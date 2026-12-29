@@ -11,6 +11,8 @@ import secrets
 import shutil
 import subprocess
 
+from diagnostics import retain_adapter_stderr
+
 
 class BoundaryUnavailable(Exception):
     pass
@@ -52,7 +54,7 @@ class Guest:
         self.base.mkdir(parents=True)
         self.runtime_dir = self.root / "runtime"
         (self.runtime_dir / "bin").mkdir(parents=True)
-        for relative in ("inside.py", "worker_inside.py", "bin/eval-service"):
+        for relative in ("inside.py", "worker_inside.py", "bin/eval-service", "native_records.py"):
             shutil.copy2(runtime_source / relative, self.runtime_dir / relative)
         self.tools = self.root / "tools"
         self.tools.mkdir()
@@ -64,6 +66,7 @@ class Guest:
                 shutil.copy2(Path(source).resolve(), self.tools / tool)
         self.process = None
         self.log = None
+        self.retain_startup_failure = False
         if not (self.package / "bin/tightbeam-gateway").is_file():
             raise ValueError("runtime.package must be an extracted gateway package")
         # Copy only prepared adapter code, never a template's homes or database.
@@ -165,3 +168,5 @@ supports_websockets = false
                 self.process.wait()
         if self.log:
             self.log.close()
+        if self.retain_startup_failure:
+            retain_adapter_stderr(self.base, self.root / "adapter-startup.log", self.cli_token)

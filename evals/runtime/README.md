@@ -363,6 +363,15 @@ checks are labeled `not exercised`, the setup reason is retained in `summary.jso
 and the journey exits nonzero. This request witness does not prove a completed
 agent turn or a successful tool call.
 
+On a setup failure, the controller retains bounded, redacted tails of native
+adapter stderr in `guest/adapter-startup.log` or the corresponding worker
+directory before removing disposable state. It reads only adapter stderr files,
+not gateway descriptors or session homes. The journey prints the first failed
+attempt's redacted startup logs and recent command results into its retained
+output. These diagnostics are separate from scored actions. A native
+`adapter_unavailable: noproc` response alone identifies a dead adapter, not the
+reason it exited; it does not justify bypassing native placement or sandboxing.
+
 ## Disposable review correction
 
 `review_service.py` supplies an explicitly labeled local review-service stand-in.

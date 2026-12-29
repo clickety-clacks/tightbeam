@@ -297,6 +297,9 @@ def run(case_dir, version_path, mode, output):
                 watcher.close()
             except Exception as error:
                 observation["cleanup_evidence"].append({"reason": "watcher_cleanup_failed", "detail": str(error)})
+        for process in [*workers, guest]:
+            if process is not None:
+                process.retain_startup_failure = observation["setup_status"] != "ready"
         for component in (world, service, *workers, guest, role_gateway, gateway, inference):
             if component is None:
                 continue

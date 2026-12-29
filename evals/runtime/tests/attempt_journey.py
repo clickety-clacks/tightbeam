@@ -684,6 +684,31 @@ def model_script(path, markers):
     })
 
 
+SECRET_TEXT = re.compile(r"(tbc_eval_control_[A-Za-z0-9_-]+|\btb[a-z]*_[A-Za-z0-9_-]{16,}|Bearer\s+\S+"
+                         r"|(?i:\"[a-z_]*(?:token|secret|password|credential|auth)[a-z_]*\"\s*:\s*\"[^\"]*\"))")
+
+
+def setup_diagnostics(out, limit=6000):
+    # The guest work directory is deleted at VM teardown, so the first setup
+    # failure's startup logs are copied, redacted, into the retained serial log.
+    # Process output and command shapes only; credential-like values are masked.
+    paths = sorted({*out.glob("guest/*.log"), *out.glob("worker-*/*.log"), *out.glob("worker-*/*/*.log"),
+                    *out.glob("*.log"), out / "gateway-commands.json"})
+    for path in paths:
+        if not path.is_file():
+            continue
+        text = path.read_text(errors="replace")
+        if path.name == "gateway-commands.json":
+            try:
+                calls = json.loads(text)
+                text = "\n".join(json.dumps(call, default=str) for call in calls[-12:])
+            except ValueError:
+                pass
+        text = SECRET_TEXT.sub("<redacted>", text[-limit:])
+        print(f"setup diagnostic {path.relative_to(out)} (last {limit} chars, redacted):", flush=True)
+        print(text, flush=True)
+
+
 def run_attempt(case, version, out, expect_setup=True):
     global CURRENT_SETUP_GAP
     started = time.monotonic()
@@ -703,6 +728,8 @@ def run_attempt(case, version, out, expect_setup=True):
                "stop": (observation.get("stop") or {}).get("reason"), "missing": observation.get("missing_evidence")}
         SETUP_GAPS.append(gap)
         print("SETUP NOT REACHED (stop before model):", json.dumps(gap, default=str)[:1500], flush=True)
+        if len(SETUP_GAPS) == 1:
+            setup_diagnostics(out)
     return result.returncode, observation
 
 
