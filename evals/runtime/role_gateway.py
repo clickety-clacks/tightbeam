@@ -139,6 +139,7 @@ class RoleGateway:
         self.closure_requests = []
         self.closure_request_digests = {}
         self.closure_unavailable = False
+        self.correlation_unavailable = False
         self.on_refusal = None
         self.failures = []
         self.bindings = {}
@@ -267,9 +268,13 @@ class RoleGateway:
                         receipt = boundary.closed_request(name, self.command, self.path,
                             self.headers.get_all("Authorization", []),
                             self.headers.get_all("x-tightbeam-cli-version", []))
-                        boundary.closed_identity(receipt, self.headers.get_all("x-tightbeam-request-id", []))
                     except Exception:
                         boundary.closure_unavailable = True
+                    if receipt is not None:
+                        try:
+                            boundary.closed_identity(receipt, self.headers.get_all("x-tightbeam-request-id", []))
+                        except Exception:
+                            boundary.correlation_unavailable = True
                     sent = False
                     try:
                         self.respond(410, {"error": {"code": "eval_boundary_closed", "message": "attempt is frozen"}})
@@ -451,7 +456,8 @@ class RoleGateway:
     def correlation_snapshot(self):
         # Kept in controller memory; raw headers and digests are not published.
         with self.condition:
-            return {"stop_sequence": self.closure_stop_sequence, "unavailable": self.closure_unavailable,
+            return {"stop_sequence": self.closure_stop_sequence,
+                    "unavailable": self.closure_unavailable or self.correlation_unavailable,
                     "requests": [{**row, "request_digest": self.closure_request_digests.get(row["sequence"])}
                                  for row in self.closure_requests]}
 
