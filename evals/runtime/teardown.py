@@ -203,6 +203,7 @@ class NamespaceWitness:
                 if fd is not None:
                     self.close_descriptor(fd)
                     setattr(self, name, None)
+            self.data['finished_ns'] = time.monotonic_ns()
 
     def receipt(self):
         value = deepcopy(self.data)
