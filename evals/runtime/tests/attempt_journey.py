@@ -821,34 +821,41 @@ def assert_startup_retention(out):
 
 def diagnostics_canary(scratch):
     # Synthetic canary: the runtime's own retention helper must keep the
-    # visible adapter line, redact every planted value, drop a partial first
-    # line and read only adapter stderr files.
+    # visible adapter line, redact every planted value (including a token
+    # whose name straddles the tail cutoff, which only redact-before-cut
+    # catches) and read only adapter stderr files.
     spec = importlib.util.spec_from_file_location("eval_diagnostics_canary", RUNTIME / "diagnostics.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     base = scratch / "diagnostics-canary"
     base.mkdir()
     control = "tbc_eval_control_" + secrets.token_urlsafe(24)
-    planted = {"partial": "canary-partial-" + secrets.token_hex(8), "env": "tbcanary_" + secrets.token_hex(12),
+    planted = {"boundary": "canary-boundary-" + secrets.token_hex(8), "env": "tbcanary_" + secrets.token_hex(12),
                "json": "canary-json-" + secrets.token_hex(8), "bearer": "canary-bearer-" + secrets.token_hex(8)}
-    lines = ["x" * 7000 + " " + planted["partial"],
-             "TIGHTBEAM_TOKEN=" + planted["env"],
-             '{"api_key": "' + planted["json"] + '"}',
-             "Authorization: Bearer " + planted["bearer"],
-             "control " + control,
-             "adapter canary visible line"]
-    (base / "adapter-canary.stderr.log").write_text("\n".join(lines) + "\n")
+    tail = ["TIGHTBEAM_TOKEN=" + planted["env"],
+            '{"api_key": "' + planted["json"] + '"}',
+            "Authorization: Bearer " + planted["bearer"],
+            "control " + control,
+            "adapter canary visible line"]
+    after = "\n" + "\n".join(tail) + "\n"
+    # Pad so a 6000-character cut taken before redaction would start inside
+    # "ADAPTER_SESSION_TOK", leaving "EN=<value>" that no redaction rule matches.
+    boundary = "ADAPTER_SESSION_TOKEN=" + planted["boundary"]
+    filler = "y" * max(0, 6000 - len(after) - len(boundary) + 18)
+    text = "x" * 200 + "\n" + boundary + "\n" + filler + after
+    (base / "adapter-canary.stderr.log").write_text(text)
     (base / "descriptor.json").write_text('{"canary": "descriptor-not-read"}')
     destination = scratch / "diagnostics-canary.log"
     count = module.retain_adapter_stderr(base, destination, control)
-    text = destination.read_text() if destination.is_file() else ""
+    retained = destination.read_text() if destination.is_file() else ""
     check("the runtime's startup retention keeps adapter stderr and redacts every planted canary",
-          count == 1 and "adapter canary visible line" in text and "<redacted>" in text
-          and not any(value in text for value in planted.values()) and control not in text
-          and "descriptor-not-read" not in text,
-          {"count": count, "visible": "adapter canary visible line" in text,
-           "leaked": sorted(name for name, value in planted.items() if value in text),
-           "control_leaked": control in text, "descriptor_read": "descriptor-not-read" in text}, independent=True)
+          count == 1 and "adapter canary visible line" in retained and "<redacted>" in retained
+          and not any(value in retained for value in planted.values()) and control not in retained
+          and "descriptor-not-read" not in retained,
+          {"count": count, "visible": "adapter canary visible line" in retained,
+           "leaked": sorted(name for name, value in planted.items() if value in retained),
+           "control_leaked": control in retained, "descriptor_read": "descriptor-not-read" in retained},
+          independent=True)
 
 
 def run_attempt(case, version, out, expect_setup=True):
