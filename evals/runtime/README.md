@@ -443,6 +443,8 @@ carrier's prompt, with its header wake ID matching that turn in the same session
 The existing transport, callback, generation and action-prefix fences still apply.
 
 The controller writes `teardown-witness.json` separately from case scoring.
+Its `sample_id` binds the receipt to that attempt directory. A typed top-level
+reason accompanies `succeeded` or `unverified`.
 Every planned worker and gateway gets a component entry, including partial
 startup. A started component needs its owned launcher return and a pollable
 exit from the live, identity-checked namespace-init pidfd; the binding includes
@@ -454,6 +456,12 @@ failure state; an interrupted launch is unverified. Process end and cleanup are
 separate facts. Any unknown makes this witness unverified without changing the
 case outcome. The isolated journey must still validate actual descendant
 lifetime on the allocation's kernel, including partial-start and negative cases.
+Optional pipe setup failures preserve the original native launch argv. Info-fd
+reads are non-blocking observations during readiness and once before termination;
+a complete JSON object is sufficient, without waiting for EOF. Missing or late
+info cannot spend the native readiness budget. Receipt publication is atomic;
+witness-only I/O failures are reported in `teardown_evidence`, separately from
+genuine process or private-state cleanup errors.
 The launch receipt identifies the direct bwrap argv0 and required
 `--die-with-parent` mode. Unverified binding/exit receipts use categorical reasons
 such as `no_binding`, `pidfd_unsupported`, `metadata_denied`, `partial_start`,

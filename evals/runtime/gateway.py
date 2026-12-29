@@ -67,12 +67,15 @@ class LocalGateway:
             conn.close()
 
     def ready(self, seconds):
-        deadline = min(self.guest.boot_deadline, time.monotonic() + seconds)
+        deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
+            self.guest.witness.bind(self.guest.process)
             if self.guest.process.poll() is not None:
                 raise RuntimeError("isolated gateway exited during boot; see gateway.log")
             try:
-                return self.http("GET", "/version")
+                value = self.http("GET", "/version")
+                self.guest.witness.bind(self.guest.process)
+                return value
             except (OSError, ValueError, http.client.HTTPException):
                 # External process startup has no ready notification before HTTP binds.
                 time.sleep(0.1)

@@ -111,8 +111,9 @@ class Worker(Guest):
         return result.stdout
 
     def ready(self, seconds):
-        deadline = min(self.boot_deadline, time.monotonic() + seconds)
+        deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
+            self.witness.bind(self.process)
             if self.process.poll() is not None:
                 raise RuntimeError("disposable SSH worker exited during boot")
             try:
@@ -124,6 +125,7 @@ class Worker(Guest):
                         raise RuntimeError("worker_native_cli_digest_mismatch")
                     receipt["native_cli_sha256"] = digest
                     receipt["sandbox_dependencies"] = self.dependency_readback()
+                    self.witness.bind(self.process)
                     return receipt
             except (RuntimeError, OSError):
                 # External daemon startup, not an agent or completion poll.

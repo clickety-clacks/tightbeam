@@ -156,8 +156,7 @@ supports_websockets = false
             args += ["--setenv", key, value]
         return args + ["/usr/bin/python3", "/opt/runtime/inside.py"]
 
-    def start(self, seconds=180):
-        self.boot_deadline = time.monotonic() + seconds
+    def start(self):
         self.log = (self.root / "gateway.log").open("wb")
         inherited = ()
         try:
@@ -176,12 +175,15 @@ supports_websockets = false
             raise
         finally:
             for fd in inherited:
-                os.close(fd)
+                self.witness.close_descriptor(fd)
         # Failure to observe the binding affects only the results custody leg.
-        self.witness.bind(self.process, self.boot_deadline)
+        self.witness.bind(self.process)
 
     def close(self):
         deadline = time.monotonic() + 15
+        # A late info record may still be bound, but only before termination.
+        self.witness.bind(self.process)
+        self.witness.stop_binding()
         try:
             if self.process and self.process.poll() is None:
                 self.process.terminate()

@@ -120,10 +120,10 @@ def run(case_dir, version_path, mode, output):
             [{"name": worker.name, "port": 22022 + worker.index} for worker in workers]))
         observation["workers"] = {}
         for worker in workers:
-            worker.start(runtime.get("boot_seconds", 180))
+            worker.start()
             observation["workers"][worker.name] = worker.ready(runtime.get("boot_seconds", 180))
         (output / "worker-readiness.json").write_text(json.dumps(observation["workers"], indent=2) + "\n")
-        guest.start(runtime.get("boot_seconds", 180))
+        guest.start()
         gateway = LocalGateway(guest, runtime["package"], output)
         observation["gateway"] = gateway.ready(runtime.get("boot_seconds", 180))
         namespaces = [entry["network_namespace"] for entry in observation["workers"].values()]
@@ -397,8 +397,8 @@ def run(case_dir, version_path, mode, output):
             output.mkdir(parents=True, exist_ok=True)
             write_teardown_receipt(output, teardown_components, not observation["cleanup_evidence"])
         except Exception as error:
-            observation["cleanup_evidence"].append({"reason": "teardown_witness_unavailable",
-                                                     "error_kind": type(error).__name__})
+            observation["teardown_evidence"] = {"status": "unverified", "reason": "witness_io_unavailable",
+                                                 "error_kind": type(error).__name__}
         compatibility = output / "inference-compatibility.jsonl"
         if compatibility.exists():
             try:

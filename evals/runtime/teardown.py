@@ -31,6 +31,8 @@ class NamespaceWitness:
     def __init__(self, component):
         self.controller_pid = os.getpid()
         self.info_fd = self.pidfd = None
+        self.info_buffer = b''
+        self.binding_closed = False
         self.process = None
         self.data = {'component': component, 'scope': 'owned_bwrap_pid_namespace',
                      'launch': 'not_invoked', 'mode': 'default_pid1',
@@ -42,6 +44,21 @@ class NamespaceWitness:
         self.data['namespace_init'].update(status='unverified', reason=reason)
         if error is not None:
             self.data['namespace_init']['error_kind'] = type(error).__name__
+
+    def close_descriptor(self, fd):
+        try:
+            os.close(fd)
+        except OSError as error:
+            self.data['witness_io_error'] = {'error_kind': type(error).__name__}
+            self.unavailable('witness_io_unavailable', error)
+
+    def stop_binding(self):
+        """No new identity binding is permitted after termination begins."""
+        self.binding_closed = True
+        if self.info_fd is not None:
+            self.close_descriptor(self.info_fd)
+            self.info_fd = None
+        self.info_buffer = b''
 
     def prepare(self, command):
         # This is evidence eligibility, not a replacement launch policy.
@@ -55,7 +72,17 @@ class NamespaceWitness:
         if not eligible:
             self.unavailable('unsupported_namespace_launch')
             return command, ()
-        self.info_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+        write_fd = None
+        try:
+            self.info_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+            os.set_blocking(self.info_fd, False)
+        except OSError as error:
+            self.unavailable('no_binding', error)
+            self.stop_binding()
+            if write_fd is not None:
+                self.close_descriptor(write_fd)
+            # Optional observation cannot prevent the ordinary native launch.
+            return command, ()
         return [command[0], '--info-fd', str(write_fd), *command[1:]], (write_fd,)
 
     def calling(self):
@@ -67,9 +94,19 @@ class NamespaceWitness:
         self.data['launch'] = 'spawn_failed_clean' if isinstance(error, OSError) else 'uncertain'
         self.data['launch_error_kind'] = type(error).__name__
 
-    def bind(self, process, deadline):
-        self.process = process
-        self.data['launch'] = 'started'
+    def bind(self, process):
+        """Read only currently available info; never wait on native readiness."""
+        if process is None:
+            return
+        if self.process is None:
+            self.process = process
+            self.data['launch'] = 'started'
+        if process is not self.process:
+            self.unavailable('identity_mismatch')
+            self.stop_binding()
+            return
+        if self.binding_closed or self.pidfd is not None or self.info_fd is None:
+            return
         fd = None
         phase = 'identity'
         try:
@@ -78,16 +115,21 @@ class NamespaceWitness:
             outer_before = identity(process.pid)
             if outer_before['parent'] != self.controller_pid or process.poll() is not None:
                 raise WitnessUnavailable('partial_start')
-            chunks = []
-            while True:
-                remaining = max(0, deadline - time.monotonic())
-                if not select.select([self.info_fd], [], [], remaining)[0]:
-                    raise TimeoutError('namespace_info_unavailable')
+            try:
                 chunk = os.read(self.info_fd, 4096)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            reported = json.loads(b''.join(chunks))
+            except BlockingIOError:
+                return
+            self.info_buffer += chunk
+            encoded = self.info_buffer.decode('ascii').lstrip()
+            try:
+                reported, end = json.JSONDecoder().raw_decode(encoded)
+            except json.JSONDecodeError:
+                if chunk:
+                    return  # Incomplete JSON: try on the next readiness observation.
+                raise WitnessUnavailable('no_binding')
+            if encoded[end:].strip():
+                raise WitnessUnavailable('no_binding')
+            # A complete native object suffices; do not depend on writer EOF.
             pid, namespace = reported['child-pid'], reported['pid-namespace']
             if type(pid) is not int or pid <= 0 or type(namespace) is not int or namespace <= 0:
                 raise WitnessUnavailable('no_binding')
@@ -130,12 +172,11 @@ class NamespaceWitness:
             self.unavailable('no_binding', error)
         finally:
             if fd is not None:
-                os.close(fd)
-            if self.info_fd is not None:
-                os.close(self.info_fd)
-                self.info_fd = None
+                self.close_descriptor(fd)
+        self.stop_binding()
 
     def finish(self, process, deadline):
+        self.stop_binding()
         try:
             if process is not None and process is self.process and os.getpid() == self.controller_pid:
                 code = process.poll()
@@ -160,7 +201,7 @@ class NamespaceWitness:
             for name in ('info_fd', 'pidfd'):
                 fd = getattr(self, name)
                 if fd is not None:
-                    os.close(fd)
+                    self.close_descriptor(fd)
                     setattr(self, name, None)
 
     def receipt(self):
@@ -172,16 +213,22 @@ class NamespaceWitness:
                  and value['namespace_init']['exit_observed'] is True)
         value['process_end'] = 'never_started' if never else 'ended' if ended else 'unverified'
         value['status'] = ('succeeded' if (never or ended) and value['cleanup']['status'] == 'succeeded'
+                           and not value.get('witness_io_error')
                            else 'unverified')
         return value
 
 
 def write_receipt(output, components, cleanup_ok):
     receipts = [component.receipt() for component in components.values()]
-    value = {'schema_version': 1, 'source': 'controller-owned namespace lifecycle',
+    succeeded = bool(receipts) and cleanup_ok and all(row['status'] == 'succeeded' for row in receipts)
+    reason = ('all_components_ended_or_never_started' if succeeded else 'no_components' if not receipts
+              else 'cleanup_unverified' if not cleanup_ok else 'component_unverified')
+    value = {'schema_version': 1, 'sample_id': Path(output).name,
+             'source': 'controller-owned namespace lifecycle',
              'kernel_release': os.uname().release, 'components': receipts,
              'cleanup': {'status': 'succeeded' if cleanup_ok else 'unverified'},
-             'status': ('succeeded' if receipts and cleanup_ok
-                        and all(row['status'] == 'succeeded' for row in receipts) else 'unverified')}
-    Path(output, 'teardown-witness.json').write_text(json.dumps(value, indent=2) + '\n')
+             'status': 'succeeded' if succeeded else 'unverified', 'reason': reason}
+    temporary = Path(output, 'teardown-witness.json.tmp')
+    temporary.write_text(json.dumps(value, indent=2) + '\n')
+    os.replace(temporary, Path(output, 'teardown-witness.json'))
     return value
