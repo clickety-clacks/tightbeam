@@ -438,8 +438,10 @@ establish a positive link. Competing active memberships, conflicting reads or mi
 delivery indeterminate. Prompt batch IDs are lookup hints only. Raw inspect
 responses are never retained: prompts, payloads, envelopes and tokens are omitted
 before the typed evidence enters `quiescence.json` and the embedded observation.
-Lookup hints are taken only from the first two lines of an ended native batch
-carrier's prompt, with its header wake ID matching that turn in the same session.
+Lookup hints require the stored native `[from process:tightbeam]` prefix,
+a blank line, the `[batched notices: N]` line, and its immediately following
+header. The ended carrier's header wake ID must match that turn in the same
+session; headers in later text are ignored.
 The existing transport, callback, generation and action-prefix fences still apply.
 
 The controller writes `teardown-witness.json` separately from case scoring.

@@ -5,7 +5,9 @@ import re
 
 BATCH_STATES = {"open", "sealed", "delivery_pending", "delivered", "delivery_failed", "canceled"}
 MEMBER_STATES = {"active", "included", "canceled"}
-BATCH_HINT = re.compile(r"(?m)^batchId=(nb_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) wake (w_nb_[0-9a-f]{64})(?=\s|$)")
+BATCH_HINT = re.compile(
+    r"\A\[from process:tightbeam\]\n\n\[batched notices: [1-9][0-9]*\]\n"
+    r"batchId=(nb_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) wake (w_nb_[0-9a-f]{64})(?=\s|$)")
 
 
 class BatchEvidenceUnavailable(ValueError):
@@ -138,9 +140,10 @@ def collect(gateway, snapshot, session):
             continue
         prompt = row.get("prompt")
         if isinstance(prompt, str):
-            # The native carrier header is a lookup hint only. Ignore ordinary
-            # source text, quoted later headers and headers naming another wake.
-            header = BATCH_HINT.search("\n".join(prompt.splitlines()[:2]))
+            # Stored native turns include the process prefix before the batch
+            # envelope. Require its header immediately after the batch line;
+            # source text and quoted later headers are never lookup hints.
+            header = BATCH_HINT.match(prompt)
             if header is not None and header.group(2) == row.get("wakeId"):
                 hints.add(header.group(1))
     links, sources_read, failures = {}, {}, []

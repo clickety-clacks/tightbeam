@@ -1624,16 +1624,18 @@ def batch_evidence_canary():
         return "w_nb_" + batch_id[3] * 64
 
     def snapshot(hints, count=1, trigger="batch", header="native", turn_session=None):
-        # One carrier turn per batch. The native header is the second line of
-        # the carrier's prompt and names that carrier's own wake.
+        # One carrier turn per batch, in the native prompt shape: the process
+        # prefix and a blank line, then the batch line, then the header naming
+        # that carrier's own wake.
+        prefix = "[from process:tightbeam]\n\n"
         turns, wake_prompt = [], secret
         for offset, hint in enumerate(hints):
             carrier = carrier_for(hint)
             line = f"batchId={hint} wake {carrier if header != 'other-wake' else carrier_for('nb_f')} token=redacted"
-            prompt = {"native": f"[batched notices: 1]\n{line}\n\n{secret}",
-                      "other-wake": f"[batched notices: 1]\n{line}\n\n{secret}",
-                      "line3": f"[batched notices: 1]\nordinary text\n{line}\n{secret}",
-                      "in-wake": f"[batched notices: 1]\n{secret}"}[header]
+            prompt = {"native": f"{prefix}[batched notices: 1]\n{line}\n\n{secret}",
+                      "other-wake": f"{prefix}[batched notices: 1]\n{line}\n\n{secret}",
+                      "line3": f"{prefix}[batched notices: 1]\nordinary text\n{line}\n{secret}",
+                      "in-wake": f"{prefix}[batched notices: 1]\n{secret}"}[header]
             if header == "in-wake":
                 wake_prompt = f"[batched notices: 1]\n{line}\n{secret}"
             turns.append({"seq": 3 + offset, "status": "delivered", "endedAt": 10, "error": None,
@@ -2068,7 +2070,10 @@ def teardown_witness_canary(scratch):
             witness.bind(process)
             time.sleep(0.05)
         bound = witness.pidfd is not None
-        if process.poll() is None:
+        # A healthy launch is terminated after binding. A faulted one has no
+        # binding to wait for, so it runs to its own exit; the finite wait
+        # below kills it only on overrun.
+        if fault is None and process.poll() is None:
             witness.bind(process)
             witness.stop_binding()
             process.terminate()
