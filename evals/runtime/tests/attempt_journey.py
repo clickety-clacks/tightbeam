@@ -25,6 +25,7 @@ import re
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import stat
 import subprocess
@@ -1972,15 +1973,23 @@ def role_gateway_closure_canary(scratch):
     records any forwarding attempt. No eval gateway, worker, role state or
     key-bearing mount is involved; every row printed is labelled synthetic.
     """
-    import socket
+    # The listener imports closure_correlation lazily per closed request, as the
+    # controller does with the runtime directory first on its path, so the
+    # directory stays importable for the listener's whole lifetime.
     sys.path.insert(0, str(RUNTIME))
+    try:
+        closure_listener_canary(scratch)
+    finally:
+        sys.path.remove(str(RUNTIME))
+
+
+def closure_listener_canary(scratch):
+    import socket
     try:
         import role_gateway as module
     except Exception as error:
         unexercised("role gateway closure canary", f"runtime module not importable: {type(error).__name__}")
         return
-    finally:
-        sys.path.remove(str(RUNTIME))
     forwarded = []
 
     class StandIn:
@@ -2105,9 +2114,10 @@ def role_gateway_closure_canary(scratch):
         check("closure canary (synthetic): only one well-formed request id header selects a controller-held digest",
               all(status == "410" for status, _ in identity.values()) and not forwarded
               and digests[:len(rows)] == [None] * len(rows) and digests[-3:] == [expected, None, None]
-              and correlation["stop_sequence"] == 75,
+              and correlation["stop_sequence"] == 75 and gate.correlation_unavailable is False,
               {"statuses": {key: value[0] for key, value in identity.items()},
-               "selected": [digest is not None for digest in digests]})
+               "selected": [digest is not None for digest in digests],
+               "correlation_unavailable": gate.correlation_unavailable})
         check("closure canary (synthetic): the published closure rows keep exactly ten fields and no request identity",
               all(set(row) == set(CLOSURE_FIELDS) for row in published["requests"])
               and expected not in json.dumps(published) and request_id not in json.dumps(published),
@@ -2115,7 +2125,17 @@ def role_gateway_closure_canary(scratch):
         # Clear the earlier observation-failure flag so this fault alone decides.
         with gate.condition:
             gate.closure_unavailable = False
+        # Before the fault, a fresh single well-formed header still selects its
+        # digest and the correlation is available, so the fault alone decides.
+        pre_id = "req_" + secrets.token_urlsafe(16)
+        pre_fault = send(directory, 0, [f"Authorization: {good}", cli, f"x-tightbeam-request-id: {pre_id}"])
+        pre_correlation = gate.correlation_snapshot()
+        pre_selected = (pre_correlation["requests"][-1]["request_digest"]
+                        == hashlib.sha256(pre_id.encode()).hexdigest())
+        before_correlation = pre_correlation["unavailable"]
+        before_flag = gate.correlation_unavailable
         before_fault = gate.closure_snapshot()["status"]
+        before_rows = len(gate.closure_snapshot()["requests"])
         real_identity = gate.closed_identity
 
         def failing_identity(*_):
@@ -2126,14 +2146,23 @@ def role_gateway_closure_canary(scratch):
         finally:
             gate.closed_identity = real_identity
         after_fault = gate.closure_snapshot()
+        after_correlation = gate.correlation_snapshot()
+        check("closure canary (synthetic): before an identity observer fault, one well-formed header selects its "
+              "digest and the correlation is available",
+              pre_fault[0] == "410" and pre_selected and before_correlation is False and before_flag is False
+              and before_fault == "recorded",
+              {"status": pre_fault[0], "selected": pre_selected, "correlation_unavailable": before_correlation,
+               "record": before_fault})
         check("closure canary (synthetic): an identity observer fault keeps the 410 and the recorded closure record, "
               "and makes only the correlation unavailable",
-              before_fault == "recorded" and faulted[0] == "410" and not forwarded
+              faulted[0] == "410" and not forwarded and len(after_fault["requests"]) == before_rows + 1
               and after_fault["status"] == "recorded" and after_fault["requests"][-1]["response"] == "write_returned"
               and set(after_fault["requests"][-1]) == set(CLOSURE_FIELDS)
-              and gate.correlation_snapshot()["unavailable"] is True,
-              {"before": before_fault, "status": faulted[0], "record": after_fault["status"],
-               "correlation_unavailable": gate.correlation_snapshot()["unavailable"]})
+              and after_correlation["requests"][-1]["request_digest"] is None
+              and after_correlation["unavailable"] is True,
+              {"status": faulted[0], "record": after_fault["status"],
+               "rows": [before_rows, len(after_fault["requests"])],
+               "correlation_unavailable": after_correlation["unavailable"]})
     finally:
         for server in gate.servers:
             server.shutdown()
@@ -2907,8 +2936,12 @@ def teardown_witness_canary(scratch):
             flags += ["--ro-bind", directory, directory]
     flags += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
 
-    def fixture(tail, fault=None):
+    def fixture(tail, fault=None, ready=False):
         witness = module.NamespaceWitness("worker-4")
+        if ready:
+            # The sandboxed command writes one fixed readiness byte to its own
+            # stdout (a dedicated pipe), closes it, then execs the tail.
+            tail = ["sh", "-c", 'printf R && exec >&- && exec "$@"', "ready", *tail]
         argv = [bwrap, *flags, *tail]
         real = (module.os.pipe2, module.os.set_blocking)
         opened = []
@@ -2936,8 +2969,10 @@ def teardown_witness_canary(scratch):
             except OSError:
                 closed.append(True)
         witness.calling()
+        launched = time.monotonic()
         process = subprocess.Popen(command, pass_fds=inherited, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                   stdout=subprocess.PIPE if ready else subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
         for fd in inherited:
             os.close(fd)
         # Register the launched process with the witness first, as the
@@ -2953,33 +2988,91 @@ def teardown_witness_canary(scratch):
         # A healthy launch is terminated after binding. A faulted one has no
         # binding to wait for, so it runs to its own exit; the finite wait
         # below kills it only on overrun.
+        timing = None
+        if ready:
+            # Readiness is read within the same start deadline as binding. It
+            # shows the sandboxed command started; it does not prove the init
+            # armed its parent-death signal, so a residual race may remain.
+            ready_seen, ready_at = False, None
+            try:
+                while not ready_seen and time.monotonic() < deadline:
+                    if not select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                        break
+                    chunk = os.read(process.stdout.fileno(), 1)
+                    if chunk != b"R":
+                        break
+                    ready_seen, ready_at = True, time.monotonic()
+            except OSError:
+                ready_seen = False
+            timing = {"ready_seen": ready_seen,
+                      "ready_ms": round((ready_at - launched) * 1000) if ready_at is not None else None,
+                      "start_deadline_ms": 10000, "bound_at_terminate": None}
         if fault is None and process.poll() is None:
             witness.bind(process)
             witness.stop_binding()
+            terminated = time.monotonic()
+            if timing is not None:
+                timing["bound_at_terminate"] = witness.pidfd is not None
+                timing["ready_to_terminate_ms"] = (round((terminated - ready_at) * 1000)
+                                                   if timing["ready_seen"] else None)
+            # Terminated whether or not readiness arrived: a missing byte fails
+            # the check below, and the launch is still cleaned up.
             process.terminate()
         try:
             code = process.wait(15)
         except subprocess.TimeoutExpired:
             process.kill()
             code = process.wait(5)
+        finally:
+            if process.stdout is not None:
+                process.stdout.close()
+        if timing is not None:
+            # Upper bound: measured when the wait returned, not the exit instant.
+            timing["outer_exit_ms"] = (round((time.monotonic() - terminated) * 1000)
+                                       if "ready_to_terminate_ms" in timing else None)
+            timing["outer_exit_measure"] = "wait_return_upper_bound"
+            timing["outer_code"] = code
+        waiting = witness.pidfd is not None
+        waited = time.monotonic()
         witness.finish(process, time.monotonic() + 5)
+        if timing is not None:
+            # Surrounds finish(), not the init's death instant. Censored only
+            # when a bound pidfd was actually polled and timed out; with no
+            # bound pidfd there was no wait, and any other end is unavailable.
+            init = witness.data.get("namespace_init") or {}
+            timing["init_wait_ms"] = round((time.monotonic() - waited) * 1000)
+            timing["init_wait_limit_ms"] = 5000
+            timing["init_exit_observed"] = init.get("exit_observed") is True
+            timing["init_wait_measure"] = (
+                "finish_call_upper_bound" if timing["init_exit_observed"]
+                else "censored_at_limit" if waiting and init.get("reason") == "timeout"
+                else "no_wait_unbound" if not waiting else "unavailable")
         return {"receipt": cleaned(witness).receipt(), "code": code, "argv_unchanged": command == argv,
-                "bound": bound, "owned_fds_closed": all(closed) if opened else None}
+                "bound": bound, "owned_fds_closed": all(closed) if opened else None, "timing": timing}
 
     if not bwrap:
         unexercised("teardown canary: real bwrap fixtures", "bwrap is not available to the journey")
     else:
-        healthy = fixture(["sleep", "30"])
+        healthy = fixture(["sleep", "30"], ready=True)
         receipt = healthy["receipt"]
-        if not healthy["bound"] and healthy["code"] not in (None, -15) and receipt.get("process_end") != "ended":
+        timing = healthy["timing"]
+        print("teardown canary healthy bwrap timing (diagnostic):", json.dumps(timing), flush=True)
+        # Judge the binding as it stood at termination, after readiness and the
+        # final bind, not the earlier pre-readiness snapshot.
+        bound = timing["bound_at_terminate"] is True
+        detail = {"bound": bound, "code": healthy["code"], "status": receipt.get("status"),
+                  "process_end": receipt.get("process_end"),
+                  "reason": (receipt.get("namespace_init") or {}).get("reason"), "timing": timing}
+        if timing["ready_seen"] is not True:
+            # A launched fixture that never reported readiness fails; it was
+            # still terminated and cleaned up, and is never unexercised.
+            check("teardown canary: a healthy bwrap launch reports readiness within the start deadline", False, detail)
+        elif not bound and healthy["code"] not in (None, -15) and receipt.get("process_end") != "ended":
             unexercised("teardown canary: healthy bwrap fixture", f"fixture exited {healthy['code']} before binding")
         else:
             check("teardown canary: a healthy bwrap launch binds its init before termination and both ends are seen",
-                  healthy["bound"] and receipt.get("status") == "succeeded" and receipt.get("process_end") == "ended"
-                  and (receipt.get("namespace_init") or {}).get("exit_observed") is True,
-                  {"bound": healthy["bound"], "code": healthy["code"], "status": receipt.get("status"),
-                   "process_end": receipt.get("process_end"),
-                   "reason": (receipt.get("namespace_init") or {}).get("reason")})
+                  bound and receipt.get("status") == "succeeded" and receipt.get("process_end") == "ended"
+                  and (receipt.get("namespace_init") or {}).get("exit_observed") is True, detail)
         for fault in ("pipe2", "set_blocking"):
             result = fixture(["true"], fault)
             receipt = result["receipt"]
