@@ -123,6 +123,6 @@ defmodule Tightbeam.TapPublicationHistoryTest do
 
   defp write_fixture(dir, path, body) do
     name = String.replace(path, ["/", "."], "_") <> ".json"
-    File.write!(Path.join(dir, name), Jason.encode!(body))
+    File.write!(Path.join(dir, name), JSON.encode!(body))
   end
 end
