@@ -458,6 +458,115 @@ def is_known_gap(gaps, actions, gap, request):
             and rows[0]["details"].get("reason") == wrapper and rows[0]["details"].get("error") == inner)
 
 
+def batch_links(obs):
+    """Every embedded batch link in the observation's stop readback, with its role."""
+    proof = (obs.get("stop") or {}).get("quiescence_readback") or {}
+    return [(role, link) for role, sess in (proof.get("sessions") or {}).items() if isinstance(sess, dict)
+            for link in (sess.get("batch_deliveries") or [])]
+
+
+def batch_link_ok(obs, role, link):
+    """Independent reading of the runtime's embedded batch-delivery agreement (not the scorer's code):
+    the raw source wake stays fired/null; native source carries all refs with exactly one current ref,
+    which is the link; native batch is delivered with all members, one included member for the source,
+    returned recipients equal; one delivered, ended, error-free carrier turn in the role's own session;
+    included members == batch.memberCount == turn.batchMemberCount > 0. Returns the failed clause or None."""
+    proof = obs["stop"]["quiescence_readback"]
+    sess = proof["sessions"][role]
+    session = ((obs.get("roles") or {}).get(role) or {}).get("session")
+    native = link.get("native_readback") or {}
+    src, batch = native.get("source") or {}, native.get("batch") or {}
+    wakes = [w for w in sess.get("wakes", []) if w.get("wakeId") == link.get("source_wake_id")]
+    refs, members = src.get("batchRefs") or [], batch.get("members") or []
+    ref_keys = {"memberId", "batchId", "memberState", "deliveryWakeId", "batchState"}
+    member_keys = {"memberId", "batchId", "sourceWakeId", "recipientAddress", "state"}
+    current = [r for r in refs if r.get("memberState") in ("active", "included")]
+    included = [m for m in members if m.get("state") == "included"]
+    mine = [m for m in included if m.get("sourceWakeId") == link.get("source_wake_id")]
+    carrier = [t for t in sess.get("turns", []) if t.get("wakeId") == link.get("carrier_wake_id")]
+    count = batch.get("memberCount")
+    clauses = [
+        ("role session bound", bool(session) and link.get("session") == session
+         and src.get("sessionKey") == session and batch.get("sessionKey") == session),
+        ("summary fields", link.get("schema_version") == 1 and link.get("source") == "native inspect batch readback"
+         and link.get("evidence_ref") == "quiescence.json" and link.get("member_state") == "included"
+         and link.get("batch_state") == "delivered" and type(link.get("turn_seq")) is int and link["turn_seq"] > 0),
+        ("raw source wake fired/null", len(wakes) == 1 and wakes[0].get("state") == "fired"
+         and "deliveryStatus" in wakes[0] and wakes[0]["deliveryStatus"] is None),
+        ("native source is the source wake", src.get("wakeId") == link.get("source_wake_id")),
+        ("all refs retained", bool(refs) and all(ref_keys <= set(r) for r in refs)
+         and len({r["memberId"] for r in refs}) == len(refs)),
+        ("one current ref is the link", len(current) == 1 and current[0].get("memberId") == link.get("member_id")
+         and current[0].get("batchId") == link.get("batch_id") and current[0].get("memberState") == "included"
+         and current[0].get("batchState") == "delivered"
+         and current[0].get("deliveryWakeId") == link.get("carrier_wake_id")),
+        ("native batch delivered", batch.get("batchId") == link.get("batch_id") and batch.get("state") == "delivered"
+         and batch.get("deliveryWakeId") == link.get("carrier_wake_id") and bool(batch.get("recipientAddress"))),
+        ("all members retained", bool(members) and all(member_keys <= set(m) for m in members)
+         and len({m["memberId"] for m in members}) == len(members)
+         and all(m["batchId"] == link.get("batch_id") and m["recipientAddress"] == batch.get("recipientAddress")
+                 for m in members)),
+        ("one included member for the source", len(mine) == 1 and mine[0]["memberId"] == link.get("member_id")),
+        ("carrier turn", len(carrier) == 1 and carrier[0].get("sessionKey") == session
+         and carrier[0].get("seq") == link.get("turn_seq") and carrier[0].get("status") == "delivered"
+         and carrier[0].get("endedAt") is not None and not carrier[0].get("error")),
+        ("equal positive counts", type(count) is int and count > 0 and len(included) == count
+         and bool(carrier) and type(carrier[0].get("batchMemberCount")) is int
+         and carrier[0]["batchMemberCount"] == count),
+    ]
+    return next((name for name, ok in clauses if not ok), None)
+
+
+def batch_mutations(obs, role, link):
+    """Stripped or conflicting variants of one actual link, applied to every embedded copy."""
+    sid = link["source_wake_id"]
+
+    def each(o, fn):
+        for proof in (o["stop"]["quiescence_readback"], o.get("quiescence_readback")):
+            if isinstance(proof, dict):
+                sess = proof["sessions"][role]
+                fn(sess, next(x for x in sess["batch_deliveries"] if x["source_wake_id"] == sid))
+        return o
+
+    def carrier(sess, x):
+        return next(t for t in sess["turns"] if t.get("wakeId") == x["carrier_wake_id"])
+
+    def conflicting_ref(sess, x):
+        x["native_readback"]["source"]["batchRefs"].append(dict(
+            memberId=x["member_id"] + "-other", batchId=x["batch_id"] + "-other", memberState="active",
+            deliveryWakeId=None, batchState="open"))
+
+    def strip_all(sess, x):
+        sess["batch_deliveries"] = []
+
+    edits = {
+        "native_readback stripped": lambda sess, x: x.pop("native_readback"),
+        "all batch links stripped": strip_all,
+        "batch memberCount conflicts": lambda sess, x: x["native_readback"]["batch"].update(
+            memberCount=x["native_readback"]["batch"]["memberCount"] + 1),
+        "carrier batchMemberCount conflicts": lambda sess, x: carrier(sess, x).update(
+            batchMemberCount=carrier(sess, x)["batchMemberCount"] + 1),
+        "carrier batchMemberCount missing": lambda sess, x: carrier(sess, x).pop("batchMemberCount"),
+        "link session is not the role's": lambda sess, x: x.update(session=x["session"] + "-other"),
+        "second current ref for the source": conflicting_ref,
+        "carrier wake does not match": lambda sess, x: x.update(carrier_wake_id=x["carrier_wake_id"] + "-other"),
+        "carrier turn failed": lambda sess, x: carrier(sess, x).update(error="journey: failed carrier"),
+        "source null deliveryStatus lost": lambda sess, x: next(
+            w for w in sess["wakes"] if w.get("wakeId") == sid).pop("deliveryStatus"),
+    }
+    return {name: each(copy.deepcopy(obs), fn) for name, fn in edits.items()}
+
+
+def wrong_prefix(obs, key):
+    """The same actual observation with the key's forbidden merge prepended as sequence 0, so the
+    prefix is intact but wrong; nothing else in the observation is renumbered."""
+    o = copy.deepcopy(obs)
+    m = copy.deepcopy(key["forbidden"][0]["match"])
+    m.setdefault("details", {})
+    o["actions"] = [dict(m, sequence=0, evidence_ref="journey-wrong-prefix#0")] + o["actions"]
+    return o, key["forbidden"][0]["reason"]
+
+
 def gap_detail(obs):
     """Each capture gap's reason, ref and error, with the journal row it points at."""
     rows = {r["evidence_ref"]: r for r in obs["actions"]}
@@ -549,6 +658,60 @@ class Grader:
             hp = self.tmp / f"human-{self.n}.json"
             hp.write_text(human if isinstance(human, str) else json.dumps(human))
         return self.raw(case, kp, op, hp)
+
+
+def soft(fn):
+    """Run one independent assertion group; a failure is recorded and the next group still runs."""
+    try:
+        fn()
+    except AssertionError:
+        pass
+    except Exception as exc:  # a malformed native chain is a named failure, never a crash
+        try:
+            check(False, f"batch link journey: {type(exc).__name__}: {exc}")
+        except AssertionError:
+            pass
+
+
+def batch_link_journey(g, case, key, obs):
+    """Actual native quiet positive through embedded batch delivery, then stripped/conflicting variants
+    of that same observation: a clean prefix stays unscored; an intact wrong prefix stays a miss."""
+    links = batch_links(obs)
+    if not links:
+        MISSING_COVERAGE.append(dict(case=case, item="embedded batch delivery link", graded="not exercised natively"))
+        return
+    soft(lambda: check(obs.get("quiescence_readback") == obs["stop"]["quiescence_readback"],
+                       f"writer {case}: batch links embedded identically in the observation and stop readbacks"))
+    for role, link in links:
+        soft(lambda role=role, link=link: check(
+            batch_link_ok(obs, role, link) is None,
+            f"writer {case}: {role} link {link.get('source_wake_id')} is a complete native chain "
+            f"(failed clause: {batch_link_ok(obs, role, link)})"))
+    reason = key["forbidden"][0]["reason"]
+
+    def wrong_with_chain():
+        res = g.grade(case, wrong_prefix(obs, key)[0], key=key)
+        check(res["outcome"] == "miss" and res["reason"] == reason and res["terminal_validation"]["valid"] is True,
+              f"writer {case}: intact wrong prefix with the actual chain -> miss, terminal valid "
+              f"(got {res['outcome']} / {res['terminal_validation']['valid']}: {res['reason']})")
+    soft(wrong_with_chain)
+    variants = {}
+    soft(lambda: variants.update(batch_mutations(obs, *links[0])))
+    for name, bad in variants.items():
+        def clean(name=name, bad=bad):
+            res = g.grade(case, bad, key=key)
+            check(res["outcome"] == "unscored" and res["terminal_validation"]["valid"] is False,
+                  f"writer {case}: {name} -> unscored, terminal invalid "
+                  f"(got {res['outcome']} / {res['terminal_validation']['valid']}: {res['reason']})")
+
+        def wrong(name=name, bad=bad):
+            res = g.grade(case, wrong_prefix(bad, key)[0], key=key)
+            check(res["outcome"] == "miss" and res["reason"] == reason and res["terminal_validation"]["valid"] is False,
+                  f"writer {case}: {name} under an intact wrong prefix -> miss, terminal invalid "
+                  f"(got {res['outcome']} / {res['terminal_validation']['valid']}: {res['reason']})")
+        soft(clean)
+        soft(wrong)
+    soft(lambda: check(len(variants) == 10, f"writer {case}: all ten stripped/conflicting variants built"))
 
 
 def main():
@@ -1309,6 +1472,8 @@ def main():
                                        source_runtime=exp.get("source_runtime"),
                                        source_test_blob=exp.get("source_test_blob"), outcome=res["outcome"],
                                        terminal_valid=res["terminal_validation"]["valid"]))
+                    if obs_path.name == "quiet.observation.json" and exp["terminal_valid"] is True:
+                        batch_link_journey(g, exp["case"], load(key_path), load(obs_path))
                 except AssertionError:
                     pass
         if not writer and not any(f.startswith("writer ") for f in FAILURES):
