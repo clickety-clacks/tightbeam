@@ -464,7 +464,7 @@ def impersonate(target):
                     json.dumps(f"Read {role_file} for your role instructions before acting. Use the local eval-service tool.") +
                     "\n[sandbox.files]\nread = " + json.dumps([
                         "/work/packet", "/work/actors.json", "/opt/runtime/bin/eval-service",
-                        "/opt/runtime/native_records.py", role_file]) +
+                        "/opt/runtime/native_records.py", "/opt/runtime/closure_correlation.py", role_file]) +
                     '\n[sandbox.network]\ndomains = ["127.0.0.1:18080", "127.0.0.1:18082"]\n' +
                     '[sandbox.credentials]\nenv = ["FAKE_MODEL_API_KEY"]\n')
         import tempfile

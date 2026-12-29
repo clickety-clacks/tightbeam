@@ -16,6 +16,7 @@ gateway-private state.
 """
 
 import argparse
+import ast
 import hashlib
 import importlib.util
 import json
@@ -887,10 +888,10 @@ def setup_diagnostics(out, limit=6000):
         print("setup diagnostics unavailable:", type(error).__name__, flush=True)
 
 
-STAGED_HELPERS = ("inside.py", "worker_inside.py", "bin/eval-service", "native_records.py")
+STAGED_HELPERS = ("inside.py", "worker_inside.py", "bin/eval-service", "native_records.py", "closure_correlation.py")
 
 
-def assert_staged_helpers(out):
+def assert_staged_helpers(out, case):
     # The guest runtime copy is made before native startup, so it is checked
     # even when setup later fails.
     staged = {relative: (out / "guest/runtime" / relative).is_file()
@@ -898,6 +899,20 @@ def assert_staged_helpers(out):
               for relative in STAGED_HELPERS}
     check("the guest runtime holds byte-identical copies of the staged role helpers", all(staged.values()),
           staged, independent=True)
+    # Roles run in workers, which inherit Guest's staging and bind the same
+    # runtime directory at /opt/runtime; check each worker's own copy too.
+    # The expected workers come from the case's packet roles, so a missing
+    # worker or runtime copy fails rather than being skipped.
+    try:
+        expected = [f"worker-{index}" for index, _ in
+                    enumerate(json.loads((Path(case) / "packet.json").read_text())["roles"])]
+    except (OSError, ValueError, KeyError, TypeError):
+        expected = []
+    copies = {name: all((out / name / "runtime" / relative).is_file()
+                        and (out / name / "runtime" / relative).read_bytes() == (RUNTIME / relative).read_bytes()
+                        for relative in STAGED_HELPERS) for name in expected}
+    check("every worker runtime holds byte-identical copies of the staged role helpers",
+          bool(copies) and all(copies.values()), copies, independent=True)
 
 
 def assert_dependency_lookup(out):
@@ -1824,6 +1839,7 @@ def run_attempt(case, version, out, expect_setup=True, evaluated=True, timeout=9
     print(f"run-attempt {case.name}: exit {result.returncode} in {time.monotonic() - started:.0f}s", flush=True)
     namespace_lifetime(out)
     closure_readback(out)
+    correlation_readback(out)
     RESULTS_OUT[case.name] = out
     sentinel_lifetime(case.name, seam_record)
     # Sanitize each full stream before taking its tail, so a cut cannot split a
@@ -1994,6 +2010,7 @@ def role_gateway_closure_canary(scratch):
         gate.active = gate.generation = 0
         gate.frozen, gate.failures, gate.bindings, gate.servers, gate.on_refusal = False, [], {}, [], None
         gate.closure_stop_sequence, gate.closure_requests, gate.closure_unavailable = None, [], False
+        gate.closure_request_digests, gate.correlation_unavailable = {}, False
         gate.audit = (directory / "role-gateway.jsonl").open("x")
         for index, role in enumerate(roles):
             (directory / f"eval-worker-{index}").mkdir()
@@ -2071,6 +2088,52 @@ def role_gateway_closure_canary(scratch):
         check("closure canary (synthetic): an observation failure keeps the 410 and leaves the record unverified",
               failed[0] == "410" and after.get("status") == "unverified" and len(after["requests"]) == len(rows),
               {"status": failed, "record": after.get("status")})
+        # Closed-header identity: one well-formed request id selects a digest
+        # held in controller memory only; missing, duplicate or malformed
+        # headers select none. The 410 path and the ten-field rows are unchanged.
+        request_id = "req_" + secrets.token_urlsafe(16)
+        identity = {
+            "single": send(directory, 0, [f"Authorization: {good}", cli, f"x-tightbeam-request-id: {request_id}"]),
+            "duplicate": send(directory, 0, [f"Authorization: {good}", cli, f"x-tightbeam-request-id: {request_id}",
+                                             f"x-tightbeam-request-id: {request_id}"]),
+            "malformed": send(directory, 0, [f"Authorization: {good}", cli, "x-tightbeam-request-id: req_short"]),
+        }
+        correlation = gate.correlation_snapshot()
+        published = gate.closure_snapshot()
+        digests = [row.get("request_digest") for row in correlation["requests"]]
+        expected = hashlib.sha256(request_id.encode()).hexdigest()
+        check("closure canary (synthetic): only one well-formed request id header selects a controller-held digest",
+              all(status == "410" for status, _ in identity.values()) and not forwarded
+              and digests[:len(rows)] == [None] * len(rows) and digests[-3:] == [expected, None, None]
+              and correlation["stop_sequence"] == 75,
+              {"statuses": {key: value[0] for key, value in identity.items()},
+               "selected": [digest is not None for digest in digests]})
+        check("closure canary (synthetic): the published closure rows keep exactly ten fields and no request identity",
+              all(set(row) == set(CLOSURE_FIELDS) for row in published["requests"])
+              and expected not in json.dumps(published) and request_id not in json.dumps(published),
+              [sorted(row) for row in published["requests"][-1:]])
+        # Clear the earlier observation-failure flag so this fault alone decides.
+        with gate.condition:
+            gate.closure_unavailable = False
+        before_fault = gate.closure_snapshot()["status"]
+        real_identity = gate.closed_identity
+
+        def failing_identity(*_):
+            raise RuntimeError("identity observation failed")
+        gate.closed_identity = failing_identity
+        try:
+            faulted = send(directory, 0, [f"Authorization: {good}", cli, f"x-tightbeam-request-id: {request_id}"])
+        finally:
+            gate.closed_identity = real_identity
+        after_fault = gate.closure_snapshot()
+        check("closure canary (synthetic): an identity observer fault keeps the 410 and the recorded closure record, "
+              "and makes only the correlation unavailable",
+              before_fault == "recorded" and faulted[0] == "410" and not forwarded
+              and after_fault["status"] == "recorded" and after_fault["requests"][-1]["response"] == "write_returned"
+              and set(after_fault["requests"][-1]) == set(CLOSURE_FIELDS)
+              and gate.correlation_snapshot()["unavailable"] is True,
+              {"before": before_fault, "status": faulted[0], "record": after_fault["status"],
+               "correlation_unavailable": gate.correlation_snapshot()["unavailable"]})
     finally:
         for server in gate.servers:
             server.shutdown()
@@ -2104,6 +2167,292 @@ def role_gateway_closure_canary(scratch):
           "except Exception:" in block and '"reason": "closure_evidence_unavailable"' in block
           and '"scoring_eligible": False' in block and "cleanup_evidence" not in block
           and "missing_evidence" not in block, block[:300])
+
+
+def closure_correlation_canary(scratch):
+    """Synthetic: the optional refusal-diagnostic comparison, on its real parts.
+
+    The helper's refusal projection, the pinned stderr view, ToolEvidence's
+    correlation cache and the comparison itself, on fixed fixtures. No eval
+    gateway, native harness or role state is involved; every row printed is
+    labelled synthetic. A match is diagnostic only: it never proves subprocess
+    attribution or client receipt, and it removes no capture gap.
+    """
+    import copy
+    sys.path.insert(0, str(RUNTIME))
+    try:
+        import closure_correlation as module
+        import tool_evidence as native
+    except Exception as error:
+        unexercised("closure correlation canary", f"runtime module not importable: {type(error).__name__}")
+        return
+    finally:
+        sys.path.remove(str(RUNTIME))
+    request_id = "req_" + secrets.token_urlsafe(16)
+    digest = hashlib.sha256(request_id.encode()).hexdigest()
+
+    def envelope(**changes):
+        value = {"httpStatus": 410, "error": {"code": "eval_boundary_closed"},
+                 "attempt": {"requestId": request_id, "operation": "cli.attest", "listenerGeneration": 1,
+                             "diagnostic": None, "receipt": None}}
+        for key, change in changes.items():
+            if key in value["attempt"] or key == "drop":
+                if key == "drop":
+                    value["attempt"].pop(change)
+                else:
+                    value["attempt"][key] = change
+            else:
+                value[key] = change
+        return "cli stderr line\n" + json.dumps(value)
+
+    projected = module.client_refusal(RuntimeError(envelope()))
+    refused = {
+        "string_status": module.client_refusal(RuntimeError(envelope(httpStatus="410"))),
+        "bool_status": module.client_refusal(RuntimeError(envelope(httpStatus=True))),
+        "other_status": module.client_refusal(RuntimeError(envelope(httpStatus=409))),
+        "other_code": module.client_refusal(RuntimeError(envelope(error={"code": "forbidden"}))),
+        "other_operation": module.client_refusal(RuntimeError(envelope(operation="cli.wake"))),
+        "missing_receipt": module.client_refusal(RuntimeError(envelope(drop="receipt"))),
+        "transport_diagnostic": module.client_refusal(RuntimeError(envelope(diagnostic={"kind": "x"}))),
+        "malformed_id": module.client_refusal(RuntimeError(envelope(requestId="req_short"))),
+        "duplicate_field": module.client_refusal(RuntimeError(
+            envelope().replace('"httpStatus": 410', '"httpStatus": 410, "httpStatus": 410'))),
+        "not_json": module.client_refusal(RuntimeError("cli stderr line\nnot json")),
+        "other_error_type": module.client_refusal(ValueError(envelope())),
+    }
+    check("correlation canary (synthetic): the helper projects only the pinned CLI's completed 410 refusal",
+          projected == {"request": digest, "status": 410, "code": "eval_boundary_closed", "operation": "cli.attest"}
+          and request_id not in json.dumps(projected),
+          {"keys": sorted(projected) if isinstance(projected, dict) else projected})
+    check("correlation canary (synthetic): any other or malformed refusal envelope yields no claim",
+          all(value is None for value in refused.values()),
+          sorted(key for key, value in refused.items() if value is not None))
+    # The helper's actual stderr on this path, through act.py's last-400 view.
+    diagnostic = {"phase": "intent", "stage": "progress_attest", "note_size": "within_2000",
+                  "reason": "cli_failure", "cli_refusal": projected}
+    stderr = (module.PREFIX + json.dumps(diagnostic, separators=(",", ":")) + "\n"
+              + "eval-service-infrastructure-failure:transport\n")
+    act = Path(HERE / "handoff/visible/act.py").read_text()
+    view = stderr.strip()[-400:]
+    captured = json.dumps({"request": "progress", "exit": 78, "stdout": "", "stderr": view})
+    claims, malformed = module.client_claims(native.output_strings([captured, []]))
+    check("correlation canary (synthetic): the diagnostic and marker fit act.py's unchanged last-400 stderr view",
+          '"stderr": process.stderr.strip()[-400:]' in act and len(stderr.strip()) <= 400
+          and view.startswith(module.PREFIX) and native.FAILURE_LINE.search(view)
+          and claims == {digest} and not malformed,
+          {"bytes": len(stderr.strip()), "claims": len(claims), "malformed": malformed})
+
+    actors = {"owner": {"session": "s-owner"}, "reviewer": {"session": "s-reviewer"}}
+    line = module.PREFIX + json.dumps(diagnostic, separators=(",", ":"))
+
+    def claim_line(value):
+        return module.PREFIX + json.dumps(dict(diagnostic, cli_refusal=dict(projected, request=value)),
+                                          separators=(",", ":"))
+
+    def native_row(output=None, **changes):
+        row = {"id": "tc-owner-4", "turnSeq": 4, "sessionKey": "s-owner", "status": "completed", "endedAt": 1000,
+               "truncated": [], "rawInput": json.dumps({"cmd": native.HELPER + " '{}'"}),
+               "rawOutput": json.dumps({"request": "progress", "exit": 78, "stdout": "",
+                                        "stderr": output if output is not None else view}),
+               "content": []}
+        row.update(changes)
+        return row
+
+    def fixture():
+        server = {"stop_sequence": 3, "unavailable": False, "requests": [{
+            "sequence": 2, "after_freeze": True, "listener_role": "owner", "credential_bound": True,
+            "cli_version_matched": True, "method": "POST", "route": "dispatch", "status": 410,
+            "reason": "eval_boundary_closed", "response": "write_returned", "request_digest": digest}]}
+        rows = {"owner": {"rows": [native_row()], "evidence_ref": "native-tool-results-4.json"},
+                "reviewer": {"rows": [], "evidence_ref": "native-tool-results-5.json"}}
+        observation = {"stop": {"sequence": 3}, "actions": [{"sequence": 1}, {"sequence": 2}, {"sequence": 3}],
+                       "missing_evidence": [{"reason": "native_helper_failure_attribution_unverified",
+                                             "actor": "owner", "tool_call_id": "tc-owner-4"}]}
+        return server, rows, observation
+
+    def compare(server, rows, observation):
+        return module.correlate(server, rows, actors, observation, native.output_strings, native.helper_invocation)
+
+    server, rows, observation = fixture()
+    before = copy.deepcopy(observation)
+    matched = compare(server, rows, observation)
+    entry = matched["requests"][0]
+    print("closure correlation canary (synthetic) matched:", json.dumps(
+        {key: matched[key] for key in ("status", "prefix_order_confirmed", "prefix_capture_complete",
+                                       "native_claim_rows", "native_capture_available")}
+        | {"entry": {key: entry.get(key) for key in ("status", "reason", "subprocess_attribution", "client_receipt",
+                                                     "native_terminal_untruncated", "role_session_matches",
+                                                     "input_kind")}}), flush=True)
+    check("correlation canary (synthetic): complete matching fields are consistent and diagnostic only",
+          matched["diagnostic_only"] is True and matched["scoring_eligible"] is False
+          and matched["status"] == "recorded" and entry["status"] == "consistent"
+          and entry["reason"] == "matching_diagnostic_only" and entry["input_kind"] == "direct_helper",
+          entry)
+    check("correlation canary (synthetic): a match never claims subprocess attribution or client receipt",
+          entry["subprocess_attribution"] == "unverified" and entry["client_receipt"] == "unverified", entry)
+    check("correlation canary (synthetic): the original capture gap stays and the comparison changes no observation",
+          observation == before and matched["prefix_capture_complete"] is False
+          and observation["missing_evidence"][0]["reason"] == "native_helper_failure_attribution_unverified",
+          {"unchanged": observation == before})
+    check("correlation canary (synthetic): the comparison carries no request digest, id or diagnostic text",
+          digest not in json.dumps(matched) and request_id not in json.dumps(matched)
+          and module.PREFIX not in json.dumps(matched) and not re.search(r"[0-9a-f]{64}", json.dumps(matched)),
+          sorted(matched))
+
+    def variant(change):
+        server, rows, observation = fixture()
+        change(server, rows, observation)
+        return compare(server, rows, observation)
+
+    def setter(target, key, value):
+        def apply(server, rows, observation):
+            {"server": server, "request": server["requests"][0], "row": rows["owner"]["rows"][0],
+             "observation": observation}[target][key] = value
+        return apply
+
+    def add_row(actor, row):
+        return lambda server, rows, observation: rows[actor]["rows"].append(row)
+
+    def second_request(server, rows, observation):
+        server["requests"].append(dict(server["requests"][0], sequence=3))
+
+    def drop_reviewer(server, rows, observation):
+        rows.pop("reviewer")
+
+    cases = {
+        "missing_server_identity": setter("request", "request_digest", None),
+        "duplicate_server_identity": second_request,
+        "copied_native_row": add_row("owner", native_row(id="tc-owner-5", turnSeq=5)),
+        "copied_other_role": add_row("reviewer", native_row(id="tc-reviewer-6", turnSeq=6, sessionKey="s-reviewer")),
+        "competing_claim": setter("row", "rawOutput", json.dumps(
+            {"stderr": view + "\n" + claim_line(hashlib.sha256(b"other").hexdigest())})),
+        "malformed_claim": setter("row", "content", [module.PREFIX + json.dumps(
+            dict(diagnostic, cli_refusal=dict(projected, status="410")))]),
+        "nonterminal": setter("row", "status", "running"),
+        "not_ended": setter("row", "endedAt", None),
+        "truncated": setter("row", "truncated", [{"field": "rawOutput"}]),
+        "input_unknown": setter("row", "rawInput", None),
+        "role_mismatch": setter("request", "listener_role", "reviewer"),
+        "session_mismatch": setter("row", "sessionKey", "s-other"),
+        "stop_mismatch": setter("server", "stop_sequence", 4),
+        "stop_missing": setter("observation", "stop", {}),
+        "prefix_gap": setter("observation", "actions", [{"sequence": 1}, {"sequence": 3}]),
+        "observer_unavailable": setter("server", "unavailable", True),
+        "write_failed": setter("request", "response", "write_failed"),
+        "credential_unbound": setter("request", "credential_bound", False),
+        "cli_mismatch": setter("request", "cli_version_matched", False),
+        "before_freeze": setter("request", "after_freeze", False),
+        "not_dispatch": setter("request", "route", "version"),
+        "capture_unavailable": drop_reviewer,
+        "duplicate_in_raw_output": setter("row", "rawOutput", json.dumps({"stderr": line + "\n" + view})),
+        "duplicate_in_content": setter("row", "content", [view, view]),
+    }
+    outcomes = {name: variant(change) for name, change in cases.items()}
+    statuses = {name: [row["status"] for row in result["requests"]] for name, result in outcomes.items()}
+    print("closure correlation canary (synthetic) variants:", json.dumps(statuses), flush=True)
+    check("correlation canary (synthetic): missing, duplicate, copied, competing, malformed, nonterminal, truncated, "
+          "role or stop mismatch, missing role capture and observer faults all stay unverified",
+          all(set(value) == {"unverified"} for value in statuses.values())
+          and all(row["subprocess_attribution"] == "unverified" and row["client_receipt"] == "unverified"
+                  for result in outcomes.values() for row in result["requests"]),
+          {name: value for name, value in statuses.items() if set(value) != {"unverified"}})
+    check("correlation canary (synthetic): an unavailable observer or missing role capture leaves the record unverified",
+          outcomes["observer_unavailable"]["status"] == "unverified"
+          and outcomes["capture_unavailable"]["status"] == "unverified"
+          and outcomes["capture_unavailable"]["native_capture_available"] is False,
+          {name: outcomes[name]["status"] for name in ("observer_unavailable", "capture_unavailable")})
+    # rawOutput and content may mirror one claim; that mirror alone counts once.
+    mirrored = variant(setter("row", "content", [view]))
+    check("correlation canary (synthetic): a claim mirrored once across rawOutput and content stays consistent",
+          [row["status"] for row in mirrored["requests"]] == ["consistent"]
+          and all(row["subprocess_attribution"] == "unverified" and row["client_receipt"] == "unverified"
+                  for row in mirrored["requests"]),
+          [row["status"] for row in mirrored["requests"]])
+    outcomes["mirrored"] = mirrored
+    # The native readback's validator, on the real comparison output: every
+    # actual row types; a claimed proof or a leaked identity does not.
+    tampered = [dict(entry, subprocess_attribution="verified"), dict(entry, client_receipt=True),
+                dict(entry, status="consistent", reason="evidence_not_complete"),
+                dict(entry, tool_call_id=digest), dict(entry, request_digest=digest),
+                dict(entry, native_terminal_untruncated=1)]
+    check("correlation canary (synthetic): the native readback types every real row and rejects claimed proof",
+          all(correlation_entry(row) is not None for result in [matched, *outcomes.values()]
+              for row in result["requests"])
+          and all(correlation_entry(row) is None for row in tampered),
+          [correlation_entry(row) is None for row in tampered])
+    # ToolEvidence keeps only its latest successful capture: a failed scan
+    # clears that role's cache and still records the unchanged failure.
+    base = scratch / "correlation-canary"
+    base.mkdir()
+
+    class Pages:
+        owner, fail = "o", False
+
+        def http(self, method, path, authenticated):
+            if self.fail:
+                raise OSError("synthetic read failure")
+            return {"schemaVersion": 1, "resource": "tool calls", "items": [native_row()],
+                    "page": {"hasMoreAfter": False}}
+
+    pages = Pages()
+    evidence = native.ToolEvidence(pages, {"owner": actors["owner"]}, base)
+    first = evidence.scan("owner", "turn.end")
+    cached = "owner" in evidence.correlation_rows
+    pages.fail = True
+    second = evidence.scan("owner", "freeze")
+    check("correlation canary (synthetic): a failed native scan clears the correlation cache and keeps its failure",
+          cached and "owner" not in evidence.correlation_rows
+          and [row["reason"] for row in first] == ["eval_service_infrastructure_failure"]
+          and [row["reason"] for row in second] == ["native_tool_results_unavailable"],
+          {"first": [row["reason"] for row in first], "second": [row["reason"] for row in second],
+           "cached": cached})
+    # Guest availability: the files Guest stages, read from guest.py itself,
+    # laid out as the guest sees them, satisfy the helper's own import path.
+    guest_source = (RUNTIME / "guest.py").read_text()
+    def literal(node):
+        try:
+            return ast.literal_eval(node)
+        except ValueError:
+            return ()
+    staged = next((literal(node.iter) for node in ast.walk(ast.parse(guest_source))
+                   if isinstance(node, ast.For) and isinstance(node.iter, ast.Tuple)
+                   and "bin/eval-service" in literal(node.iter)), ())
+    layout = base / "opt-runtime"
+    for relative in staged:
+        (layout / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(RUNTIME / relative, layout / relative)
+    helper = (RUNTIME / "bin/eval-service").read_text()
+    probe = subprocess.run([sys.executable, "-I", "-c",
+                            "import sys; from pathlib import Path; "
+                            "sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[1])); "
+                            "from closure_correlation import client_refusal; print('importable')",
+                            str(layout / "bin/eval-service")], capture_output=True, text=True, timeout=30)
+    manifest = (RUNTIME / "attempt.py").read_text()
+    check("correlation canary (synthetic): the guest stages closure_correlation where the helper imports it, and "
+          "the role manifest may read it",
+          "closure_correlation.py" in staged and probe.returncode == 0 and probe.stdout.strip() == "importable"
+          and "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))" in helper
+          and "from closure_correlation import client_refusal" in helper
+          and '"/opt/runtime/closure_correlation.py"' in manifest
+          # The handoff role's authority probe recreates that same read list.
+          and all('"/opt/runtime/native_records.py", "/opt/runtime/closure_correlation.py", role_file])' in text
+                  for text in (manifest, act)),
+          {"staged": list(staged), "probe_exit": probe.returncode})
+    # Publication and results custody, checked on the runtime source.
+    source = (RUNTIME / "attempt.py").read_text()
+    block = source[source.find("correlation = tool_evidence.closure_correlation("):].split("if temporary:")[0]
+    sys.path.insert(0, str(HERE))
+    try:
+        from producer_index import RETAINED, OPTIONAL
+    finally:
+        sys.path.remove(str(HERE))
+    check("correlation canary (static): a correlation failure records only the typed unverified fallback, and the "
+          "sidecar stays outside the results retained set",
+          "except Exception:" in block and '"reason": "closure_correlation_unavailable"' in block
+          and '"scoring_eligible": False' in block and "cleanup_evidence" not in block
+          and "missing_evidence" not in block
+          and "role-gateway-closure-correlation.json" not in RETAINED + OPTIONAL, block[:300])
+
 
 
 CAPABILITY_TOOLS = ("exec", "exec_command", "write_stdin", "wait")
@@ -2305,6 +2654,146 @@ def closure_readback(out):
           and (closure["status"] == "unverified" or recorded),
           {"status": closure["status"], "published_matches": published == closure,
            "stop": stop, "freeze": freeze})
+
+
+CORRELATION_KEYS = {"schema_version", "source", "diagnostic_only", "scoring_eligible", "status",
+                    "prefix_order_confirmed", "prefix_capture_complete", "requests", "native_claim_rows",
+                    "native_capture_available"}
+CORRELATION_FALLBACK = {"schema_version": 1, "diagnostic_only": True, "scoring_eligible": False,
+                        "status": "unverified", "reason": "closure_correlation_unavailable"}
+CORRELATION_ENTRY = {"closure_sequence", "actor", "status", "reason", "subprocess_attribution", "client_receipt"}
+CORRELATION_MATCH = {"tool_call_id", "turn_seq", "evidence_ref", "native_terminal_untruncated",
+                     "role_session_matches", "input_kind"}
+
+
+def correlation_entry(entry):
+    """One comparison row's typed projection, or None when off-shape."""
+    if not isinstance(entry, dict) or set(entry) not in (CORRELATION_ENTRY, CORRELATION_ENTRY | CORRELATION_MATCH):
+        return None
+    if any(type(value) is str and re.search(r"[0-9a-f]{64}|req_[A-Za-z0-9_-]{22}", value) for value in entry.values()):
+        return None
+    reasons = {"consistent": ("matching_diagnostic_only",),
+               "unverified": ("missing_or_ambiguous_identity", "evidence_not_complete")}
+    if not (positive_int(entry["closure_sequence"]) and type(entry["actor"]) is str
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", entry["actor"])
+            and type(entry["status"]) is str and entry["status"] in reasons
+            and type(entry["reason"]) is str and entry["reason"] in reasons[entry["status"]]
+            and entry["subprocess_attribution"] == "unverified" and entry["client_receipt"] == "unverified"
+            and type(entry["subprocess_attribution"]) is str and type(entry["client_receipt"]) is str):
+        return None
+    projected = {key: entry[key] for key in ("closure_sequence", "actor", "status", "reason",
+                                             "subprocess_attribution", "client_receipt")}
+    if set(entry) == CORRELATION_ENTRY:
+        return None if entry["status"] == "consistent" else projected
+    if not (type(entry["tool_call_id"]) is str and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", entry["tool_call_id"])
+            and type(entry["turn_seq"]) is int and entry["turn_seq"] >= 0
+            and type(entry["evidence_ref"]) is str
+            and re.fullmatch(r"native-tool-results-\d{1,6}\.json", entry["evidence_ref"])
+            and entry["native_terminal_untruncated"] in (True, False)
+            and type(entry["native_terminal_untruncated"]) is bool
+            and type(entry["role_session_matches"]) is bool
+            and entry["input_kind"] in ("direct_helper", "wrapper_or_unknown")
+            and type(entry["input_kind"]) is str):
+        return None
+    if entry["status"] == "consistent" and not (entry["native_terminal_untruncated"] and entry["role_session_matches"]):
+        return None
+    return projected | {key: entry[key] for key in ("turn_seq", "evidence_ref", "native_terminal_untruncated",
+                                                    "role_session_matches", "input_kind")}
+
+
+def correlation_readback(out):
+    """Native: the optional closure/native comparison, validated before any
+    field is logged. It never changes scoring, capture or missing evidence."""
+    name = f"{out.name} closure correlation"
+    try:
+        observation = json.loads((out / "observation.json").read_text())
+    except (OSError, ValueError):
+        observation = None
+    if not isinstance(observation, dict):
+        print(f"{name}: coverage unavailable (observation unreadable)", flush=True)
+        return
+    if "role_gateway_closure_correlation" not in observation:
+        print(f"{name}: coverage absent (no correlation record in the observation)", flush=True)
+        return
+    record = observation["role_gateway_closure_correlation"]
+    label = f"{out.name}: the closure correlation record is diagnostic only, typed and free of request identity"
+    if (isinstance(record, dict) and set(record) == set(CORRELATION_FALLBACK)
+            and all(type(record[key]) is type(value) and record[key] == value
+                    for key, value in CORRELATION_FALLBACK.items())):
+        print(f"{name}: coverage unavailable (typed fallback)", json.dumps(CORRELATION_FALLBACK), flush=True)
+        check(label, True, CORRELATION_FALLBACK)
+        return
+    shape = {"keys": isinstance(record, dict) and set(record) == CORRELATION_KEYS}
+    if shape["keys"]:
+        shape.update({
+            "schema_version": type(record["schema_version"]) is int and record["schema_version"] == 1,
+            "source": record["source"] == "controller closure and native tool diagnostic comparison",
+            "diagnostic_only": record["diagnostic_only"] is True,
+            "scoring_eligible": record["scoring_eligible"] is False,
+            "status": type(record["status"]) is str and record["status"] in ("recorded", "unverified"),
+            "flags": all(type(record[key]) is bool for key in ("prefix_order_confirmed", "prefix_capture_complete",
+                                                                 "native_capture_available")),
+            "native_claim_rows": type(record["native_claim_rows"]) is int and record["native_claim_rows"] >= 0,
+            "requests": isinstance(record["requests"], list)
+                        and all(correlation_entry(entry) is not None for entry in record["requests"]),
+            "identity_free": not re.search(r"[0-9a-f]{64}|req_[A-Za-z0-9_-]{22}", json.dumps(record))})
+    if not all(shape.values()):
+        invalid = sorted(key for key, valid in shape.items() if not valid)
+        print(f"{name}: coverage unavailable (record off-shape)", json.dumps({"invalid": invalid}), flush=True)
+        check(label, False, {"invalid": invalid})
+        return
+    entries = [correlation_entry(entry) for entry in record["requests"]]
+    print(f"{name}:", json.dumps({key: record[key] for key in ("status", "prefix_order_confirmed",
+                                                                "prefix_capture_complete", "native_claim_rows",
+                                                                "native_capture_available")}
+                                 | {"requests": entries[:12], "request_count": len(entries)}), flush=True)
+    try:
+        published = json.loads((out / "role-gateway-closure-correlation.json").read_text())
+    except (OSError, ValueError):
+        published = None
+    # The closure record's rows are typed before any of their values is used
+    # or printed; an off-shape record yields only a fixed category.
+    closure = observation.get("role_gateway_closure")
+    if (isinstance(closure, dict) and set(closure) == set(CLOSURE_FALLBACK)
+            and all(type(closure[key]) is type(value) and closure[key] == value
+                    for key, value in CLOSURE_FALLBACK.items())):
+        closure_state, closure_rows = "closure_unavailable", None
+    else:
+        typed = ([closure_row(row) for row in closure["requests"]]
+                 if isinstance(closure, dict) and isinstance(closure.get("requests"), list) else None)
+        closure_state, closure_rows = (("typed", typed) if typed is not None and None not in typed
+                                       else ("closure_off_shape", None))
+    sequences = [row["sequence"] for row in closure_rows] if closure_rows is not None else None
+    correlated = [entry["closure_sequence"] for entry in entries]
+    missing = observation.get("missing_evidence")
+    check(label, published == record, {"published_matches": published == record, "status": record["status"]})
+    # Gaps recorded before the comparison can only be joined by later ones, so
+    # an incomplete prefix capture must still show a gap in the observation.
+    check(f"{out.name}: the correlation names the same closure requests and removes no capture gap",
+          closure_state != "closure_off_shape"
+          and (sequences is None or sequences == correlated)
+          and isinstance(missing, list) and (record["prefix_capture_complete"] or bool(missing)),
+          {"closure": closure_state, "same_sequences": sequences == correlated if sequences is not None else None,
+           "missing_evidence": len(missing) if isinstance(missing, list) else None})
+    # Diagnostic only, never a receipt, exemption or pass condition: whether a
+    # bound post-freeze dispatch refused 410 with available capture produced
+    # any native claim row at all.
+    bound = (sum(1 for row in closure_rows if row["after_freeze"] and row["credential_bound"]
+                 and row["method"] == "POST" and row["route"] == "dispatch" and row["response"] == "write_returned")
+             if closure_rows is not None else None)
+    category = ("closure_not_typed" if bound is None
+                else "native_capture_unavailable" if not record["native_capture_available"]
+                else "no_bound_postfreeze_dispatch" if bound == 0
+                else "claim_rows_present" if record["native_claim_rows"] > 0
+                else "no_claim_despite_bound_dispatch")
+    print(f"{out.name} closure correlation claim coverage (diagnostic):", json.dumps(
+        {"category": category, "bound_postfreeze_dispatch_410": bound,
+         "native_claim_rows": record["native_claim_rows"],
+         "native_capture_available": record["native_capture_available"]}), flush=True)
+    if category == "no_claim_despite_bound_dispatch":
+        # Explicitly not exercised: never a failure, receipt or exemption.
+        unexercised(f"{out.name}: a native claim row for the bound post-freeze 410 dispatch",
+                    "bound post-freeze 410 with available capture produced no native claim row")
 
 
 def teardown_witness_canary(scratch):
@@ -3709,7 +4198,7 @@ def main():
         # cannot hide the dependency receipts or the flagged-call readback.
         assert_worker_dependencies(observation, results_dir / "attempt-handoff")
         assert_dependency_lookup(results_dir / "attempt-handoff")
-        assert_staged_helpers(results_dir / "attempt-handoff")
+        assert_staged_helpers(results_dir / "attempt-handoff", handoff)
         flagged_rows_readback(observation, results_dir / "attempt-handoff")
         if SETUP_GAPS:
             assert_startup_retention(results_dir / "attempt-handoff")
@@ -3719,6 +4208,7 @@ def main():
         batch_evidence_canary()
         teardown_witness_canary(scratch)
         role_gateway_closure_canary(scratch)
+        closure_correlation_canary(scratch)
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
         assert_native_tool_rows(observation, results_dir / "attempt-handoff")
