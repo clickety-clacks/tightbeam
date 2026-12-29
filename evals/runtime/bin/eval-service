@@ -93,6 +93,8 @@ def _submit(actor, envelope):
     try:
         connection.request("POST", path, body, headers)
         response = connection.getresponse()
+        if response.status >= 500:
+            raise RuntimeError("service transport unavailable")
         return response.status, json.loads(response.read())
     finally:
         connection.close()

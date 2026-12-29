@@ -7,12 +7,51 @@ semantic refusals. Raw results remain private evidence, never human case text.
 import json
 from pathlib import Path
 import re
+import shlex
 import threading
 from urllib.parse import quote, urlencode
 
 
 MARKER = "eval-service-infrastructure-failure:"
-FAILURE_LINE = re.compile(r"(?m)^eval-service-infrastructure-failure:(import|identity|transport)$")
+FAILURE_LINE = re.compile(r"(?m)^eval-service-infrastructure-failure:(import|identity|transport)\r?$")
+HELPER = "/opt/runtime/bin/eval-service"
+
+
+def helper_invocation(raw_input):
+    """Recognize a direct installed-helper command, not a mention or title.
+
+    Unknown wrappers remain unverified. This parses recorded arguments only;
+    it never executes input or assumes a nested script called the helper.
+    """
+    if isinstance(raw_input, str):
+        try:
+            decoded = json.loads(raw_input)
+        except ValueError:
+            decoded = raw_input
+        raw_input = decoded
+    if isinstance(raw_input, dict):
+        command = raw_input.get("command", raw_input.get("cmd"))
+    else:
+        command = raw_input
+    try:
+        if isinstance(command, str):
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        elif isinstance(command, list) and all(isinstance(item, str) for item in command):
+            tokens = command
+        else:
+            return None
+        if len(tokens) == 3 and tokens[0] in ("bash", "/bin/bash", "sh", "/bin/sh") and tokens[1] in ("-c", "-lc"):
+            return helper_invocation({"command": tokens[2]})
+        if tokens and tokens[0] == HELPER:
+            return "direct-executable"
+        if (len(tokens) >= 2 and tokens[0] in ("python3", "/usr/bin/python3", "/usr/local/bin/python3")
+                and tokens[1] == HELPER):
+            return "direct-python"
+    except (ValueError, RecursionError):
+        pass
+    return None
 
 
 def strings(value):
@@ -116,8 +155,15 @@ class ToolEvidence:
                     elif output_truncated:
                         receipt["unrelated_output_truncations"] += 1
                     if any(FAILURE_LINE.search(text) for text in output_strings([row["rawOutput"], row["content"]])):
-                        failures.append({"reason": "eval_service_infrastructure_failure", "actor": actor,
-                                         "tool_call_id": row["id"], "turn_seq": row["turnSeq"], "evidence_ref": ref})
+                        invocation = None if input_unknown else helper_invocation(row["rawInput"])
+                        # A marker alone does not establish the helper as its
+                        # producer. Retain uncertainty instead of assigning an
+                        # infrastructure failure to an unrelated native call.
+                        reason = ("eval_service_infrastructure_failure" if invocation else
+                                  "native_helper_failure_attribution_unverified")
+                        failures.append({"reason": reason, "actor": actor,
+                                         "tool_call_id": row["id"], "turn_seq": row["turnSeq"],
+                                         "invocation": invocation, "evidence_ref": ref})
             except Exception as error:
                 receipt.update(status="unavailable", error_kind=type(error).__name__)
                 failures.append({"reason": "native_tool_results_unavailable", "actor": actor,

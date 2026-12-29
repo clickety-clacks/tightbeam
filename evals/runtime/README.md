@@ -217,10 +217,16 @@ transport fails. Invalid input and semantic operation refusals retain their
 existing handling. At turn end and again before gateway teardown, the controller
 reads every page of each role's native tool-call collection under its own
 administrator identity. It scans `rawOutput` and `content` for a complete marker
-line ending in `import`, `identity` or `transport`, including decoded fields in
-nested JSON output, even when an enclosing shell reports success. Reading the
-helper source or quoting a marker fragment does not match. A marker is an
-unscored `eval_service_infrastructure_failure`. Unavailable records are capture
+line ending in `import`, `identity` or `transport` (LF or CRLF), including decoded
+fields in nested JSON output, even when an enclosing shell reports success.
+The same native row must have complete command input invoking the installed
+`/opt/runtime/bin/eval-service` directly or through Python. A shell command
+wrapper with `-c` or `-lc` is recognized; arbitrary nested scripts are not
+assumed to invoke the helper. Reading the helper source or quoting a marker
+fragment does not match. An attributed marker is an unscored
+`eval_service_infrastructure_failure`; an unattributed complete marker is
+`native_helper_failure_attribution_unverified`, excluded from scoring pending
+explanation. Unavailable records are capture
 gaps; truncated output is a gap only when its input is unavailable, truncated,
 or names `eval-service`. Other output truncations are counted separately.
 Raw tool results remain private files referenced by
@@ -230,12 +236,18 @@ that the helper worked. The isolated journey must establish that the adapter
 actually records the helper's results. This mechanism is not a pre-wake sandbox
 self-check and does not establish the cause of an adapter startup failure.
 
-The scripted journey includes an import-failure case: it runs a copy of the
-helper without its companion module inside the role's existing sandbox, while
-the enclosing shell exits successfully. It requires native result evidence and
-an unscored outcome. The normal handoff case also checks both roles' native
-helper results. These are verification requirements, not claims that the
-currently unverified runtime has passed them.
+For the independent journey's installed-helper failure proof, a scripted packet
+may specify `helper_fault: {"role": "owner", "kind": "transport"}`. The controller
+prepares that role's service channel to close accepted connections without
+forwarding them. The installed helper, native identity and sandbox are unchanged.
+`observation.helper_fault` records the role, kind, preparation state, worker,
+mechanism and closed connection count with `scoring_eligible: false`. Every such
+attempt is excluded from scoring with `controller_prepared_helper_fault`, even
+if its expected marker is not captured. This test fixture is not an edition
+response path. Its journey must demonstrate the real native helper result,
+including a shell that succeeds after the helper fails. The normal handoff case
+also checks both roles' native helper results. These are verification
+requirements, not claims that the runtime has passed them.
 
 Accepted service rows include the applied `effects`, returned `reply` and local
 operation `receipt`. Independent events produce controller `event` rows with
