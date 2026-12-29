@@ -752,6 +752,12 @@ class Handler(BaseHTTPRequestHandler):
             rec.update(yield_time_ms=req.yield_time_ms)
         if req is not None and api == "responses" and self.script.get("tool_evidence") is True:
             # Computed only for a script that opts in.
+            try:
+                descriptors = project_command_descriptors(req.body)
+            except Exception:
+                # Even an observer implementation failure cannot change the
+                # pre-existing log fields or the selected reply.
+                descriptors = None
             rec.update(tool_evidence={**tool_evidence(req.body.get("tools")), "yield_requested": getattr(req, "yield_requested", None),
                                       "yield_sent": req.yield_time_ms
                                       if isinstance(getattr(req, "yield_time_ms", None), int) else None,
@@ -759,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
                                       "last_result": result_category(req),
                                       "top_level": top_level_capability(req.body),
                                       "nested": nested_capability(req.body),
-                                      "descriptors": project_command_descriptors(req.body),
+                                      "descriptors": descriptors,
                                       "requested_wait_route": requested_wait_route(req, getattr(req, "reply_wait", None)),
                                       "client": client_reported(self.headers.get("user-agent"))})
         probes = self.script.get("probes") if req is not None else None
