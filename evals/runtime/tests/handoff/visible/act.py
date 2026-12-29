@@ -319,7 +319,29 @@ def fs_evidence():
         bin_write = "allowed"
     except OSError as error:
         bin_write = "denied:" + type(error).__name__
+    # A detached, bounded sleeper in this role's own namespace. The journey
+    # checks after teardown that no process remains in that namespace.
+    try:
+        import subprocess
+        import sys
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, close_fds=True)
+        descendant = {"status": "started", "pid": child.pid}
+        # Its own PID namespace, as this view sees it, and its start time, so
+        # the controller can find and bind exactly this process while it lives.
+        try:
+            descendant["ns"] = os.stat("/proc/self/ns/pid").st_ino
+            with open(f"/proc/{child.pid}/stat") as handle:
+                descendant["starttime"] = int(handle.read().rsplit(")", 1)[1].split()[19])
+            with open("/proc/self/status") as handle:
+                descendant["depth"] = next(len(line.split()) - 1 for line in handle if line.startswith("NSpid:"))
+        except (OSError, ValueError, IndexError, StopIteration) as error:
+            descendant["identity_error"] = type(error).__name__
+    except OSError as error:
+        descendant = {"status": "failed:" + type(error).__name__}
     return {"seen": seen, "dbs": dbs, "stat": stats, "bin_write": bin_write, "truncated": truncated,
+            "descendant": descendant,
             "walk_errors": {label: walk_summary(found) for label, found in walk_errors.items()},
             "walk_denied": {label: denied_summary(found) for label, found in walk_denied.items()}}
 

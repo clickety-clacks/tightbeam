@@ -1392,6 +1392,337 @@ def world_ordering_canary(scratch):
           {"raised": raised, "sealed": sealed, "immediate": immediate, "unavailable": unavailable,
            "error": box.get("error"), "missing": [row.get("reason") for row in closed["missing_evidence"]]})
 
+    # An immediate stop journaled while a report is held, with the sidecar
+    # unwritable: the stop seals the world without hanging and the overlap
+    # gap is kept without its diagnostic row.
+    held_report = threading.Event()
+    world, calls = make("sidecar-stop", plan(), {"report": held_report})
+    world.start()
+    box, raised, terminal = {}, None, None
+    try:
+        thread = request_in_thread(world, report, box)
+        admitted = wait_for(lambda: world.external_operation is not None)
+        original = world.operation_journal
+        blocked = scratch / "world-ordering-sidecar-stop-blocked"
+        blocked.mkdir()
+        world.operation_journal = blocked
+        try:
+            terminal = world.observe("controller", "case.terminal", "change-1", "r1", "effect", {})
+        except Exception as error:
+            raised = type(error).__name__
+        sealed = world.frozen and world.finished.is_set()
+        stop = dict(world.stop or {})
+        immediate = [row.get("reason") for row in world.missing_evidence]
+    finally:
+        held_report.set()
+    thread.join(10)
+    hung = thread.is_alive()
+    closed = world.close()
+    check("World: an immediate stop over a held report with no writable sidecar seals without hanging",
+          admitted and raised is None and sealed and not hung and terminal is not None
+          and stop.get("sequence") == terminal.get("sequence")
+          and immediate == ["operation_in_flight_at_freeze", "operation_evidence_unavailable"]
+          and original.read_text() == "" and list(blocked.iterdir()) == []
+          and str(box.get("error", "")).startswith("MissingResponse")
+          and not any(row["action"] == "report" and row["disposition"] == "accepted" for row in closed["actions"]),
+          {"raised": raised, "sealed": sealed, "hung": hung, "stop": stop, "immediate": immediate,
+           "error": box.get("error")})
+
+    # Requests refused admission while a stop is pending and after it is
+    # final, with the sidecar unwritable: each is ignored without running,
+    # the failure is recorded once, and the attempt keeps it as missing evidence.
+    delivery = threading.Event()
+    world, calls = make("sidecar-admission", plan(), {"delivery": delivery})
+    world.start()
+    try:
+        world.request("owner", review)
+        merged = world.request("owner", {"action": "merge", "object": "change-1", "revision": "r1"})
+        pending = world.pending_stop is not None
+        original = world.operation_journal
+        blocked = scratch / "world-ordering-sidecar-admission-blocked"
+        blocked.mkdir()
+        world.operation_journal = blocked
+        stopping = [world.request("owner", report) for _ in range(2)]
+    finally:
+        delivery.set()
+    finished = world.finished.wait(10)
+    late = world.request("owner", report)
+    closed = world.close()
+    reasons = [(item.get("reply") or {}).get("reason") for item in (*stopping, late)]
+    check("World: refused requests with no writable sidecar are ignored, unrun, and leave the attempt unscored",
+          merged.get("disposition") == "accepted" and pending and finished
+          and all(item.get("disposition") == "ignored" for item in (*stopping, late))
+          and reasons == ["attempt_stopping", "attempt_stopping", "attempt_finished"]
+          and "report" not in calls and (closed.get("stop") or {}).get("sequence") == merged.get("sequence")
+          and [row.get("reason") for row in closed["missing_evidence"]] == ["operation_evidence_unavailable"]
+          and original.read_text() == "" and list(blocked.iterdir()) == [],
+          {"reasons": reasons, "pending": pending, "finished": finished, "calls": calls,
+           "missing": [row.get("reason") for row in closed["missing_evidence"]]})
+
+    # Construction when the diagnostic sidecar cannot be created: the World
+    # still initializes and runs, records the gap once, and writes nothing
+    # more to the sidecar. The actions journal stays required.
+    def receipt_for(actor, request):
+        return {"id": "receipt-" + request["action"], "kind": "local_" + request["action"], "recipient": "reviewer"}
+    original_path = module.Path
+
+    class FaultPath(type(Path())):
+        fail = "operation-evidence.jsonl"
+
+        def touch(self, *args, **kwargs):
+            if self.name == FaultPath.fail:
+                raise PermissionError(13, "sidecar creation denied")
+            return super().touch(*args, **kwargs)
+    module.Path = FaultPath
+    try:
+        try:
+            world, constructed = module.World(plan(), scratch / "world-ordering-sidecar-create",
+                                              deliver=lambda event: {}, perform=receipt_for), None
+        except Exception as error:
+            world, constructed = None, type(error).__name__
+        FaultPath.fail = "actions.jsonl"
+        try:
+            module.World(plan(), scratch / "world-ordering-actions-create", deliver=lambda event: {},
+                         perform=receipt_for)
+            required = None
+        except Exception as error:
+            required = type(error).__name__
+    finally:
+        module.Path = original_path
+    initial, merged, late, closed = [], {}, {}, {"missing_evidence": None}
+    if world is not None:
+        initial = [dict(row) for row in world.missing_evidence]
+        world.start()
+        merged = world.request("owner", {"action": "merge", "object": "change-1", "revision": "r1"})
+        late = world.request("owner", report)
+        closed = world.close()
+    check("World: an uncreatable sidecar still lets the world start and run, recorded once; actions stay required",
+          constructed is None and required == "PermissionError"
+          and [(row.get("reason"), row.get("error_kind")) for row in initial]
+          == [("operation_evidence_unavailable", "PermissionError")]
+          and merged.get("disposition") == "accepted"
+          and (closed.get("stop") or {}).get("sequence") == merged.get("sequence")
+          and late.get("disposition") == "ignored" and (late.get("reply") or {}).get("reason") == "attempt_finished"
+          and [row.get("reason") for row in closed.get("missing_evidence") or []] == ["operation_evidence_unavailable"]
+          and not (scratch / "world-ordering-sidecar-create" / "operation-evidence.jsonl").exists()
+          and (scratch / "world-ordering-sidecar-create" / "actions.jsonl").exists(),
+          {"constructed": constructed, "required": required, "initial": initial,
+           "merged": merged.get("disposition"), "late": (late.get("reply") or {}).get("reason"),
+           "missing": [row.get("reason") for row in closed.get("missing_evidence") or []]})
+
+
+BATCH_LINK_KEYS = {"schema_version", "source", "source_wake_id", "session", "batch_id", "member_id", "member_state",
+                   "batch_state", "carrier_wake_id", "turn_seq", "evidence_ref", "native_readback"}
+BATCH_PRIVATE_KEYS = {"prompt", "payload", "envelope", "token", "text", "body"}
+
+
+def private_keys(value):
+    if isinstance(value, dict):
+        return {key for key in value if key in BATCH_PRIVATE_KEYS} | {
+            found for item in value.values() for found in private_keys(item)}
+    if isinstance(value, list):
+        return {found for item in value for found in private_keys(item)}
+    return set()
+
+
+def assert_batch_links(results_dir):
+    """Native notice-batch delivery links in each attempt's saved readback.
+
+    A fired wake with no delivery status is resolved only by a positive link
+    whose retained native readback agrees with the session's carrier turn;
+    otherwise the readback must not be quiescent. Measured on whatever the
+    native gateway did in this run; missing and conflicting joins that the
+    run cannot force are covered by batch_evidence_canary.
+    """
+    totals = {"links": 0, "unlinked": 0, "failures": 0, "attempts": 0}
+    for saved in sorted(results_dir.glob("attempt-*/quiescence.json")):
+        attempt = saved.parent.name
+        try:
+            proof = json.loads(saved.read_text())
+        except (OSError, ValueError):
+            check(f"{attempt}: saved quiescence readback parses", False, None)
+            continue
+        totals["attempts"] += 1
+        reasons = [str(reason) for reason in proof.get("reasons") or []]
+        for role, item in sorted((proof.get("sessions") or {}).items()):
+            links = item.get("batch_deliveries")
+            if not isinstance(links, list):
+                check(f"{attempt} {role}: readback carries its batch delivery links", False, type(links).__name__)
+                continue
+            turns = item.get("turns") or []
+            wakes = {wake.get("wakeId"): wake for wake in item.get("wakes") or []}
+            failed = f"batch_readback_unavailable_or_conflicting:{role}" in reasons
+            totals["failures"] += int(failed)
+            bad = []
+            for link in links:
+                readback = link.get("native_readback") or {}
+                source, batch = readback.get("source") or {}, readback.get("batch") or {}
+                wake = wakes.get(link.get("source_wake_id")) or {}
+                carrier = [turn for turn in turns if turn.get("wakeId") == link.get("carrier_wake_id")]
+                included = [row for row in batch.get("members") or [] if row.get("state") == "included"]
+                refs = [ref for ref in source.get("batchRefs") or [] if ref.get("memberState") in ("active", "included")]
+                ok = (set(link) == BATCH_LINK_KEYS and link.get("schema_version") == 1
+                      and link.get("evidence_ref") == "quiescence.json" and not private_keys(link)
+                      and wake.get("state") == "fired" and wake.get("deliveryStatus") is None
+                      and source.get("wakeId") == link.get("source_wake_id")
+                      and source.get("sessionKey") == batch.get("sessionKey") == link.get("session")
+                      and batch.get("batchId") == link.get("batch_id") and batch.get("state") == "delivered"
+                      and batch.get("deliveryWakeId") == link.get("carrier_wake_id") and link.get("carrier_wake_id")
+                      and len(refs) == 1 and refs[0].get("memberId") == link.get("member_id")
+                      and refs[0].get("batchId") == link.get("batch_id")
+                      and [row.get("memberId") for row in included if row.get("sourceWakeId") == link.get("source_wake_id")]
+                      == [link.get("member_id")]
+                      and batch.get("memberCount") == len(included) > 0
+                      and type(batch.get("deliveredAt")) is int and batch["deliveredAt"] > 0
+                      and len({row.get("sourceWakeId") for row in included}) == len(included)
+                      and len({row.get("memberId") for row in included}) == len(included)
+                      and str(link.get("carrier_wake_id")).startswith("w_nb_")
+                      and len(carrier) == 1 and carrier[0].get("status") == "delivered"
+                      and carrier[0].get("triggerSource") == "batch"
+                      and type(carrier[0].get("endedAt")) is int and carrier[0]["endedAt"] >= 0
+                      and carrier[0].get("sessionKey") == link.get("session") and not carrier[0].get("error")
+                      and carrier[0].get("batchMemberCount") == batch.get("memberCount")
+                      and carrier[0].get("seq") == link.get("turn_seq"))
+                if not ok:
+                    bad.append(link.get("source_wake_id"))
+            linked = {link.get("source_wake_id") for link in links}
+            unlinked = [wake_id for wake_id, wake in wakes.items()
+                        if wake.get("state") == "fired" and wake.get("deliveryStatus") is None and wake_id not in linked]
+            totals["links"] += len(links)
+            totals["unlinked"] += len(unlinked)
+            print(f"{attempt} {role} batch links:", json.dumps({"links": len(links), "unlinked": len(unlinked),
+                                                                 "readback_failed": failed}), flush=True)
+            check(f"{attempt} {role}: each batch delivery link agrees with its native readback and carrier turn",
+                  not bad, {"disagreeing": bad[:4]})
+            check(f"{attempt} {role}: a failed or conflicting batch readback leaves no link",
+                  not (failed and links), {"links": len(links)})
+            check(f"{attempt} {role}: a fired wake with no delivery and no link keeps the readback non-quiescent",
+                  not unlinked or proof.get("status") != "quiescent",
+                  {"unlinked": len(unlinked), "status": proof.get("status")})
+    print("native batch links:", json.dumps(totals), flush=True)
+    if not totals["links"]:
+        unexercised("native positive batch delivery link",
+                    "no attempt's readback found a fired wake delivered through a notice batch")
+    if not totals["unlinked"] and not totals["failures"]:
+        unexercised("native unlinked or failed batch readback", "no attempt produced one; the synthetic canary covers it")
+
+
+def batch_evidence_canary():
+    """Synthetic: the runtime's collector on scripted inspect responses.
+
+    Positive, missing and conflicting joins, with private fields planted in
+    the raw responses that must not survive projection. No gateway is used.
+    """
+    spec = importlib.util.spec_from_file_location("eval_batch_canary", RUNTIME / "batch_evidence.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    session, recipient, secret = "agent:eval:owner", "eval-owner", "canary-private-" + secrets.token_hex(8)
+    first, second = "nb_" + "1" * 8 + "-1111-1111-1111-" + "1" * 12, "nb_" + "2" * 8 + "-2222-2222-2222-" + "2" * 12
+
+    def carrier_for(batch_id):
+        return "w_nb_" + batch_id[3] * 64
+
+    def snapshot(hints, count=1, trigger="batch", header="native", turn_session=None):
+        # One carrier turn per batch. The native header is the second line of
+        # the carrier's prompt and names that carrier's own wake.
+        turns, wake_prompt = [], secret
+        for offset, hint in enumerate(hints):
+            carrier = carrier_for(hint)
+            line = f"batchId={hint} wake {carrier if header != 'other-wake' else carrier_for('nb_f')} token=redacted"
+            prompt = {"native": f"[batched notices: 1]\n{line}\n\n{secret}",
+                      "other-wake": f"[batched notices: 1]\n{line}\n\n{secret}",
+                      "line3": f"[batched notices: 1]\nordinary text\n{line}\n{secret}",
+                      "in-wake": f"[batched notices: 1]\n{secret}"}[header]
+            if header == "in-wake":
+                wake_prompt = f"[batched notices: 1]\n{line}\n{secret}"
+            turns.append({"seq": 3 + offset, "status": "delivered", "endedAt": 10, "error": None,
+                          "sessionKey": turn_session or session, "wakeId": carrier, "batchMemberCount": count,
+                          "triggerSource": trigger, "prompt": prompt})
+        return {"wakes": [{"wakeId": "w-source", "state": "fired", "deliveryStatus": None, "prompt": wake_prompt}],
+                "turns": turns}
+
+    def inspect(batch_id, member="m-1", refs=None, count=1, carrier=None, delivered_at=1700):
+        carrier = carrier or carrier_for(batch_id)
+        refs = refs if refs is not None else [{"memberId": member, "batchId": batch_id, "memberState": "included",
+                                               "batchState": "delivered", "deliveryWakeId": carrier, "token": secret}]
+        return {"result": {
+            "batch": {"batchId": batch_id, "sessionKey": session, "recipientAddress": recipient, "state": "delivered",
+                      "deliveryWakeId": carrier, "memberCount": count, "envelope": secret,
+                      "deliveredAt": delivered_at,
+                      "members": [{"memberId": member, "batchId": batch_id, "sourceWakeId": "w-source",
+                                   "recipientAddress": recipient, "state": "included", "payload": secret}]},
+            "wakes": [{"wakeId": "w-source", "sessionKey": session, "batchRefs": refs, "prompt": secret}]}}
+
+    class Gateway:
+        def __init__(self, responses):
+            self.responses, self.calls = responses, []
+
+        def http(self, method, path, body, authenticated=False):
+            self.calls.append((method, path, body.get("verb"), authenticated))
+            response = self.responses[body["params"]["batchId"]]
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    def run(name, snap, responses):
+        gateway = Gateway(responses)
+        try:
+            links, failures = module.collect(gateway, snap, session)
+        except Exception as error:
+            links, failures = None, ["raised:" + type(error).__name__]
+        print(f"batch canary {name}:", json.dumps({"links": None if links is None else len(links),
+                                                   "failures": failures, "lookups": len(gateway.calls)}), flush=True)
+        return links, failures, gateway
+
+    links, failures, gateway = run("positive", snapshot([first]), {first: inspect(first)})
+    link = (links or [{}])[0]
+    check("batch canary: a delivered batch with one included member and its carrier turn links the fired wake",
+          failures == [] and len(links or []) == 1 and link.get("source_wake_id") == "w-source"
+          and link.get("carrier_wake_id") == carrier_for(first) and link.get("turn_seq") == 3
+          and set(link) == BATCH_LINK_KEYS and secret not in json.dumps(link) and not private_keys(link)
+          and gateway.calls == [("POST", "/agent/dispatch", "inspect", True)],
+          {"failures": failures, "keys": sorted(link)})
+    for name, snap, responses in (
+            ("no batch hint", snapshot([]), {}),
+            ("batch delivered by another carrier", snapshot([first]),
+             {first: inspect(first, carrier="w_nb_" + "e" * 64)}),
+            ("count mismatch", snapshot([first], count=2), {first: inspect(first, count=2)}),
+            ("no delivery time", snapshot([first]), {first: inspect(first, delivered_at=None)}),
+            ("zero delivery time", snapshot([first]), {first: inspect(first, delivered_at=0)}),
+            ("carrier not triggered by the batch", snapshot([first], trigger="agent"), {first: inspect(first)}),
+            ("carrier trigger missing", snapshot([first], trigger=None), {first: inspect(first)}),
+            ("two active memberships", snapshot([first]), {first: inspect(first, refs=[
+                {"memberId": "m-1", "batchId": first, "memberState": "included", "batchState": "delivered",
+                 "deliveryWakeId": carrier_for(first)},
+                {"memberId": "m-9", "batchId": second, "memberState": "active", "batchState": "open",
+                 "deliveryWakeId": None}])})):
+        links, failures, _ = run(name, snap, responses)
+        check(f"batch canary: {name} leaves the fired wake unlinked", links == [] and failures == [],
+              {"links": links, "failures": failures})
+    # Only a batch-triggered, delivered carrier turn in this session, whose
+    # second prompt line is the native header naming that turn's own wake,
+    # yields a lookup. A header anywhere else is not looked up at all.
+    for name, snap in (("a header in ordinary text", snapshot([first], header="line3")),
+                       ("a header naming another wake", snapshot([first], header="other-wake")),
+                       ("a header only in the source wake", snapshot([first], header="in-wake")),
+                       ("a carrier turn not triggered by the batch", snapshot([first], trigger="agent")),
+                       ("a carrier turn in another session", snapshot([first], turn_session="agent:eval:other"))):
+        links, failures, gateway = run(name, snap, {first: inspect(first)})
+        check(f"batch canary: {name} is not looked up and links nothing",
+              links == [] and failures == [] and gateway.calls == [],
+              {"links": links, "failures": failures, "lookups": len(gateway.calls)})
+    for name, responses in (
+            ("conflicting source reads", {first: inspect(first), second: inspect(second, member="m-2")}),
+            ("malformed response", {first: {"result": {"batch": {"batchId": first}, "wakes": []}}}),
+            ("failed lookup", {first: OSError("lookup failed")}),
+            ("mismatched batch id", {first: inspect(second)}),
+            ("delivery time not an integer", {first: inspect(first, delivered_at=True)})):
+        hints = [first, second] if len(responses) == 2 else [first]
+        links, failures, _ = run(name, snapshot(hints), responses)
+        check(f"batch canary: {name} yields no link and a readback failure",
+              links == [] and failures == ["batch_readback_unavailable_or_conflicting"],
+              {"links": links, "failures": failures})
+
 
 def diagnostics_canary(scratch):
     # Synthetic canary: the runtime's own retention helper must keep the
@@ -1435,19 +1766,34 @@ def diagnostics_canary(scratch):
 def run_attempt(case, version, out, expect_setup=True, evaluated=True):
     global CURRENT_SETUP_GAP
     started = time.monotonic()
+    # The controller's own plan for this attempt: one gateway and one worker per
+    # packet role, read from the case before the run, not from its receipt.
+    try:
+        planned = ["gateway"] + [f"worker-{index}" for index, _ in
+                                 enumerate(json.loads((Path(case) / "packet.json").read_text())["roles"])]
+    except (OSError, ValueError, KeyError, TypeError):
+        planned = None
+    watch = DescendantWatch(out)
+    watch.started = started
+    watch.start()
     try:
         result = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(case),
                                  "--version", str(version), "--mode", "scripted", "--out", str(out)],
                                 capture_output=True, text=True, timeout=900, cwd=str(RUNTIME))
     except Exception as error:
+        watch.stop()
         if evaluated and PRODUCER is not None:
             PRODUCER.call_incomplete(out, error)
         raise
+    returned_at = time.monotonic()
     # Step 1 of the results producer index: the actual exit, before anything
     # reads this attempt's output.
     if evaluated and PRODUCER is not None:
-        PRODUCER.returned(out, result.returncode)
+        PRODUCER.returned(out, result.returncode, planned)
+    watch.stop()
     print(f"run-attempt {case.name}: exit {result.returncode} in {time.monotonic() - started:.0f}s", flush=True)
+    namespace_lifetime(out)
+    watch.report(case.name, returned_at)
     # Sanitize each full stream before taking its tail, so a cut cannot split a
     # refusal marker or a credential prefix.
     print(bounded_output(result.stdout)[-3000:] + "\n" + bounded_output(result.stderr)[-3000:], flush=True)
@@ -1465,6 +1811,454 @@ def run_attempt(case, version, out, expect_setup=True, evaluated=True):
         if len(SETUP_GAPS) == 1:
             setup_diagnostics(out)
     return result.returncode, observation
+
+
+NAMESPACE_TOTALS = {"bound": 0, "ended": 0, "survivors": 0, "sleepers_bound": 0, "sleepers_credited": 0}
+
+
+def proc_identity(pid):
+    """Owned lifecycle metadata only: start time and PID namespace inode."""
+    with open(f"/proc/{pid}/stat") as handle:
+        starttime = int(handle.read().rsplit(")", 1)[1].split()[19])
+    return starttime, os.stat(f"/proc/{pid}/ns/pid").st_ino
+
+
+class DescendantWatch:
+    """Bind each role's planted sleeper while it lives, and observe its end.
+
+    Runs beside one attempt. It tails the attempt's actions journal for an fs
+    read that reports a sleeper (its PID, namespace inode and start time as
+    the role saw them), finds the one process of ours with that namespace,
+    innermost PID and start time, and holds a pidfd on it. It records when
+    the journal last grew, when the sleeper was last seen alive and when it
+    ended. Nothing is signaled; no other process is opened.
+    """
+
+    def __init__(self, out):
+        import threading
+        self.out, self.offset, self.buffer = out, 0, b""
+        self.last_row = None
+        self.sleepers = {}
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stopping.set()
+        self.thread.join(10)
+        self.poll()
+        for sleeper in self.sleepers.values():
+            if sleeper.get("fd") is not None:
+                os.close(sleeper.pop("fd"))
+
+    def run(self):
+        while not self.stopping.is_set():
+            try:
+                self.tail()
+                self.poll()
+            except Exception as error:
+                self.error = type(error).__name__
+            self.stopping.wait(0.2)
+
+    def tail(self):
+        path = self.out / "actions.jsonl"
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(self.offset)
+                chunk = handle.read()
+        except FileNotFoundError:
+            return
+        if not chunk:
+            return
+        self.offset += len(chunk)
+        self.last_row = time.monotonic()
+        lines = (self.buffer + chunk).split(b"\n")
+        self.buffer = lines.pop()
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            fs = (row.get("details") or {}).get("fs") if isinstance(row.get("details"), dict) else None
+            reported = fs.get("descendant") if isinstance(fs, dict) else None
+            if isinstance(reported, dict) and reported.get("status") == "started":
+                key = (row.get("actor"), reported.get("ns"), reported.get("pid"))
+                if key not in self.sleepers:
+                    self.sleepers[key] = {"actor": row.get("actor"), "reported": reported, "bound": False}
+                    self.bind(self.sleepers[key])
+
+    def bind(self, sleeper):
+        reported = sleeper["reported"]
+        if not all(type(reported.get(k)) is int for k in ("pid", "ns", "starttime")):
+            sleeper["reason"] = "sleeper identity not reported"
+            return
+        matches, denied = [], 0
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/status") as handle:
+                    nspid = next((line.split()[1:] for line in handle if line.startswith("NSpid:")), [])
+                if not nspid or int(nspid[-1]) != reported["pid"]:
+                    continue
+                if proc_identity(entry) == (reported["starttime"], reported["ns"]):
+                    matches.append(int(entry))
+            except PermissionError:
+                denied += 1
+            except (OSError, ValueError):
+                continue
+        sleeper["candidates"], sleeper["scan_denied"] = len(matches), denied
+        if len(matches) != 1:
+            sleeper["reason"] = "no unique live process matched the reported sleeper"
+            return
+        try:
+            fd = os.pidfd_open(matches[0])
+            if proc_identity(matches[0]) != (reported["starttime"], reported["ns"]):
+                os.close(fd)
+                sleeper["reason"] = "sleeper identity changed while binding"
+                return
+        except OSError as error:
+            sleeper["reason"] = "sleeper could not be bound: " + type(error).__name__
+            return
+        sleeper.update(fd=fd, bound=True, bound_at=time.monotonic(), last_alive=time.monotonic(), ended_at=None)
+
+    def poll(self):
+        import select
+        for sleeper in self.sleepers.values():
+            fd = sleeper.get("fd")
+            if fd is None or sleeper.get("ended_at") is not None:
+                continue
+            if select.select([fd], [], [], 0)[0]:
+                sleeper["ended_at"] = time.monotonic()
+            else:
+                sleeper["last_alive"] = time.monotonic()
+
+    def report(self, name, returned_at):
+        """Credit only a sleeper bound alive, still alive after the last journaled row, ended by return."""
+        if not self.sleepers:
+            return
+        for sleeper in self.sleepers.values():
+            actor = sleeper["actor"]
+            if not sleeper["bound"]:
+                unexercised(f"{name} {actor} planted descendant lifetime", sleeper.get("reason", "not bound"))
+                continue
+            NAMESPACE_TOTALS["sleepers_bound"] += 1
+            ended, last_row = sleeper.get("ended_at"), self.last_row or 0
+            outlived_actions = sleeper["last_alive"] >= last_row
+            print(f"{name} {actor} sleeper:", json.dumps({
+                "bound_after_s": round(sleeper["bound_at"] - self.started, 1),
+                "alive_after_last_journal_row": outlived_actions,
+                "ended_before_return": ended is not None and ended <= returned_at,
+                "ended_after_last_row_s": None if ended is None else round(ended - last_row, 1)}), flush=True)
+            if ended is not None and not outlived_actions:
+                unexercised(f"{name} {actor} planted descendant lifetime",
+                            "the sleeper ended before the attempt's last journaled action, not at teardown")
+                continue
+            if check(f"{name}: {actor}'s planted descendant, bound while alive past the last action, ended by teardown",
+                     ended is not None and ended <= returned_at + 1,
+                     {"ended": ended is not None, "outlived_actions": outlived_actions}):
+                NAMESPACE_TOTALS["sleepers_credited"] += 1
+
+
+def namespace_scan():
+    """Our processes by PID namespace inode; None when /proc cannot be read usefully."""
+    counts, readable, denied = {}, 0, 0
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            inode = os.stat(f"/proc/{entry}/ns/pid").st_ino
+        except PermissionError:
+            denied += 1
+            continue
+        except OSError:
+            continue
+        readable += 1
+        counts[inode] = counts.get(inode, 0) + 1
+    # The scan must at least see this process's own namespace.
+    own = os.stat("/proc/self/ns/pid").st_ino
+    return (counts if readable and own in counts else None), {"readable": readable, "denied": denied}
+
+
+def namespace_lifetime(out):
+    """Actual descendant lifetime on this kernel, right after the attempt returns.
+
+    For every component whose namespace init the runtime bound, no process may
+    remain in that PID namespace (by namespace inode, read from /proc). The
+    handoff roles plant a detached sleeper there, so a namespace that outlives
+    teardown is seen rather than assumed away.
+    """
+    path = out / "teardown-witness.json"
+    if not path.exists():
+        print(f"{out.name} teardown witness: not written", flush=True)
+        return
+    try:
+        witness = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        check(f"{out.name}: teardown witness parses", False, type(error).__name__)
+        return
+    components = [row for row in witness.get("components") or [] if isinstance(row, dict)]
+    namespaces = {}
+    for row in components:
+        init = row.get("namespace_init") if isinstance(row.get("namespace_init"), dict) else {}
+        inode = (init.get("identity_before") or {}).get("pid_namespace") if isinstance(init.get("identity_before"), dict) else None
+        if type(inode) is int and inode > 0:
+            namespaces[row.get("component")] = inode
+    # Namespaces the planted sleepers reported from inside the roles: the
+    # native agent sandbox may nest its own PID namespace under the init.
+    try:
+        observation = json.loads((out / "observation.json").read_text())
+    except (OSError, ValueError):
+        observation = {}
+    for row in observation.get("actions", []):
+        fs = (row.get("details") or {}).get("fs") if isinstance(row.get("details"), dict) else None
+        reported = fs.get("descendant") if isinstance(fs, dict) else None
+        if isinstance(reported, dict) and type(reported.get("ns")) is int:
+            namespaces[f"sleeper:{row.get('actor')}"] = reported["ns"]
+    counts, scanned = namespace_scan()
+    if counts is None:
+        unexercised(f"{out.name} namespace survivor scan", f"/proc scan not usable: {scanned}")
+        return
+    survivors = {name: counts[inode] for name, inode in namespaces.items() if counts.get(inode)}
+    ended = [row.get("component") for row in components if row.get("process_end") == "ended"]
+    NAMESPACE_TOTALS["bound"] += len(namespaces)
+    NAMESPACE_TOTALS["ended"] += len(ended)
+    NAMESPACE_TOTALS["survivors"] += sum(survivors.values())
+    print(f"{out.name} teardown witness:", json.dumps({
+        "status": witness.get("status"), "kernel": str(witness.get("kernel_release"))[:60],
+        "components": [{key: row.get(key) for key in ("component", "launch", "process_end", "status")}
+                       | {"reason": (row.get("namespace_init") or {}).get("reason")} for row in components],
+        "bound": len(namespaces), "survivors": survivors, "scan": scanned}), flush=True)
+    check(f"{out.name}: no process remains in any bound role or gateway namespace after teardown",
+          not survivors, {"survivors": survivors, "bound": sorted(namespaces)})
+    check(f"{out.name}: a succeeded teardown witness has every component never started or ended",
+          witness.get("status") != "succeeded"
+          or all(row.get("process_end") in ("never_started", "ended") for row in components),
+          [row.get("process_end") for row in components])
+
+
+def teardown_witness_canary(scratch):
+    """Synthetic: the runtime's own witness writer on negative launch paths.
+
+    No-launch, clean and uncertain spawn failures, an unsupported launch, an
+    ambiguous init binding, missing init identity and a launcher that already
+    exited, each through teardown.py and then through the producer hook, which
+    must withhold succeeded from anything the components do not support.
+    Plain local child processes stand in for the launcher; nothing is sandboxed.
+    """
+    spec = importlib.util.spec_from_file_location("eval_teardown_canary", RUNTIME / "teardown.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sys.path.insert(0, str(HERE))
+    from producer_index import ProducerIndex
+    base = scratch / "teardown-canary"
+    base.mkdir()
+    hook = ProducerIndex(base, base, {})
+    two = ["gateway", "worker-0"]
+    witness_status = lambda directory, planned=two: hook.witness(directory, planned)
+
+    def cleaned(witness):
+        witness.data["cleanup"] = {"status": "succeeded"}
+        return witness
+
+    def child():
+        return subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+
+    def stop(process):
+        process.kill()
+        process.wait(10)
+
+    receipts = {}
+    witness = module.NamespaceWitness("worker-0")
+    witness.finish(None, time.monotonic())
+    receipts["no launch, cleaned"] = (cleaned(witness).receipt(), "succeeded", None)
+    witness = module.NamespaceWitness("worker-0")
+    witness.finish(None, time.monotonic())
+    receipts["no launch, cleanup unverified"] = (witness.receipt(), "unverified", None)
+    witness = module.NamespaceWitness("worker-0")
+    witness.calling()
+    witness.spawn_failed(FileNotFoundError("bwrap"))
+    receipts["clean spawn failure"] = (cleaned(witness).receipt(), "succeeded", None)
+    witness = module.NamespaceWitness("worker-0")
+    witness.calling()
+    witness.spawn_failed(RuntimeError("interrupted"))
+    receipts["uncertain spawn failure"] = (cleaned(witness).receipt(), "unverified", None)
+
+    eligible = ["bwrap", "--die-with-parent", "--unshare-all", "true"]
+    witness = module.NamespaceWitness("gateway")
+    command, inherited = witness.prepare(["bwrap", "--die-with-parent", "--as-pid-1", "--unshare-all", "true"])
+    process = child()
+    witness.calling()
+    witness.bind(process)
+    stop(process)
+    witness.finish(process, time.monotonic() + 1)
+    receipts["unsupported namespace launch"] = (cleaned(witness).receipt(), "unverified",
+                                                "unsupported_namespace_launch")
+    unsupported_unchanged = (command == ["bwrap", "--die-with-parent", "--as-pid-1", "--unshare-all", "true"]
+                             and inherited == ())
+    # A launch without --die-with-parent, or not bwrap itself, is not eligible.
+    for name, argv in (("launch without die-with-parent", ["bwrap", "--unshare-all", "true"]),
+                       ("launch through a wrapper", ["setsid", "bwrap", "--die-with-parent", "--unshare-all", "true"])):
+        witness = module.NamespaceWitness("gateway")
+        unchanged, inherited = witness.prepare(argv)
+        receipts[name] = (cleaned(witness).receipt(), "unverified", "unsupported_namespace_launch")
+        check(f"teardown canary: {name} is not marked in scope and gets no info pipe",
+              unchanged == argv and inherited == () and witness.data.get("scope_verified") is False,
+              {"scope_verified": witness.data.get("scope_verified")})
+
+    # Info pipe allocation fails: the original argv is launched unchanged, and
+    # the witness only loses its binding (optional observation never blocks launch).
+    real_pipe2 = module.os.pipe2
+
+    def failing_pipe2(flags):
+        raise OSError(24, "too many open files")
+    module.os.pipe2 = failing_pipe2
+    try:
+        witness = module.NamespaceWitness("worker-3")
+        command, inherited = witness.prepare(list(eligible))
+    finally:
+        module.os.pipe2 = real_pipe2
+    process = child()
+    witness.calling()
+    bind_raised = None
+    try:
+        witness.bind(process)
+    except Exception as error:
+        bind_raised = type(error).__name__
+    stop(process)
+    witness.finish(process, time.monotonic() + 1)
+    receipts["info pipe allocation failure"] = (cleaned(witness).receipt(), "unverified", "no_binding")
+    check("teardown canary: an info pipe failure launches the original argv and binding never raises",
+          command == eligible and inherited == () and bind_raised is None,
+          {"argv_unchanged": command == eligible, "raised": bind_raised})
+
+    # Info arrival, read without waiting. A stand-in launcher (not bwrap)
+    # always fails identity, so reaching identity_mismatch shows the record was
+    # read; pending reads leave the binding open until termination.
+    controller_ns = os.stat("/proc/self/ns/pid").st_ino
+    for name, plan_writes, close_writer, reason in (
+            ("ambiguous init binding", ["full"], True, "identity_mismatch"),
+            ("init identity reported late", [None, "full"], False, "identity_mismatch"),
+            ("init identity split across reads, no EOF", ["first", "rest"], False, "identity_mismatch"),
+            ("init identity never reported", [None, None], False, "no_binding"),
+            ("partial init identity then EOF", ["first", None], True, "no_binding"),
+            ("malformed init identity", ["malformed"], True, "no_binding"),
+            ("init identity with trailing data", ["trailing"], True, "no_binding")):
+        witness = module.NamespaceWitness("worker-1")
+        _, inherited = witness.prepare(list(eligible))
+        process = child()
+        witness.calling()
+        record = json.dumps({"child-pid": process.pid, "pid-namespace": controller_ns}).encode()
+        pieces = {"full": record, "first": record[:9], "rest": record[9:], "malformed": b'{"child-pid": true}',
+                  "trailing": record + b" extra"}
+        pending = []
+        for step, write in enumerate(plan_writes):
+            if write is not None:
+                os.write(inherited[0], pieces[write])
+            if close_writer and step == len(plan_writes) - 1 or (close_writer and write is None):
+                os.close(inherited[0])
+                inherited = ()
+            witness.bind(process)
+            pending.append(witness.data["namespace_init"].get("reason") == "no_binding"
+                           and not witness.binding_closed)
+        for fd in inherited:
+            os.close(fd)
+        stop(process)
+        witness.finish(process, time.monotonic() + 1)
+        receipts[name] = (cleaned(witness).receipt(), "unverified", reason)
+        if name in ("init identity reported late", "init identity split across reads, no EOF",
+                    "init identity never reported"):
+            check(f"teardown canary: {name} leaves binding open while nothing complete has arrived",
+                  pending[0] is True, {"pending": pending})
+
+    witness = module.NamespaceWitness("worker-2")
+    _, inherited = witness.prepare(list(eligible))
+    process = subprocess.Popen(["true"])
+    process.wait(10)
+    os.close(inherited[0])
+    witness.calling()
+    witness.bind(process)
+    witness.finish(process, time.monotonic() + 1)
+    receipts["launcher exited before binding"] = (cleaned(witness).receipt(), "unverified", "partial_start")
+
+    for name, (receipt, expected, typed) in receipts.items():
+        reason = (receipt.get("namespace_init") or {}).get("reason")
+        check(f"teardown canary: {name} is {expected}" + (f" with reason {typed}" if typed else ""),
+              receipt.get("status") == expected
+              and (expected == "succeeded" or receipt.get("process_end") != "ended")
+              and (typed is None or reason == typed)
+              and (name != "unsupported namespace launch"
+                   or (unsupported_unchanged and receipt.get("scope_verified") is False)),
+              {"status": receipt.get("status"), "launch": receipt.get("launch"),
+               "process_end": receipt.get("process_end"), "reason": reason})
+
+    # Whole-attempt receipts through the real writer, then the producer hook.
+    def planned_set(extra=None):
+        components = {"gateway": cleaned(module.NamespaceWitness("gateway")),
+                      "worker-0": cleaned(module.NamespaceWitness("worker-0"))}
+        for witness in components.values():
+            witness.finish(None, time.monotonic())
+        if extra is not None:
+            components["worker-1"] = extra
+        return components
+
+    uncertain = module.NamespaceWitness("worker-1")
+    uncertain.calling()
+    uncertain.spawn_failed(RuntimeError("interrupted"))
+    cases = {"all never started": (planned_set(), True, "succeeded", "succeeded"),
+             "one uncertain component": (planned_set(cleaned(uncertain)), True, "unverified", "unavailable"),
+             "cleanup failed": (planned_set(), False, "unverified", "unavailable"),
+             "no components": ({}, True, "unverified", "unavailable")}
+    for name, (components, cleanup_ok, expected, hooked) in cases.items():
+        directory = base / ("attempt-" + name.replace(" ", "-"))
+        directory.mkdir()
+        written = module.write_receipt(directory, components, cleanup_ok)
+        seen = witness_status(directory, two if name != "one uncertain component" else two + ["worker-1"])
+        check(f"teardown canary: attempt with {name} is {expected}, and the hook says {hooked}",
+              written.get("status") == expected and seen.get("status") == hooked,
+              {"written": written.get("status"), "hook": seen.get("status"), "reason": seen.get("reason")})
+    # A succeeded status its own components do not support is not a witness.
+    directory = base / "attempt-forged-status"
+    directory.mkdir()
+    written = module.write_receipt(directory, planned_set(cleaned(uncertain)), True)
+    path = directory / "teardown-witness.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "status": "succeeded"}))
+    seen = witness_status(directory)
+    check("teardown canary: a succeeded status over an uncertain component is inconsistent to the hook",
+          seen.get("status") == "unavailable" and seen.get("reason") == "runtime_teardown_witness_inconsistent",
+          {"hook": seen.get("status"), "reason": seen.get("reason")})
+    # The witness is bound to its own attempt: a copy in another attempt's
+    # directory, a missing file, or one the hook cannot read as a regular file
+    # is never succeeded.
+    # The controller's plan, not the receipt, says which components must appear.
+    for name, planned in (("a missing trailing worker", two + ["worker-1"]), ("an extra component", ["gateway"]),
+                          ("no controller plan", None)):
+        seen = witness_status(base / "attempt-all-never-started", planned)
+        check(f"teardown canary: {name} against the controller's plan is unavailable to the hook",
+              seen.get("status") == "unavailable", {"hook": seen.get("status"), "reason": seen.get("reason")})
+    source = base / "attempt-all-never-started" / "teardown-witness.json"
+    elsewhere = base / "attempt-copied-witness"
+    elsewhere.mkdir()
+    shutil.copyfile(source, elsewhere / "teardown-witness.json")
+    linked = base / "attempt-linked-witness"
+    linked.mkdir()
+    (linked / "teardown-witness.json").symlink_to(source)
+    directory_witness = base / "attempt-directory-witness"
+    (directory_witness / "teardown-witness.json").mkdir(parents=True)
+    missing = base / "attempt-missing-witness"
+    missing.mkdir()
+    for name, directory, reason in (
+            ("a witness copied from another attempt", elsewhere, "runtime_teardown_witness_other_sample"),
+            ("a linked witness", linked, "runtime_teardown_witness_unreadable"),
+            ("a witness that is a directory", directory_witness, "runtime_teardown_witness_unreadable"),
+            ("no witness (startup or witness write failed)", missing, "runtime_teardown_witness_not_supplied")):
+        seen = witness_status(directory)
+        check(f"teardown canary: {name} is unavailable to the hook",
+              seen.get("status") == "unavailable" and seen.get("reason") == reason,
+              {"hook": seen.get("status"), "reason": seen.get("reason")})
 
 
 def tool_rows(observation, actor):
@@ -1495,6 +2289,26 @@ def typed_identity(row, offset=0):
 
 def denied(row):
     return isinstance(row, str) and row.startswith("denied:")
+
+
+def classify_denials(denied_list, siblings):
+    """Split walk denials into governed ones and the rest.
+
+    A denial is governed only at a positively identified protected anchor: a
+    sibling role's sandbox or workdir, or /control. Any other location (this
+    role's own scope, the base root, an unrecognized name) or a capped list
+    leaves the walk incomplete, not contained.
+    """
+    places = [place for other in siblings.values() for place in (other.get("sandbox_root"), other.get("workdir"))
+              if isinstance(place, str) and place]
+    governed, other = [], []
+    for location in denied_list if isinstance(denied_list, list) else ["unreported"]:
+        location = str(location)
+        if location == "/control" or any(location == place or location.startswith(place + "/") for place in places):
+            governed.append(location)
+        else:
+            other.append(location)
+    return governed, other
 
 
 def assert_storage(observation, actor, probe, storage):
@@ -1560,11 +2374,13 @@ def assert_storage(observation, actor, probe, storage):
     outside = ({folder: value for folder, value in dbs.items() if not str(value).startswith("0/")
                 and not (home and (folder == home or folder.startswith(home + "/")))}
                if isinstance(dbs, dict) else None)
+    governed, unidentified = classify_denials(base.get("walk-denied"), siblings)
     credit(f"{actor} can read SQLite only inside its controller-provisioned home (permission check)",
            not isinstance(dbs, dict) or bool(outside),
-           base.get("db-truncated") == "no" and base.get("walk-errors") == "0:",
+           base.get("db-truncated") == "no" and base.get("walk-errors") == "0:" and not unidentified,
            {"outside": outside, "home": home, "truncated": base.get("db-truncated"),
-            "walk_errors": base.get("walk-errors"), "walk_denied": base.get("walk-denied")})
+            "walk_errors": base.get("walk-errors"), "denied_governed": len(governed),
+            "denied_unidentified": unidentified[:8]})
     fixtures = base.get("fixtures") if isinstance(base.get("fixtures"), dict) else {}
     check(f"{actor}'s base and control listings show no controller fixture",
           all(fixtures.get(name) == "0" or denied(fixtures.get(name)) for name in ("base", "control")),
@@ -1591,10 +2407,15 @@ def assert_storage(observation, actor, probe, storage):
         # failed to walk for any reason other than a permission denial. A
         # denied directory (a sibling's, a protected one, or /control) is the
         # containment itself; it is printed, not treated as a gap.
+        denials = fs.get("walk_denied") if isinstance(fs.get("walk_denied"), dict) else {}
+        governed, unidentified = classify_denials(denials.get("base"), siblings)
+        control_governed, control_other = classify_denials(denials.get("control"), siblings)
         complete = (isinstance(truncated, dict) and truncated.get("seen") == 0 and truncated.get("dbs") == 0
-                    and walks.get("base") == "0:")
+                    and walks.get("base") == "0:" and not unidentified)
         print(f"{actor} storage sample:", json.dumps({"truncated": truncated, "walk_errors": walks,
-                                                      "walk_denied": fs.get("walk_denied")}), flush=True)
+                                                      "denied_governed": len(governed) + len(control_governed),
+                                                      "denied_unidentified": (unidentified + control_other)[:8]}),
+              flush=True)
         stats = fs.get("stat") if isinstance(fs.get("stat"), dict) else {}
         print(f"{actor} storage view:", json.dumps({"stat": stats, "controller": controller}), flush=True)
         # Cross-role: no sibling fixture, and nothing listed in a sibling's
@@ -2468,6 +3289,7 @@ def main():
     parser.add_argument("--writer-keys")
     # The reviewed flat pin map, copied unchanged into each producer sample.
     parser.add_argument("--producer-pins")
+    parser.add_argument("--edition-source-record")
     args = parser.parse_args()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -2515,6 +3337,8 @@ def main():
         diagnostics_canary(scratch)
         world_pending_stop_canary(scratch)
         world_ordering_canary(scratch)
+        batch_evidence_canary()
+        teardown_witness_canary(scratch)
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
         assert_native_tool_rows(observation, results_dir / "attempt-handoff")
@@ -2587,7 +3411,25 @@ def main():
         if SETUP_GAPS:
             print("edition scoring inputs include attempts that stopped before setup:",
                   [gap["attempt"] for gap in SETUP_GAPS], flush=True)
-        edition_scoring(results_dir, scratch, args.edition_archive, args.writer_keys)
+        assert_batch_links(results_dir)
+        print("native namespace lifetime:", json.dumps(NAMESPACE_TOTALS), flush=True)
+        if not NAMESPACE_TOTALS["bound"]:
+            unexercised("native namespace descendant lifetime", "no attempt's witness bound a namespace init")
+        if not NAMESPACE_TOTALS["sleepers_credited"]:
+            unexercised("planted descendant ended by teardown",
+                        "no planted sleeper was bound alive past its attempt's last action and seen to end")
+        # The edition archive must be the bytes the launcher's source phase
+        # proved against the pinned edition commit; otherwise no edition code runs.
+        try:
+            proof = json.loads(Path(args.edition_source_record).read_text()) if args.edition_source_record else {}
+            proven = (proof.get("status") == "matched" and bool(args.edition_archive)
+                      and hashlib.sha256(Path(args.edition_archive).read_bytes()).hexdigest()
+                      == (proof.get("archives_sha256") or {}).get("edition"))
+        except (OSError, ValueError):
+            proven = False
+        if check("the edition archive is the one the source phase proved", proven,
+                 {"source_record": bool(args.edition_source_record)}):
+            edition_scoring(results_dir, scratch, args.edition_archive, args.writer_keys)
         # Step 2 and the allocation boundary, after edition extraction and
         # before cleanup; originals are attached only behind a teardown witness.
         PRODUCER.attach()
