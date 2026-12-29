@@ -18,13 +18,31 @@ import urllib.request
 CLI = Path(__file__).resolve().parent / 'eval.py'
 
 # Gateway startup preflight requires a registered harness CLI on PATH. This stand-in
-# only answers the version probe; any other invocation is recorded and fails, so the
-# journey can prove no harness was launched.
+# answers only the two version-probe argv shapes the packaged gateway uses (direct,
+# and through its trust-bypass projection); any other invocation is recorded and
+# fails, so the journey can prove no harness was launched.
 CODEX_STUB = '''#!/bin/sh
 printf '%s\\n' "$*" >> {log}
 [ "$#" -eq 1 ] && [ "$1" = --version ] && { echo "codex-cli 0.1.0"; exit 0; }
+[ "$#" -eq 2 ] && [ "$1" = --dangerously-bypass-hook-trust ] && [ "$2" = --version ] && { echo "codex-cli 0.1.0"; exit 0; }
 echo "unexpected harness invocation: $*" >&2
 exit 97
+'''
+
+
+VERSION_PROBES = {'--version', '--dangerously-bypass-hook-trust --version'}
+
+# Local packaged eval, with the gateway stopped: provisions the Main session's native
+# holder workdir and writes only its path. It launches no turn and prints nothing.
+HOLDER_EVAL = '''
+false = Node.alive?()
+{:ok, _} = Application.ensure_all_started(:tightbeam)
+session = Tightbeam.Org.get(System.fetch_env!("TB_ARTIFACT_HOLDER")) || raise "holder session not found"
+config = %{base_dir: System.fetch_env!("TIGHTBEAM_BASE_DIR"), db: Tightbeam.DB,
+           port: String.to_integer(System.fetch_env!("TIGHTBEAM_PORT"))}
+path = Tightbeam.Placement.holder_workdir(config, session)
+File.write!(System.fetch_env!("TB_ARTIFACT_HOLDER_OUT"), path, [:exclusive])
+:ok = Application.stop(:tightbeam)
 '''
 
 
@@ -85,20 +103,36 @@ def main():
                    PATH=str(root / 'bin') + os.pathsep + os.environ.get('PATH', ''))
         executable = str(package / 'bin/tightbeam')
         origin = f'http://127.0.0.1:{port}'
+        gateway_command = str(package / 'bin/tightbeam-gateway')
         with (root / 'gateway.log').open('wb') as log:
-            gateway = subprocess.Popen([str(package / 'bin/tightbeam-gateway')], env=env,
-                                       cwd=root, stdout=log, stderr=log)
-            try:
+            current = {}
+
+            def start_gateway():
+                gateway = current['gateway'] = subprocess.Popen([gateway_command], env=env, cwd=root,
+                                                                stdout=log, stderr=log)
                 deadline = time.monotonic() + 120
                 while True:
                     try:
                         with urllib.request.urlopen(origin + '/version', timeout=2) as response:
                             assert json.load(response)['protocolVersion'] == 1
-                        break
+                        return
                     except (OSError, urllib.error.URLError):
                         if gateway.poll() is not None or time.monotonic() > deadline:
                             raise RuntimeError(f'disposable gateway did not boot (exit {gateway.poll()})')
                         time.sleep(.2)
+
+            def stop_gateway():
+                gateway = current.pop('gateway', None)
+                if gateway is None:
+                    return
+                gateway.terminate()
+                try:
+                    gateway.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    gateway.kill(); gateway.wait()
+
+            try:
+                start_gateway()
                 # Ordinary first-device setup; temporary org credentials remain in memory.
                 request = urllib.request.Request(origin + '/api/setup/device',
                     data=json.dumps({'deviceId': 'artifact-proof-device', 'claimedName': 'Artifact proof',
@@ -117,8 +151,8 @@ def main():
                 if not isinstance(session, str) or not session:
                     raise RuntimeError('main-session reply has no sessionKey; keys: ' +
                                        str(sorted(ensured) if isinstance(ensured, dict) else type(ensured).__name__))
-                def checked(argv):
-                    done = subprocess.run(argv, env=env, cwd=root, capture_output=True)
+                def checked(argv, cwd=root):
+                    done = subprocess.run(argv, env=env, cwd=cwd, capture_output=True)
                     if done.returncode:
                         raise RuntimeError(f'command failed (exit {done.returncode}): {argv[:3]}\n'
                                            f'stderr tail:\n{tail(done.stderr)}\nstdout tail:\n{tail(done.stdout)}')
@@ -144,22 +178,39 @@ def main():
                 assignment = record_id(tb('assign', '--session', session, '--subject', 'Run evidence',
                                           '--work-item', work, '--effect-kind', 'evidence'), 'assignment')
                 run = saved_run(root)
-                request = urllib.request.Request(origin + '/agent/dispatch',
-                    data=json.dumps({'verb': 'role-create', 'asUser': user,
-                                     'params': {'name': 'artifact-proof', 'bind': session}}).encode(),
-                    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + device['token']})
-                with urllib.request.urlopen(request, timeout=20) as response:
-                    role = json.load(response)
-                if not isinstance(role, dict) or 'code' in role or 'error' in role:
-                    raise RuntimeError('role-create refused: ' + (json.dumps({k: role.get(k) for k in ('code', 'error')})
-                                                                if isinstance(role, dict) else type(role).__name__))
-                # Wrapper supplies attribution, with no token or credential in the saved bundle.
+                # The producer assignment must be held by the recording session, so publish as
+                # the Main session itself from its natively provisioned holder workdir.
+                stop_gateway()
+                holder_out = root / 'holder-path'
+                done = subprocess.run([gateway_command, 'eval', HOLDER_EVAL], cwd=root, stdout=log, stderr=log,
+                                      env=dict(env, TB_ARTIFACT_HOLDER=session, TB_ARTIFACT_HOLDER_OUT=str(holder_out)),
+                                      timeout=120)
+                if done.returncode or not holder_out.exists():
+                    raise RuntimeError(f'holder workdir eval failed (exit {done.returncode})')
+                holder = Path(holder_out.read_text())
+                holder_out.unlink()
+                if not holder.is_dir() or root.resolve() not in holder.resolve().parents:
+                    raise RuntimeError('holder workdir is not a directory under the scratch root')
+                start_gateway()
+                # Normal CLI readback: the holder directory's identity is the Main session, which
+                # holds the producer assignment on the device user's work item.
+                identity = json.loads(checked([executable, 'identity', 'current'], cwd=holder))
+                if not isinstance(identity, dict) or identity.get('sessionKey') != session:
+                    raise RuntimeError('holder identity is not the Main session; keys: ' +
+                                       str(sorted(identity) if isinstance(identity, dict) else type(identity).__name__))
+                item = tb('work-item-get', work)
+                held = [a for a in item.get('assignments', []) if isinstance(a, dict) and a.get('id') == assignment]
+                owner = (item.get('workItem') or {}).get('ownerUserId')
+                if len(held) != 1 or held[0].get('holderKey') != session or owner not in (None, user):
+                    raise RuntimeError(f'producer assignment readback mismatch; work item keys: {sorted(item)}, '
+                                       f'assignment keys: {sorted(held[0]) if held else None}')
+                # The wrapper adds no identity flag; the CLI finds the holder's session credential
+                # from its working directory. No token or credential is read or saved here.
                 wrapper = root / 'cli-wrapper'
-                wrapper.write_text('#!/bin/sh\nexec ' + __import__('shlex').quote(executable) +
-                                   ' "$@" --as artifact-proof\n')
+                wrapper.write_text('#!/bin/sh\nexec ' + __import__('shlex').quote(executable) + ' "$@"\n')
                 wrapper.chmod(0o700)
                 def results(*argv):
-                    return checked([sys.executable, str(CLI), *map(str, argv)])
+                    return checked([sys.executable, str(CLI), *map(str, argv)], cwd=holder)
                 publication = json.loads(results('publish', '--run', run, '--work-item', work,
                                          '--assignment', assignment, '--cli', wrapper))
                 restored = root / 'restored'
@@ -186,7 +237,8 @@ def main():
                 assert rows['case-0']['finding'] == 'improvement' and rows['case-1']['finding'] == 'not comparable'
                 summary = {'result': 'pass', 'verified_files': publication['files_verified'],
                            'package_cli_sha256': hashlib.sha256(Path(executable).read_bytes()).hexdigest(),
-                           'assertions': ['actual disposable gateway', 'version-only harness stub', 'recorded artifacts',
+                           'assertions': ['actual disposable gateway', 'version-only harness stub',
+                                          'published by the Main session holding the producer assignment', 'recorded artifacts',
                                           'retrieved bytes match originals', 'restored index matches'],
                            'coverage_limit': 'artifact publication and restore only; no runtime or model coverage'}
             except BaseException:
@@ -197,19 +249,16 @@ def main():
                 print('harness stub invocations:\n' + codex_log.read_text(), file=sys.stderr)
                 raise
             finally:
-                gateway.terminate()
-                try:
-                    gateway.wait(timeout=20)
-                except subprocess.TimeoutExpired:
-                    gateway.kill(); gateway.wait()
+                stop_gateway()
         # Audited after shutdown: the packaged preflight probed the stand-in, and nothing
         # invoked it any other way during the run or while stopping.
         invocations = codex_log.read_text().splitlines()
-        if not invocations or set(invocations) != {'--version'}:
+        if not invocations or not set(invocations) <= VERSION_PROBES:
             print('gateway log tail:\n' + tail((root / 'gateway.log').read_text(errors='replace')), file=sys.stderr)
             raise AssertionError(f'harness stub invocations were not version-only: {invocations}')
         summary['harness_stub_version_probes'] = len(invocations)
         print(json.dumps(summary))
+
 
 if __name__ == '__main__':
     main()
