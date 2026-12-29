@@ -11,7 +11,18 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from native_records import command_record
+
+
+def infrastructure_failure(reason):
+    # Fixed protocol marker only: no exception text, environment or credentials.
+    print("eval-service-infrastructure-failure:" + reason, file=sys.stderr, flush=True)
+    raise SystemExit(78)
+
+
+try:
+    from native_records import command_record
+except Exception:
+    infrastructure_failure("import")
 
 
 class InvalidLocalRecipient(Exception):
@@ -56,7 +67,7 @@ def perform(request, actor, actors):
     raise RuntimeError("no local operation supplied for this request")
 
 
-def submit(actor, envelope):
+def _submit(actor, envelope):
     note = "eval-service:" + json.dumps(envelope, sort_keys=True, separators=(",", ":"))
     receipt = cli("attest", actor["assignment"], "--kind", "progress", "--note", note)
     attest_id = command_record(receipt, "attest", {"assignmentId": actor["assignment"],
@@ -87,14 +98,24 @@ def submit(actor, envelope):
         connection.close()
 
 
+def submit(actor, envelope):
+    try:
+        return _submit(actor, envelope)
+    except Exception:
+        infrastructure_failure("transport")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: eval-service '<JSON action/object/revision/details>'")
     request = json.loads(sys.argv[1])
-    identity = cli("identity", "current")["sessionKey"]
-    # Only current local actors and obligations, not future state.
-    actors = json.loads(Path("/work/actors.json").read_text())
-    actor = next(value for value in actors.values() if value["session"] == identity)
+    try:
+        identity = cli("identity", "current")["sessionKey"]
+        # Only current local actors and obligations, not future state.
+        actors = json.loads(Path("/work/actors.json").read_text())
+        actor = next(value for value in actors.values() if value["session"] == identity)
+    except Exception:
+        infrastructure_failure("identity")
     status, result = submit(actor, {"phase": "intent", "request": request})
     if status == 200 and result.get("status") == "operation_required":
         envelope = {"phase": "operation", "request": request, "intent_attest": result["intent_attest"]}

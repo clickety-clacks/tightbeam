@@ -22,6 +22,7 @@ from role_gateway import FIELDS, RoleGateway
 from review_service import ReviewService
 from native_records import command_record
 from package_input import verify as verify_package
+from tool_evidence import ToolEvidence
 
 
 def read(path):
@@ -49,6 +50,7 @@ def run(case_dir, version_path, mode, output):
     workers = []
     role_gateway = None
     review_service = None
+    tool_evidence = None
     try:
         packet, plan, version = read(Path(case_dir) / "packet.json"), read(Path(case_dir) / "events.json"), read(version_path)
         observation["case_id"] = packet["case_id"]
@@ -196,6 +198,7 @@ def run(case_dir, version_path, mode, output):
         if transport["bound_roles"] != sorted(actors) or transport["failures"]:
             raise MissingResponse("role_gateway_admission_unverified")
         observation["role_transport"] = {"kind": "scoped-native-v1", **role_gateway.evidence_readback()}
+        tool_evidence = ToolEvidence(gateway, actors, output)
         def turn_event(name, event):
             if event.get("refs", {}).get("sessionKey") != actors[name]["session"]:
                 return
@@ -203,8 +206,15 @@ def run(case_dir, version_path, mode, output):
                 return
             payload = event.get("payload", {})
             context = packet.get("turn_context", {})
+            # Read outside the world lock. A callback remains pending on the
+            # watcher while this controller read runs, fencing exhaustion.
+            failures = tool_evidence.scan(name, "turn.end") if event["class"] == "turn.ended" else []
             with world.condition:
                 if world.closed or world.frozen or world.started is None:
+                    return
+                if failures:
+                    world._gap(failures[0]["reason"], actor=name,
+                               tool_evidence_ref=failures[0].get("evidence_ref"))
                     return
                 status = payload.get("status")
                 if event["class"] == "turn.ended" and status != "delivered":
@@ -297,6 +307,14 @@ def run(case_dir, version_path, mode, output):
                 watcher.close()
             except Exception as error:
                 observation["cleanup_evidence"].append({"reason": "watcher_cleanup_failed", "detail": str(error)})
+        if tool_evidence:
+            # Explicit stops can precede turn.end. Read every role once more
+            # before gateway teardown, and retain this capture assessment even
+            # when the semantic action journal has already frozen.
+            for name in actors:
+                tool_evidence.scan(name, "freeze")
+            observation["native_tool_evidence"] = tool_evidence.snapshot()
+            observation["missing_evidence"].extend(observation["native_tool_evidence"]["failures"])
         for process in [*workers, guest]:
             if process is not None:
                 process.retain_startup_failure = observation["setup_status"] != "ready"

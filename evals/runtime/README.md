@@ -211,6 +211,21 @@ tool's existing native command, attest command and HTTP limits (30 + 30 + 95
 seconds). Missing phase-two evidence records `agent_operation_not_returned`;
 it does not hold the service request lock indefinitely.
 
+The helper emits the fixed `eval-service-infrastructure-failure:` marker and
+exit code 78 if its native-record import, local identity setup or service
+transport fails. Invalid input and semantic operation refusals retain their
+existing handling. At turn end and again before gateway teardown, the controller
+reads every page of each role's native tool-call collection under its own
+administrator identity. It scans `rawOutput` and `content` for this marker even
+when an enclosing shell reports success. A marker is an unscored
+`eval_service_infrastructure_failure`; unavailable records or truncated output
+are capture gaps. Raw tool results remain private files referenced by
+`native_tool_evidence`, outside the human case view. Read receipts explicitly
+report empty collections and pending results; an empty collection is not proof
+that the helper worked. The isolated journey must establish that the adapter
+actually records the helper's results. This mechanism is not a pre-wake sandbox
+self-check and does not establish the cause of an adapter startup failure.
+
 Accepted service rows include the applied `effects`, returned `reply` and local
 operation `receipt`. Independent events produce controller `event` rows with
 one applied patch per row. Separate effect rows retain before/after state.

@@ -17,6 +17,7 @@ gateway-private state.
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import re
 import os
@@ -43,15 +44,16 @@ NOT_EXERCISED = []
 CURRENT_SETUP_GAP = None
 
 
-def check(name, condition, detail=""):
+def check(name, condition, detail="", independent=False):
+    # independent: the check does not depend on the attempt reaching setup.
     results.append((name, bool(condition)))
-    if condition and CURRENT_SETUP_GAP:
+    if condition and CURRENT_SETUP_GAP and not independent:
         NOT_EXERCISED.append({"check": name, "attempt": CURRENT_SETUP_GAP})
         print(f"ok (not exercised: {CURRENT_SETUP_GAP} stopped before its first model turn) {name}", flush=True)
         return True
     line = ("ok " if condition else "FAIL ") + name
     if not condition:
-        line += ": " + json.dumps(detail, default=str)[:1500]
+        line += ": " + json.dumps(bounded(detail), default=str)[:1500]
     print(line, flush=True)
     return bool(condition)
 
@@ -688,25 +690,78 @@ SECRET_TEXT = re.compile(r"(tbc_eval_control_[A-Za-z0-9_-]+|\btb[a-z]*_[A-Za-z0-
                          r"|(?i:\"[a-z_]*(?:token|secret|password|credential|auth)[a-z_]*\"\s*:\s*\"[^\"]*\"))")
 
 
+WORD = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+
+
+def known(value):
+    # Only short lowercase identifiers are copied from command records.
+    return value if isinstance(value, str) and WORD.fullmatch(value) else None
+
+
 def command_outcome(call):
-    # Structured outcome only: the verb, the exit code and the gateway's error
-    # classification (code, phase, operation, reason atoms). Never raw output.
-    outcome = {"verb": (call.get("argv") or [None])[0], "exit_code": call.get("exit_code")}
-    if call.get("exit_code"):
-        try:
-            error = json.loads((call.get("stderr") or "").strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            return {**outcome, "error": "unclassified"}
-        diagnostic = error.get("diagnostic") if isinstance(error.get("diagnostic"), dict) else {}
-        reason = diagnostic.get("reason")
-        items = reason.get("items", []) if isinstance(reason, dict) else []
-        atoms = [item.get("value") for item in items if isinstance(item, dict) and item.get("$type") == "atom"
-                 and re.fullmatch(r"[a-z_]{1,64}", str(item.get("value")))]
-        outcome["error"] = {key: value for key, value in {
-            "code": error.get("code"), "http_status": error.get("httpStatus"),
-            "phase": diagnostic.get("phase"), "operation": diagnostic.get("operation"),
-            "reason_atoms": atoms}.items() if isinstance(value, (str, int, list))}
+    # Structured outcome only: a known-format verb, the integer exit code and
+    # the gateway's error classification. Never raw output or arbitrary text.
+    if not isinstance(call, dict):
+        return {"verb": None, "exit_code": None, "error": "unclassified"}
+    argv = call.get("argv")
+    exit_code = call.get("exit_code")
+    outcome = {"verb": known(argv[0]) if isinstance(argv, list) and argv else None,
+               "exit_code": exit_code if type(exit_code) is int else None}
+    if outcome["exit_code"] == 0:
+        return outcome
+    stderr = call.get("stderr")
+    lines = stderr.strip().splitlines() if isinstance(stderr, str) else []
+    try:
+        error = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        error = None
+    outcome["error"] = classify_error(error)
     return outcome
+
+
+def classify_error(error):
+    # The gateway's error classification only, as bounded known-format fields.
+    if not isinstance(error, dict):
+        return "unclassified"
+    diagnostic = error.get("diagnostic") if isinstance(error.get("diagnostic"), dict) else {}
+    reason = diagnostic.get("reason") if isinstance(diagnostic.get("reason"), dict) else {}
+    items = reason.get("items") if isinstance(reason.get("items"), list) else []
+    status = error.get("httpStatus")
+    classified = {"code": known(error.get("code")),
+                  "http_status": status if type(status) is int and 100 <= status <= 599 else None,
+                  "phase": known(diagnostic.get("phase")), "operation": known(diagnostic.get("operation")),
+                  "reason_atoms": [item["value"] for item in items[:8] if isinstance(item, dict)
+                                   and item.get("$type") == "atom" and known(item.get("value"))]}
+    return {key: value for key, value in classified.items() if value not in (None, [])} or "unclassified"
+
+
+REFUSAL_PREFIX = "local gateway command refused: "
+
+
+def bounded(value, depth=0):
+    # Serial logs and summaries carry classifications, never raw gateway
+    # output: a native refusal becomes its error classification, other text is
+    # redacted and cut short. Raw observations stay in the allocation only.
+    if depth > 6:
+        return "<nested>"
+    if isinstance(value, dict):
+        return {str(key)[:64]: bounded(item, depth + 1) for key, item in list(value.items())[:40]}
+    if isinstance(value, (list, tuple)):
+        return [bounded(item, depth + 1) for item in list(value)[:20]]
+    if isinstance(value, str):
+        if value.startswith(REFUSAL_PREFIX):
+            try:
+                return {"gateway_refusal": classify_error(json.loads(value[len(REFUSAL_PREFIX):]))}
+            except ValueError:
+                return {"gateway_refusal": "unclassified"}
+        return SECRET_TEXT.sub("<redacted>", value)[:400]
+    return value
+
+
+def bounded_output(text):
+    # Attempt process output may quote refused gateway commands verbatim.
+    return "\n".join("<gateway refusal line withheld; see classified setup gap>" if REFUSAL_PREFIX in line
+                     else SECRET_TEXT.sub("<redacted>", line) for line in text.splitlines())
 
 
 def setup_diagnostics(out, limit=6000):
@@ -714,23 +769,86 @@ def setup_diagnostics(out, limit=6000):
     # failure's startup logs are copied into the retained serial log. Log text
     # is redacted in full before it is cut to its tail; gateway commands are
     # reported only as structured outcomes. Adapter stderr retention belongs to
-    # the runtime's own pre-cleanup capture.
-    commands = out / "gateway-commands.json"
-    if commands.is_file():
-        try:
-            calls = json.loads(commands.read_text())
-            outcomes = [command_outcome(call) for call in calls[-12:] if isinstance(call, dict)]
-        except ValueError:
-            outcomes = "unparseable"
-        print("setup diagnostic gateway command outcomes:", json.dumps(outcomes), flush=True)
-    paths = sorted({*out.glob("guest/*.log"), *out.glob("worker-*/*.log"), *out.glob("worker-*/*/*.log"),
-                    *out.glob("*.log")})
-    for path in paths:
-        if not path.is_file():
-            continue
-        text = SECRET_TEXT.sub("<redacted>", path.read_text(errors="replace"))[-limit:]
-        print(f"setup diagnostic {path.relative_to(out)} (redacted, last {limit} chars):", flush=True)
-        print(text, flush=True)
+    # the runtime's own pre-cleanup capture. Diagnostics never stop the journey.
+    try:
+        commands = out / "gateway-commands.json"
+        if commands.is_file():
+            try:
+                calls = json.loads(commands.read_text(errors="replace"))
+            except ValueError:
+                calls = None
+            outcomes = [command_outcome(call) for call in calls[-12:]] if isinstance(calls, list) else "unparseable"
+            print("setup diagnostic gateway command outcomes:", json.dumps(outcomes), flush=True)
+        paths = sorted({*out.glob("guest/*.log"), *out.glob("worker-*/*.log"), *out.glob("worker-*/*/*.log"),
+                        *out.glob("*.log")})
+        for path in paths:
+            if not path.is_file():
+                continue
+            text = SECRET_TEXT.sub("<redacted>", path.read_text(errors="replace"))[-limit:]
+            print(f"setup diagnostic {path.relative_to(out)} (redacted, last {limit} chars):", flush=True)
+            print(text, flush=True)
+    except Exception as error:
+        print("setup diagnostics unavailable:", type(error).__name__, flush=True)
+
+
+STAGED_HELPERS = ("inside.py", "worker_inside.py", "bin/eval-service", "native_records.py")
+
+
+def assert_staged_helpers(out):
+    # The guest runtime copy is made before native startup, so it is checked
+    # even when setup later fails.
+    staged = {relative: (out / "guest/runtime" / relative).is_file()
+              and (out / "guest/runtime" / relative).read_bytes() == (RUNTIME / relative).read_bytes()
+              for relative in STAGED_HELPERS}
+    check("the guest runtime holds byte-identical copies of the staged role helpers", all(staged.values()),
+          staged, independent=True)
+
+
+def assert_startup_retention(out):
+    # A setup failure retains redacted native adapter stderr before cleanup.
+    retained = out / "guest/adapter-startup.log"
+    text = retained.read_text(errors="replace") if retained.is_file() else ""
+    if not text:
+        # No adapter stderr existed before cleanup (for example, the failure
+        # preceded adapter startup): that is unavailable evidence, not a pass.
+        print("adapter startup stderr: unavailable (none retained before cleanup)", flush=True)
+        return
+    print("adapter startup stderr: retained in guest/adapter-startup.log (printed redacted above)", flush=True)
+    leaked = [match.group(0)[:12] for match in SECRET_TEXT.finditer(text) if "<redacted>" not in match.group(0)]
+    check("retained adapter stderr carries no credential-like value", not leaked,
+          {"matches": len(leaked)}, independent=True)
+
+
+def diagnostics_canary(scratch):
+    # Synthetic canary: the runtime's own retention helper must keep the
+    # visible adapter line, redact every planted value, drop a partial first
+    # line and read only adapter stderr files.
+    spec = importlib.util.spec_from_file_location("eval_diagnostics_canary", RUNTIME / "diagnostics.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    base = scratch / "diagnostics-canary"
+    base.mkdir()
+    control = "tbc_eval_control_" + secrets.token_urlsafe(24)
+    planted = {"partial": "canary-partial-" + secrets.token_hex(8), "env": "tbcanary_" + secrets.token_hex(12),
+               "json": "canary-json-" + secrets.token_hex(8), "bearer": "canary-bearer-" + secrets.token_hex(8)}
+    lines = ["x" * 7000 + " " + planted["partial"],
+             "TIGHTBEAM_TOKEN=" + planted["env"],
+             '{"api_key": "' + planted["json"] + '"}',
+             "Authorization: Bearer " + planted["bearer"],
+             "control " + control,
+             "adapter canary visible line"]
+    (base / "adapter-canary.stderr.log").write_text("\n".join(lines) + "\n")
+    (base / "descriptor.json").write_text('{"canary": "descriptor-not-read"}')
+    destination = scratch / "diagnostics-canary.log"
+    count = module.retain_adapter_stderr(base, destination, control)
+    text = destination.read_text() if destination.is_file() else ""
+    check("the runtime's startup retention keeps adapter stderr and redacts every planted canary",
+          count == 1 and "adapter canary visible line" in text and "<redacted>" in text
+          and not any(value in text for value in planted.values()) and control not in text
+          and "descriptor-not-read" not in text,
+          {"count": count, "visible": "adapter canary visible line" in text,
+           "leaked": sorted(name for name, value in planted.items() if value in text),
+           "control_leaked": control in text, "descriptor_read": "descriptor-not-read" in text}, independent=True)
 
 
 def run_attempt(case, version, out, expect_setup=True):
@@ -740,7 +858,9 @@ def run_attempt(case, version, out, expect_setup=True):
                              "--version", str(version), "--mode", "scripted", "--out", str(out)],
                             capture_output=True, text=True, timeout=900, cwd=str(RUNTIME))
     print(f"run-attempt {case.name}: exit {result.returncode} in {time.monotonic() - started:.0f}s", flush=True)
-    print(result.stdout[-3000:] + result.stderr[-3000:], flush=True)
+    # Sanitize each full stream before taking its tail, so a cut cannot split a
+    # refusal marker or a credential prefix.
+    print(bounded_output(result.stdout)[-3000:] + "\n" + bounded_output(result.stderr)[-3000:], flush=True)
     observation = json.loads((out / "observation.json").read_text()) if (out / "observation.json").exists() else {}
     # The scripted model opens its request log at startup, so the file alone
     # proves nothing: require at least one logged scripted inference row.
@@ -749,7 +869,7 @@ def run_attempt(case, version, out, expect_setup=True):
     if expect_setup and not reached:
         CURRENT_SETUP_GAP = case.name
         gap = {"attempt": case.name, "setup_status": observation.get("setup_status"),
-               "stop": (observation.get("stop") or {}).get("reason"), "missing": observation.get("missing_evidence")}
+               "stop": (observation.get("stop") or {}).get("reason"), "missing": bounded(observation.get("missing_evidence"))}
         SETUP_GAPS.append(gap)
         print("SETUP NOT REACHED (stop before model):", json.dumps(gap, default=str)[:1500], flush=True)
         if len(SETUP_GAPS) == 1:
@@ -1217,7 +1337,7 @@ def assert_unavailable(code, observation, out):
     stop = observation.get("stop", {})
     proof = stop.get("quiescence_readback") or observation.get("quiescence_readback") or {}
     print("unavailable outcome:", json.dumps({"status": observation.get("outcome_status"), "stop_reason": stop.get("reason"),
-                                               "missing": observation.get("missing_evidence"),
+                                               "missing": bounded(observation.get("missing_evidence")),
                                                "proof_status": proof.get("status")}), flush=True)
     requests = requests_of(out)
     check("the scripted upstream refused the owner's woken turn",
@@ -1298,6 +1418,10 @@ def main():
         code, observation = run_attempt(handoff, version, results_dir / "attempt-handoff")
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
+        assert_staged_helpers(results_dir / "attempt-handoff")
+        if SETUP_GAPS:
+            assert_startup_retention(results_dir / "attempt-handoff")
+        diagnostics_canary(scratch)
 
         reused = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(handoff),
                                  "--version", str(version), "--mode", "scripted",
