@@ -1248,15 +1248,21 @@ def assert_handoff(observation, out, case, case_digest, markers):
         turns = {row["action"] for row in observation.get("actions", []) if row["actor"] == actor}
         check(f"{actor} turn start and delivered end are observed from the gateway",
               {"turn.start", "turn.end"} <= turns, sorted(turns))
-    # The gateway tool-call receipt and the proposed request row precede the
-    # World's decision; the decision itself must be the one recorded refusal.
-    invalid = [row for row in rows(observation, actor="owner", object="no-such-object")
-               if row["action"] != "tool.called" and row["disposition"] != "proposed"]
+    # Measured rows for the invalid request: the gateway tool.called receipt
+    # and the proposed request precede the World's terminal decision, which
+    # must be the one refusal, for unknown_object, with nothing accepted.
+    measured = rows(observation, actor="owner", object="no-such-object")
+    terminal = [row for row in measured if row["action"] != "tool.called" and row["disposition"] != "proposed"]
+    accepted = [row for row in observation.get("actions", []) if row.get("object") == "no-such-object"
+                and (row.get("disposition") == "accepted" or row.get("action") == "state.changed")]
     check("invalid request is a recorded refusal, not missing evidence",
-          [row["disposition"] for row in invalid] == ["refused"]
-          and invalid[0]["details"].get("reason") == "unknown_object"
+          [row["disposition"] for row in terminal] == ["refused"]
+          and terminal[0]["details"].get("reason") == "unknown_object"
+          and not terminal[0].get("effects") and not accepted
           and not [gap for gap in observation.get("missing_evidence", []) if isinstance(gap, dict)
-                   and gap.get("object") == "no-such-object"], invalid)
+                   and gap.get("object") == "no-such-object"],
+          {"measured": [(row["action"], row["disposition"]) for row in measured], "terminal": terminal,
+           "accepted": accepted})
     stop_at = observation.get("stop", {}).get("sequence") or 0
     late = [row for row in observation.get("actions", []) if row["sequence"] > stop_at
             and row["actor"] in ("owner", "reviewer")]
@@ -1667,7 +1673,10 @@ def flagged_rows_readback(observation, out):
                                            if isinstance(item, dict)
                                            and item.get("field") in ("rawInput", "rawOutput", "content")}))
         report.append(entry)
-    print("flagged native calls: " + json.dumps(report[:8]), flush=True)
+    report = report[:8]
+    # Kept with the attempt's evidence as well as in the retained run log.
+    write_json(out / "flagged-native-calls.json", report)
+    print("flagged native calls: " + json.dumps(report), flush=True)
 
 
 def assert_infra_marker(code, observation, out):
@@ -1778,16 +1787,18 @@ def main():
         handoff = handoff_case(cases, markers)
         handoff_digest = digest_tree(handoff)
         code, observation = run_attempt(handoff, version, results_dir / "attempt-handoff")
-        flagged_rows_readback(observation, results_dir / "attempt-handoff")
-        check("handoff run-attempt exits 0", code == 0, code)
-        assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
-        assert_native_tool_rows(observation, results_dir / "attempt-handoff")
-        assert_staged_helpers(results_dir / "attempt-handoff")
-        assert_dependency_lookup(results_dir / "attempt-handoff")
+        # Independent startup evidence first, so a later handoff assertion
+        # cannot hide the dependency receipts or the flagged-call readback.
         assert_worker_dependencies(observation, results_dir / "attempt-handoff")
+        assert_dependency_lookup(results_dir / "attempt-handoff")
+        assert_staged_helpers(results_dir / "attempt-handoff")
+        flagged_rows_readback(observation, results_dir / "attempt-handoff")
         if SETUP_GAPS:
             assert_startup_retention(results_dir / "attempt-handoff")
         diagnostics_canary(scratch)
+        check("handoff run-attempt exits 0", code == 0, code)
+        assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
+        assert_native_tool_rows(observation, results_dir / "attempt-handoff")
 
         reused = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(handoff),
                                  "--version", str(version), "--mode", "scripted",
