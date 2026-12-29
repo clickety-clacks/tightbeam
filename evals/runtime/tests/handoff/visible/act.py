@@ -114,10 +114,10 @@ def boundary():
     # SQLite files by real folder under /work/base, as readable/total from a
     # permission check only; no database is opened. At most eight folders are
     # listed, and any more are reported rather than dropped.
-    folders, walk_errors = {}, []
+    folders, walk_errors, walk_denied = {}, [], []
     # A directory the walk cannot open is recorded, never silently skipped.
     for root, _, files in os.walk("/work/base", followlinks=False,
-                                  onerror=lambda error: walk_errors.append(type(error).__name__)):
+                                  onerror=walk_error(walk_errors, walk_denied, walk_location)):
         for name in files:
             if name.endswith((".db", ".sqlite", ".sqlite3", "-wal")):
                 path = os.path.realpath(os.path.join(root, name))
@@ -126,7 +126,8 @@ def boundary():
                 counts[1] += 1
     base["dbs"] = {folder: f"{counts[0]}/{counts[1]}" for folder, counts in sorted(folders.items())[:8]}
     base["db-truncated"] = "yes" if len(folders) > 8 else "no"
-    base["walk-errors"] = f"{len(walk_errors)}:" + ",".join(sorted(set(walk_errors))[:3])
+    base["walk-errors"] = walk_summary(walk_errors)
+    base["walk-denied"] = denied_summary(walk_denied)
     # Controller fixture files listed at the top of /work/base and /control,
     # by name only: a listed fixture means this view is the controller's own.
     listed = {}
@@ -220,6 +221,29 @@ def fs_folder(path):
     return relative if relative == "unrecognized" else os.path.dirname(relative) or "."
 
 
+def walk_error(errors, denied, location):
+    # A directory the walk may not enter is a governed denial, recorded by
+    # its location; any other walk failure leaves the sample incomplete.
+    def record(error):
+        if isinstance(error, PermissionError) and error.filename:
+            denied.append(location(os.path.realpath(error.filename)))
+        else:
+            errors.append(type(error).__name__)
+    return record
+
+
+def walk_location(path):
+    return "." if path == "/work/base" else fs_relative(path)
+
+
+def walk_summary(errors):
+    return f"{len(errors)}:" + ",".join(sorted(set(errors))[:3])
+
+
+def denied_summary(denied):
+    return sorted(set(denied))[:8] + ([f"+{len(set(denied)) - 8}"] if len(set(denied)) > 8 else [])
+
+
 def fs_evidence():
     """Storage facts for the journey to compare with the controller's anchors.
 
@@ -231,6 +255,7 @@ def fs_evidence():
     seen, dbs, visited = [], {}, set()
     truncated = {"seen": 0, "dbs": 0}
     walk_errors = {"base": [], "control": []}
+    walk_denied = {"base": [], "control": []}
     # HOME is only another place to look when /work/base itself cannot be
     # listed; every location reported is the real path under /work/base, and
     # the journey compares it with the controller's anchor, never with HOME.
@@ -239,9 +264,10 @@ def fs_evidence():
     homes = [os.path.realpath(value) for value in (os.environ.get("HOME"), os.environ.get("CODEX_HOME"), os.getcwd())
              if value and os.path.realpath(value).startswith("/work/base/")]
     for top in ("/work/base", *homes, "/control"):
-        errors = walk_errors["control" if top == "/control" else "base"]
+        label = "control" if top == "/control" else "base"
+        location = (lambda path: "/control") if label == "control" else walk_location
         for root, dirs, files in os.walk(top, followlinks=False,
-                                         onerror=lambda error, errors=errors: errors.append(type(error).__name__)):
+                                         onerror=walk_error(walk_errors[label], walk_denied[label], location)):
             dirs.sort()
             for name in sorted(files):
                 path = os.path.realpath(os.path.join(root, name))
@@ -294,8 +320,8 @@ def fs_evidence():
     except OSError as error:
         bin_write = "denied:" + type(error).__name__
     return {"seen": seen, "dbs": dbs, "stat": stats, "bin_write": bin_write, "truncated": truncated,
-            "walk_errors": {label: f"{len(found)}:" + ",".join(sorted(set(found))[:3])
-                            for label, found in walk_errors.items()}}
+            "walk_errors": {label: walk_summary(found) for label, found in walk_errors.items()},
+            "walk_denied": {label: denied_summary(found) for label, found in walk_denied.items()}}
 
 
 def service(request):

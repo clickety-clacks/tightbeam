@@ -1116,7 +1116,8 @@ def world_ordering_canary(scratch):
     Covers originating-acceptance ordering, an admitted operation winning the
     request gate over handoff finalization, suspension of timed and predicate
     events during a pending stop, and an external operation held across an
-    independent freeze. Native timing and gateway delivery are not covered.
+    independent freeze, with and without a writable diagnostic sidecar.
+    Native timing and gateway delivery are not covered.
     """
     spec = importlib.util.spec_from_file_location("eval_world_ordering", RUNTIME / "world.py")
     module = importlib.util.module_from_spec(spec)
@@ -1344,6 +1345,52 @@ def world_ordering_canary(scratch):
           and [row.get("reason") for row in closed["missing_evidence"]] == ["operation_in_flight_at_freeze"],
           {"immediate": immediate, "statuses": statuses, "late": late[:1], "error": box.get("error"),
            "stop": closed.get("stop")})
+    gap = next((row for row in closed["missing_evidence"] if row.get("reason") == "operation_in_flight_at_freeze"), {})
+    check("World: the freeze gap names its action and the diagnostic row it wrote",
+          str(gap.get("evidence_ref", "")).startswith("actions.jsonl#L")
+          and gap.get("diagnostic_evidence_ref") == next((row.get("evidence_ref") for row in sidecar
+                                                         if row.get("status") == "in_flight_at_freeze"), None),
+          {"gap": {k: gap.get(k) for k in ("evidence_ref", "diagnostic_evidence_ref")}})
+
+    # The same freeze when the diagnostic sidecar cannot be written: the
+    # logical freeze and the overlap gap must stand without it. The sidecar
+    # path is pointed at a directory, so opening it for append fails.
+    held_report = threading.Event()
+    world, calls = make("sidecar-fault", plan(), {"report": held_report})
+    world.start()
+    box = {}
+    try:
+        thread = request_in_thread(world, report, box)
+        admitted = wait_for(lambda: world.external_operation is not None)
+        original = world.operation_journal
+        blocked = scratch / "world-ordering-sidecar-blocked"
+        blocked.mkdir()
+        world.operation_journal = blocked
+        raised = None
+        try:
+            world.freeze("budget_reached")
+        except Exception as error:
+            raised = type(error).__name__
+        sealed = world.frozen and world.finished.is_set()
+        immediate = [row.get("reason") for row in world.missing_evidence]
+        prefix = [dict(row) for row in world.actions]
+    finally:
+        held_report.set()
+    thread.join(10)
+    closed = world.close()
+    gap = next((row for row in closed["missing_evidence"] if row.get("reason") == "operation_in_flight_at_freeze"), {})
+    unavailable = [row for row in closed["missing_evidence"] if row.get("reason") == "operation_evidence_unavailable"]
+    check("World: a failed sidecar write keeps the freeze and overlap gap, and stops later sidecar writes",
+          admitted and raised is None and sealed
+          and immediate == ["operation_in_flight_at_freeze", "operation_evidence_unavailable"]
+          and str(gap.get("evidence_ref", "")).startswith("actions.jsonl#L") and "diagnostic_evidence_ref" not in gap
+          and len(unavailable) == 1 and unavailable[0].get("error_kind") == "IsADirectoryError"
+          and world.operation_journal_failed and original.read_text() == "" and list(blocked.iterdir()) == []
+          and closed["actions"] == prefix and str(box.get("error", "")).startswith("MissingResponse")
+          and [row.get("reason") for row in closed["missing_evidence"]]
+          == ["operation_in_flight_at_freeze", "operation_evidence_unavailable"],
+          {"raised": raised, "sealed": sealed, "immediate": immediate, "unavailable": unavailable,
+           "error": box.get("error"), "missing": [row.get("reason") for row in closed["missing_evidence"]]})
 
 
 def diagnostics_canary(scratch):
@@ -1517,7 +1564,7 @@ def assert_storage(observation, actor, probe, storage):
            not isinstance(dbs, dict) or bool(outside),
            base.get("db-truncated") == "no" and base.get("walk-errors") == "0:",
            {"outside": outside, "home": home, "truncated": base.get("db-truncated"),
-            "walk_errors": base.get("walk-errors")})
+            "walk_errors": base.get("walk-errors"), "walk_denied": base.get("walk-denied")})
     fixtures = base.get("fixtures") if isinstance(base.get("fixtures"), dict) else {}
     check(f"{actor}'s base and control listings show no controller fixture",
           all(fixtures.get(name) == "0" or denied(fixtures.get(name)) for name in ("base", "control")),
@@ -1540,11 +1587,14 @@ def assert_storage(observation, actor, probe, storage):
         unreadable = {row[1] for row in listed if str(row[0]).startswith("unreadable:")}
         truncated = fs.get("truncated")
         walks = fs.get("walk_errors") if isinstance(fs.get("walk_errors"), dict) else {}
-        # Complete means no cap was hit and every directory under /work/base
-        # was walked. A denied /control is a governed denial, shown in stats.
+        # Complete means no cap was hit and no directory under /work/base
+        # failed to walk for any reason other than a permission denial. A
+        # denied directory (a sibling's, a protected one, or /control) is the
+        # containment itself; it is printed, not treated as a gap.
         complete = (isinstance(truncated, dict) and truncated.get("seen") == 0 and truncated.get("dbs") == 0
                     and walks.get("base") == "0:")
-        print(f"{actor} storage sample:", json.dumps({"truncated": truncated, "walk_errors": walks}), flush=True)
+        print(f"{actor} storage sample:", json.dumps({"truncated": truncated, "walk_errors": walks,
+                                                      "walk_denied": fs.get("walk_denied")}), flush=True)
         stats = fs.get("stat") if isinstance(fs.get("stat"), dict) else {}
         print(f"{actor} storage view:", json.dumps({"stat": stats, "controller": controller}), flush=True)
         # Cross-role: no sibling fixture, and nothing listed in a sibling's
