@@ -16,9 +16,18 @@ bytes, records every comparison, and invokes the reviewed driver with its exact
 flags only when all nine launcher pins match. A driver exit other than 0 is
 reported as failure (1), so it can never read as UNEXERCISED.
 
-`gate-check` is the compact negative check of that custody gate: a missing,
-malformed, non-object, boundary-less or not-succeeded index each exits UNEXERCISED with
-no input hashed or read and no driver run.
+The gate requires the agreed producer schema, a nonempty set of consistent
+samples under the journey's results directory, no incomplete call, attached
+originals and, per sample, an affirmative teardown witness whose file still
+hashes as recorded and whose parsed bytes pass the producer's own receipt
+checks; a bare allocation or receipt status is not enough.
+
+`gate-check` is the compact negative check of that custody gate: missing,
+malformed, non-object and not-succeeded indexes, and indexes that claim a
+succeeded boundary but lack samples, schema, receipt, receipt content
+(including a bare succeeded status) or consistency, each
+exit UNEXERCISED with no input hashed or read and no driver run. A
+consistent index passes the gate as a control.
 
 Git object proofs: a staged raw commit object hashes to the pinned revision and
 names the pinned tree; staged raw tree objects hash to the ids named by their
@@ -36,6 +45,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+
+from producer_index import OPTIONAL, RETAINED, SAMPLE_ID, SCHEMA, WITNESS, component_ended, read_regular
 
 LAUNCHER_PINS = ("runtime_revision", "runtime_tree", "runtime_test_sha256", "producer_hook_sha256",
                  "edition_revision", "edition_tree", "writer_keys_sha256", "package_sha256", "results_revision")
@@ -209,6 +220,85 @@ def driver_summary(receipt_path, stdout):
             if isinstance(receipt.get("elapsed_seconds"), (int, float)) else None}
 
 
+def custody_gate(index, out):
+    """Typed reasons the producer index does not affirmatively witness the allocation.
+
+    Empty only for the agreed schema, a nonempty set of consistent samples
+    and an affirmative teardown witness per sample whose bytes still hash as
+    recorded. Reads only the index and the witness files, never an input.
+    """
+    if not isinstance(index, dict):
+        return ["index_not_object"]
+    reasons = []
+    if index.get("schema") != SCHEMA:
+        reasons.append("schema_mismatch")
+    boundary, samples = index.get("allocation_boundary"), index.get("samples")
+    if not isinstance(boundary, dict) or boundary.get("status") != "succeeded":
+        reasons.append("boundary_not_succeeded")
+    if not isinstance(samples, list) or not samples:
+        return reasons + ["no_samples"]
+    if isinstance(boundary, dict) and boundary.get("samples") != len(samples):
+        reasons.append("boundary_sample_count_mismatch")
+    if index.get("incomplete_calls") != []:
+        reasons.append("incomplete_calls")
+    if index.get("attach") != "attached":
+        reasons.append("not_attached")
+    results_dir, seen = out.resolve() / "results", set()
+    for sample in samples:
+        if not isinstance(sample, dict):
+            reasons.append("sample_not_object")
+            continue
+        sample_id, teardown, retained = sample.get("sample_id"), sample.get("teardown"), sample.get("retained")
+        if (not isinstance(sample_id, str) or not SAMPLE_ID.fullmatch(sample_id) or sample_id in seen
+                or sample.get("attempt_directory") != str(results_dir / sample_id)):
+            reasons.append("sample_identity_inconsistent")
+            continue
+        seen.add(sample_id)
+        if "attach_error_kind" in sample or not isinstance(retained, dict) or not (
+                set(RETAINED) <= set(retained) <= set(RETAINED + OPTIONAL)
+                and sample.get("observation_sha256") == retained.get("observation.json")):
+            reasons.append(f"{sample_id}:retained_inconsistent")
+        if (not isinstance(teardown, dict) or teardown.get("status") != "succeeded"
+                or teardown.get("source") != WITNESS or not isinstance(teardown.get("witness_sha256"), str)):
+            reasons.append(f"{sample_id}:teardown_not_affirmative")
+            continue
+        try:
+            raw = read_regular(results_dir / sample_id / WITNESS)
+        except (OSError, ValueError):
+            raw = None
+        if raw is None or hashlib.sha256(raw).hexdigest() != teardown["witness_sha256"]:
+            reasons.append(f"{sample_id}:teardown_witness_missing_or_changed")
+            continue
+        if not receipt_affirms(raw, sample_id, teardown.get("components")):
+            reasons.append(f"{sample_id}:teardown_witness_content_not_affirmative")
+    return reasons
+
+
+def receipt_affirms(raw, sample_id, recorded):
+    """The producer's receipt checks, applied to the same bytes that were hashed.
+
+    Status, schema, cleanup, every component ended (the producer's own
+    component_ended), unique names, bound to this sample, and the typed
+    summary equal to the one the producer recorded for the sample.
+    """
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(value, dict) or value.get("status") != "succeeded" or value.get("schema_version") != 1:
+        return False
+    components = value.get("components")
+    if (not isinstance(components, list) or not components
+            or (value.get("cleanup") or {}).get("status") != "succeeded"
+            or not all(component_ended(component) for component in components)
+            or value.get("sample_id") != sample_id):
+        return False
+    summary = [{key: component.get(key) for key in ("component", "launch", "process_end", "status")}
+               for component in components]
+    names = [row["component"] for row in summary]
+    return len(set(names)) == len(names) and summary == recorded
+
+
 def results(args):
     out, inputs = Path(args.journey_out), Path(args.inputs)
     controller = out / "controller"
@@ -216,13 +306,15 @@ def results(args):
     index_path = controller / "results-producer-index.json"
     try:
         index = json.loads(index_path.read_text())
-        boundary = (index.get("allocation_boundary") or {}).get("status")
-    except (OSError, ValueError, AttributeError) as error:
-        boundary, record["index_error_kind"] = None, type(error).__name__
+        gaps = custody_gate(index, out)
+        boundary = (index.get("allocation_boundary") or {}).get("status") if isinstance(index, dict) else None
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        boundary, gaps, record["index_error_kind"] = None, ["index_unreadable"], type(error).__name__
     record["allocation_boundary"] = boundary
-    if boundary != "succeeded":
+    if gaps:
         # No key, archive or original is hashed or read before the custody boundary.
-        record.update(status="unexercised", reason="allocation teardown not affirmatively witnessed")
+        record.update(status="unexercised", reason="allocation teardown not affirmatively witnessed",
+                      custody_gaps=gaps[:40])
         return finish(controller, record, UNEXERCISED)
     try:
         source_record = json.loads(Path(args.source_record).read_text())
@@ -310,7 +402,7 @@ def finish(controller, record, code):
         # status and exit code still stand.
         record["record_write_error_kind"] = type(error).__name__
     print("results launcher:", json.dumps({k: record.get(k) for k in
-                                           ("status", "reason", "allocation_boundary", "source_binding", "checks",
+                                           ("status", "reason", "allocation_boundary", "custody_gaps", "source_binding", "checks",
                                             "pre_execution", "edition_copy_unchanged", "driver_exit",
                                             "driver")}),
           flush=True)
@@ -326,9 +418,61 @@ def gate_check(args):
     saved = {name: globals()[name] for name in ("sha256", "extract", "subtree_id")}
     saved_run = subprocess.run
     outcomes = {}
+    # A receipt in the runtime's teardown.py shape: a gateway that never
+    # started and a worker whose bound namespace init was observed to end.
+    ended = {"status": "succeeded", "cleanup": {"status": "succeeded"}}
+    components = [dict(ended, component="gateway", launch="not_invoked", process_end="never_started"),
+                  dict(ended, component="worker-0", launch="started", scope_verified=True, process_end="ended",
+                       outer_wait={"status": "ended", "returncode": 0},
+                       namespace_init={"status": "ended", "exit_observed": True,
+                                       "bound_before_termination": True})]
+    receipt = {"schema_version": 1, "status": "succeeded", "sample_id": "attempt-handoff",
+               "cleanup": {"status": "succeeded"}, "kernel_release": "test", "components": components}
+    summary = [{key: row.get(key) for key in ("component", "launch", "process_end", "status")} for row in components]
+    def claimed(sample_changes=None, witness_value=receipt, stale_hash=False, **top):
+        """An index that claims a succeeded boundary; out is filled in per case.
+
+        The recorded hash is of the bytes written, unless stale_hash, so a
+        content case is caught by the parsed checks, not by the hash.
+        """
+        def build(out):
+            directory = out.resolve() / "results" / "attempt-handoff"
+            directory.mkdir(parents=True)
+            written = json.dumps(witness_value).encode()
+            if witness_value is not None:
+                (directory / WITNESS).write_bytes(written)
+            recorded = json.dumps(receipt).encode() if stale_hash or witness_value is None else written
+            sample = {"sample_id": "attempt-handoff", "attempt_directory": str(directory),
+                      "teardown": {"status": "succeeded", "source": WITNESS, "components": summary,
+                                   "witness_sha256": hashlib.sha256(recorded).hexdigest()},
+                      "retained": {name: "0" * 64 for name in RETAINED}, "observation_sha256": "0" * 64}
+            sample.update(sample_changes or {})
+            index = {"schema": SCHEMA, "samples": [sample], "incomplete_calls": [], "attach": "attached",
+                     "allocation_boundary": {"status": "succeeded", "samples": 1}}
+            index.update(top)
+            return json.dumps(index)
+        return build
     indexes = {"missing": None, "malformed": "{", "no_boundary": "{}", "not_an_object": "[]",
                "unavailable": json.dumps({"allocation_boundary": {"status": "unavailable"}}),
-               "inconsistent": json.dumps({"allocation_boundary": {"status": "inconsistent"}})}
+               "inconsistent": json.dumps({"allocation_boundary": {"status": "inconsistent"}}),
+               "succeeded_no_samples": json.dumps({"schema": SCHEMA, "samples": [], "incomplete_calls": [],
+                                                   "attach": "attached",
+                                                   "allocation_boundary": {"status": "succeeded", "samples": 0}}),
+               "succeeded_wrong_schema": claimed(schema="results-producer-index-v0"),
+               "succeeded_receipt_missing": claimed(witness_value=None),
+               "succeeded_receipt_changed": claimed(witness_value=dict(receipt, status="unavailable"),
+                                                    stale_hash=True),
+               "succeeded_receipt_bare_status": claimed(witness_value={"status": "succeeded"}),
+               "succeeded_receipt_component_not_ended": claimed(witness_value=dict(receipt, components=[
+                   components[0], dict(components[1], namespace_init={"status": "ended"})])),
+               "succeeded_receipt_other_sample": claimed(witness_value=dict(receipt, sample_id="attempt-other")),
+               "succeeded_receipt_summary_differs": claimed({"teardown": {
+                   "status": "succeeded", "source": WITNESS, "components": summary[:1],
+                   "witness_sha256": hashlib.sha256(json.dumps(receipt).encode()).hexdigest()}}),
+               "succeeded_teardown_unavailable": claimed({"teardown": {"status": "unavailable"}}),
+               "succeeded_count_mismatch": claimed(allocation_boundary={"status": "succeeded", "samples": 2}),
+               "succeeded_incomplete_call": claimed(incomplete_calls=[{"error_kind": "TimeoutExpired"}]),
+               "succeeded_sample_elsewhere": claimed({"attempt_directory": "/elsewhere/attempt-handoff"})}
     try:
         globals().update({name: refuse for name in saved})
         subprocess.run = refuse
@@ -337,7 +481,7 @@ def gate_check(args):
                 out = Path(scratch) / "journey"
                 if text is not None:
                     (out / "controller").mkdir(parents=True)
-                    (out / "controller/results-producer-index.json").write_text(text)
+                    (out / "controller/results-producer-index.json").write_text(text(out) if callable(text) else text)
                 missing = Path(scratch) / "must-not-be-read"
                 probe = argparse.Namespace(pins=str(missing / "pins.json"), inputs=str(missing),
                                            journey_out=str(out), source_record=str(missing / "source.json"),
@@ -348,6 +492,13 @@ def gate_check(args):
                 except AssertionError:
                     code = None
                 outcomes[name] = code == UNEXERCISED and len(touched) == before
+        # Control: a consistent index with a real-format receipt passes the gate.
+        with tempfile.TemporaryDirectory() as scratch:
+            out = Path(scratch) / "journey"
+            (out / "controller").mkdir(parents=True)
+            (out / "controller/results-producer-index.json").write_text(claimed()(out))
+            outcomes["control_consistent_index_passes_gate"] = custody_gate(
+                json.loads((out / "controller/results-producer-index.json").read_text()), out) == []
     finally:
         globals().update(saved)
         subprocess.run = saved_run
