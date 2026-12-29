@@ -16,7 +16,7 @@ defmodule Tightbeam.E2E.Sandbox do
 
   The model source decides what goes into the sandbox's harness home: a
   real leg gets the harness's test credential from `TB_E2E_KEYS` (same host;
-  only a refreshed Codex or Antigravity sign-in is copied back, and real legs
+  only a refreshed Claude, Codex or Antigravity sign-in is copied back, and real legs
   on one run one at a time so two copies never refresh the same token). A real
   Antigravity leg runs the pinned agy with Antigravity turned on and the
   sign-in in a private native home; a
@@ -309,7 +309,11 @@ defmodule Tightbeam.E2E.Sandbox do
         try do
           result = packaged_stop(sandbox)
           ModelSource.stop(sandbox.scripted)
-          File.write!(Path.join(sandbox.dir, "teardown.txt"), "packaged stop: #{inspect(result)}\n")
+
+          File.write!(
+            Path.join(sandbox.dir, "teardown.txt"),
+            "packaged stop: #{inspect(result)}\n"
+          )
         after
           return_credential(sandbox)
         end
@@ -449,7 +453,11 @@ defmodule Tightbeam.E2E.Sandbox do
   defp place_credential!(%{harness: %{name: "antigravity"}} = sandbox, source_file, _kind) do
     native = antigravity_home(sandbox)
 
-    for dir <- [native, Path.join(native, ".gemini"), Path.join(native, ".gemini/antigravity-cli")] do
+    for dir <- [
+          native,
+          Path.join(native, ".gemini"),
+          Path.join(native, ".gemini/antigravity-cli")
+        ] do
       File.mkdir_p!(dir)
       File.chmod!(dir, 0o700)
     end
@@ -486,9 +494,10 @@ defmodule Tightbeam.E2E.Sandbox do
 
   # A Codex ChatGPT sign-in's refresh token is single-use, so real Codex legs
   # on one take turns: the holder process keeps a run-wide lock from placement
-  # until the sandbox's copy has been written back at teardown. Antigravity's
-  # sign-in is written back the same way.
-  defp hold_credential(%{name: name, kind: "subscription"}) when name in ["codex", "antigravity"] do
+  # until the sandbox's copy has been written back at teardown. Claude and
+  # Antigravity sign-ins are written back under the same lock.
+  defp hold_credential(%{name: name, kind: "subscription"})
+       when name in ["claude", "codex", "antigravity"] do
     parent = self()
 
     holder =

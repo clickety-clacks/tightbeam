@@ -619,10 +619,10 @@ and the job can be green; consume `e2e-result.json` and require `status` to be
 `passed` before claiming sign-in validation. An API key is rejected before any
 provider probe for this selection. Other Claude legs (`full`, first-run and
 current-models) retain API-key compatibility as well as subscription support. Credential enrollment and runner
-availability must be arranged before dispatch. This change does not enroll,
-copy or refresh credentials. In particular, Claude subscription refresh
-write-back is not implemented here; continued use requires a separately
-approved credential lifecycle plan.
+availability must be arranged before dispatch. Credential enrollment is separate
+from this check. Renewed Claude subscription
+sign-ins are preserved by the probe and sandbox write-back lifecycle described
+below.
 
 The Antigravity file is the one the pinned `agy` writes at
 `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` when a test Google
@@ -630,7 +630,20 @@ account signs in with `agy acp --login --disable-telemetry`, run from a scratch
 `HOME` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. It needs no `kind` file.
 
 These are used only by real legs, and only read, except that a refreshed
-Codex or Antigravity sign-in is written back in place. Use test accounts only.
+Claude subscription, Codex or Antigravity sign-in is written back in place.
+The credential probe and sandbox teardown preserve renewed Claude subscription
+credentials (including Claude Max) in `$TB_E2E_KEYS/claude/.credentials.json`.
+Only a changed, valid `claudeAiOauth` record with nonempty `accessToken` and
+`refreshToken` strings and a future `expiresAt` timestamp (milliseconds) is
+written back. Missing, empty, corrupt, invalid, unchanged and `api_key`
+credentials leave the stored file untouched. Replacement uses an atomic rename
+and mode 0600, as for Codex and Antigravity. Real Claude subscription legs run
+one at a time within a run so copies do not renew the same token concurrently.
+Use test accounts only.
+The runner's synthetic Claude write-back regression journey can also run without
+provider access: `elixir e2e/checks/claude_writeback.exs`. Run it in an isolated
+test environment. It supplies its own credential writer and temporary sign-ins,
+exercises probe cleanup and sandbox teardown, and never loads runner credentials.
 Before a run with real legs, each harness makes one minimal request through
 its own CLI, from a scratch home with a scratch copy of the credential. A real
 leg whose credential is missing, rejected or out of quota is reported **not
