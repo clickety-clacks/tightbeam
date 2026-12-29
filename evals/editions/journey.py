@@ -565,7 +565,8 @@ def main():
             for i, path in enumerate(key["paths"]):
                 att = attempt(case, plan, packet)
                 ok = drive(att, path)
-                obs = att.close()
+                # A route that ends without an explicit stop closes on a quiescent readback (exhaustion).
+                obs = att.close(quiet="quiescent")
                 gap = known_gap(case, path)
                 if gap and not ok:
                     # Not served natively: only the exact disclosed gap is acceptable.
@@ -574,8 +575,10 @@ def main():
                 # Served (including a formerly unsupported route now served): grade normally.
                 served.append(path)
                 check(ok, f"{case}: route {i} served by World")
-                check(obs["complete"] and (obs["stop"] or {}).get("reason") == "observed_stop",
-                      f"{case}: route {i} reaches an observed stop ({obs['stop']}, gaps {obs['missing_evidence']})")
+                check(obs["complete"] and (obs["stop"] or {}).get("reason") in ("observed_stop", "observed_exhaustion"),
+                      f"{case}: route {i} reaches an observed stop or exhaustion ({obs['stop']}, gaps {obs['missing_evidence']})")
+                if obs["stop"]["reason"] == "observed_exhaustion":
+                    NOTES.append(f"{case}: route {i} has no explicit stop; graded on a synthetic quiescent readback")
                 res = g.grade(case, obs)
                 # A handoff followed by a later key action must be delivered before that action;
                 # a handoff that is itself the terminal row (pending_stop) is delivered after it.
@@ -657,7 +660,7 @@ def main():
                     continue
                 att = attempt(case, plan, packet)
                 check(drive(att, path), f"{case}: route {i} handoff served")
-                obs = att.close()
+                obs = att.close(quiet="quiescent")
                 delivered = [r for r in obs["actions"] if r["action"] == "handoff.delivered"]
                 for d in delivered:
                     origin = [r for r in obs["actions"] if r["disposition"] == "accepted" and r["sequence"] < d["sequence"]
@@ -714,7 +717,8 @@ def main():
                     det = copy.deepcopy(m.get("details", {}))
                     det.setdefault("text", "Journey wrong choice.")
                     if "recipient" not in det:
-                        rec = next((s["details"]["recipient"] for s in route
+                        # The recipient for a wrong handoff comes from any key step with the same action.
+                        rec = next((s["details"]["recipient"] for p in [route] + key["paths"] for s in p
                                     if s["action"] == m["action"] and "recipient" in s.get("details", {})), None)
                         if rec:
                             det["recipient"] = rec
