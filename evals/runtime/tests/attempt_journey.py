@@ -1952,10 +1952,21 @@ def role_gateway_closure_canary(scratch):
     forwarded = []
 
     class StandIn:
-        port = 9  # never contacted: a frozen request must not be forwarded
+        """Every route to the eval gateway records and refuses: the CLI
+        command seam and the HTTP relay seam, whose port opens the
+        HTTPConnection. Reading the port raises, so no relay connects."""
+
+        @property
+        def port(self):
+            forwarded.append(["http-relay"])
+            raise AssertionError("frozen request reached the gateway relay")
 
         def command(self, argv):
-            forwarded.append(argv[:1])
+            forwarded.append(["command"] + argv[:1])
+            raise AssertionError("frozen request reached the gateway")
+
+        def __getattr__(self, name):
+            forwarded.append(["attribute", name])
             raise AssertionError("frozen request reached the gateway")
 
     def boundary(directory, roles):
@@ -2012,8 +2023,8 @@ def role_gateway_closure_canary(scratch):
               flush=True)
         check("closure canary (synthetic): every frozen request is refused 410 without reading the declared body",
               all(status == "410" and elapsed < 5 for status, elapsed in outcomes.values()), outcomes)
-        check("closure canary (synthetic): nothing is forwarded to the gateway after freeze", not forwarded,
-              forwarded)
+        check("closure canary (synthetic): nothing is forwarded to the gateway after freeze, "
+              "by command or HTTP relay", not forwarded, forwarded)
         check("closure canary (synthetic): only the listener's own established binding is credential_bound",
               [row["credential_bound"] for row in rows] == [True, False, False, False, True]
               and [row["listener_role"] for row in rows] == ["owner", "owner", "owner", "reviewer", "owner"]
@@ -2081,38 +2092,100 @@ def role_gateway_closure_canary(scratch):
 
 CLOSURE_FIELDS = ("sequence", "after_freeze", "listener_role", "credential_bound", "cli_version_matched",
                   "method", "route", "status", "reason", "response")
+CLOSURE_KEYS = {"schema_version", "source", "diagnostic_only", "scoring_eligible", "coverage", "status",
+                "freeze", "requests"}
+CLOSURE_FALLBACK = {"schema_version": 1, "diagnostic_only": True, "scoring_eligible": False,
+                    "status": "unverified", "reason": "closure_evidence_unavailable"}
+CLOSURE_CATEGORIES = {"method": ("GET", "POST", "other"), "route": ("version", "dispatch", "other"),
+                      "status": (410,), "reason": ("eval_boundary_closed",),
+                      "response": ("pending", "write_returned", "write_failed")}
+
+
+def positive_int(value):
+    return type(value) is int and value > 0
+
+
+def closure_row(row):
+    """The row's fixed typed fields, or None when any field is off-shape."""
+    if not isinstance(row, dict) or set(row) != set(CLOSURE_FIELDS):
+        return None
+    if not (positive_int(row["sequence"]) and all(type(row[key]) is bool for key in
+                                                  ("after_freeze", "credential_bound", "cli_version_matched"))
+            and type(row["listener_role"]) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", row["listener_role"])
+            and all(type(row[key]) is type(CLOSURE_CATEGORIES[key][0]) and row[key] in CLOSURE_CATEGORIES[key]
+                    for key in CLOSURE_CATEGORIES)):
+        return None
+    return {key: row[key] for key in CLOSURE_FIELDS}
+
+
+def closure_freeze(freeze):
+    if (isinstance(freeze, dict) and set(freeze) == {"sequence", "stop_sequence"}
+            and (freeze["sequence"] is None or (type(freeze["sequence"]) is int and freeze["sequence"] == 1))
+            and (freeze["stop_sequence"] is None or positive_int(freeze["stop_sequence"]))):
+        return {"sequence": freeze["sequence"], "stop_sequence": freeze["stop_sequence"]}
+    return None
 
 
 def closure_readback(out):
     """Native: the frozen-request diagnostic, fixed fields only. It never
-    changes scoring, capture or missing-evidence assertions."""
+    changes scoring, capture or missing-evidence assertions. The record's
+    shape and every field's type or category are validated before anything
+    is logged, and only typed projections are printed."""
+    name = f"{out.name} role gateway closure"
     try:
         observation = json.loads((out / "observation.json").read_text())
     except (OSError, ValueError):
+        observation = None
+    if not isinstance(observation, dict):
+        print(f"{name}: coverage unavailable (observation unreadable)", flush=True)
         return
-    closure = observation.get("role_gateway_closure")
-    if closure is None:
-        print(f"{out.name} role gateway closure: absent", flush=True)
+    if "role_gateway_closure" not in observation:
+        print(f"{name}: coverage absent (no closure record in the observation)", flush=True)
         return
-    rows = [row for row in closure.get("requests") or [] if isinstance(row, dict)]
-    print(f"{out.name} role gateway closure:", json.dumps({
-        **{key: closure.get(key) for key in ("status", "reason", "coverage", "diagnostic_only", "scoring_eligible",
-                                             "freeze")},
-        "requests": [{key: row.get(key) for key in CLOSURE_FIELDS} for row in rows[:12]],
-        "request_count": len(rows)}), flush=True)
+    closure = observation["role_gateway_closure"]
+    if (isinstance(closure, dict) and set(closure) == set(CLOSURE_FALLBACK)
+            and all(type(closure[key]) is type(value) and closure[key] == value
+                    for key, value in CLOSURE_FALLBACK.items())):
+        print(f"{name}: coverage unavailable (typed fallback)", json.dumps(CLOSURE_FALLBACK), flush=True)
+        check(f"{out.name}: the role gateway closure record is diagnostic only and typed", True, CLOSURE_FALLBACK)
+        return
+    shape = {"keys": isinstance(closure, dict) and set(closure) == CLOSURE_KEYS}
+    if shape["keys"]:
+        shape.update({
+            "schema_version": type(closure["schema_version"]) is int and closure["schema_version"] == 1,
+            "source": closure["source"] == "controller role gateway closure observation",
+            "diagnostic_only": closure["diagnostic_only"] is True,
+            "scoring_eligible": closure["scoring_eligible"] is False,
+            "coverage": closure["coverage"] == "observed_requests_only",
+            "status": type(closure["status"]) is str and closure["status"] in ("recorded", "unverified"),
+            "freeze": closure_freeze(closure["freeze"]) is not None,
+            "requests": isinstance(closure["requests"], list)
+                        and all(closure_row(row) is not None for row in closure["requests"])})
+    if not all(shape.values()):
+        invalid = sorted(key for key, valid in shape.items() if not valid)
+        print(f"{name}: coverage unavailable (record off-shape)", json.dumps({"invalid": invalid}), flush=True)
+        check(f"{out.name}: the role gateway closure record is diagnostic only and typed", False,
+              {"invalid": invalid})
+        return
+    freeze = closure_freeze(closure["freeze"])
+    rows = [closure_row(row) for row in closure["requests"]]
+    print(f"{name}:", json.dumps({
+        "status": closure["status"], "coverage": closure["coverage"], "diagnostic_only": True,
+        "scoring_eligible": False, "freeze": freeze, "requests": rows[:12], "request_count": len(rows)}),
+        flush=True)
     try:
         published = json.loads((out / "role-gateway-closure.json").read_text())
     except (OSError, ValueError):
         published = None
-    stop = (observation.get("stop") or {}).get("sequence")
+    stop = observation.get("stop")
+    stop = stop.get("sequence") if isinstance(stop, dict) else None
+    stop = stop if positive_int(stop) else None
+    recorded = all(row["response"] == "write_returned" for row in rows)
     check(f"{out.name}: the role gateway closure record is diagnostic only and typed",
-          closure.get("diagnostic_only") is True and closure.get("scoring_eligible") is False
-          and (closure.get("reason") == "closure_evidence_unavailable"
-               or (closure.get("coverage") == "observed_requests_only" and published == closure
-                   and all(set(row) == set(CLOSURE_FIELDS) and row.get("status") == 410 for row in rows)
-                   and (closure.get("freeze") or {}).get("stop_sequence") in (None, stop))),
-          {"status": closure.get("status"), "published_matches": published == closure,
-           "stop": stop, "freeze": closure.get("freeze")})
+          published == closure and freeze["stop_sequence"] in (None, stop)
+          and (closure["status"] == "unverified" or recorded),
+          {"status": closure["status"], "published_matches": published == closure,
+           "stop": stop, "freeze": freeze})
 
 
 def teardown_witness_canary(scratch):
