@@ -2121,7 +2121,7 @@ defmodule Tightbeam.WorkItems do
       &StateResources.scope_work_item_plan(
         db,
         &1,
-        StateResources.work_item_plan_reader(db, call.principal)
+        call.principal
       )
     )
     |> public_summary()
@@ -2134,7 +2134,7 @@ defmodule Tightbeam.WorkItems do
       &StateResources.scope_work_item_plan(
         db,
         &1,
-        StateResources.work_item_plan_reader(db, call.principal)
+        call.principal
       )
     )
     |> public_detail_work_item()

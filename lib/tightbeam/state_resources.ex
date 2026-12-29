@@ -458,6 +458,14 @@ defmodule Tightbeam.StateResources do
 
   def scope_work_item_plan(_db, item, nil), do: item
 
+  # An owner's empty plan carries no source details to authorize. Preserve the
+  # existing no-plan response path without another user read after a write.
+  def scope_work_item_plan(_db, %{plan: nil, ownerUserId: id} = item, {:user, id}),
+    do: item
+
+  def scope_work_item_plan(db, item, {kind, id}),
+    do: scope_work_item_plan(db, item, work_item_plan_reader(db, {kind, id}))
+
   def scope_work_item_plan(db, item, principal) do
     key = if Map.has_key?(item, :plan), do: :plan, else: "plan"
     owner = item[:ownerUserId] || item[:owner_user_id] || item["ownerUserId"]
