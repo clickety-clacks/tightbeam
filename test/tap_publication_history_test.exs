@@ -75,8 +75,7 @@ defmodule Tightbeam.TapPublicationHistoryTest do
     %{
       "sha" => sha,
       "parents" => Enum.map(parents, &%{"sha" => &1}),
-      "files" =>
-        files |> List.wrap() |> Enum.map(&%{"filename" => &1, "status" => "modified"})
+      "files" => files |> List.wrap() |> Enum.map(&%{"filename" => &1, "status" => "modified"})
     }
   end
 
