@@ -57,3 +57,5 @@
 # 2026-12-26: Checked onboarding guidance for the structured sign-in output and local delivery file.
 # 2026-12-26: Checked CLI guidance for local command dispatch and help.
 # 2026-12-27: Described short assignment and work item ids, bare s_ session keys, attest --assignment, artifact-get and the effect kinds in CLI help; checked shipped guidance, which needs no change for accepting these extra forms.
+
+# 2026-12-28: Documented exact-release cross-platform update-clients in the CLI skill.

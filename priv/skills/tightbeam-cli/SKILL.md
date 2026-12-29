@@ -427,3 +427,16 @@ The saved prepared send and uncertain updates retain their original operation
 IDs and values during settlement; do not restate flags for execution/retry.
 These flags require a bundled Agent and Server release that supports mementos.
 Tightbeam does not add a search command or bypass the Agent for readback.
+
+## Refresh satellite CLIs after deployment
+
+Run the selected packaged `tightbeam update-clients` as an admin once the gateway
+is healthy and remote sessions are idle. Same-target hosts receive the running
+CLI; other Linux/macOS arm64/aarch64 or x86_64 hosts receive the matching archive
+from its exact release tag. The command verifies SHA256SUMS, release provenance,
+package and executable target, and staged version/hash before atomic promotion,
+then reads back installed version/build. A missing exact-tag target archive or
+an untagged cross-target source build fails explicitly. Current or newer builds
+of the same version are kept. Check every host outcome; a gateway upgrade alone
+does not prove satellites were upgraded. See `docs/UPGRADE.md` for target naming
+and published-asset availability.
