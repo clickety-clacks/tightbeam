@@ -3,6 +3,7 @@
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-30
+# 2026-12-30: Record onboarding machines in the documented user profile Environment section.
 # 2026-12-30: Made the Linear sentinel prerequisite independent of update history.
 # 2026-12-30: Described installed harness guidance, credential refresh and automatic hold reassessment without development directives.
 # 2026-12-30: Updated the Cursor installation pin and fingerprints in docs/ONBOARDING.md.
