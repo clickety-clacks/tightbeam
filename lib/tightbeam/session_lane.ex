@@ -825,8 +825,13 @@ defmodule Tightbeam.SessionLane do
       if is_function(publication, 0), do: publication.()
     end
 
-    {:error, %{reason: :task_crash, record_in_txn: record, after_commit: committed}}
+    {:error, %{reason: crash_reason(reason), record_in_txn: record, after_commit: committed}}
   end
+
+  defp crash_reason({%Placement.RemoteWorkspaceSetupError{} = error, _stacktrace}),
+    do: Exception.message(error)
+
+  defp crash_reason(_reason), do: :task_crash
 
   defp maybe_start(%{claim_failure: failure} = state) when not is_nil(failure) do
     # Cancellation can lawfully remove a held queued head. The durable queue,
