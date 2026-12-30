@@ -696,7 +696,7 @@ jobs:
   customer-boundary-darwin:
     needs: [metadata, package-darwin]
     if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.package-darwin.result == 'success' }}
-    runs-on: macos-latest
+    runs-on: [self-hosted, tb-macos]
     env:
       BOUNDARY_PLATFORM: darwin-aarch64
     steps: *customer-boundary-steps
