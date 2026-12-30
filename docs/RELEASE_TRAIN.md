@@ -15,6 +15,56 @@ way users do. GitHub and npm `latest` change only at promotion, after a
 `healthy` soak of that exact candidate. The publisher also still
 accepts a candidate built directly from the `main` tip.
 
+## Customer-boundary checks on the built package
+
+The candidate workflow runs Check A after each native package is built. It
+resolves customer-facing command and flag references using that package's CLI
+help, installs its neutral identity and learns each shipped bundle in a blank
+organization, resolves file and identity references, checks public links without
+signing in, and reports internal record identifiers. Each platform's proof job
+requires its Check A job to pass. These are release-time checks.
+
+Before proposing the candidate for soak, the release owner runs Check B on the
+exact candidate archive on a machine with a signed-in model CLI. CI has no
+model credential. Download the public README at the candidate's source commit
+and use the package bytes produced by the candidate run:
+
+```sh
+# Set CUSTOMER_READER_BLANK_TERMS privately to a JSON array of organization-only
+# terms. Do not commit those terms or put them in the public report.
+python3 scripts/check_customer_reader.py candidate.tgz \
+  --readme README.md --output customer-boundary-B.json
+```
+
+The default reader is `claude-sonnet-5-6` through Claude's print mode with an
+explicit system prompt, empty setting sources, strict MCP configuration, no
+tools, no slash commands and no persisted session. Every call runs in a new
+empty directory. The reader must first confirm it has no tools and knows none
+of the privately supplied terms. The product inputs are only the public
+README, the package file list, and one shipped text file at a time. A failed
+reader call is reported and retried; two failed attempts leave the report
+blocked. Findings contain the file, exact passage and reason.
+
+`--reader-command 'command arguments'` (or `CUSTOMER_READER_COMMAND`) selects
+another reader that accepts a prompt on stdin and emits the same JSON. Its
+owner must provide the equivalent isolation. Set `--model` to the model it
+uses so the report records it. `--source-commit` supplies source identity for
+older packages without embedded build metadata. Both scripts also accept an
+unpacked directory; its report uses a deterministic file-tree digest. For a
+release report, use the original archive so its SHA-256 identifies the exact
+bytes being published.
+
+Retain the Check B report with the release evidence. It must say `clean: true`,
+name the release source commit, and have `digest_kind: archive` and a
+`package_sha256` equal to that exact candidate's checksum. A report for another
+archive cannot clear this candidate. Resolve findings before proposing soak
+or publishing. Run Check B for each platform package.
+
+Both checks use `packaging/customer-boundary-allowlist.json`, initially empty.
+A passage clears only by rewriting it or by an entry Mike approves. Each entry
+must name `file`, the exact `quote`, `reason`, and `approved_by`. Neither a
+partial quote nor an approval for a different file clears a finding.
+
 ## Prepare the release commit
 
 Set the release version in `cli/Cargo.toml` as part of the reviewed source

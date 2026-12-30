@@ -663,9 +663,47 @@ jobs:
     runs-on: ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]') || fromJSON('["self-hosted", "tb-macos"]') }}
     steps: *candidate-package-steps
 
-  proof-linux:
+  customer-boundary-linux:
     needs: [metadata, package]
     if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.package.result == 'success' }}
+    runs-on: ubuntu-24.04
+    env:
+      BOUNDARY_PLATFORM: linux-x86_64
+    steps: &customer-boundary-steps
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.metadata.outputs.candidate_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-staging-${{ needs.metadata.outputs.candidate_sha }}-${{ env.BOUNDARY_PLATFORM }}
+          path: candidate
+      - name: Resolve shipped customer references in the built package
+        shell: bash
+        run: |
+          package=(candidate/packages/"$BOUNDARY_PLATFORM"/*.tgz)
+          python3 scripts/check_customer_references.py "${package[0]}" \
+            --source-commit "${{ needs.metadata.outputs.candidate_sha }}" \
+            --output customer-boundary-A.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: customer-boundary-A-${{ needs.metadata.outputs.candidate_sha }}-${{ env.BOUNDARY_PLATFORM }}
+          path: customer-boundary-A.json
+          retention-days: 90
+          if-no-files-found: error
+
+  customer-boundary-darwin:
+    needs: [metadata, package-darwin]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.package-darwin.result == 'success' }}
+    runs-on: macos-latest
+    env:
+      BOUNDARY_PLATFORM: darwin-aarch64
+    steps: *customer-boundary-steps
+
+  proof-linux:
+    needs: [metadata, package, customer-boundary-linux]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.package.result == 'success' && needs.customer-boundary-linux.result == 'success' }}
     runs-on: [self-hosted, tb-linux]
     env:
       PROOF_PLATFORM: linux-x86_64
@@ -828,8 +866,8 @@ jobs:
 
 
   proof-darwin:
-    needs: [metadata, package-darwin]
-    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.package-darwin.result == 'success' }}
+    needs: [metadata, package-darwin, customer-boundary-darwin]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.package-darwin.result == 'success' && needs.customer-boundary-darwin.result == 'success' }}
     runs-on: [self-hosted, tb-linux]
     env:
       PROOF_PLATFORM: darwin-aarch64
