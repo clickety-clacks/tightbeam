@@ -530,8 +530,14 @@ the map.
   organization added to a shipped guidance file and another to a shipped skill
   must be stopped by both checks, also when the allowlist holds only part of a
   passage or approves it for another file. Once the first passage is rewritten
-  and the second has an exact allowlist entry, the copy must pass both. Check
-  B's reader is stood in through `--reader-command` by
+  and the second has an exact allowlist entry, the copy must pass both.
+  Publishing then runs the promotion gate
+  (`scripts/verify_customer_reader_report.py`, as `publish-release.yml`'s
+  `verify-customer-reader` job does) on a sealed payload holding the package:
+  the as-built Check B report, combined for promotion, must be accepted; the
+  same report against a payload whose package bytes differ must be refused;
+  and a Check B report for the exact package with an open finding must be
+  refused. Check B's reader is stood in through `--reader-command` by
   `e2e/customer-reader-stand-in.py`, which flags exactly the added passages;
   no model credential is used. Check A reads public links, so the host needs
   the network.

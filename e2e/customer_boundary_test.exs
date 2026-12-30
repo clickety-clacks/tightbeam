@@ -9,7 +9,14 @@
 # passages added must be stopped by both. An allowlist entry quoting only part
 # of a passage, or approving it for a different file, must not clear it. After
 # one passage is rewritten and the other gets an exact allowlist entry, the
-# same copy must pass. CI holds no model credential, so Check B's reader is the
+# same copy must pass.
+#
+# Publishing (scripts/verify_customer_reader_report.py, the
+# verify-customer-reader job of publish-release.yml): the as-built Check B
+# report, combined for promotion, must pass against a sealed payload holding
+# exactly that package. The same report must be refused against a payload whose
+# package bytes differ, and a report for the package with an open finding must
+# be refused. CI holds no model credential, so Check B's reader is the
 # stand-in in e2e/customer-reader-stand-in.py, given through the check's own
 # --reader-command. Check A reads public links, so the host needs the network.
 
@@ -53,6 +60,31 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     assert b.code == 0, "Check B blocked the package as built:\n#{findings(b.report)}#{b.out}"
     assert_identity!(b.report, package.sha256, "archive", package.commit)
     assert b.report["blankness_passed"] == true
+
+    # Publishing: a report that matches the exact sealed package is accepted.
+    tag = package.tag || "v#{package.version}+0"
+    commit = b.report["source_commit"]
+    name = Path.basename(package.tarball)
+    sealed = payload!(work, "sealed", name, File.read!(package.tarball))
+    combined = combine!(work, "as-built", tag, [b])
+    gate = verify!(work, "matching", sealed, combined, tag, commit, empty)
+    assert gate.code == 0, "the publish gate refused the matching report:\n#{gate.out}"
+
+    # The same report against a payload holding other bytes under that name is refused.
+    other = payload!(work, "other", name, File.read!(package.tarball) <> "\n")
+    gate = verify!(work, "other-package", other, combined, tag, commit, empty)
+    assert gate.code == 1, "the publish gate accepted a report for another package:\n#{gate.out}"
+    assert gate.out =~ "does not identify the sealed bytes"
+
+    # A report for the exact package with an open finding is refused.
+    shipped_line = real_passage!(package.dir)
+    b = check_b!(work, "open-finding-B", package.tarball, empty, [shipped_line])
+    assert b.code == 1, "Check B did not flag the stand-in's passage:\n#{b.out}"
+    assert Enum.any?(b.report["findings"], &(&1["quote"] == shipped_line))
+    combined = combine!(work, "open-finding", tag, [b])
+    gate = verify!(work, "open-finding", sealed, combined, tag, commit, empty)
+    assert gate.code == 1, "the publish gate accepted a report with an open finding:\n#{gate.out}"
+    assert gate.out =~ "open findings" and gate.out =~ shipped_line
 
     # A copy of it with an organization's passages in two shipped files.
     copy = Path.join(work, "planted/tightbeam")
@@ -138,11 +170,11 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     run!(output, args, [])
   end
 
-  defp check_b!(work, name, package, allowlist) do
+  defp check_b!(work, name, package, allowlist, passages \\ [@org_sentence, @team_sentence]) do
     output = Path.join(work, name <> ".json")
 
     reader =
-      Enum.map_join(["python3", @stand_in, @org_sentence, @team_sentence], " ", &shell_quote/1)
+      Enum.map_join(["python3", @stand_in | passages], " ", &shell_quote/1)
 
     args =
       [
@@ -179,7 +211,77 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
       System.cmd("python3", args, stderr_to_stdout: true, env: env, cd: Path.dirname(output))
 
     assert File.regular?(output), "the check wrote no report (exit #{code}):\n#{out}"
-    %{code: code, out: out, report: Jason.decode!(File.read!(output))}
+    %{code: code, out: out, output: output, report: Jason.decode!(File.read!(output))}
+  end
+
+  # A sealed promotion payload as publish-release.yml downloads it: the native
+  # package under release/ with its SHA256SUMS line.
+  defp payload!(work, name, file, bytes) do
+    release = Path.join([work, "payload-" <> name, "release"])
+    File.mkdir_p!(release)
+    File.write!(Path.join(release, file), bytes)
+    sha = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+    File.write!(Path.join(release, "SHA256SUMS"), "#{sha}  #{file}\n")
+    Path.dirname(release)
+  end
+
+  defp combine!(work, name, tag, readings) do
+    output = Path.join(work, "promotion-#{name}.json")
+    inputs = Enum.map(readings, & &1.output)
+
+    {out, code} =
+      System.cmd(
+        "python3",
+        [gate_script(), "combine", "--tag", tag, "--output", output | inputs],
+        stderr_to_stdout: true
+      )
+
+    assert code == 0, "combine failed:\n#{out}"
+    output
+  end
+
+  # The report goes by URL with its SHA-256, the dispatch route for a report too
+  # large for a workflow input; a file URL stands in for the evidence location.
+  defp verify!(work, name, payload, report, tag, commit, allowlist) do
+    sha = :crypto.hash(:sha256, File.read!(report)) |> Base.encode16(case: :lower)
+
+    args = [
+      gate_script(),
+      "verify",
+      "--payload",
+      payload,
+      "--tag",
+      tag,
+      "--source-commit",
+      commit,
+      "--report-url",
+      "file://" <> report,
+      "--report-sha256",
+      sha,
+      "--allowlist",
+      allowlist,
+      "--output",
+      Path.join(work, "gate-#{name}.json")
+    ]
+
+    {out, code} = System.cmd("python3", args, stderr_to_stdout: true)
+    %{code: code, out: out}
+  end
+
+  defp gate_script, do: Path.join(@repo_root, "scripts/verify_customer_reader_report.py")
+
+  # A line the package really ships, for the stand-in reader to flag.
+  defp real_passage!(dir) do
+    file = shipped!(dir, "**/lib/tightbeam-*/priv/guidance/*.md")
+
+    File.read!(file)
+    |> String.split("\n")
+    |> Enum.map(&String.trim/1)
+    |> Enum.find(&(String.length(&1) > 30 and not String.contains?(&1, "'")))
+    |> case do
+      nil -> flunk("no shipped line in #{file} for the stand-in to flag")
+      line -> line
+    end
   end
 
   defp assert_identity!(report, sha256, kind, commit) do
