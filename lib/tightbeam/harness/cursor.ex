@@ -12,17 +12,17 @@ defmodule Tightbeam.Harness.Cursor do
   alias Tightbeam.Harness.{CursorRails, Support}
   alias Tightbeam.Model
 
-  @adapter_version "2026.12.23-045d656"
+  @adapter_version "2026.12.29-c9d2c23"
   # The `cursor-agent` launcher script is byte-identical across all four
   # published platform archives; only `index.js` differs per platform. Both
   # verified against the published archives; the CLI's admin
   # block pins the same values (parity test in cursor_registration_test.exs).
   @launcher_sha256 "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
   @bundle_sha256_by_platform %{
-    {:darwin, :arm64} => "25b6dba7de968ab0f514622c7f90a563771fa4a5c483f3b35c5006826bcdd2b6",
-    {:darwin, :x64} => "63ff0cf609ee45fd6a8d91e886614e874f04120119417b13c120e30c1e57423f",
-    {:linux, :x64} => "e1a62726c790ebf43aa8d64cb4b22c6b119794c47925e4a27458fa97f1f06b26",
-    {:linux, :arm64} => "854be0487f4d151a4f8a32710d68678f5f58994bdb82eb6c4f515e6ad89d54ab"
+    {:darwin, :arm64} => "be114087a9ed84cb45210fcf718bbbf6b9e2780c06ddeda4f6ef016b1a50ceab",
+    {:darwin, :x64} => "d183924f2808cb823861d4667367395c6f01efdab22daacb244ee1b4b103d0b0",
+    {:linux, :x64} => "76f65681c091eaef2ea7d683af016f0fdc0a9a7a4226bfa1106fe8641b486d3a",
+    {:linux, :arm64} => "ac8d39263810f4bc112fe7be6c7b54f6fceef483382c5d421abd4002df4f18ff"
   }
   @credential_file "cli-config.json"
   @api_key_file "api-key"

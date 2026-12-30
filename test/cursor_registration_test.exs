@@ -56,7 +56,7 @@ defmodule Tightbeam.CursorRegistrationTest do
 
     assert {"CURSOR_API_KEY", "secret"} in plan[:env]
     assert {"AGENT_CLI_CREDENTIAL_STORE", "memory"} in plan[:env]
-    assert plan[:cmd] == ["/tmp/2026.12.23-045d656/cursor-agent", "acp"]
+    assert plan[:cmd] == ["/tmp/2026.12.29-c9d2c23/cursor-agent", "acp"]
     refute Enum.join(plan[:cmd], " ") =~ "security"
     refute Enum.join(plan[:cmd], " ") =~ "secret"
   end
@@ -115,7 +115,7 @@ defmodule Tightbeam.CursorRegistrationTest do
 
   test "Cursor launch bypasses a tampered operator-writable managed shim" do
     base = Path.join(System.tmp_dir!(), "cursor-shim-#{System.unique_integer([:positive])}")
-    launcher = Path.join([base, "2026.12.23-045d656", "cursor-agent"])
+    launcher = Path.join([base, "2026.12.29-c9d2c23", "cursor-agent"])
     shim = Path.join(base, "cursor-agent-acp")
     File.mkdir_p!(Path.dirname(launcher))
     File.write!(launcher, "launcher")
@@ -195,7 +195,7 @@ defmodule Tightbeam.CursorRegistrationTest do
               {"", 1}
 
             command =~ "realpath" ->
-              {"/remote/2026.12.23-045d656/cursor-agent\n", 0}
+              {"/remote/2026.12.29-c9d2c23/cursor-agent\n", 0}
 
             failure == :launcher_hash and command =~ "cursor-agent" ->
               {"bad\n", 0}
@@ -264,7 +264,7 @@ defmodule Tightbeam.CursorRegistrationTest do
   end
 
   defp cursor_target do
-    version_dir = "/tmp/2026.12.23-045d656"
+    version_dir = "/tmp/2026.12.29-c9d2c23"
 
     %{
       base_dir: "/tmp",
