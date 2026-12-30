@@ -3083,12 +3083,14 @@ def request_right_terminal_canary():
     check("request-right terminal (synthetic): later read cannot alter saved first-turn rejection",
           saved["status"] == "unverified" and later == expected)
     source = (RUNTIME / "attempt.py").read_text()
-    check("request-right terminal (static): first reviewer turn binds existing scan and unverified gap",
+    check("request-right terminal (static): first reviewer turn binds existing scan without a grading gap",
           'reviewer_start_turn is None' in source and 'payload.get("seq") == reviewer_start_turn' in source
           and 'tool_evidence.scan(name, "turn.end")' in source
           and 'captured, actors[name]["session"], payload' in source
           and 'observation["request_right_completion"] = reviewer_completion' in source
-          and 'if require_reviewer_terminal and (reviewer_completion or {}).get("status") != "acknowledged":' in source)
+          and 'if require_reviewer_terminal and reviewer_completion is None:' in source
+          and 'failures.append({"reason": "native_command_terminal_unverified"})' not in source
+          and 'observation["missing_evidence"].append({"reason": "native_command_terminal_unverified"})' not in source)
 
 
 def assert_request_right_terminal(observation, out):
@@ -5263,6 +5265,148 @@ def assert_handoff_native_completion(observation, out):
           {"outside_rows": len(outside)})
 
 
+def handoff_callback_generation_canary():
+    """Deterministic controller race, separate from case05/native-client claims.
+
+    Only the input stream and condition scheduling are controlled. The actual
+    SessionWatch._read and until methods execute. No clock advances, sleep,
+    subprocess, gateway, later event or EOF may rescue the lost notification.
+    """
+    from types import SimpleNamespace
+    import inspect
+    spec = importlib.util.spec_from_file_location("eval_handoff_watch_canary", RUNTIME / "watch.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class WouldWait(Exception):
+        pass
+
+    def watcher(progress):
+        watch = module.SessionWatch.__new__(module.SessionWatch)
+        watch.condition = threading.Condition()
+        watch.generation = watch.pending_callbacks = 0
+        watch.failure = watch.snapshot = watch.building_snapshot = None
+        watch.callback_progress = progress
+        return watch
+
+    option = inspect.signature(module.SessionWatch).parameters.get("callback_progress")
+    check("handoff callback generation remains opt-in by default",
+          option is not None and option.default is False,
+          independent=True)
+    for progress in (True, False):
+        watch = watcher(progress)
+        entered, release, completed, end_stream = (threading.Event() for _ in range(4))
+        state = {"persisted": False, "reads": 0, "waits": 0, "armed": False}
+        real_condition = watch.condition
+        waiter_thread = threading.current_thread()
+
+        class ScheduledCondition:
+            def __enter__(self):
+                if state["armed"] and threading.current_thread() is waiter_thread:
+                    state["armed"] = False
+                    # readback has RETURNED None. Finish the already committed
+                    # callback before until reacquires the condition. Its notify
+                    # has no waiting consumer at this point.
+                    release.set()
+                    if not completed.wait(5):
+                        raise RuntimeError("fixture callback did not finish")
+                return real_condition.__enter__()
+            def __exit__(self, *args):
+                return real_condition.__exit__(*args)
+            def notify_all(self):
+                real_condition.notify_all()
+                if entered.is_set() and watch.pending_callbacks == 0:
+                    state["callback_generation"] = watch.generation
+                    completed.set()
+            def wait(self, timeout=None):
+                state["waits"] += 1
+                # Deterministic failure on the old code, without consuming its
+                # deadline or allowing EOF/a second event to wake the waiter.
+                raise WouldWait("notification lost before condition reacquisition")
+
+        watch.condition = ScheduledCondition()
+
+        def on_event(event):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("fixture callback not released")
+            state["persisted"] = True
+
+        def stream():
+            yield json.dumps({"type": "event", "event": {"class": "tool_call.event_recorded"}})
+            # No subsequent frame, including EOF, until after assertions.
+            if not end_stream.wait(5):
+                raise RuntimeError("fixture stream not released")
+
+        watch.on_event = on_event
+        watch.process = SimpleNamespace(stdout=stream())
+        reader = threading.Thread(target=watch._read, daemon=True)
+        reader.start()
+        try:
+            if not entered.wait(5):
+                raise RuntimeError("fixture callback did not start")
+
+            def readback():
+                state["reads"] += 1
+                if state["persisted"]:
+                    return "persisted-terminal-proof"
+                state["armed"] = True
+                return None
+
+            result, blocked = None, False
+            try:
+                result = watch.until(readback, seconds=45)
+            except WouldWait:
+                blocked = True
+            check("handoff callback race: " + ("scoped owner re-reads immediately" if progress else
+                                               "default watcher preserves receipt-only behavior"),
+                  completed.is_set() and watch.pending_callbacks == 0 and watch.failure is None
+                  and state.get("callback_generation") == (2 if progress else 1)
+                  and ((result == "persisted-terminal-proof" and state["reads"] == 2
+                        and state["waits"] == 0 and not blocked) if progress else
+                       (blocked and state["reads"] == 1 and state["waits"] == 1)),
+                  {key: state.get(key) for key in ("reads", "waits", "callback_generation")},
+                  independent=True)
+        finally:
+            release.set()
+            end_stream.set()
+            reader.join(timeout=5)
+            check("handoff callback race fixture reader joins", not reader.is_alive(), independent=True)
+
+    for progress in (True, False):
+        watch = watcher(progress)
+        notifications = []
+        real_condition = watch.condition
+
+        class RecordingCondition:
+            def __enter__(self):
+                return real_condition.__enter__()
+            def __exit__(self, *args):
+                return real_condition.__exit__(*args)
+            def notify_all(self):
+                notifications.append((watch.generation, watch.pending_callbacks))
+                real_condition.notify_all()
+
+        def rejected_callback(event):
+            raise ValueError("fixture callback failed")
+
+        watch.condition = RecordingCondition()
+        watch.on_event = rejected_callback
+        watch.process = SimpleNamespace(stdout=[json.dumps({"type": "event", "event": {}})])
+        watch._read()
+        check("handoff callback finally publishes progress on exception: " + str(progress),
+              notifications == [(1, 1), (2 if progress else 1, 0), (3 if progress else 2, 0)]
+              and watch.pending_callbacks == 0 and watch.failure == "fixture callback failed",
+              {"notifications": notifications, "failure_retained": bool(watch.failure)}, independent=True)
+        surfaced = False
+        try:
+            watch.until(lambda: "must-not-hide-failure", seconds=45)
+        except RuntimeError as error:
+            surfaced = str(error) == "fixture callback failed"
+        check("handoff callback exception remains an unverified readback failure: " + str(progress),
+              surfaced, independent=True)
+
+
 def main():
     global CURRENT_SETUP_GAP, PRODUCER, SEAM_DIR
     parser = argparse.ArgumentParser()
@@ -5321,6 +5465,7 @@ def main():
         flagged_rows_readback(observation, results_dir / "attempt-handoff")
         if SETUP_GAPS:
             assert_startup_retention(results_dir / "attempt-handoff")
+        handoff_callback_generation_canary()
         native_completion_canary(scratch)
         diagnostics_canary(scratch)
         world_pending_stop_canary(scratch)

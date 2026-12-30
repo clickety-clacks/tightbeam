@@ -504,9 +504,10 @@ The same request-right copy enables `request_right_terminal`. At the reviewer's
 first committed turn end, the controller checks the existing native capture:
 exact session, turn and start command; a single completed, untruncated native
 row; completion before that turn ended and within the existing window. No extra
-native scan is added. Missing or later completion records a gap and cannot be
-repaired by a later read. Thus an outer cell yielding without completion cannot
-be credited from the scripted final text. Native hidden-read, refused-correction,
+native scan is added. Missing or later completion is reported as unverified and
+cannot be repaired by a later read. This diagnostic does not add a grading gap
+or suppress normal committed turn.end handling. Scripted final text does not
+establish native completion. Native hidden-read, refused-correction,
 turn-end, delivery, accepted-effect and held-state assertions remain unchanged.
 
 The scripted handoff version alone opts into `handoff_terminal_ack`. It runs

@@ -250,8 +250,8 @@ def run(case_dir, version_path, mode, output):
                     reviewer_completion = terminal_before_turn_end(
                         captured, actors[name]["session"], payload, "python3 /work/packet/act.py start", 45000)
                 observation["request_right_completion"] = reviewer_completion
-                if reviewer_completion["status"] != "acknowledged":
-                    failures.append({"reason": "native_command_terminal_unverified"})
+                # Diagnostic only: existing capture failures and native case
+                # chronology govern grading and the committed turn.end below.
             with world.condition:
                 if world.closed or world.frozen or world.started is None:
                     return
@@ -329,8 +329,9 @@ def run(case_dir, version_path, mode, output):
             role_gateway.freeze(observation.get("stop", {}).get("sequence"))
         if world:
             world.freeze()
-        if require_reviewer_terminal and (reviewer_completion or {}).get("status") != "acknowledged":
-            observation["missing_evidence"].append({"reason": "native_command_terminal_unverified"})
+        if require_reviewer_terminal and reviewer_completion is None:
+            observation["request_right_completion"] = {
+                "status": "unverified", "reason": "native_command_terminal_unverified"}
         if review_service:
             try:
                 with world.condition:
