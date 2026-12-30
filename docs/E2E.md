@@ -537,7 +537,9 @@ the map.
   the as-built Check B report, combined for promotion, must be accepted; the
   same report against a payload whose package bytes differ must be refused;
   and a Check B report for the exact package with an open finding must be
-  refused. Check B's reader is stood in through `--reader-command` by
+  refused. When the reader's first answer for a file quotes a passage the file
+  does not contain and its retry comes back clean, Check B must still block,
+  with the first answer's finding in its report. Check B's reader is stood in through `--reader-command` by
   `e2e/customer-reader-stand-in.py`, which flags exactly the added passages;
   no model credential is used. Check A reads public links, so the host needs
   the network.

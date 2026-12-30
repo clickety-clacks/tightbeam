@@ -86,6 +86,25 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     assert gate.code == 1, "the publish gate accepted a report with an open finding:\n#{gate.out}"
     assert gate.out =~ "open findings" and gate.out =~ shipped_line
 
+    # A reader response rejected for an inexact quote stays blocking after a clean retry.
+    guidance_file = shipped!(package.dir, "**/lib/tightbeam-*/priv/guidance/*.md")
+    guidance_name = Path.relative_to(guidance_file, package.dir)
+    inexact = "a passage the file does not contain"
+    once = ["--inexact-once", Path.join(work, "inexact-once"), guidance_name, inexact]
+    b = check_b!(work, "inexact-retry-B", package.tarball, empty, once)
+    assert b.code == 1, "Check B passed after a clean retry dropped a rejected finding:\n#{b.out}"
+    assert b.report["clean"] == false
+
+    assert Enum.any?(
+             b.report["findings"],
+             &(&1["file"] == guidance_name and &1["quote"] == inexact and
+                 &1["quote_exact"] == false)
+           ),
+           "the rejected finding is missing from the report:\n#{findings(b.report)}"
+
+    assert Enum.any?(b.report["calls"], &(&1["file"] == guidance_name and &1["recovered"])),
+           "the retry did not run:\n#{b.out}"
+
     # A copy of it with an organization's passages in two shipped files.
     copy = Path.join(work, "planted/tightbeam")
     File.mkdir_p!(Path.dirname(copy))
