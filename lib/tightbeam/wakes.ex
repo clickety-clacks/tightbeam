@@ -3965,7 +3965,8 @@ defmodule Tightbeam.Wakes do
              a.jobRef,a.requestRef,a.cycleReleaseCorrelation
       FROM harness_health_observations observation
       JOIN turns observed
-        ON observation.correlationId =
+        ON observed.seq = CAST(substr(observation.correlationId, length('harness-turn:') + 1) AS INTEGER)
+       AND observation.correlationId =
            'harness-turn:' || observed.seq || ':' || observation.failureClass
       JOIN health_redelivery_attempts a
         ON a.sessionKey=observed.sessionKey AND a.sourceMessageId=observed.messageId
