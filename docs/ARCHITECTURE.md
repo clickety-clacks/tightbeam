@@ -84,7 +84,7 @@ features can add runtime children.
 ### Remote workspace setup failures
 
 A nonzero exit from remote workspace setup raises
-`Placement.RemoteWorkspaceSetupError` with the configured host name and exit
+`Tightbeam.RemoteWorkspaceSetupError` with the configured host name and exit
 status. The failed turn's transcript explains that Tightbeam could not prepare
 the remote workspace and that the prompt was not sent. Command output, workspace
 paths and session marker contents are not included in this explanation.

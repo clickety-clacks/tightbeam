@@ -828,7 +828,7 @@ defmodule Tightbeam.SessionLane do
     {:error, %{reason: crash_reason(reason), record_in_txn: record, after_commit: committed}}
   end
 
-  defp crash_reason({%Placement.RemoteWorkspaceSetupError{} = error, _stacktrace}),
+  defp crash_reason({%Tightbeam.RemoteWorkspaceSetupError{} = error, _stacktrace}),
     do: Exception.message(error)
 
   defp crash_reason(_reason), do: :task_crash

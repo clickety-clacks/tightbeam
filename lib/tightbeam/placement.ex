@@ -79,6 +79,7 @@ defmodule Tightbeam.Placement do
     Identity,
     Org,
     Rails,
+    RemoteWorkspaceSetupError,
     StateResources
   }
 
@@ -88,17 +89,6 @@ defmodule Tightbeam.Placement do
     @moduledoc "A placement refusal that synchronous and turn boundaries can relay by name."
     @enforce_keys [:code, :host, :harness, :message]
     defexception [:code, :host, :harness, :message]
-  end
-
-  defmodule RemoteWorkspaceSetupError do
-    @moduledoc "Remote workspace setup failed before the prompt was sent."
-    @enforce_keys [:host, :exit_status]
-    defexception [:host, :exit_status]
-
-    @impl true
-    def message(%{host: host, exit_status: code}) do
-      "Tightbeam couldn't prepare the remote workspace on #{host} (exit #{code}). The prompt wasn't sent."
-    end
   end
 
   # Non-interactive, bounded ssh everywhere placement reaches out: a dead or
