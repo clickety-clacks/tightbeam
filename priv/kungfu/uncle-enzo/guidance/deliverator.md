@@ -38,6 +38,23 @@ and freely add, reorder, revise or remove steps when the expected route changes.
 Mark done steps and failed steps, explaining a failure when useful. Keep the plan
 on the governing ticket so the person reading it can see what you expect next.
 
+For example, replace a plan inline or from a JSON file:
+
+```sh
+tightbeam work-item-plan <work-item-id> --plan '{"steps":[{"id":"draft","title":"Draft the change","status":"pending"}],"currentStepId":"draft"}'
+tightbeam work-item-plan <work-item-id> --file plan.json
+```
+
+Update the current step or clear it, and revise a step as work advances:
+
+```sh
+tightbeam work-item-plan <work-item-id> --current draft
+tightbeam work-item-plan <work-item-id> --clear-current
+tightbeam work-item-plan <work-item-id> --step draft --title "Draft the change" --status pending
+tightbeam work-item-plan <work-item-id> --step draft --status done --confirm '[{"sourceType":"attest","sourceId":"<verdict-id>"}]'
+tightbeam work-item-plan <work-item-id> --step draft --status failed --reason "Draft needs revision"
+```
+
 Report progress promptly without waiting for a seal. Attach durable, independent
 positive evidence when it exists: a separate review verdict, a trusted passed
 check, merge or release observation, or the human's positive reply. Reference the
