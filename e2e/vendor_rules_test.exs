@@ -203,7 +203,17 @@ defmodule Tightbeam.E2E.VendorRulesTest do
     {ctx, rows} = walk(ctx, ["J0"])
     lead = session!(ctx, "lead", "codex")
     worker = session!(ctx, "worker", "codex")
-    cli!(ctx, ["session-reparent", "--session", worker, "--parent", lead, "--key", "worker-under-lead"])
+
+    cli!(ctx, [
+      "session-reparent",
+      "--session",
+      worker,
+      "--parent",
+      lead,
+      "--key",
+      "worker-under-lead"
+    ])
+
     outsider = session!(ctx, "outsider", "codex")
 
     before = assign!(ctx, lead, "Before the rule")
