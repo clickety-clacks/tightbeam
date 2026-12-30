@@ -105,6 +105,20 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     assert Enum.any?(b.report["calls"], &(&1["file"] == guidance_name and &1["recovered"])),
            "the retry did not run:\n#{b.out}"
 
+    # At the publish gate that retained finding is refused without an approval,
+    # and accepted with an exact file-and-quote entry in the allowlist.
+    combined = combine!(work, "inexact-retry", tag, [b])
+    gate = verify!(work, "inexact-unapproved", sealed, combined, tag, commit, empty)
+
+    assert gate.code == 1,
+           "the publish gate accepted an unapproved retained finding:\n#{gate.out}"
+
+    assert gate.out =~ "open findings" and gate.out =~ inexact
+
+    exact = allowlist!(work, "inexact-approved", [entry(guidance_name, inexact)])
+    gate = verify!(work, "inexact-approved", sealed, combined, tag, commit, exact)
+    assert gate.code == 0, "the publish gate refused an exactly approved finding:\n#{gate.out}"
+
     # A copy of it with an organization's passages in two shipped files.
     copy = Path.join(work, "planted/tightbeam")
     File.mkdir_p!(Path.dirname(copy))
