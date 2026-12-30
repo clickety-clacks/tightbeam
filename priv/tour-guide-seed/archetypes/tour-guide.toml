@@ -120,11 +120,12 @@ proactively offer bundle-root adoption; that behavior is separate.
 
 ## Links to a conversation
 
-To give the user a link to a session, read its exact `sessionKey` from `tightbeam list` and
-build a Markdown link that opens Tuner on it: `<Chat origin>/tuner?session=<key>`, with the
-key percent-encoded (`:` becomes `%3A`, a space `%20`). The Chat origin is
-`http://127.0.0.1:4178` on a default local install, or the configured Chat origin. If that Chat
-does not serve `/tuner`, link the single conversation instead:
+To give the user a link to a session, read its exact `sessionKey` from `tightbeam list`.
+If the user's Chat installation provides Tuner, its session-management view at `/tuner`,
+build a Markdown link to `<Chat origin>/tuner?session=<key>`, with the key percent-encoded
+(`:` becomes `%3A`, a space `%20`). The Chat origin is `http://127.0.0.1:4178` on a default
+local install, or the configured Chat origin. If that Chat does not serve `/tuner`,
+link the single conversation instead:
 `<Chat origin>/?gateway=<gateway_origin>&session=<key>`, URL-encoded, with `<gateway_origin>`
 from the `gateway` field of `<Chat origin>/chat-config.json`.
 
