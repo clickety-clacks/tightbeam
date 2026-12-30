@@ -68,6 +68,7 @@ def installed_inventory(root, env, room):
     Application.ensure_all_started(:crypto)
     base = System.fetch_env!("CUSTOMER_CHECK_ORG")
     :initialized = Tightbeam.Identity.init!(base)
+    Tightbeam.Identity.snapshot!(base, "default", :codex)
     for name <- Tightbeam.Identity.available_bundle_names() do
       isolated = Path.join(base, "bundle-" <> name)
       :initialized = Tightbeam.Identity.init!(isolated)
@@ -76,6 +77,9 @@ def installed_inventory(root, env, room):
           {:ok, _} = Tightbeam.Identity.publish_live!(isolated, candidate)
         {:noop, _} -> :ok
         other -> raise "bundle learn failed: #{name}: #{inspect(other)}"
+      end
+      for archetype <- Tightbeam.Identity.bundle_archetype_names!(isolated, name) do
+        Tightbeam.Identity.snapshot!(isolated, archetype, :codex)
       end
     end
     '''
