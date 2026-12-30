@@ -22,6 +22,9 @@
 paths = [
   "packaging/tightbeam-gateway",
   "packaging/assemble.sh",
+  # Developer-only files boot-and-pair checks the customer package omits.
+  "priv/harness_bundle.json",
+  "priv/provider_literal_sites.txt",
   "lib/tightbeam/application.ex",
   "lib/tightbeam/boot.ex",
   "lib/tightbeam/gateway.ex",
