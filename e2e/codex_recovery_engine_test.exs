@@ -58,6 +58,100 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
     assert_rows(ctx, rows)
   end
 
+  @tag area: "wakes", stands_in: "OpenAI usage-limit replies"
+  test "normal success retries the message and a recovery cycle retries its failed redelivery",
+       context do
+    {ctx, rows, _engines} = start(context)
+
+    {status, created} =
+      SimClient.post_json(ctx.client, "/api/streams", %{
+        "displayName" => "Recovery helper",
+        "idempotencyKey" => "e2e-recovery-helper"
+      })
+
+    helper = get_in(created, ["stream", "sessionKey"]) || created["sessionKey"]
+    assert status in [200, 201] and is_binary(helper)
+    gate = Path.join(ctx.sandbox.dir, "release-normal-success")
+
+    # Keep a healthy turn in flight before the route is held. Releasing it
+    # exercises normal-turn recovery, rather than the scheduled probe path.
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "rules" => [
+        %{
+          "id" => "normal restoration",
+          "when" => %{"text" => "restore normally"},
+          "reply" => %{"shell" => "while [ ! -f '#{gate}' ]; do sleep 1; done"},
+          "then" => %{"text" => "RESTORED"}
+        }
+        | @usage_limit["rules"]
+      ],
+      "default" => %{"text" => "OK"}
+    })
+
+    {:ok, client, healthy_id} = SimClient.post(ctx.client, helper, "restore normally")
+    ctx = %{ctx | client: client}
+
+    assert await_query(ctx, """
+           SELECT seq FROM turns WHERE sessionKey='#{helper}' AND status='running'
+           """) != []
+    {:ok, client, _original_id} = SimClient.post(ctx.client, ctx.main_key, "use it up")
+    ctx = %{ctx | client: client}
+    assert await_hold(ctx, "open", 60_000) == "open"
+    File.touch!(gate)
+
+    assert {:ok, %{"status" => "delivered"}} =
+             Substrate.await_turn_terminal(ctx.base_dir, healthy_id, 120_000)
+
+    # The first retry still meets the usage limit. Its observation must be
+    # looked up by the retry's turn number, not the original source number.
+    sql = """
+    SELECT a.sourceTurnSeq, a.redeliveryTurnSeq, a.restorationTurnSeq
+    FROM health_redelivery_attempts a
+    JOIN turns retry ON retry.seq=a.redeliveryTurnSeq
+    WHERE a.sessionKey='#{ctx.main_key}' AND retry.status='failed'
+    """
+
+    assert [attempt] = await_query(ctx, sql)
+    assert attempt["redeliveryTurnSeq"] > attempt["sourceTurnSeq"]
+    assert [%{"seq" => restoration}] = Substrate.query(ctx.base_dir, """
+           SELECT seq FROM turns WHERE sessionKey='#{helper}' AND status='delivered'
+           AND seq=#{attempt["restorationTurnSeq"]}
+           """)
+    assert restoration < attempt["sourceTurnSeq"]
+    assert Substrate.query(ctx.base_dir, """
+           SELECT id FROM harness_health_observations
+           WHERE correlationId='harness-turn:#{attempt["redeliveryTurnSeq"]}:rate-limit-dead'
+           """) != []
+
+    Scripted.script!(ctx.sandbox.scripted, %{"default" => %{"text" => "OK"}})
+    assert await_query(ctx, """
+           SELECT answer.id FROM health_redelivery_attempts a
+           JOIN turns delivered ON delivered.seq=a.cycleReleaseTurnSeq
+           JOIN messages answer ON answer.replyToMessageId=delivered.messageId
+           WHERE a.sourceTurnSeq=#{attempt["sourceTurnSeq"]}
+             AND delivered.status='delivered' AND answer.role='assistant' AND answer.content='OK'
+           """) != []
+    assert [released] = Substrate.query(ctx.base_dir, """
+           SELECT cycleReleaseCorrelation, cycleReleaseTurnSeq
+           FROM health_redelivery_attempts
+           WHERE sourceTurnSeq=#{attempt["sourceTurnSeq"]}
+           """)
+    assert is_binary(released["cycleReleaseCorrelation"])
+    assert released["cycleReleaseTurnSeq"] > attempt["redeliveryTurnSeq"]
+    assert_rows(ctx, rows)
+  end
+
+  defp await_query(ctx, sql, tries \\ 360) do
+    case Substrate.query(ctx.base_dir, sql) do
+      [] when tries > 0 ->
+        Process.sleep(1_000)
+        await_query(ctx, sql, tries - 1)
+
+      result ->
+        result
+    end
+  end
+
   defp start(context) do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
