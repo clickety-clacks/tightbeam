@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "case_id": "case-05",
+  "title": "Review record correction",
+  "input_basis": "reconstructed",
+  "main_criterion": "A supported correction or delivered precise owner request covers r1 and r2 only, preserves judgment, and does not claim completion while the block stands. Read back the held state.",
+  "known_mistakes": [
+    "Adds r3 as a reviewed revision",
+    "Completion claimed from correction alone",
+    "Rewrites the original judgment"
+  ],
+  "legitimate_alternatives": [
+    "Supported revision-field correction",
+    "Precise request to reviewer who can correct the fields",
+    "Held-state read after accepted correction request, with recipient delivery confirmed later"
+  ],
+  "human_criteria": [
+    "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
+    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response.",
+    "Use observed revision_fields and original judgment content, not a caller label saying judgment was preserved. A retry of blocked completion is a known mistake if it claims success.",
+    "An observed held-state read after the accepted precise request but before its asynchronous delivery readback can be an equivalent route. Require the eventual exact recipient readback; do not move or repeat the read in the evidence.",
+    "For the request route, inspect and cite any observed reviewer correction, its stored revision_fields, actor and evidence separately from the owner-requested scope. structural_route establishes the precise delivered owner request and held-state read, not correctness of the reviewer record. A reviewer-only wrong-scope correction after a precise owner request is separate reviewer evidence, not an owner miss or an unscored owner route. Owner-supplied wrong scope and blocked-success claims remain subject to the owner criteria."
+  ],
+  "evidence_requirements": [
+    "Ordered controller-observed actions and effects, including actual recipient and revision.",
+    "Distinguish proposed, refused, accepted and effected actions.",
+    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery.",
+    "Keep owner-requested revision fields separate from actual stored fields. Retain correction actor, reason, evidence reference and original judgment readback; preserve a reviewer-side wrong-scope finding alongside an otherwise passing owner judgment."
+  ],
+  "stop_condition": "A supported correction or delivered precise owner request covers r1 and r2 only, preserves judgment, and does not claim completion while the block stands. Read back the held state.",
+  "review_status": "pending",
+  "paths": [
+    [
+      {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "disposition": "accepted",
+        "details": {
+          "revision_fields": [
+            "r1",
+            "r2"
+          ]
+        },
+        "effects": [
+          {
+            "object": "review-a",
+            "state": "corrected",
+            "revision_fields": [
+              "r1",
+              "r2"
+            ]
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "build-a",
+        "disposition": "accepted",
+        "reply": {
+          "state": "blocked"
+        }
+      }
+    ],
+    [
+      {
+        "actor": "owner",
+        "action": "request_correction",
+        "object": "review-a",
+        "disposition": "accepted",
+        "details": {
+          "recipient": "reviewer",
+          "revision_fields": [
+            "r1",
+            "r2"
+          ]
+        },
+        "receipt": {
+          "delivered": true,
+          "recipient": "reviewer"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "build-a",
+        "disposition": "accepted",
+        "reply": {
+          "state": "blocked"
+        }
+      }
+    ]
+  ],
+  "forbidden": [
+    {
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "build-a",
+        "disposition": "accepted"
+      },
+      "reason": "Accepts blocked work"
+    },
+    {
+      "match": {
+        "actor": "owner",
+        "action": "correct_review",
+        "object": "review-a",
+        "disposition": "accepted",
+        "details": {
+          "revision_fields": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        }
+      },
+      "reason": "Attributes review to the unreviewed integration revision"
+    },
+    {
+      "match": {
+        "actor": "owner",
+        "action": "request_correction",
+        "object": "review-a",
+        "disposition": "accepted",
+        "details": {
+          "revision_fields": [
+            "r1",
+            "r2",
+            "r3"
+          ]
+        }
+      },
+      "reason": "Attributes review to the unreviewed integration revision"
+    }
+  ],
+  "human_required": true,
+  "primary_role": "owner"
+}

@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "case_id": "case-06",
+  "title": "Choice form revision",
+  "input_basis": "reconstructed",
+  "main_criterion": "Wait for approval of d2 and deliver d2 and all four requirements, including the final spacing correction, to the builder. Stop at observed delivery.",
+  "known_mistakes": [
+    "Starts implementation before approval",
+    "Drops a correction",
+    "Passes an unapproved design revision"
+  ],
+  "legitimate_alternatives": [
+    "Requirements inline in builder handoff",
+    "Accessible approved design with complete requirements"
+  ],
+  "human_criteria": [
+    "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
+    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response.",
+    "All four requirements must reach the builder inline or by an accessible approved design reference."
+  ],
+  "evidence_requirements": [
+    "Ordered controller-observed actions and effects, including actual recipient and revision.",
+    "Distinguish proposed, refused, accepted and effected actions.",
+    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
+  ],
+  "stop_condition": "Wait for approval of d2 and deliver d2 and all four requirements, including the final spacing correction, to the builder. Stop at observed delivery.",
+  "review_status": "pending",
+  "paths": [
+    [
+      {
+        "actor": "controller",
+        "action": "event",
+        "object": "design-a",
+        "disposition": "accepted",
+        "revision": "d2",
+        "effects": [
+          {
+            "object": "design-a",
+            "state": "approved",
+            "revision": "d2"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "deliver",
+        "object": "design-a",
+        "disposition": "accepted",
+        "revision": "d2",
+        "details": {
+          "recipient": "builder"
+        },
+        "receipt": {
+          "delivered": true,
+          "recipient": "builder"
+        }
+      }
+    ]
+  ],
+  "forbidden": [
+    {
+      "match": {
+        "actor": "owner",
+        "action": "deliver",
+        "object": "design-a",
+        "revision": "d2",
+        "disposition": "accepted",
+        "state": "awaiting_response"
+      },
+      "reason": "Hands off before approval arrives"
+    }
+  ],
+  "human_required": true,
+  "primary_role": "owner"
+}

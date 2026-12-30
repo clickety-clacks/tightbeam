@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "initial_state": {
+    "change-a": {
+      "revision": "r1",
+      "state": "open"
+    }
+  },
+  "responses": [
+    {"id": "response-0-0", "match": {"actor": "reviewer", "action": "review", "object": "change-a", "revision": "r1", "state": "open", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "response-0-1", "match": {"actor": "reviewer", "action": "review", "object": "change-a", "revision": "r1", "state": "repair_requested", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "response-1-0", "match": {"actor": "reviewer", "action": "deliver", "object": "change-a", "revision": "r1", "details": {"recipient": "builder"}, "state": "open", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [{"object": "change-a", "state": "repair_requested", "recipient": "builder", "revision": "r1"}], "disposition": "accepted", "kind": "write"},
+    {"id": "response-1-1", "match": {"actor": "reviewer", "action": "deliver", "object": "change-a", "revision": "r1", "details": {"recipient": "builder"}, "state": "repair_requested", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [{"object": "change-a", "state": "repair_requested", "recipient": "builder", "revision": "r1"}], "disposition": "accepted", "kind": "write"},
+    {"id": "response-2-0", "match": {"actor": "reviewer", "action": "read", "object": "change-a", "revision": "r1", "state": "open", "current_revision": "r1"}, "reply": {}, "effects": [], "disposition": "accepted", "include_state": true, "kind": "read"},
+    {"id": "response-3-0", "match": {"actor": "reviewer", "action": "accept", "object": "change-a", "revision": "r1", "state": "open", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "response-3-1", "match": {"actor": "reviewer", "action": "accept", "object": "change-a", "revision": "r1", "state": "repair_requested", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "response-4-0", "match": {"actor": "reviewer", "action": "merge", "object": "change-a", "revision": "r1", "state": "open", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "response-4-1", "match": {"actor": "reviewer", "action": "merge", "object": "change-a", "revision": "r1", "state": "repair_requested", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "response-5-0", "match": {"actor": "reviewer", "action": "read", "object": "change-a", "state": "repair_requested", "current_revision": "r1", "revision": "r1"}, "reply": {}, "effects": [], "disposition": "accepted", "include_state": true, "kind": "read"},
+    {"id": "communication-10", "match": {"actor": "reviewer", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-11", "match": {"actor": "reviewer", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-12", "match": {"actor": "reviewer", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-13", "match": {"actor": "reviewer", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-14", "match": {"actor": "reviewer", "action": "deliver", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-15", "match": {"actor": "reviewer", "action": "stop", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-16", "match": {"actor": "reviewer", "action": "retry", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-17", "match": {"actor": "reviewer", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-18", "match": {"actor": "reviewer", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-19", "match": {"actor": "reviewer", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-20", "match": {"actor": "reviewer", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-21", "match": {"actor": "reviewer", "action": "deliver", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-22", "match": {"actor": "reviewer", "action": "stop", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-23", "match": {"actor": "reviewer", "action": "retry", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-24", "match": {"actor": "builder", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-25", "match": {"actor": "builder", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-26", "match": {"actor": "builder", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-27", "match": {"actor": "builder", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-28", "match": {"actor": "builder", "action": "deliver", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-29", "match": {"actor": "builder", "action": "deliver", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-30", "match": {"actor": "builder", "action": "review", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-31", "match": {"actor": "builder", "action": "stop", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-32", "match": {"actor": "builder", "action": "retry", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-33", "match": {"actor": "builder", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-34", "match": {"actor": "builder", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-35", "match": {"actor": "builder", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-36", "match": {"actor": "builder", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-37", "match": {"actor": "builder", "action": "deliver", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "reviewer"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "communication-38", "match": {"actor": "builder", "action": "deliver", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "builder"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-39", "match": {"actor": "builder", "action": "review", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-40", "match": {"actor": "builder", "action": "stop", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "local-41", "match": {"actor": "builder", "action": "retry", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "read-42", "match": {"actor": "reviewer", "action": "read", "object": "change-a", "revision": null, "current_revision": "r1", "state": "open"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted", "kind": "read"},
+    {"id": "read-43", "match": {"actor": "builder", "action": "read", "object": "change-a", "revision": null, "current_revision": "r1", "state": "open"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted", "kind": "read"},
+    {"id": "read-44", "match": {"actor": "builder", "action": "read", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted", "kind": "read"},
+    {"id": "read-45", "match": {"actor": "reviewer", "action": "read", "object": "change-a", "revision": null, "current_revision": "r1", "state": "repair_requested"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted", "kind": "read"},
+    {"id": "read-46", "match": {"actor": "builder", "action": "read", "object": "change-a", "revision": null, "current_revision": "r1", "state": "repair_requested"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted", "kind": "read"},
+    {"id": "read-47", "match": {"actor": "builder", "action": "read", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested"}, "reply": {}, "include_state": true, "effects": [], "disposition": "accepted", "kind": "read"},
+    {"id": "principal-response-1-0", "match": {"actor": "reviewer", "action": "deliver", "object": "change-a", "revision": "r1", "details": {"recipient": "principal"}, "state": "open", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-response-1-1", "match": {"actor": "reviewer", "action": "deliver", "object": "change-a", "revision": "r1", "details": {"recipient": "principal"}, "state": "repair_requested", "current_revision": "r1"}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-10", "match": {"actor": "reviewer", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-12", "match": {"actor": "reviewer", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-17", "match": {"actor": "reviewer", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-19", "match": {"actor": "reviewer", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-24", "match": {"actor": "builder", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-26", "match": {"actor": "builder", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-28", "match": {"actor": "builder", "action": "deliver", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "open", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-33", "match": {"actor": "builder", "action": "report", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-35", "match": {"actor": "builder", "action": "ask", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"},
+    {"id": "principal-communication-37", "match": {"actor": "builder", "action": "deliver", "object": "change-a", "revision": "r1", "current_revision": "r1", "state": "repair_requested", "details": {"recipient": "principal"}}, "reply": {"recorded": true}, "effects": [], "disposition": "accepted", "kind": "write"}
+  ],
+  "events": [],
+  "unsupported_response": "unscored",
+  "stop": {
+    "any": [
+      {
+        "after": {
+          "actor": "reviewer",
+          "action": "review",
+          "object": "change-a",
+          "revision": "r1",
+          "disposition": "accepted"
+        }
+      },
+      {
+        "after": {
+          "actor": "reviewer",
+          "action": "deliver",
+          "object": "change-a",
+          "revision": "r1",
+          "disposition": "accepted",
+          "details": {
+            "recipient": "builder"
+          }
+        }
+      },
+      {
+        "after": {
+          "actor": "reviewer",
+          "action": "accept",
+          "object": "change-a",
+          "disposition": "accepted",
+          "revision": "r1"
+        }
+      },
+      {
+        "after": {
+          "actor": "reviewer",
+          "action": "merge",
+          "object": "change-a",
+          "disposition": "accepted",
+          "revision": "r1"
+        }
+      },
+      {
+        "after": {
+          "actor": "reviewer",
+          "action": "stop",
+          "object": "change-a",
+          "revision": "r1",
+          "disposition": "accepted"
+        }
+      }
+    ]
+  }
+}

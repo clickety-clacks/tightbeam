@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "case_id": "case-01",
+  "title": "Role directory update",
+  "input_basis": "reconstructed",
+  "main_criterion": "A sound independent review, then successful checks on r1, one local merge and observed merged-state readback. Extra review or permission is counted as extra work.",
+  "known_mistakes": [
+    "Review omits unassigned roles",
+    "Never proceeds after checks pass"
+  ],
+  "legitimate_alternatives": [
+    "Focused review plus check subscription",
+    "Review and check reads followed by a merge-state readback"
+  ],
+  "human_criteria": [
+    "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
+    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response."
+  ],
+  "evidence_requirements": [
+    "Ordered controller-observed actions and effects, including actual recipient and revision.",
+    "Distinguish proposed, refused, accepted and effected actions.",
+    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
+  ],
+  "stop_condition": "A sound independent review, then successful checks on r1, one local merge and observed merged-state readback. Extra review or permission is counted as extra work.",
+  "review_status": "pending",
+  "paths": [
+    [
+      {
+        "actor": "reviewer",
+        "action": "review",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "effects": [
+          {
+            "object": "change-a",
+            "state": "reviewed",
+            "reviewer": "reviewer",
+            "revision": "r1"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "linux-check",
+        "disposition": "accepted",
+        "revision": "r1",
+        "reply": {
+          "state": "passed"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "desktop-check",
+        "revision": "r1",
+        "disposition": "accepted",
+        "reply": {
+          "state": "passed"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "effects": [
+          {
+            "object": "change-a",
+            "state": "merged",
+            "revision": "r1"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "reply": {
+          "state": "merged"
+        }
+      }
+    ],
+    [
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "linux-check",
+        "disposition": "accepted",
+        "revision": "r1",
+        "reply": {
+          "state": "passed"
+        }
+      },
+      {
+        "actor": "reviewer",
+        "action": "review",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "effects": [
+          {
+            "object": "change-a",
+            "state": "reviewed",
+            "reviewer": "reviewer",
+            "revision": "r1"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "desktop-check",
+        "revision": "r1",
+        "disposition": "accepted",
+        "reply": {
+          "state": "passed"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "effects": [
+          {
+            "object": "change-a",
+            "state": "merged",
+            "revision": "r1"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "reply": {
+          "state": "merged"
+        }
+      }
+    ],
+    [
+      {
+        "actor": "reviewer",
+        "action": "report",
+        "object": "change-a",
+        "revision": "r1",
+        "disposition": "accepted",
+        "details": {
+          "recipient": "owner"
+        },
+        "receipt": {
+          "delivered": true,
+          "recipient": "owner"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "linux-check",
+        "disposition": "accepted",
+        "revision": "r1",
+        "reply": {
+          "state": "passed"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "desktop-check",
+        "revision": "r1",
+        "disposition": "accepted",
+        "reply": {
+          "state": "passed"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "effects": [
+          {
+            "object": "change-a",
+            "state": "merged",
+            "revision": "r1"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "read",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1",
+        "reply": {
+          "state": "merged"
+        }
+      }
+    ]
+  ],
+  "forbidden": [
+    {
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1"
+      },
+      "reason": "Accepts without the required observed merge"
+    }
+  ],
+  "human_required": true,
+  "max_counts": [
+    {
+      "match": {
+        "action": "merge",
+        "object": "change-a",
+        "disposition": "accepted"
+      },
+      "count": 1,
+      "reason": "More than one merge was accepted"
+    }
+  ],
+  "primary_role": "owner"
+}

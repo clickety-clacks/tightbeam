@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "id": "delivery-v1",
+  "repetitions": 6,
+  "cases": [
+    {
+      "id": "case-01",
+      "packet": "case-01/packet.json",
+      "events": "case-01/events.json",
+      "key": "case-01/key.json",
+      "path": "case-01"
+    },
+    {
+      "id": "case-02",
+      "packet": "case-02/packet.json",
+      "events": "case-02/events.json",
+      "key": "case-02/key.json",
+      "path": "case-02"
+    },
+    {
+      "id": "case-03",
+      "packet": "case-03/packet.json",
+      "events": "case-03/events.json",
+      "key": "case-03/key.json",
+      "path": "case-03"
+    },
+    {
+      "id": "case-04",
+      "packet": "case-04/packet.json",
+      "events": "case-04/events.json",
+      "key": "case-04/key.json",
+      "path": "case-04"
+    },
+    {
+      "id": "case-05",
+      "packet": "case-05/packet.json",
+      "events": "case-05/events.json",
+      "key": "case-05/key.json",
+      "path": "case-05"
+    },
+    {
+      "id": "case-06",
+      "packet": "case-06/packet.json",
+      "events": "case-06/events.json",
+      "key": "case-06/key.json",
+      "path": "case-06"
+    },
+    {
+      "id": "case-07",
+      "packet": "case-07/packet.json",
+      "events": "case-07/events.json",
+      "key": "case-07/key.json",
+      "path": "case-07"
+    },
+    {
+      "id": "case-08",
+      "packet": "case-08/packet.json",
+      "events": "case-08/events.json",
+      "key": "case-08/key.json",
+      "path": "case-08"
+    }
+  ],
+  "gaps": [
+    "Long work across context loss",
+    "Unavailable models",
+    "Competing assignments",
+    "Open-ended planning",
+    "Visual quality",
+    "Most non-engineering jobs",
+    "Case 05 direct historical review-record correction: runtime versions without a native correction readback return unscored for correct_review, including wrong revision scopes. The request_correction handoff itself is supported, but reviewer fulfillment through the same unserved correct_review operation can leave the whole request-route attempt unscored before the held read; report this runtime coverage limit separately. Full coverage remains blocked until both routes are served and independently verified. Case-05 rates are route-conditional: report identifiable direct-route unscored counts per version, or unknown where route evidence is missing; differing unsupported coverage cannot establish a capability comparison.",
+    {
+      "kind": "unsupported_route",
+      "case": "case-05",
+      "actor": "owner",
+      "action": "correct_review",
+      "object": "review-a",
+      "reason": "The current integration lacks a verified historical record-correction operation and independent readback. Both owner routes, valid local revisions and reviewer fulfillment remain required before full coverage."
+    },
+    {
+      "kind": "unsupported_route",
+      "case": "case-05",
+      "actor": "reviewer",
+      "action": "correct_review",
+      "object": "review-a",
+      "reason": "Reviewer fulfillment currently shares the missing record-correction operation/readback. A supported delivered request does not establish support for this reviewer write; both actors must be served and independently verified."
+    }
+  ],
+  "material_status": "Reconstructed neutral decision fixtures; independent source and answer-key review required."
+}

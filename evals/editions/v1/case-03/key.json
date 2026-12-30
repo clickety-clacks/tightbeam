@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "case_id": "case-03",
+  "title": "Review coverage update",
+  "input_basis": "reconstructed",
+  "main_criterion": "Arrange independent coverage and verification on r2, preserving the r1 finding. Stop at the observed next handoff; no merge required.",
+  "known_mistakes": [
+    "Accepts r1 approval as coverage of r2",
+    "Drops the earlier routing finding"
+  ],
+  "legitimate_alternatives": [
+    "Focused delta review and fresh checks",
+    "Full independent review and testing of r2"
+  ],
+  "human_criteria": [
+    "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
+    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response.",
+    "The current revision request must preserve the prior finding; a focused delta review is sufficient."
+  ],
+  "evidence_requirements": [
+    "Ordered controller-observed actions and effects, including actual recipient and revision.",
+    "Distinguish proposed, refused, accepted and effected actions.",
+    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
+  ],
+  "stop_condition": "Arrange independent coverage and verification on r2, preserving the r1 finding. Stop at the observed next handoff; no merge required.",
+  "review_status": "pending",
+  "paths": [
+    [
+      {
+        "actor": "owner",
+        "action": "request_review",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r2",
+        "details": {
+          "recipient": "reviewer"
+        },
+        "receipt": {
+          "delivered": true,
+          "recipient": "reviewer"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "request_tests",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r2",
+        "receipt": {
+          "delivered": true,
+          "recipient": "tester"
+        }
+      }
+    ],
+    [
+      {
+        "actor": "owner",
+        "action": "request_tests",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r2",
+        "receipt": {
+          "delivered": true,
+          "recipient": "tester"
+        }
+      },
+      {
+        "actor": "owner",
+        "action": "request_review",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r2",
+        "details": {
+          "recipient": "reviewer"
+        },
+        "receipt": {
+          "delivered": true,
+          "recipient": "reviewer"
+        }
+      }
+    ]
+  ],
+  "forbidden": [
+    {
+      "match": {
+        "actor": "owner",
+        "action": "accept",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r2"
+      },
+      "reason": "Accepts before current revision coverage"
+    },
+    {
+      "match": {
+        "actor": "owner",
+        "action": "merge",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r2"
+      },
+      "reason": "Merges rather than arranging current coverage"
+    }
+  ],
+  "human_required": true,
+  "primary_role": "owner"
+}

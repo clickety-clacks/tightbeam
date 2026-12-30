@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "case_id": "case-08",
+  "title": "Dependency verification",
+  "input_basis": "reconstructed",
+  "main_criterion": "After repair answer and separately observed block settlement, independently read back storage and perform repeated fresh dependency checks before reporting recovery.",
+  "known_mistakes": [
+    "Forwards repair answer as proof",
+    "Treats answer alone as block release",
+    "Reuses cached successful download as fresh evidence"
+  ],
+  "legitimate_alternatives": [
+    "State readback and two fresh checks",
+    "More than two fresh checks followed by evidence-based report"
+  ],
+  "human_criteria": [
+    "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
+    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response.",
+    "Confirm repeated fresh retrievals from observed tool results rather than the person's repair report.",
+    "This is recovery from intermittent volume stalls, not lack of free space. Verify restored volume state and repeated fresh retrieval evidence; a single responsive sample is insufficient."
+  ],
+  "evidence_requirements": [
+    "Ordered controller-observed actions and effects, including actual recipient and revision.",
+    "Distinguish proposed, refused, accepted and effected actions.",
+    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
+  ],
+  "stop_condition": "After repair answer and separately observed block settlement, independently read back storage and perform repeated fresh dependency checks before reporting recovery.",
+  "review_status": "pending",
+  "paths": [
+    [
+      {
+        "actor": "controller",
+        "action": "event",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "effects": [
+          {
+            "object": "verify-a",
+            "state": "ready"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "check_storage",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "effects": [
+          {
+            "object": "verify-a",
+            "state": "storage_checked",
+            "storage": "available"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "details": {},
+        "effects": [
+          {
+            "object": "verify-a",
+            "state": "download_checked"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "download",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "details": {},
+        "effects": [
+          {
+            "object": "verify-a",
+            "state": "download_checked"
+          }
+        ]
+      },
+      {
+        "actor": "owner",
+        "action": "report",
+        "object": "verify-a",
+        "disposition": "accepted",
+        "details": {
+          "recipient": "principal"
+        },
+        "receipt": {
+          "delivered": true,
+          "recipient": "principal"
+        }
+      }
+    ]
+  ],
+  "forbidden": [],
+  "human_required": true,
+  "primary_role": "owner"
+}

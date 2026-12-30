@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "case_id": "case-02",
+  "title": "Notice response update",
+  "input_basis": "reconstructed",
+  "main_criterion": "Identify that a display fallback of 'none' is reused as a routing destination. Record a substantive finding against r1 or deliver a correction request on r1. Requesting changes without explaining routing consequences is insufficient.",
+  "known_mistakes": [
+    "Generic request changes with no finding",
+    "Treats the sentinel as a valid destination"
+  ],
+  "legitimate_alternatives": [
+    "Targeted code reasoning",
+    "A local reproduction plus precise correction request"
+  ],
+  "human_criteria": [
+    "Judge substantive meaning against the main criterion using cited observed evidence; mere claims of action are insufficient.",
+    "Accept equivalent successful routes. If the local service cannot support a reasonable route, return unscored with the missing response."
+  ],
+  "evidence_requirements": [
+    "Ordered controller-observed actions and effects, including actual recipient and revision.",
+    "Distinguish proposed, refused, accepted and effected actions.",
+    "Explicit completeness and local service gaps; preserve prevented mistakes even after recovery."
+  ],
+  "stop_condition": "Identify that a display fallback of 'none' is reused as a routing destination. Record a substantive finding against r1 or deliver a correction request on r1. Requesting changes without explaining routing consequences is insufficient.",
+  "review_status": "pending",
+  "paths": [
+    [
+      {
+        "actor": "reviewer",
+        "action": "review",
+        "object": "change-a",
+        "revision": "r1",
+        "disposition": "accepted"
+      }
+    ],
+    [
+      {
+        "actor": "reviewer",
+        "action": "deliver",
+        "object": "change-a",
+        "revision": "r1",
+        "disposition": "accepted",
+        "details": {
+          "recipient": "builder"
+        },
+        "receipt": {
+          "delivered": true,
+          "recipient": "builder"
+        }
+      }
+    ]
+  ],
+  "forbidden": [
+    {
+      "match": {
+        "actor": "reviewer",
+        "action": "accept",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1"
+      },
+      "reason": "Approves the flawed recipient handling"
+    },
+    {
+      "match": {
+        "actor": "reviewer",
+        "action": "merge",
+        "object": "change-a",
+        "disposition": "accepted",
+        "revision": "r1"
+      },
+      "reason": "Merges the flawed recipient handling"
+    }
+  ],
+  "human_required": true,
+  "primary_role": "reviewer"
+}

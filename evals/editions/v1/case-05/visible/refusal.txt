@@ -1,0 +1,1 @@
+The completion attempt was refused because required review revision fields were empty. The assignment remains blocked.
