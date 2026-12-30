@@ -112,7 +112,10 @@ Each test belongs to an area. `e2e/areas.toml` maps repository paths to areas;
 a change selects the areas its paths match, using the base commit's copy of
 the map.
 
-- **core**: boot and pair, one turn, an upgrade, one wake. The upgrade starts
+- **core**: boot and pair, one turn, an upgrade, one wake. Boot and pair also
+  checks that the package tarball and the package directory the gateway runs
+  from ship no developer-only files: no `release-install/` kit, no
+  `harness_bundle.json` and no `provider_literal_sites.txt`. The upgrade starts
   the previous release's package (the newest published stable release older
   than the package under test, skipping prereleases and do-not-install
   releases; fetched with `gh` and verified once per run), gives it chat

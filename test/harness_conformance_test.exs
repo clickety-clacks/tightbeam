@@ -3,7 +3,7 @@ defmodule Tightbeam.HarnessConformanceTest do
 
   alias Tightbeam.Harness
 
-  @manifest_path Application.app_dir(:tightbeam, "priv/harness_bundle.json")
+  @manifest_path Path.expand("../lib/tightbeam/harness/bundle.json", __DIR__)
   @external_resource @manifest_path
   @manifest @manifest_path |> File.read!() |> JSON.decode!()
   @contract @manifest["vector_contract"]

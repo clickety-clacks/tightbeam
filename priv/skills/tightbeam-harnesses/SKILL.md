@@ -9,14 +9,14 @@ diverges nowhere. Never say "probably" about a row below.
 
 Cursor is gateway-local only. Do not promise remote placement or parity with
 Claude or Codex. The Cursor rows below state only a local contract or a named
-divergence. No live Cursor turn or recorded smoke leg has run yet.
+divergence; each Cursor capability is local ACP behavior subject to the Cursor adapter.
 
 OpenCode is available on a host when `opencode` is on its `PATH`. It has no
 sign-in of its own and uses the machine's default Anthropic and OpenAI API keys, the
 OpenCode Go key of the account serving Pi, and the named local providers. It never uses a Claude or ChatGPT
 subscription. Its model names are `provider/model`.
 
-The full proof table lives in `harness-support.md`.
+The full support table is in `harness-support.md`.
 
 - CAP-001 sessions/turns/cancel/load: Claude, Codex, Pi, and OpenCode PARITY; Cursor has
   a local ACP contract.
@@ -36,7 +36,7 @@ The full proof table lives in `harness-support.md`.
   skills. OpenCode exposes `/compact` and its discovered commands and skills.
   Cursor has local ACP passthrough, but its vendor vocabulary is not
   enumerated or promised.
-- CAP-004 projected identity: keep Claude system-prompt append metadata and
+- CAP-004 projected identity: Tightbeam delivers identity as Claude system-prompt append metadata and
   Codex developer-instruction metadata. Apply changed Claude guidance at the
   next cold load; do not claim guidance-only warm refresh. Retain the dr4409
   Codex new/resume/load transport anchors until an equivalent channel is
@@ -51,7 +51,7 @@ The full proof table lives in `harness-support.md`.
   `.codex/skills`, `.pi/skills`, and `.tightbeam/opencode/skills`. Cursor materializes local skills under
   `.cursor/skills`. Tightbeam owns `tightbeam__*` only.
 - CAP-006 vendor-native skills/commands: preserved additively. Pi is PARITY.
-  Cursor local reconciliation sentinels prove leaves outside its owned set survive.
+  Cursor keeps the skills and commands outside Tightbeam's owned set.
 - CAP-007 gate statutes: Claude uses PreToolUse settings and Codex uses
   PreToolUse hooks after the fail-closed boot wiring-check. Pi's Tightbeam-owned
   global `tool_call` extension runs the same compiled command hooks before
@@ -77,11 +77,11 @@ The full proof table lives in `harness-support.md`.
   Cursor is API-key-only `DIV-CURSOR-API-KEY-ONLY`.
   Subscription vectors are explicitly unsupported, fail closed, and inject no key.
 - CAP-012 progress: Claude, Codex, Pi, and OpenCode provide rich ACP updates. Cursor has a local
-  ACP contract; no live Cursor run is claimed.
+  ACP contract, subject to the Cursor adapter.
 - CAP-013 usage telemetry: Claude, Codex, and OpenCode emit usage. Pi has
   `DIV-USAGE-PI-UNPROJECTED` because pi-acp exposes session stats only through
   `/session`, not Tightbeam's usage event channel. Cursor has a local ACP
-  contract; no live Cursor run is claimed.
+  contract, subject to the Cursor adapter.
 - CAP-014 compaction: Claude `DIV-COMPACTION-CLAUDE-ABSENT`; Codex
   `DIV-COMPACTION-CODEX-UNPROJECTED`; Pi supports `/compact` and `/autocompact`
   but Tightbeam does not project their structured lifecycle, so
@@ -97,7 +97,7 @@ The full proof table lives in `harness-support.md`.
 - CAP-017 auth-event classification: Claude `DIV-AUTH-CLAUDE-UNKNOWN`; Codex
   classifies account updates; Pi has `DIV-PI-ACP-NO-AUTH-EVENT` because pi-acp
   emits no account event. OpenCode emits none either; its launcher turns a rejected
-  key or a used-up plan into a typed turn failure. Cursor is negative-tested as always unknown under
+  key or a used-up plan into a typed turn failure. Cursor is always unknown under
   `DIV-AUTH-CURSOR-UNSUPPORTED`.
 - CAP-018 credential liveness: Claude, Codex, and Pi use bounded authenticated probes.
   Claude calls `GET /v1/models?limit=1`; Codex calls
@@ -106,7 +106,7 @@ The full proof table lives in `harness-support.md`.
   passes, `:dead` fails, and
   `:unknown` is always INCOMPLETE. OpenCode answers unknown, because the harness
   that owns a key proves it.
-  Cursor has no captured live/dead fixture pair and returns unknown under
+  Cursor cannot check a credential and returns unknown under
   `DIV-CREDENTIAL-LIVE-CURSOR-NO-FIXTURES`; unknown is INCOMPLETE.
 - CAP-019 quota usage: every harness implements `capacity_reporting?/0` and
   `capacity_usage/2`, so `tightbeam capacity` discovers usage probing from the
@@ -150,20 +150,20 @@ The full proof table lives in `harness-support.md`.
   harness home starts with through `sandbox_home/2`. Hooks, skills and tool
   servers added to the account's own home do not apply inside. Other agents'
   conversations on the same account are hidden. Codex, Antigravity, Cursor and OpenCode
-  agents start a fresh conversation when they enter or leave a sandbox. The e2e
-  tests run Claude, Codex, Pi and Antigravity in it against stand-in models. No
-  sandboxed Cursor agent has run yet. See `docs/SANDBOX.md`.
+  agents start a fresh conversation when they enter or leave a sandbox. Do not
+  rely on sandboxed Cursor agents, or sandboxed Antigravity on Google's live
+  model, until you have checked them on your installation. See `docs/SANDBOX.md`.
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 
 OpenCode has `DIV-OPENCODE-ACP-NO-SUBAGENT-EVENT` for the same reason.
 
-Cursor subagent start/stop envelopes are negative-tested as
-`DIV-SUBAGENT-CURSOR-UNSUPPORTED`; Tightbeam skips them and must not predicate
+Cursor subagent start/stop envelopes are unsupported as
+`DIV-SUBAGENT-CURSOR-UNSUPPORTED`; Tightbeam skips them, so do not predicate
 obligations on them.
 
-If reality disagrees, flag the operator and amend the proof table, its negative
-test, and this mirror together.
+If a harness behaves differently from what this skill says, tell the operator
+and do not rely on that row.
 
 
-See [harness-support.md](harness-support.md) for the engineering support evidence and limitations.
+See [harness-support.md](harness-support.md) for the full support table and its limitations.

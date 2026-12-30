@@ -9,10 +9,43 @@ defmodule Tightbeam.E2E.CoreTest do
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{ModelSource, Sandbox}
 
+  # The customer's package boots and pairs, and carries none of the
+  # publisher's or developers' files: the release-install kit (candidate
+  # install, soak and sudo hand-off), the adding-a-harness checklist
+  # (harness_bundle.json) and the provider-literal scan list
+  # (provider_literal_sites.txt). Both the tarball a customer downloads and the
+  # package directory the gateway is running from are checked.
   test "boot and pair", context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
     assert_rows(ctx, rows)
+
+    package = E2E.config().package
+    {:ok, members} = :erl_tar.table(String.to_charlist(package.tarball), [:compressed])
+    members = Enum.map(members, &to_string/1)
+
+    running =
+      ctx.sandbox.package
+      |> Path.join("**")
+      |> Path.wildcard(match_dot: true)
+      |> Enum.map(&Path.relative_to(&1, ctx.sandbox.package))
+
+    # A shipped priv directory is present, so the checks below look at a real
+    # customer payload and not an empty one.
+    registry = ~r{(^|/)release/lib/tightbeam-[^/]+/priv/harness_registry\.json$}
+
+    assert Enum.any?(members, &(&1 =~ registry)),
+           "the package tarball has no shipped tightbeam priv/harness_registry.json"
+
+    assert Enum.any?(running, &(&1 =~ registry)),
+           "the running package has no shipped tightbeam priv/harness_registry.json"
+
+    for {where, paths} <- [tarball: members, running_package: running] do
+      leaked = Enum.filter(paths, &developer_only?/1)
+
+      assert leaked == [],
+             "the customer package (#{where}) ships developer-only files: #{inspect(leaked)}"
+    end
   end
 
   test "one turn", context do
@@ -299,6 +332,15 @@ defmodule Tightbeam.E2E.CoreTest do
 
     assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
     JSON.decode!(out)
+  end
+
+  # Paths that belong to the publisher's checkout or to developers, never to a
+  # customer's package.
+  defp developer_only?(path) do
+    parts = path |> String.trim_trailing("/") |> Path.split()
+
+    "release-install" in parts or
+      List.last(parts) in ["harness_bundle.json", "provider_literal_sites.txt"]
   end
 end
 
