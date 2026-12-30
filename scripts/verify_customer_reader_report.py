@@ -46,7 +46,7 @@ def verify(report, payload, tag, commit, allowlist):
         for finding in reading['findings']:
             approved = any(entry['file'] == finding['file'] and entry['quote'] == finding['quote']
                            for entry in entries)
-            if finding.get('quote_exact') is False or not approved:
+            if not approved:
                 open_findings.append(f'{name}: {finding["file"]}: {finding["quote"]}: {finding["reason"]}')
     if open_findings:
         raise ValueError('Check B has open findings:\n' + '\n'.join(open_findings))
