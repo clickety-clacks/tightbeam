@@ -67,12 +67,12 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     name = Path.basename(package.tarball)
     sealed = payload!(work, "sealed", name, File.read!(package.tarball))
     combined = combine!(work, "as-built", tag, [b])
-    gate = verify!(work, "matching", sealed, combined, tag, commit, empty)
+    gate = verify!(work, "matching", sealed, combined, tag, commit)
     assert gate.code == 0, "the publish gate refused the matching report:\n#{gate.out}"
 
     # The same report against a payload holding other bytes under that name is refused.
     other = payload!(work, "other", name, File.read!(package.tarball) <> "\n")
-    gate = verify!(work, "other-package", other, combined, tag, commit, empty)
+    gate = verify!(work, "other-package", other, combined, tag, commit)
     assert gate.code == 1, "the publish gate accepted a report for another package:\n#{gate.out}"
     assert gate.out =~ "does not identify the sealed bytes"
 
@@ -82,7 +82,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     assert b.code == 1, "Check B did not flag the stand-in's passage:\n#{b.out}"
     assert Enum.any?(b.report["findings"], &(&1["quote"] == shipped_line))
     combined = combine!(work, "open-finding", tag, [b])
-    gate = verify!(work, "open-finding", sealed, combined, tag, commit, empty)
+    gate = verify!(work, "open-finding", sealed, combined, tag, commit)
     assert gate.code == 1, "the publish gate accepted a report with an open finding:\n#{gate.out}"
     assert gate.out =~ "open findings" and gate.out =~ shipped_line
 
@@ -107,7 +107,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
 
     # At the publish gate that retained finding is refused without an approval.
     combined = combine!(work, "inexact-retry", tag, [b])
-    gate = verify!(work, "inexact-unapproved", sealed, combined, tag, commit, empty)
+    gate = verify!(work, "inexact-unapproved", sealed, combined, tag, commit)
 
     assert gate.code == 1,
            "the publish gate accepted an unapproved retained finding:\n#{gate.out}"
@@ -126,7 +126,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
              Enum.filter(b.report["findings"], &(&1["quote"] == inexact))
 
     combined = combine!(work, "inexact-approved", tag, [b])
-    gate = verify!(work, "inexact-approved", sealed, combined, tag, commit, exact)
+    gate = verify!(work, "inexact-approved", sealed, combined, tag, commit)
     assert gate.code == 0, "the publish gate refused a clean Check B report:\n#{gate.out}"
 
     # A copy of it with an organization's passages in two shipped files.
@@ -285,7 +285,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
 
   # The report goes by URL with its SHA-256, the dispatch route for a report too
   # large for a workflow input; a file URL stands in for the evidence location.
-  defp verify!(work, name, payload, report, tag, commit, allowlist) do
+  defp verify!(work, name, payload, report, tag, commit) do
     sha = :crypto.hash(:sha256, File.read!(report)) |> Base.encode16(case: :lower)
 
     args = [
@@ -301,8 +301,6 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
       "file://" <> report,
       "--report-sha256",
       sha,
-      "--allowlist",
-      allowlist,
       "--output",
       Path.join(work, "gate-#{name}.json")
     ]
