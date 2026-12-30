@@ -152,10 +152,13 @@ def check(args, root, report, env, room):
     urls = {}
     for name, content in material:
         source = root / name
+        code_fence = False
         for line in content.splitlines():
             for match in RECORD.finditer(line):
                 finding(name, match.group(), 'Internal record identifier in shipped text')
         for line in reference_lines(name, content):
+            if line.lstrip().startswith('```'):
+                code_fence = not code_fence
             command_spans = []
             for match in COMMAND.finditer(line):
                 command, tail = match.groups()
@@ -166,7 +169,10 @@ def check(args, root, report, env, room):
                 prefix = line[:match.start()].rstrip()
                 if prefix.rfind('<') > prefix.rfind('>'):
                     continue  # The mention is inside one placeholder token.
-                literal = prefix.endswith('`') or not prefix or prefix == 'exec'
+                literal = (prefix.endswith('`') or prefix == 'exec' or
+                           bool(re.search(r'\b(?:run|invoke|execute|use)\s*$', prefix)) or
+                           (not prefix and (code_fence or line.startswith('    ') or
+                                            content.startswith('#!'))))
                 help_text = help_for(command)
                 if help_text is None and not literal:
                     continue

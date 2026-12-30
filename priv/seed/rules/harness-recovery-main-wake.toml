@@ -10,7 +10,7 @@ Conditions: The hold is now resolved, by any path: the hourly check releasing it
 Effect / recipient: For each owner whose sessions were held, one prompt to that owner's Main. A cycle release (`cycleRelease` true) uses the fixed recovery text. The "other" resolve command uses a fixed text saying the hold's recorded recovery condition is met, without claiming a turn succeeded. An ordinary-turn resolution uses the fixed work-resumed text. Neither of those two claims every route is back. No other agent or person receives anything.
 Timing / repetition / stop: Due at once on recovery. If it does not reach a delivered Main turn, it waits and is tried again when that owner's Main becomes active, when that Main completes another turn, or when the gateway starts. Stops when delivered or deliberately canceled. No timer. These are runtime behavior, not reaction settings.
 Owning bundle: Substrate base seed, on by default.
-Intentional change: New behavior. Previously no prompt went to any Main when a held harness recovered.
+When a held harness recovers, prompt its Main to continue the affected work.
 """
 
 [[reaction.bind]]

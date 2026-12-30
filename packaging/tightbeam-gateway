@@ -1,7 +1,7 @@
 #!/bin/sh
-# Launches the bundled BEAM release in the foreground, exactly like the README's
-# `mix run --no-halt` — same env contract (TIGHTBEAM_BASE_DIR, TIGHTBEAM_PORT, ...),
-# no service-manager opinions (launchd/systemd stay README guidance, per ruling).
+# Launch the bundled BEAM release in the foreground using TIGHTBEAM_BASE_DIR,
+# TIGHTBEAM_PORT and the other gateway environment settings. Service-manager
+# configuration is separate from this foreground launcher.
 #
 # npm exposes bins as SYMLINKS in node_modules/.bin, so $0's directory is the symlink's
 # home, not the package's. Resolve the link first — measured failure, not speculation:
@@ -19,12 +19,9 @@ REL="$DIR/release/bin/tightbeam_gateway"
 
 # LIFECYCLE VERBS RESOLVE THEIR TARGET FROM $TIGHTBEAM_BASE_DIR/gateway.json ONLY.
 #
-# The incident this guards against: a test teardown ran `stop` in an environment
-# where the production systemd unit had exported RELEASE_NODE/TIGHTBEAM_PORT to
-# it. The mix release resolves `stop`/`rpc` by NODE NAME, an inherited
-# RELEASE_NODE wins, and the shared Erlang cookie let the test's `stop` reach and
-# halt PRODUCTION. So the incident verb no longer resolves a node at all: `stop`
-# SIGTERMs the OS pid the descriptor records, identity-gated.
+# An inherited Erlang node name can identify a different gateway. Resolve the
+# process from the selected instance's descriptor instead: `stop` verifies its
+# identity and sends SIGTERM to the recorded OS pid.
 #
 # There is NO TIGHTBEAM_HOME fallback, NO ~/.tightbeam default, NO port-derived
 # guess: an absent TIGHTBEAM_BASE_DIR or descriptor is a REFUSAL, so reaching an
@@ -170,10 +167,9 @@ case "$verb" in
     do_pid
     ;;
   restart)
-    # [F1] The `restart` verb is REMOVED. A SIGTERM-then-boot restart would
-    # replace a systemd-managed production with an UNMANAGED process — the exact
-    # failure class this work removes. Isolated restart = `stop` then `start`;
-    # production restart = `systemctl restart tightbeam`.
+    # The `restart` verb is unavailable: a direct restart could replace a
+    # service-managed gateway with an unmanaged process. Use `stop` then `start`
+    # for an isolated gateway, or its service manager for a managed gateway.
     printf 'tightbeam-gateway: the `restart` verb was removed.\n' >&2
     printf '  Isolated restart: run `stop` then `start`.\n' >&2
     printf '  Service-managed gateway: restart it through its service manager,\n' >&2

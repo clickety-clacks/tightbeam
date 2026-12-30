@@ -135,7 +135,8 @@ def main():
             for name, content in material:
                 print(f'Reading {name}', flush=True)
                 report['files_read'].append(name)
-                result = reader(command, context + QUESTION + '\n<file>\n' + content +
+                result = reader(command, context + QUESTION + '\nFile path in the package: ' + name +
+                                '\n<file>\n' + content +
                                 '\n</file>\n', validate_findings, report['calls'], name)
                 if result is None:
                     report['errors'].append(f'Reader failed for {name}')
