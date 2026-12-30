@@ -27,6 +27,7 @@ def verify(report, payload, tag, commit, allowlist):
         if not all(entry.get(key) for key in ('file', 'quote', 'reason', 'approved_by')):
             raise ValueError('Allowlist entry is missing file, quote, reason or approved_by')
     open_findings = []
+    unclean = []
     for name, checksum in checksums.items():
         row = packages[name]
         reading = row['report']
@@ -40,6 +41,8 @@ def verify(report, payload, tag, commit, allowlist):
             raise ValueError(f'Check B report is missing its reader identity: {name}')
         if reading.get('errors') or any(not call.get('recovered') for call in reading.get('calls', [])):
             raise ValueError(f'Check B reader calls failed for {name}: {reading.get("errors", [])}')
+        if reading.get('clean') is not True:
+            unclean.append(name)
         for finding in reading['findings']:
             approved = any(entry['file'] == finding['file'] and entry['quote'] == finding['quote']
                            for entry in entries)
@@ -47,6 +50,8 @@ def verify(report, payload, tag, commit, allowlist):
                 open_findings.append(f'{name}: {finding["file"]}: {finding["quote"]}: {finding["reason"]}')
     if open_findings:
         raise ValueError('Check B has open findings:\n' + '\n'.join(open_findings))
+    if unclean:
+        raise ValueError('Check B report is not clean: ' + ', '.join(unclean))
 
 
 def main():

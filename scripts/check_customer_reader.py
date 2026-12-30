@@ -115,6 +115,19 @@ def main():
         else:
             report['blankness_passed'] = True  # Private terms never enter the report.
             material = list(texts(root, report['skipped_files']))
+            # Help is customer text embedded in the packaged executable. Collect
+            # it without a gateway or organization; the reader still gets no tools.
+            with tempfile.TemporaryDirectory(prefix='customer-help-') as directory:
+                help_env = {'HOME': directory, 'PATH': os.environ.get('PATH', ''), 'LANG': 'C.UTF-8'}
+                try:
+                    help_run = subprocess.run([str(root / 'bin/tightbeam'), '--help'],
+                                              cwd=directory, env=help_env, text=True, capture_output=True)
+                    if help_run.returncode:
+                        report['errors'].append('Packaged CLI help failed: ' + help_run.stderr)
+                    else:
+                        material.append(('bin/tightbeam --help', help_run.stdout))
+                except OSError as error:
+                    report['errors'].append('Packaged CLI help failed: ' + str(error))
             inventory = '\n'.join(name for name, _ in material)
             context = ('The product is described publicly like this:\n<public-readme>\n' +
                        args.readme.read_text() + '\n</public-readme>\n<package-files>\n' +
