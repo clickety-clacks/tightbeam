@@ -514,7 +514,11 @@ the pre-stop read, direct merge helper and direct late-read helper as distinct
 native commands. Mutation admission freezes at the same semantic stop. Other
 workers close immediately; only the existing owner worker remains until the
 controller observes the expected persisted native terminal calls or the
-original attempt deadline. Session-connect committed tool-call events trigger
+original attempt deadline. Only that owner's watcher also advances its generation
+when a callback finishes, under the same condition used by the acknowledgement
+wait. Completion between a predicate read and waiting therefore forces a new
+read instead of losing the notification. Other watchers retain their default
+behavior. Session-connect committed tool-call events trigger
 individual authenticated call reads, not collection polling or a sleep.
 
 `native-completion.json` binds the owner session, turn and distinct call IDs,

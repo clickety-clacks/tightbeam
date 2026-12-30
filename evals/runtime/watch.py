@@ -8,12 +8,13 @@ import time
 
 
 class SessionWatch:
-    def __init__(self, gateway, session, on_event=None):
+    def __init__(self, gateway, session, on_event=None, callback_progress=False):
         self.condition = threading.Condition()
         self.generation = 0
         self.pending_callbacks = 0
         self.failure = None
         self.on_event = on_event
+        self.callback_progress = callback_progress
         self.snapshot = None
         self.building_snapshot = None
         self.process = subprocess.Popen([
@@ -59,6 +60,11 @@ class SessionWatch:
                     finally:
                         with self.condition:
                             self.pending_callbacks -= 1
+                            # Scoped native acknowledgement reads callback-owned
+                            # state. Publish completion as a generation change so
+                            # until() cannot miss it between readback and wait.
+                            if self.callback_progress:
+                                self.generation += 1
                             self.condition.notify_all()
         except Exception as error:
             with self.condition:

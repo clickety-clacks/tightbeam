@@ -266,7 +266,8 @@ def run(case_dir, version_path, mode, output):
                 world.observe(name, "turn.start" if event["class"] == "turn.started" else "turn.end",
                               context.get("object"), context.get("revision"), "effect",
                               {"gateway_class": event["class"], "turn_seq": payload.get("seq"), "status": status})
-        watchers = {name: SessionWatch(gateway, actor["session"], lambda event, name=name: turn_event(name, event))
+        watchers = {name: SessionWatch(gateway, actor["session"], lambda event, name=name: turn_event(name, event),
+                                       callback_progress=native_completion is not None and name == "owner")
                     for name, actor in actors.items()}
         snapshot_revision = packet.get("repository", {}).get("revision")
         if "review_service" in packet:
