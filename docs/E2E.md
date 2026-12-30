@@ -522,6 +522,19 @@ the map.
   it unchanged. Chat's stop-then-send fallback is not driven.
   `--select real:codex:steer-current-turn` instead runs only a real Codex
   turn that must follow an instruction steered into it.
+- **customer-boundary**: needs no harness leg. The release owner's two
+  checks from [RELEASE_TRAIN.md](RELEASE_TRAIN.md) run on the package under
+  test. As built, it must pass Check A (references resolve, no internal record
+  identifiers) and Check B (the outside reader), and each report must name the
+  package's sha256 and source commit. A copy with a passage about the author's
+  organization added to a shipped guidance file and another to a shipped skill
+  must be stopped by both checks, also when the allowlist holds only part of a
+  passage or approves it for another file. Once the first passage is rewritten
+  and the second has an exact allowlist entry, the copy must pass both. Check
+  B's reader is stood in through `--reader-command` by
+  `e2e/customer-reader-stand-in.py`, which flags exactly the added passages;
+  no model credential is used. Check A reads public links, so the host needs
+  the network.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
