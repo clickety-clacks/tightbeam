@@ -38,9 +38,12 @@ section is the complete procedure.
    node runs (`tightbeam --version` gives its version; the `tag` in its
    package's `release-provenance.json` names the exact release). From that
    GitHub release, download `tightbeam-<version>-linux-x86_64-<commit>.tgz`
+   (`<commit>` is the first seven characters of the release's source commit)
    and `SHA256SUMS`, check it with `sha256sum -c SHA256SUMS --ignore-missing`,
-   extract it, and install its `tightbeam/bin/tightbeam` at
-   `<base-dir>/bin/tightbeam`. Then re-run assimilate — every other step is
+   and extract it. From that same package, install `tightbeam/bin/tightbeam`
+   at `<base-dir>/bin/tightbeam` and `tightbeam/libexec/harklight-agent` at
+   `<base-dir>/libexec/harklight-agent`, both executable (the CLI runs the
+   Harklight Agent beside it). Then re-run assimilate — every other step is
    idempotent.
 2. Credentials. Doctrine: every {org, host, harness} gets its OWN grant —
    the ceremony's ONBOARD step runs the harness's login on the satellite,
