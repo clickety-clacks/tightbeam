@@ -540,8 +540,9 @@ the map.
   refused. When the reader's first answer for a file quotes a passage the file
   does not contain and its retry comes back clean, Check B must still block,
   with the first answer's finding in its report. The publish gate must refuse
-  that report while the allowlist has no entry for the finding, and accept it
-  once a test allowlist has an entry with exactly that file and quote. Check
+  that report while the allowlist has no entry for the finding. With a test
+  allowlist entry holding exactly that file and quote, Check B run again must
+  report clean, and the publish gate must accept that report. Check
   B's reader is stood in through `--reader-command` by
   `e2e/customer-reader-stand-in.py`, which flags exactly the added passages;
   no model credential is used. Check A reads public links, so the host needs

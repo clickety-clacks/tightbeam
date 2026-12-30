@@ -105,8 +105,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     assert Enum.any?(b.report["calls"], &(&1["file"] == guidance_name and &1["recovered"])),
            "the retry did not run:\n#{b.out}"
 
-    # At the publish gate that retained finding is refused without an approval,
-    # and accepted with an exact file-and-quote entry in the allowlist.
+    # At the publish gate that retained finding is refused without an approval.
     combined = combine!(work, "inexact-retry", tag, [b])
     gate = verify!(work, "inexact-unapproved", sealed, combined, tag, commit, empty)
 
@@ -115,9 +114,20 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
 
     assert gate.out =~ "open findings" and gate.out =~ inexact
 
+    # With an exact file-and-quote entry, Check B run again reports clean, and
+    # the publish gate accepts that report.
     exact = allowlist!(work, "inexact-approved", [entry(guidance_name, inexact)])
+    once = ["--inexact-once", Path.join(work, "inexact-once-approved"), guidance_name, inexact]
+    b = check_b!(work, "inexact-approved-B", package.tarball, exact, once)
+    assert b.code == 0, "Check B still blocks an exactly approved finding:\n#{findings(b.report)}"
+    assert b.report["clean"] == true
+
+    assert [%{"allowlisted" => true}] =
+             Enum.filter(b.report["findings"], &(&1["quote"] == inexact))
+
+    combined = combine!(work, "inexact-approved", tag, [b])
     gate = verify!(work, "inexact-approved", sealed, combined, tag, commit, exact)
-    assert gate.code == 0, "the publish gate refused an exactly approved finding:\n#{gate.out}"
+    assert gate.code == 0, "the publish gate refused a clean Check B report:\n#{gate.out}"
 
     # A copy of it with an organization's passages in two shipped files.
     copy = Path.join(work, "planted/tightbeam")
