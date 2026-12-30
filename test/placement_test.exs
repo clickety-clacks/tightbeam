@@ -1055,7 +1055,7 @@ defmodule Tightbeam.PlacementTest do
       cursor_rails_publisher: @release_binary,
       credential_kind: :api_key,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.12.23-045d656", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.29-c9d2c23", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           if Path.basename(path) == "index.js",
@@ -1078,7 +1078,7 @@ defmodule Tightbeam.PlacementTest do
 
       if module.id() == :cursor do
         assert opts[:cmd] == [binary, "acp"]
-        assert Path.basename(Path.dirname(binary)) == "2026.12.23-045d656"
+        assert Path.basename(Path.dirname(binary)) == "2026.12.29-c9d2c23"
       else
         assert String.ends_with?(
                  binary,
@@ -1147,7 +1147,7 @@ defmodule Tightbeam.PlacementTest do
       cursor_rails_publisher: @release_binary,
       credential_kind: :api_key,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.12.23-045d656", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.29-c9d2c23", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           File.write!(hooks_path, "tampered-after-projection")
@@ -1277,7 +1277,7 @@ defmodule Tightbeam.PlacementTest do
       cursor_rails_publisher: @release_binary,
       credential_kind: :api_key,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.12.23-045d656", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.29-c9d2c23", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           if Path.basename(path) == "index.js",
@@ -1401,7 +1401,7 @@ defmodule Tightbeam.PlacementTest do
       cursor_execution_home: execution_home,
       cursor_rails_publisher: @release_binary,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.12.23-045d656", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.29-c9d2c23", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           if Path.basename(path) == "index.js",

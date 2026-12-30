@@ -8,7 +8,7 @@ use std::process::Command;
 
 pub const ACCOUNT: &str = "tightbeam-cursor";
 pub const LAUNCHER: &str = "/usr/local/libexec/tightbeam-cursor-launcher";
-const CURSOR_VERSION: &str = "2026.12.23-045d656";
+const CURSOR_VERSION: &str = "2026.12.29-c9d2c23";
 
 /// The pinned Cursor operand is obtainable: Cursor publishes every agent-cli
 /// version at this URL shape (the same one its installer script downloads
@@ -27,22 +27,22 @@ const CURSOR_BUNDLE_SHA256_BY_PLATFORM: [(&str, &str, &str); 4] = [
     (
         "darwin",
         "arm64",
-        "25b6dba7de968ab0f514622c7f90a563771fa4a5c483f3b35c5006826bcdd2b6",
+        "be114087a9ed84cb45210fcf718bbbf6b9e2780c06ddeda4f6ef016b1a50ceab",
     ),
     (
         "darwin",
         "x64",
-        "63ff0cf609ee45fd6a8d91e886614e874f04120119417b13c120e30c1e57423f",
+        "d183924f2808cb823861d4667367395c6f01efdab22daacb244ee1b4b103d0b0",
     ),
     (
         "linux",
         "x64",
-        "e1a62726c790ebf43aa8d64cb4b22c6b119794c47925e4a27458fa97f1f06b26",
+        "76f65681c091eaef2ea7d683af016f0fdc0a9a7a4226bfa1106fe8641b486d3a",
     ),
     (
         "linux",
         "arm64",
-        "854be0487f4d151a4f8a32710d68678f5f58994bdb82eb6c4f515e6ad89d54ab",
+        "ac8d39263810f4bc112fe7be6c7b54f6fceef483382c5d421abd4002df4f18ff",
     ),
 ];
 

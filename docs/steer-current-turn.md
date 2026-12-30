@@ -27,7 +27,7 @@ proves the message joined the running turn. Today that is Codex alone.
 | Pi | pi-acp 0.0.36 | Unsupported | The adapter advertises `_session/steering`, but decides a turn is running from its own `pendingTurn` flag (`dist/index.js:1025-1029`). The flag stays set after pi marks the run inactive and before `agent_settled` arrives. pi's `steer` RPC queues without checking for an active run, so the adapter answers `injected` (`:2717-2722`) for a message pi then delivers with the next prompt. |
 | OpenCode | `opencode acp` 1.19.6 | Unsupported | No steering request or capability. A second `session/prompt` joins the running loop (`session/prompt.ts`, `effect/runner.ts`) but answers only when the loop is idle, so acceptance cannot be known, and it starts a new turn if it arrives after the loop ended. |
 | Antigravity | `agy acp` 1.5.22 | Unsupported | Antigravity's ACP page says a prompt sent mid-turn steers that turn. agy is closed source and documents no acceptance reply or idle guard, so an injection cannot be told from a new turn. |
-| Cursor | `cursor-agent acp` 2026.12.23-045d656 | Unsupported | No public or captured evidence of steering through its ACP server. |
+| Cursor | `cursor-agent acp` 2026.12.29-c9d2c23 | Unsupported | No public or captured evidence of steering through its ACP server. |
 
 The evidence is the pinned packages' source, read at those exact versions.
 Steering through Codex has not yet run against a live provider.
