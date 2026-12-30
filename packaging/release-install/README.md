@@ -64,7 +64,7 @@ uncertain terminal result is a stop, not a reason to retry the action.
 
 A failed candidate or unhealthy soak is never promoted. If it was already
 staged, warn on its prerelease and remove its npm candidate tag as described in
-[the release train](../../docs/RELEASE_TRAIN.md#failed-soak). Fix the source in a
+[the release train](https://github.com/clickety-clacks/tightbeam/blob/main/docs/RELEASE_TRAIN.md#failed-soak). Fix the source in a
 reviewed change to `main` and build a fresh candidate. If a release is already
 published and later proves defective, keep it available with a do-not-install
 warning naming the failure and safe replacement, and mark it prerelease so it

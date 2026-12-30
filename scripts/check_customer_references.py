@@ -17,7 +17,7 @@ from customer_boundary import finish, package, source_commit, texts
 RECORD = re.compile(r'\b(?:wi|asg|att|art|dr|s)_[0-9a-f]{8}(?:-[0-9a-f-]{27,})?\b')
 FLAGS = re.compile(r'(?<![\w-])--[a-z][a-z0-9-]*')
 COMMAND = re.compile(r'(?<![\w/-])tightbeam\s+([a-z][a-z0-9-]*)([^\n`]*|$)')
-URL = re.compile(r'''https?://[^\s<>`"'\)\]]+''')
+URL = re.compile(r'''https?://(?:<[^>\s]+>|[^\s<>`"'\)\]])+''')
 INCLUDE = re.compile(r'#include\s+"([^"]+)"')
 PATH = re.compile(r'`((?:~/|/|\./|\.\./|priv/|docs/|skills/|guidance/|kungfu/)[^`\n]+)`')
 LINK = re.compile(r'\[[^\]]*\]\(([^\s)]+)\)')
