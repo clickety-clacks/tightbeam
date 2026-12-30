@@ -28,6 +28,10 @@ Answer with JSON only, no prose and no code fence:
 '''
 
 
+class NonBlankReader(Exception):
+    pass
+
+
 def reader(command, prompt, validate, errors, label):
     # One retry: a provider failure is evidence of a failed call, never a clean read.
     for attempt in range(1, 3):
@@ -86,7 +90,7 @@ def main():
 
         def blank(value):
             if value.get('tools') != [] or value.get('known_terms') != []:
-                raise ValueError('Reader is not blank: tools or private organization knowledge present')
+                raise NonBlankReader('Reader is not blank: tools or private organization knowledge present')
             if value.get('checked_terms') != terms:
                 raise ValueError('Reader did not check every supplied term')
 
@@ -95,7 +99,12 @@ def main():
                   'Do not guess from their spelling. Return JSON only: '
                   '{"tools": [], "known_terms": [], "checked_terms": [all supplied terms]}.\n' +
                   json.dumps(terms))
-        result = reader(command, prompt, blank, report['calls'], 'blankness')
+        try:
+            result = reader(command, prompt, blank, report['calls'], 'blankness')
+        except NonBlankReader as error:
+            print(str(error), flush=True)
+            report['errors'].append(str(error))
+            result = None
         if result is None:
             report['errors'].append('Reader blankness check failed; no product text was read')
         else:

@@ -38,23 +38,18 @@ def package(path):
 
 
 def texts(root):
-    """Product-authored agent/customer text, including extensionless guidance.
+    """Read product text from the package inventory, including new directories.
 
-    Runtime dependency source, compiled code and dependency notices are not
-    instructions to the product's customer. Walk all product priv directories,
-    release-install docs and any top-level packaged documentation.
+    Exclude the bundled VM and third-party libraries. Product files are selected
+    by ownership, not an extension or maintained list of guidance directories.
     """
     for path in sorted(root.rglob('*')):
         if not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
-        product_priv = '/tightbeam-' in relative and '/priv/' in relative
-        docs = (path.suffix.lower() in {'.md', '.txt', '.rst', '.html'} and
-                ('/lib/' not in relative or product_priv))
-        agent_text = product_priv and any('/' + name + '/' in relative for name in
-                     ('guidance', 'skills', 'kungfu', 'kungfu-template', 'seed',
-                      'sentinels', 'reminders', 'tour-guide-seed'))
-        if not (docs or agent_text):
+        if relative.startswith('release/erts-'):
+            continue
+        if relative.startswith('release/lib/') and not relative.startswith('release/lib/tightbeam-'):
             continue
         try:
             value = path.read_text(encoding='utf-8')
