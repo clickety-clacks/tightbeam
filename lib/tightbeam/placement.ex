@@ -79,6 +79,7 @@ defmodule Tightbeam.Placement do
     Identity,
     Org,
     Rails,
+    RemoteWorkspaceSetupError,
     StateResources
   }
 
@@ -605,6 +606,7 @@ defmodule Tightbeam.Placement do
 
       ensure_opts = [
         base_dir: config.base_dir,
+        host_name: holder_session.host,
         sandboxed: Archetypes.sandboxed?(holder_session)
       ]
 
@@ -1095,7 +1097,11 @@ defmodule Tightbeam.Placement do
     {current, code} =
       sh_out.(["ssh" | @ssh_opts] ++ [dest, "sh", "-c", shell_quote(script)])
 
-    if code != 0, do: raise("remote workdir ensure failed (#{dest}): #{path}")
+    if code != 0 do
+      raise RemoteWorkspaceSetupError,
+        host: Keyword.get(opts, :host_name, dest),
+        exit_status: code
+    end
 
     if current != content do
       digest = Path.basename(path)

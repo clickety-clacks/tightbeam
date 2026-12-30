@@ -3,6 +3,7 @@
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-30
+# 2026-12-30: Checked remote workspace setup failure guidance; architecture documents the transcript explanation.
 # 2026-12-30: Rewrote shipped harness support, assimilate, onboarding, law-minting and relearn guidance for installed users; neutral gateway service-manager messages.
 # 2026-12-28: Documented optional plans, exact confirmation signals, scoped readback and linked issue/PR search.
 # 2026-12-28: Added Steer Current Turn (Codex only) and `tightbeam steer` to the harness support matrix.

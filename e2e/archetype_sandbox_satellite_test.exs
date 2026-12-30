@@ -117,6 +117,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
       placed = &["--host", "satellite", "--archetype", &1]
       agent = spawn!(ctx, "sandboxed", placed.("sandboxed"))
 
+      workspace_failure!(ctx, satellite, placed)
+
       results =
         probe!(ctx, satellite, agent,
           gateway: "tightbeam list",
@@ -138,6 +140,72 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
       cli!(ctx, ["retire", "--session", agent])
       assert await(fn -> processes(satellite) == [] end), failure(ctx, "still running")
       {ctx, rows, satellite, placed}
+    end
+
+    # Fail only the workspace preparation command for this fresh agent. SSH,
+    # the gateway, recovery probes, adapter and model server otherwise stay real.
+    defp workspace_failure!(ctx, satellite, placed) do
+      agent = spawn!(ctx, "workspace-failure", placed.("open"))
+      workdir = Tightbeam.Placement.host_workdir_path(%{base_dir: satellite.base}, agent)
+      ssh = Path.join(satellite.bin, "ssh")
+      original = File.read!(ssh)
+      armed = Path.join(satellite.dir, "fail-workspace")
+      File.write!(armed, "")
+
+      File.write!(ssh, """
+      #!/bin/sh
+      case "$*" in
+        *"mkdir -p #{workdir} &&"*)
+          if [ -f '#{armed}' ]; then exit 73; fi ;;
+      esac
+      #{String.replace_prefix(original, "#!/bin/sh\n", "")}
+      """)
+
+      explanation =
+        "Tightbeam couldn't prepare the remote workspace on satellite (exit 73). The prompt wasn't sent."
+
+      try do
+        wake(ctx, agent, "W")
+
+        assert await(fn ->
+                 Enum.any?(Substrate.messages(ctx.base_dir, agent), fn message ->
+                   to_string(message["content"]) =~ explanation
+                 end)
+               end), failure(ctx, "workspace failure explanation missing")
+
+        # Read through the public CLI, rather than relying only on live events.
+        transcript =
+          cli!(ctx, ["transcript", "--session", agent, "--no-notices", "--format", "text"])
+        assert transcript =~ explanation
+        assert answers(ctx, agent, "W") == []
+        refute Enum.any?(requests(ctx), &(&1["rule"] == "askW"))
+
+        assert [%{"id" => incident}] =
+                 Substrate.query(ctx.base_dir, """
+                 SELECT id FROM harness_health_incidents
+                 WHERE host='satellite' AND failureClass='task_crash' AND state='open'
+                 """)
+
+        File.rm!(armed)
+        cli!(ctx, ["harness-health-retry", incident])
+        answered!(ctx, agent, "W")
+
+        # Once recovery settles, the original wake has exactly one answer.
+        assert await(fn ->
+                 Substrate.query(ctx.base_dir, """
+                 SELECT seq FROM turns WHERE sessionKey='#{agent}'
+                   AND status IN ('queued','running')
+                 """) == []
+               end), failure(ctx, "workspace recovery did not settle")
+        assert [_] = answers(ctx, agent, "W")
+        assert [_] = Enum.filter(requests(ctx), &(&1["rule"] == "askW"))
+
+        assert cli!(ctx, ["transcript", "--session", agent, "--no-notices", "--format", "text"]) =~
+                 explanation
+      after
+        File.rm(armed)
+        File.write!(ssh, original)
+      end
     end
 
     defp path?({name, _value}), do: name == "PATH"

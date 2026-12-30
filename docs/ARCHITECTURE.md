@@ -79,3 +79,14 @@ features can add runtime children.
     Crash anywhere: Reconciler recovers; running turns become failed_unknown,
     never auto-retried. Every accepted prompt reaches exactly one terminal
     state (the conservation law).
+
+
+### Remote workspace setup failures
+
+A nonzero exit from remote workspace setup raises
+`Tightbeam.RemoteWorkspaceSetupError` with the configured host name and exit
+status. The failed turn's transcript explains that Tightbeam could not prepare
+the remote workspace and that the prompt was not sent. Command output, workspace
+paths and session marker contents are not included in this explanation.
+Harness-health observation and recovery continue to classify the failure as
+`task_crash`, with the existing redelivery and retry policy.

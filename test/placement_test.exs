@@ -728,7 +728,7 @@ defmodule Tightbeam.PlacementTest do
   test "ensure_workdir remote failures raise and always remove staging", %{base_dir: base_dir} do
     path = "/remote/tb/work/failure"
 
-    assert_raise RuntimeError, ~r/remote workdir ensure failed/, fn ->
+    assert_raise Tightbeam.RemoteWorkspaceSetupError, ~r/on worker \(exit 255\)/, fn ->
       Placement.ensure_workdir(
         %{ssh: "worker", base_dir: "/remote/tb"},
         path,
