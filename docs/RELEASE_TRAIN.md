@@ -48,6 +48,9 @@ blocked. Findings contain the file, exact passage and reason.
 An inexact quote is retried too. Every rejected-attempt finding remains in
 `findings` with `quote_exact: false`, even when a retry returns a valid or clean
 response. A successful retry never clears a passage the reader already flagged.
+A retained inexact-quote finding can clear through rewriting the passage or a
+later complete Check B run that is clean; a clean retry within the same run
+cannot erase it.
 
 `--reader-command 'command arguments'` (or `CUSTOMER_READER_COMMAND`) selects
 another reader that accepts a prompt on stdin and emits the same JSON. Its
@@ -98,9 +101,10 @@ time, so a tooling fix needs no re-stage. It checks the tag/build and source
 commit, compares each native archive SHA-256 with both the sealed checksum and
 actual payload bytes, and requires Check B's own `clean: true` result.
 Check B applies the repository allowlist and computes that result; the publish
-gate does not apply the allowlist a second time. After an approval is added,
-run Check B again on the identical archive with the updated allowlist and
-combine its clean report. The `promote` job depends on this job and the existing
+gate does not apply the allowlist a second time. An allowlist entry is a
+repository change: after adding an approval, build a new candidate package and
+run a fresh full Check B with the updated allowlist, then combine its clean
+report. The `promote` job depends on this job and the existing
 installer verification. Resolve findings before promoting.
 
 Both checks use `packaging/customer-boundary-allowlist.json`, initially empty.
