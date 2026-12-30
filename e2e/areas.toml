@@ -457,3 +457,22 @@ paths = [
   "lib/tightbeam/acp/adapter.ex",
   "lib/tightbeam/gateway.ex",
 ]
+
+[area.customer-boundary]
+# The release owner's customer-boundary checks on the package under test
+# (e2e/customer_boundary_test.exs, docs/RELEASE_TRAIN.md): the package as built
+# passes Check A and Check B, a copy with organization-only passages is
+# stopped, and a rewrite or an exact allowlist entry clears it. The publish
+# gate accepts a matching Check B report and refuses one for other package
+# bytes or with an open finding. Check B's
+# reader is stood in. Check A needs the network for public links.
+paths = [
+  "scripts/check_customer_references.py",
+  "scripts/check_customer_reader.py",
+  "scripts/customer_boundary.py",
+  "scripts/verify_customer_reader_report.py",
+  "packaging/customer-boundary-allowlist.json",
+  "packaging/extract-payload.py",
+  "e2e/customer_boundary_test.exs",
+  "e2e/customer-reader-stand-in.py",
+]

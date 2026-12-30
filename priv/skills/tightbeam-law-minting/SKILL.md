@@ -93,7 +93,7 @@ cannot refuse on missing data. This applies to a verdict or an assignment stored
 a provider. Turns that ran before Tightbeam recorded a provider on each turn are left
 out; the provider recorded at opening still counts.
 
-`docs/saved-rules/cross-vendor-review-on-completion.toml` and
+[docs/saved-rules/cross-vendor-review-on-completion.toml](https://github.com/clickety-clacks/tightbeam/blob/main/docs/saved-rules/cross-vendor-review-on-completion.toml) and
 `cross-vendor-review-on-assign.toml` in the Tightbeam repository are examples to copy.
 A rule that compares `assignment.cross_provider_review_verdict_kinds` with `not_in` must
 set `external_producer = true` or carry a remedy, as for any verdict fact.
@@ -118,7 +118,7 @@ an organization writes its own.
 
 Each carries provider, harness, host, account, owner, the owner's Main session key, a
 reason where it applies, and a plain `event.summary` sentence for a notice prompt.
-`docs/capacity-recovery-rails.md` lists every field, and
-`docs/saved-rules/capacity-low.toml`, `capacity-replenished.toml` and
+[docs/capacity-recovery-rails.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/capacity-recovery-rails.md) lists every field, and
+[docs/saved-rules/capacity-low.toml](https://github.com/clickety-clacks/tightbeam/blob/main/docs/saved-rules/capacity-low.toml), `capacity-replenished.toml` and
 `harness-recovered.toml` in the Tightbeam repository are examples to copy into an
 identity repository's or kungfu bundle's `rules/` directory.

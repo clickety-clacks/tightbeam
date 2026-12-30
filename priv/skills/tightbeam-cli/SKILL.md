@@ -97,8 +97,8 @@ Omit `--as`, `--as-user`, and `--as-process`; the gateway derives the authentica
 session principal from the credential whether the session holds zero, one, or several
 roles. A role binding is not a prerequisite, and an attribution flag does not change
 that principal or grant assignment authority. If authentication or identity resolution
-fails, preserve the refusal and ask the owner or Main through the assignment's
-non-Tightbeam contact channel. Do not guess a role, bind one, replace the credential, or
+fails, preserve the refusal and ask the owner or Main through a contact route supplied in the
+assignment. Do not guess a role, bind one, replace the credential, or
 use `--as-user` to work around a refusal.
 
 Recover the card in this order:
@@ -476,5 +476,5 @@ package and executable target, and staged version/hash before atomic promotion,
 then reads back installed version/build. A missing exact-tag target archive or
 an untagged cross-target source build fails explicitly. Current or newer builds
 of the same version are kept. Check every host outcome; a gateway upgrade alone
-does not prove satellites were upgraded. See `docs/UPGRADE.md` for target naming
+does not prove satellites were upgraded. See [docs/UPGRADE.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/UPGRADE.md) for target naming
 and published-asset availability.

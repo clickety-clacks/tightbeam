@@ -147,7 +147,7 @@ Use `--browser link` for a remote or headless agent. The person signs in,
 checks the name and selects Connect. Preserve existing named/default settings
 and existing-server trust. Apply gateway configuration and stop/start changes
 only with the installation owner's approval. See Connecting Harklight in
-`docs/AGENTS-AND-SETTINGS.md` for the named account and reconnect steps.
+[docs/AGENTS-AND-SETTINGS.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/AGENTS-AND-SETTINGS.md) for the named account and reconnect steps.
 
 `tightbeam harklight-agent <args>` runs the Harklight Agent bundled with this
 Tightbeam, for example to connect an account with `setup`. Without
@@ -244,7 +244,7 @@ revision. Use the current revision's manifest when you need a file.
 If an operation is definitively unavailable, use a supported substitute only
 if its actual effects meet the task and you already have authority for those
 effects. Explain the substitution in the message and report the gap to the
-Harklight owner. Resolve an uncertain original operation before substituting.
+person responsible for that connection. Resolve an uncertain original operation before substituting.
 
 Use the conversation handle, item ID, and delivered Tightbeam event ID from
 the wake. Keep the originating session for reads, handoff, and responses. The

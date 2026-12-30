@@ -5,7 +5,7 @@ description: Subscribe to read-only Linear issue changes and new issue comments.
 
 # Linear webhooks
 
-Learn the updated sentinels bundle first. A Linear workspace admin must configure
+Learn the sentinels bundle first. A Linear workspace admin must configure
 one webhook for Issue and Comment, for one team or all public teams. Route public
 HTTPS `/linear` to `127.0.0.1:<port>/linear`; a private tailnet URL cannot receive
 Linear deliveries. Tailscale Funnel is one possible route. This watcher never

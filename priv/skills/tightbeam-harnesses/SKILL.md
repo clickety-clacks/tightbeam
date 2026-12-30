@@ -38,13 +38,11 @@ The full support table is in `harness-support.md`.
   enumerated or promised.
 - CAP-004 projected identity: Tightbeam delivers identity as Claude system-prompt append metadata and
   Codex developer-instruction metadata. Apply changed Claude guidance at the
-  next cold load; do not claim guidance-only warm refresh. Retain the dr4409
-  Codex new/resume/load transport anchors until an equivalent channel is
-  accepted. Keep session guidance separate from skill materialization and
-  shared homes. A malformed, missing, or wrong-session identity must fail
-  closed; do not use hook source inspection as proof of authenticated
-  first-request delivery. Pi uses its Tightbeam-owned global
-  `before_agent_start` extension reading the reserved per-cwd identity carrier.
+  next cold load; do not claim guidance-only warm refresh. Codex receives
+  guidance through its new/resume/load transport. Session guidance is
+  separate from skill materialization and shared homes. A malformed,
+  missing, or wrong-session identity fails closed. Pi uses its Tightbeam-owned
+  global `before_agent_start` extension reading the reserved per-cwd identity carrier.
   OpenCode's Tightbeam-owned plugin adds the same carrier to the system prompt of
   every request. Cursor has local harness instruction metadata.
 - CAP-005 native skills: PARITY progressive disclosure under `.claude/skills`,
@@ -64,8 +62,8 @@ The full support table is in `harness-support.md`.
   do not claim allow/ask/rewrite support.
 - CAP-009 harness-home credential ownership: use one regular credential file
   per exact machine/harness home for Claude, Codex, and Pi. Reconciliation must not
-  copy, link, or harvest it. Preserve the non-rotating Claude setup-token
-  contract and the single Codex refresher; do not claim rotation or
+  copy, link, or harvest it. Claude setup tokens do not rotate, and Codex
+  uses a single credential refresher; do not claim rotation or
   provider-longevity parity. Cursor instead has a local owner-only API-key bank,
   projects only non-secret preferences, and harvests nothing. OpenCode owns no
   credential: each launch writes its private file from the other harnesses' API keys.
@@ -133,7 +131,7 @@ The full support table is in `harness-support.md`.
   adapter reports that a prompt could not start because its unused
   conversation disappeared, Tightbeam replaces it and retries the same
   prompt. See
-  `docs/provider-accounts.md`.
+  [docs/provider-accounts.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/provider-accounts.md).
 - Steer current turn: only Codex steers (codex-acp 2.18.0, codex `turn/steer`
   with the running turn as `expectedTurnId`). Each running adapter reports
   support from its own `initialize` reply through `live_steering/1`. Claude
@@ -142,7 +140,7 @@ The full support table is in `harness-support.md`.
   pi-acp 0.0.36 can answer `injected` for a message pi delivers with the next
   prompt. OpenCode `DIV-STEER-OPENCODE-NO-ACCEPTANCE`; Cursor
   `DIV-STEER-CURSOR-NO-EVIDENCE`; Antigravity documents no acceptance reply.
-  See `docs/steer-current-turn.md`.
+  See [docs/steer-current-turn.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/steer-current-turn.md).
 - CAP-021 archetype sandbox: with `TIGHTBEAM_ARCHETYPE_SANDBOX` on (off by
   default), an archetype's `[sandbox]` runs its agents in an operating system
   sandbox on Linux and macOS hosts. Every adapter declares what its
@@ -152,7 +150,7 @@ The full support table is in `harness-support.md`.
   conversations on the same account are hidden. Codex, Antigravity, Cursor and OpenCode
   agents start a fresh conversation when they enter or leave a sandbox. Do not
   rely on sandboxed Cursor agents, or sandboxed Antigravity on Google's live
-  model, until you have checked them on your installation. See `docs/SANDBOX.md`.
+  model, until you have checked them on your installation. See [docs/SANDBOX.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/SANDBOX.md).
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 
