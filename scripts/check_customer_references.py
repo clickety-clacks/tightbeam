@@ -19,6 +19,7 @@ INCLUDE = re.compile(r'#include\s+"([^"]+)"')
 PATH = re.compile(r'`((?:~/|/|\./|\.\./|priv/|docs/|skills/|guidance/|kungfu/)[^`\n]+)`')
 LINK = re.compile(r'\[[^\]]*\]\(([^\s)]+)\)')
 NAME = re.compile(r'--(archetype|role|bundle|skill|rule)\s+["\']?([a-z][\w.:-]*)')
+PROSE_NAME = re.compile(r'\b(archetype|role|bundle|skill|rule)\s+[`"]([a-z][\w.:-]*)[`"]')
 
 
 def placeholder(value, line=''):
@@ -41,7 +42,8 @@ def installed_inventory(root, env, room):
       isolated = Path.join(base, "bundle-" <> name)
       :initialized = Tightbeam.Identity.init!(isolated)
       case Tightbeam.Identity.learn!(isolated, name, "package-check") do
-        {:ok, _} -> :ok
+        {:ok, candidate} ->
+          {:ok, _} = Tightbeam.Identity.publish_live!(isolated, candidate)
         {:noop, _} -> :ok
         other -> raise "bundle learn failed: #{name}: #{inspect(other)}"
       end
@@ -99,6 +101,7 @@ def check(args, root, report, env, room):
     if top is None:
         report['errors'].append('Packaged CLI help failed')
         top = ''
+    global_flags = set(FLAGS.findall(top.split('COMMANDS:')[0])) | {'--help', '--version'}
     # Read every command entry in the packaged CLI's help as shipped text too.
     for command in re.findall(r'^  ([a-z][a-z0-9-]*)(?:\s|$)', top, re.M):
         help_for(command)
@@ -122,9 +125,9 @@ def check(args, root, report, env, room):
                     finding(name, match.group(), f'Command {command} is absent from packaged CLI help')
                 else:
                     for flag in FLAGS.findall(tail):
-                        if flag not in help_text and flag not in top:
+                        if flag not in help_text and flag not in global_flags:
                             finding(name, match.group(), f'Flag {flag} is absent from packaged CLI help for {command}')
-            for match in NAME.finditer(line):
+            for match in [*NAME.finditer(line), *PROSE_NAME.finditer(line)]:
                 kind, value = match.groups()
                 if not placeholder(value, line) and value not in names[kind]:
                     finding(name, match.group(), f'{kind} {value} does not resolve after blank install/learn')

@@ -42,7 +42,10 @@ def reader(command, prompt, validate, errors, label):
                 result = subprocess.run(command, input=prompt, text=True, capture_output=True,
                                         cwd=room, env=env)
             if result.returncode:
-                raise ValueError(f'reader exited {result.returncode}: {result.stderr.strip()}')
+                detail = (result.stderr + '\n' + result.stdout).strip()
+                for term in json.loads(os.environ.get('CUSTOMER_READER_BLANK_TERMS', '[]')):
+                    detail = detail.replace(term, '[private term]')
+                raise ValueError(f'reader exited {result.returncode}: {detail}')
             value = json.loads(result.stdout)
             validate(value)
             return value
