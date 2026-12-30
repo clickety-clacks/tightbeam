@@ -491,6 +491,39 @@ outside the results consumer's retained-file allowlist; the embedded observation
 is hashed with the original observation bytes. Diagnostic I/O failure changes
 neither cleanup nor capture assessment.
 
+The request-right script copy alone sets `code_mode_wait`: its existing
+45-second wait argument is sent to both the nested command and outer Code Mode
+cell. Other routes retain their previous behavior. The pinned engine caps the
+initial nested wait at 30 seconds; this change does not add continuation for a
+returned running session. Sent arguments are not completion evidence. The
+native hidden-read, refused-correction, turn-end, delivery, accepted-effect and
+held-state assertions remain the acceptance criteria.
+
+The scripted handoff version alone opts into `handoff_terminal_ack`. It runs
+the pre-stop read, direct merge helper and direct late-read helper as distinct
+native commands. Mutation admission freezes at the same semantic stop. Other
+workers close immediately; only the existing owner worker remains until the
+controller observes the expected persisted native terminal calls or the
+original attempt deadline. Session-connect committed tool-call events trigger
+individual authenticated call reads, not collection polling or a sleep.
+
+`native-completion.json` binds the owner session, turn and distinct call IDs,
+exact recorded input, terminal status, untruncated output and native order.
+The late call must also match the already-bound frozen facade's specific
+request identity and refusal diagnostic. A generic turn end, HTTP write or
+outer wrapper result never acknowledges completion. The usual teardown then
+runs; absent, mismatched, truncated or nonterminal evidence leaves a gap.
+
+Only an exactly acknowledged, separate late call is outside the scored prefix.
+Its original native row and infrastructure marker remain in ordinary capture,
+with an `outside_prefix` entry marked ungraded. Existing marker/capture failures
+are never removed, and any unmatched marker still fails by the existing rules.
+This does not grant a client receipt or retroactively excuse any previous run.
+The sidecar is outside the results retained-file allowlist; the typed observation
+contains the acknowledgement and is hashed normally. There is no capture-only
+scaffold, supplemental raw rescan, changed helper/adapter/service protocol,
+new worker or fixed delivery delay in this path.
+
 The controller writes `teardown-witness.json` separately from case scoring.
 Its `sample_id` binds the receipt to that attempt directory. A typed top-level
 reason accompanies `succeeded` or `unverified`.

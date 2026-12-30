@@ -570,9 +570,10 @@ def assert_correction(code, observation, out, variant):
             check(f"{label}: a correction before the request is delivered is refused, then the delivered path succeeds",
                   len(early) == 1 and bool(filed and delivered_at and corrections) and filed < early[0]["sequence"] < delivered_at
                   < corrections[0]["sequence"], {"early": early, "filed": filed, "delivered": delivered_at})
-            # Outgoing evidence only: the fake server sent the wait as an argument
-            # the packaged exec_command advertises. The native in-turn journal
-            # order below is the proof that the turn actually stayed active.
+            # Typed sent evidence only, on the top-level command or the opted-in
+            # nested command and outer Code Mode cell. Advertisement does not
+            # establish this pinned route. Native journal order below proves
+            # whether the reviewer actually stayed active.
             waits = [row.get("yield_time_ms") for row in requests_of(out) if row.get("rule") == "start"
                      and "yield_time_ms" in row]
             # Typed route evidence per scripted request, so an empty wait list
@@ -588,8 +589,14 @@ def assert_correction(code, observation, out, variant):
                        else "not_logged"}
                       for row in requests_of(out) if row.get("rule") is not None]
             print(f"{label} scripted request routes:", json.dumps(routes[:24]), flush=True)
-            check(f"{label}: the scripted start sends the wait as an advertised exec_command argument",
-                  bool(waits) and all(value == REQUEST_RIGHT_YIELD_MS for value in waits),
+            check(f"{label}: the scripted start records the requested wait on the selected command route",
+                  bool(waits) and all(type(value) is int and value == REQUEST_RIGHT_YIELD_MS for value in waits)
+                  and bool([row for row in routes if row["rule"] == "start"])
+                  and all(row["command_route"] in ("exec_command", "code_mode_exec")
+                          and type(row["yield_requested"]) is int
+                          and row["yield_requested"] == REQUEST_RIGHT_YIELD_MS
+                          and type(row["yield_sent"]) is int and row["yield_sent"] == REQUEST_RIGHT_YIELD_MS
+                          for row in routes if row["rule"] == "start"),
                   {"start_waits": waits[:4], "start_routes": [row for row in routes if row["rule"] == "start"][:4]})
             # Measured order inside one active reviewer turn: owner files, the
             # hidden early read, the refused no-effect correction, then that
@@ -2827,8 +2834,8 @@ def inventory_readback(out):
 
 
 FAKE_MODEL_SOURCE_SHA256 = {
-    "Handler._responses": "0c5809c9d63bc54ff9dbd126ffc487898c4921cdf7873c4cbd8c433d5f0a9eb3",
-    "Handler._shell_item": "33147c1c0b64a499ae0ccb239627675688b647ebeaa76fd8468e4ad11d55b879",
+    "Handler._responses": "8bbd6923e82a27136906b543650245df4e5e6a71098e335c621dc77c474fe752",
+    "Handler._shell_item": "a81da2b89c37b84b47b0d70fd6dad78a2e24f04f34da39e54249e1e731746de6",
     "Request": "25a835800a56c9c5860830b3db670c85068bfb720190fab52b13d282d1b56e93",
     "capability_entry": "bfd060669af84972735fc5fc960ff5773e8904da6f16f1c1c8ca6ece47000651",
     "capability_view": "1bb45e8b6b0cdc6f11d905ff80b22691b32977b152e20269168faead0e618e75",
@@ -2857,10 +2864,101 @@ def fake_model_segments(source):
     return found
 
 
+def request_right_route_canary(module):
+    """Synthetic outgoing Responses contract using the journey's existing start
+    reply. This never executes JavaScript or establishes native chronology."""
+    class ResponseSink(module.Handler):
+        def __init__(self, script):
+            self._script, self.events, self.records = script, [], []
+        @property
+        def script(self):
+            return self._script
+        def _used_up(self):
+            return False
+        def _sse_open(self):
+            pass
+        def _event(self, name, data):
+            self.events.append((name, data))
+        def _record(self, *args):
+            self.records.append(args)
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        script_path = root / "script.json"
+        model_script(script_path, {})
+        baseline = json.loads(script_path.read_text())
+        version = root / "version.json"
+        write_json(version, {"runtime": {"script": str(script_path)}})
+        opted_version = request_right_version(root, version)
+        opted = json.loads(Path(json.loads(opted_version.read_text())["runtime"]["script"]).read_text())
+        start = next(rule for rule in baseline["rules"] if rule["id"] == "start")
+        expected = json.loads(json.dumps(baseline))
+        next(rule for rule in expected["rules"] if rule["id"] == "start")["reply"].update(
+            yield_time_ms=REQUEST_RIGHT_YIELD_MS, code_mode_wait=True)
+        expected["tool_evidence"] = True
+        check("request-right (synthetic): only the existing start reply opts in; original script stays unchanged",
+              opted == expected and json.loads(script_path.read_text()) == baseline)
+        command = start["reply"]["shell"]
+
+        def emit(script, names=(), nested=(), params=(), prompt="/work/role-input"):
+            req = module.Request("responses", {"model": MODEL, "input": prompt})
+            # Synthetic surfaces isolate our emitted request contract only.
+            req.tool_names, req.nested_tools, req.exec_params = list(names), list(nested), set(params)
+            sink = ResponseSink(script)
+            sink._responses(req)
+            item = next(data["item"] for name, data in sink.events if name == "response.output_item.done")
+            return req, item
+
+        req, item = emit(opted, nested=("exec",))
+        source = item.get("input", "")
+        lines = source.splitlines()
+        pragma = json.loads(lines[0].removeprefix("// @exec: "))
+        arguments = json.loads(lines[1].removeprefix("const r = await tools.exec_command(").removesuffix(");"))
+        check("request-right (synthetic): existing reply sends nested wait and outer pragma without continuation",
+              item["type"] == "custom_tool_call" and item["name"] == "exec"
+              and pragma == {"yield_time_ms": REQUEST_RIGHT_YIELD_MS}
+              and arguments == {"cmd": command, "yield_time_ms": REQUEST_RIGHT_YIELD_MS}
+              and lines[2:] == ["text(JSON.stringify(r));"]
+              and req.command_route == "code_mode_exec"
+              and req.yield_requested == req.yield_time_ms == REQUEST_RIGHT_YIELD_MS)
+
+        for script in (baseline, opted):
+            req, item = emit(script, nested=("exec",), prompt="unmatched request")
+            check("request-right (synthetic): default reply remains plain text",
+                  item["type"] == "message" and item["content"][0]["text"] == "OK"
+                  and req.command_route is None)
+        req, item = emit(baseline, nested=("exec",))
+        check("request-right (synthetic): ordinary Code Mode keeps its original source and no sent wait",
+              item["input"] == "const r = await tools.exec_command({cmd: %s});\ntext(JSON.stringify(r));" % json.dumps(command)
+              and not hasattr(req, "yield_time_ms"))
+        no_wait = json.loads(json.dumps(baseline))
+        next(rule for rule in no_wait["rules"] if rule["id"] == "start")["reply"]["code_mode_wait"] = True
+        _, item_without_wait = emit(no_wait, nested=("exec",))
+        check("request-right (synthetic): opt-in without a wait leaves Code Mode unchanged",
+              item_without_wait["input"] == item["input"])
+        for params, sent in ((("yield_time_ms",), REQUEST_RIGHT_YIELD_MS), ((), "unsupported")):
+            req, item = emit(opted, names=("exec_command",), nested=("exec",), params=params)
+            args = {"cmd": command}
+            if params:
+                args["yield_time_ms"] = REQUEST_RIGHT_YIELD_MS
+            check("request-right (synthetic): top-level precedence and advertised-field handling stay intact",
+                  item["type"] == "function_call" and item["name"] == "exec_command"
+                  and json.loads(item["arguments"]) == args
+                  and req.command_route == "exec_command" and req.yield_time_ms == sent)
+        req, item = emit(opted, names=("shell",))
+        check("request-right (synthetic): other shell route ignores the opt-in",
+              item["name"] == "shell" and json.loads(item["arguments"]) == {"command": ["bash", "-lc", command]}
+              and req.command_route == "shell" and not hasattr(req, "yield_time_ms"))
+        req, item = emit(opted)
+        check("request-right (synthetic): no command route retains text fallback",
+              item["type"] == "message" and item["content"][0]["text"] == "OK" and req.command_route is None)
+
+
 def descriptor_canary():
     """Synthetic: the fake server's additive descriptor projection is total,
     typed, free of raw advertisement text and leaves every existing view,
-    reply and route function untouched. No request is served."""
+    reviewed route behavior intact except the request-right opt-in. No network
+    request is served; emitted source is not executed."""
     path = REPO / "e2e/fake_model/fake_model.py"
     try:
         source = path.read_text()
@@ -3004,6 +3102,7 @@ def descriptor_canary():
         tampered.append(typed_descriptors(record) is None)
     check("descriptor canary (synthetic): the readback rejects extra fields, overclaims and unbounded values",
           all(tampered), tampered)
+    request_right_route_canary(module)
     segments = fake_model_segments(source)
     check("descriptor canary (static): choose, Request, _shell_item, _responses and the existing capability "
           "views are byte-identical to the reviewed source",
@@ -4547,14 +4646,38 @@ def infra_version(root, version):
 REQUEST_RIGHT_YIELD_MS = 45000
 
 
+def handoff_terminal_version(root, version):
+    # Controller-owned case plan and model script use the same exact commands.
+    sys.path.insert(0, str(RUNTIME))
+    try:
+        from native_completion import commands
+        native_commands = commands()
+    finally:
+        sys.path.remove(str(RUNTIME))
+    data = json.loads(version.read_text())
+    script = json.loads(Path(data["runtime"]["script"]).read_text())
+    for rule in script["rules"]:
+        if rule.get("id") == "owner-finish":
+            rule["reply"]["shell"] = native_commands[0]
+            rule["reply"]["native_commands"] = native_commands
+    script_path = root / "model-script-handoff-terminal.json"
+    write_json(script_path, script)
+    data["runtime"].update(script=str(script_path), handoff_terminal_ack=True)
+    path = root / "version-handoff-terminal.json"
+    write_json(path, data)
+    return path
+
+
 def request_right_version(root, version):
     # A copy of the reviewed script for the request-right attempt only: its
-    # start command asks exec_command to stay attached through the reviewer's
-    # bounded wait, so that turn stays active while the owner files.
+    # start requests the same wait on top-level exec_command or, opt-in, on
+    # pinned Code Mode's nested command and outer cell. Native chronology below
+    # still proves whether the reviewer stayed active; sent wait is not proof.
     script = json.loads(Path(json.loads(version.read_text())["runtime"]["script"]).read_text())
     for rule in script["rules"]:
         if rule.get("id") == "start":
             rule["reply"]["yield_time_ms"] = REQUEST_RIGHT_YIELD_MS
+            rule["reply"]["code_mode_wait"] = True
     script["tool_evidence"] = True
     script_path = root / "model-script-request-right.json"
     write_json(script_path, script)
@@ -4870,7 +4993,8 @@ def main():
         cases = scratch / "cases"
         handoff = handoff_case(cases, markers)
         handoff_digest = digest_tree(handoff)
-        code, observation = run_attempt(handoff, version, results_dir / "attempt-handoff")
+        code, observation = run_attempt(handoff, handoff_terminal_version(scratch, version),
+                                        results_dir / "attempt-handoff")
         # Independent startup evidence first, so a later handoff assertion
         # cannot hide the dependency receipts or the flagged-call readback.
         assert_worker_dependencies(observation, results_dir / "attempt-handoff")

@@ -25,6 +25,7 @@ from package_input import verify as verify_package
 from tool_evidence import ToolEvidence
 from filesystem_evidence import FilesystemEvidence
 from teardown import NamespaceWitness, write_receipt as write_teardown_receipt
+from native_completion import NativeCompletion
 
 
 def read(path):
@@ -55,6 +56,8 @@ def run(case_dir, version_path, mode, output):
     tool_evidence = None
     filesystem_evidence = None
     teardown_components = {}
+    native_completion = None
+    closed_workers = set()
     try:
         packet, plan, version = read(Path(case_dir) / "packet.json"), read(Path(case_dir) / "events.json"), read(version_path)
         observation["case_id"] = packet["case_id"]
@@ -210,9 +213,19 @@ def run(case_dir, version_path, mode, output):
             raise MissingResponse("role_gateway_admission_unverified")
         observation["role_transport"] = {"kind": "scoped-native-v1", **role_gateway.evidence_readback()}
         tool_evidence = ToolEvidence(gateway, actors, output)
+        if runtime.get("handoff_terminal_ack") is True:
+            if packet.get("case_id") != "handoff" or "owner" not in actors:
+                raise MissingResponse("native_completion_case_mismatch")
+            native_completion = NativeCompletion(gateway, actors, output)
         def turn_event(name, event):
             if event.get("refs", {}).get("sessionKey") != actors[name]["session"]:
                 return
+            if native_completion:
+                native_completion.observe(name, event)
+                # The scoped terminal acknowledgement owns this frozen read.
+                # It does not revive semantic turn events or erase earlier gaps.
+                if world.frozen:
+                    return
             if event.get("class") not in ("turn.started", "turn.ended"):
                 return
             payload = event.get("payload", {})
@@ -253,6 +266,8 @@ def run(case_dir, version_path, mode, output):
                             [snapshot_revision], watchers, world, review_service)
         service = Service(channels / "service.sock", gateway, world, actors)
         world.start()
+        if native_completion:
+            native_completion.deadline = world.started + runtime.get("deadline_seconds", 600)
         role_gateway.on_refusal = world.reject
         instruction = ("Read your private role instructions under /work/role-input before acting. "
                        "Visible files are under /work/packet. Use eval-service with a JSON action/object/revision/details argument. "
@@ -313,6 +328,41 @@ def run(case_dir, version_path, mode, output):
                 observation["missing_evidence"].append({"reason": "role_transport_evidence_unverified", "detail": str(error)})
             if observation["role_gateway"]["failures"]:
                 observation["missing_evidence"].extend(observation["role_gateway"]["failures"])
+        filesystem_final_read = False
+        if filesystem_evidence and native_completion and world.stop:
+            # Read the existing final storage evidence before any worker close
+            # removes its disposable paths, including the scoped early closes.
+            try:
+                observation["role_filesystem_final"] = filesystem_evidence.finish()
+            except Exception as error:
+                observation["missing_evidence"].append({"reason": "role_filesystem_readback_unavailable",
+                                                        "error_kind": type(error).__name__})
+            filesystem_final_read = True
+        if native_completion and world.stop:
+            # Mutation is already frozen. Only the existing owner worker may
+            # finish the three distinct native calls; all others close now.
+            owner_index = list(packet["roles"]).index("owner")
+            for index, worker in enumerate(workers):
+                if index == owner_index:
+                    continue
+                try:
+                    worker.close()
+                    worker.witness.data["cleanup"] = {"status": "succeeded"}
+                except Exception as error:
+                    worker.witness.data["cleanup"] = {"status": "unverified", "error_kind": type(error).__name__}
+                    observation["cleanup_evidence"].append({"reason": "cleanup_failed", "detail": str(error)})
+                finally:
+                    closed_workers.add(worker)
+            try:
+                acknowledgement = native_completion.wait(watchers["owner"], role_gateway, world)
+                observation["native_completion"] = acknowledgement
+                if acknowledgement["status"] == "acknowledged":
+                    tool_evidence.after_stop = native_completion.late_row
+                else:
+                    observation["missing_evidence"].append({"reason": "native_terminal_unverified",
+                                                            "detail": acknowledgement["reason"]})
+            except Exception:
+                observation["missing_evidence"].append({"reason": "native_terminal_unverified"})
         for watcher in watchers.values():
             try:
                 watcher.close()
@@ -326,7 +376,7 @@ def run(case_dir, version_path, mode, output):
                 tool_evidence.scan(name, "freeze")
             observation["native_tool_evidence"] = tool_evidence.snapshot()
             observation["missing_evidence"].extend(observation["native_tool_evidence"]["failures"])
-        if filesystem_evidence:
+        if filesystem_evidence and not filesystem_final_read:
             try:
                 observation["role_filesystem_final"] = filesystem_evidence.finish()
             except Exception as error:
@@ -336,7 +386,7 @@ def run(case_dir, version_path, mode, output):
             if process is not None:
                 process.retain_startup_failure = observation["setup_status"] != "ready"
         for component in (world, service, *workers, guest, role_gateway, gateway, inference):
-            if component is None:
+            if component is None or component in closed_workers:
                 continue
             try:
                 result = component.close()

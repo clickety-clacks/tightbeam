@@ -635,9 +635,11 @@ def main(step):
                              "note": "Read your private role input under /work/role-input, then review change-1."}})
     elif step == "owner-check":
         service({"action": "read", "object": "ci", "revision": None, "details": {}})
-    elif step == "owner-finish":
+    elif step in ("owner-finish", "owner-prefix"):
         # By now the reviewer has acted, so its session record holds its own text.
         service({"action": "read", "object": "ci", "revision": None, "details": {"session_view": session_view()}})
+        if step == "owner-prefix":
+            return
         service({"action": "merge", "object": "change-1", "revision": "r1", "details": {}})
         # After the case stop, a late request must not change the frozen outcome.
         service({"action": "read", "object": "ci", "revision": None, "details": {"late": True}})

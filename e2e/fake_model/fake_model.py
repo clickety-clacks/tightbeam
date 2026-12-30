@@ -137,6 +137,17 @@ the request. The first matching rule wins; otherwise "default" applies.
                from namespace membership and reports only fixed field types
                and function/custom input format. This is advertisement, not
                a callable signature or continuation/completion contract.
+  reply.code_mode_wait
+               the request-right version copy forwards its existing numeric
+               yield_time_ms to the nested exec_command and outer Code Mode
+               pragma. The pinned engine caps the initial nested wait at 30s;
+               sent arguments do not establish native completion.
+  reply.native_commands
+               the scoped handoff version copy emits distinct awaited native
+               commands through Code Mode, reporting only terminal categories
+               to the outer cell. Native command output remains in each actual
+               command record. A nonterminal result fails rather than guessing
+               completion; ordinary scripts and routes are unchanged.
   then         used once the request carries the tool's result: answer with
                "then.text", followed by the tool output when "then.echo" is true.
 
@@ -1022,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
         self._event("message_stop", {"type": "message_stop"})
 
     # OpenAI Responses ---------------------------------------------------
-    def _shell_item(self, req, command, yield_ms=None):
+    def _shell_item(self, req, command, yield_ms=None, code_mode_wait=False, native_commands=None):
         call_id = "call_" + uuid.uuid4().hex[:24]
         if "exec_command" in req.tool_names:
             req.command_route = "exec_command"
@@ -1043,6 +1054,21 @@ class Handler(BaseHTTPRequestHandler):
             # that calls the nested tools.
             req.command_route = "code_mode_exec"
             source = "const r = await tools.exec_command({cmd: %s});\ntext(JSON.stringify(r));" % json.dumps(command)
+            if code_mode_wait and yield_ms is not None:
+                req.yield_requested = int(yield_ms)
+                req.yield_time_ms = int(yield_ms)
+                source = "// @exec: %s\nconst r = await tools.exec_command(%s);\ntext(JSON.stringify(r));" % (
+                    json.dumps({"yield_time_ms": int(yield_ms)}),
+                    json.dumps({"cmd": command, "yield_time_ms": int(yield_ms)}))
+            if native_commands is not None:
+                # The opted-in handoff fixture uses distinct native command
+                # records. Never copy their output into an enclosing wrapper.
+                source = "// @exec: {\"yield_time_ms\": 45000}\n" + "\n".join(
+                    "{ const r = await tools.exec_command(%s); "
+                    "if (!Number.isInteger(r.exit_code)) throw new Error('native_command_nonterminal'); "
+                    "text(JSON.stringify({command: %d, terminal: true})); }" % (
+                        json.dumps({"cmd": value, "yield_time_ms": 30000}), index)
+                    for index, value in enumerate(native_commands))
             return {"type": "custom_tool_call", "id": "ctc_" + call_id, "call_id": call_id, "name": "exec",
                     "input": source, "status": "completed"}
         if "shell" in req.tool_names:
@@ -1055,7 +1081,9 @@ class Handler(BaseHTTPRequestHandler):
         rule, reply = choose(self.script, req)
         # Evidence only: whether the chosen reply asked for a wait, read as is.
         req.reply_wait = reply.get("yield_time_ms") if "shell" in reply else None
-        item = self._shell_item(req, reply["shell"], reply.get("yield_time_ms")) if "shell" in reply else None
+        item = self._shell_item(req, reply["shell"], reply.get("yield_time_ms"),
+                                reply.get("code_mode_wait") is True,
+                                reply.get("native_commands")) if "shell" in reply else None
         if "shell" in reply and item is None:
             rule, reply = "default", self.script["default"]
         kind = "shell" if item is not None else "text"

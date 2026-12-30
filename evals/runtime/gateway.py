@@ -49,8 +49,11 @@ class LocalGateway:
             threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
             threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
 
-    def http(self, method, path, body=None, authenticated=False):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30 if authenticated else 5)
+    def http(self, method, path, body=None, authenticated=False, timeout=None):
+        budget = 30 if authenticated else 5
+        if timeout is not None:
+            budget = min(budget, timeout)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=budget)
         try:
             headers = {"Content-Type": "application/json"}
             if authenticated:
