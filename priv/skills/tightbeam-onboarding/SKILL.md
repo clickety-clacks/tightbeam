@@ -84,7 +84,7 @@ user.md template:
     ## Why tightbeam
     (their goals and interests, in their words)
     ## How tightbeam serves them
-    (products/POs stood up, standing automations, what is active)
+    (agents and projects set up for them, standing automations, what is active)
     ## Environment
     (machines they have told us about; ssh comfort; single-machine? say so)
     ## Onboarding

@@ -3,8 +3,8 @@ name: tightbeam-law-minting
 description: The rules for designing tightbeam law and mechanisms — statutes, rails, substrate contracts. Use before minting or reviewing any of them.
 ---
 
-Working projection of wisdom.md rules 1-10 and 25 (the doctrine is
-canonical; cite by number there):
+Design rules for Tightbeam law and mechanisms. The number after each rule labels
+it; cite a rule by that number:
 
 Designing a rail:
 - Enforce only where BOTH condition and action leave rows; judgment-shaped norms stay

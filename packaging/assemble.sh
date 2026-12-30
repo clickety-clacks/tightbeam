@@ -67,7 +67,6 @@ fi
 catalog_digest=$("$OUT/release/bin/tightbeam_gateway" eval \
   'IO.puts(Tightbeam.KnownModels.install_release_asset!(System.get_env("TIGHTBEAM_KNOWN_MODELS_INPUT")))')
 printf 'Known-model catalog source=%s sha256=%s\n' "$catalog_source" "$catalog_digest"
-cp -R packaging/release-install "$OUT/release-install"
 sh packaging/stage-harklight-agent.sh "$OUT" "$OS" "$ARCH"
 
 # This identifies packages assembled from a checkout for setup. It carries

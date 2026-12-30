@@ -1,5 +1,6 @@
 defmodule Tightbeam.Harness do
-  @bundle_path Application.app_dir(:tightbeam, "priv/harness_bundle.json")
+  # Developer-only adding-a-harness checklist; read at compile time and not shipped.
+  @bundle_path Path.expand("harness/bundle.json", __DIR__)
   @external_resource @bundle_path
   @bundle @bundle_path |> File.read!() |> JSON.decode!()
   @registry_path Application.app_dir(:tightbeam, "priv/harness_registry.json")

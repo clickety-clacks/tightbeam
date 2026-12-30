@@ -18,16 +18,33 @@ section is the complete procedure.
    (runs the probe for real and writes nothing, so it can and does fail).
    Adapters are installed at the exact versions the gateway launches with,
    so a new satellite needs no `tightbeam update-clients` afterwards.
-1b. Cross-architecture satellites. The ceremony installs the CLI by
-   shipping its own running binary, gated on identical target triples: a
-   satellite whose OS/CPU differs from the control node SKIPS the CLI
-   step with a warning (the product fix is tracked separately; the warning's
-   "build for <target> and re-run" hint does not work from the control
-   node — re-running still ships the control node's binary). Build on the
-   satellite instead: copy the repo's cli/ source over (rsync), run
-   `cargo build --release` there (needs a Rust toolchain), install the
-   result at `<base-dir>/bin/tightbeam`, then re-run assimilate — every
-   other step is idempotent.
+1b. Cross-architecture satellites. The CLI step depends on the satellite's
+   OS/CPU (published release packages exist only for Linux x86-64 and macOS
+   on Apple silicon):
+   - Same OS/CPU as the control node: it ships the control node's own CLI.
+   - Linux x86-64 control node, macOS Apple-silicon satellite: it fetches
+     and verifies that release's published macOS CLI.
+   - Any other macOS satellite (an Intel Mac, or an Apple-silicon Mac from a
+     control node that is neither Linux x86-64 nor an Apple-silicon Mac):
+     the CLI step FAILS and assimilation stops. Installing a CLI by hand and
+     re-running does not clear it; the ceremony supplies no CLI for that
+     pairing.
+   - Any other mismatch: it SKIPS the CLI step with a warning and continues.
+     The warning's "build for <target> and re-run" hint does not work from
+     the control node: re-running still skips. Only a Linux x86-64 satellite
+     (for example from a macOS control node) has a published CLI to install
+     by hand; for any other satellite there is none.
+   To install it on a Linux x86-64 satellite, use the release the control
+   node runs (`tightbeam --version` gives its version; the `tag` in its
+   package's `release-provenance.json` names the exact release). From that
+   GitHub release, download `tightbeam-<version>-linux-x86_64-<commit>.tgz`
+   (`<commit>` is the first seven characters of the release's source commit)
+   and `SHA256SUMS`, check it with `sha256sum -c SHA256SUMS --ignore-missing`,
+   and extract it. From that same package, install `tightbeam/bin/tightbeam`
+   at `<base-dir>/bin/tightbeam` and `tightbeam/libexec/harklight-agent` at
+   `<base-dir>/libexec/harklight-agent`, both executable (the CLI runs the
+   Harklight Agent beside it). Then re-run assimilate — every other step is
+   idempotent.
 2. Credentials. Doctrine: every {org, host, harness} gets its OWN grant —
    the ceremony's ONBOARD step runs the harness's login on the satellite,
    which needs an interactive terminal. YOU do not have one: assimilate

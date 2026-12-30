@@ -10,7 +10,7 @@ defmodule Tightbeam.Harness.Support do
   # placement.ex `unreserved_env_name/1`, which a flat list cannot express.
   @reserved_overlay_env_vars ~w(PATH CLAUDE_CONFIG_DIR CODEX_HOME GH_CONFIG_DIR TIGHTBEAM_URL PI_CODING_AGENT_DIR PI_ACP_PI_COMMAND) ++
                                Tightbeam.ProductionIdentityEnv.exact()
-  @bundle_path Application.app_dir(:tightbeam, "priv/harness_bundle.json")
+  @bundle_path Path.expand("bundle.json", __DIR__)
   @external_resource @bundle_path
   @credential_live_timeout_ms @bundle_path
                               |> File.read!()

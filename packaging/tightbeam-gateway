@@ -33,10 +33,10 @@ REL="$DIR/release/bin/tightbeam_gateway"
 refuse() {
   # $1: one-line reason (the verb-specific lead-in)
   printf 'tightbeam-gateway: %s\n' "$1" >&2
-  printf '  Set TIGHTBEAM_BASE_DIR=<dir> for the instance you mean, or use\n' >&2
-  printf '  `systemctl stop tightbeam` for the managed gateway.\n' >&2
-  printf '  (The `restart` verb was removed: use `stop` then `start`, or\n' >&2
-  printf '  `systemctl restart tightbeam` for the managed gateway.)\n' >&2
+  printf '  Set TIGHTBEAM_BASE_DIR=<dir> for the instance you mean. A gateway run\n' >&2
+  printf '  by a service manager (such as systemd or launchd) is stopped there.\n' >&2
+  printf '  (The `restart` verb was removed: use `stop` then `start`, or restart\n' >&2
+  printf '  a service-managed gateway through its service manager.)\n' >&2
   exit 64
 }
 
@@ -176,7 +176,8 @@ case "$verb" in
     # production restart = `systemctl restart tightbeam`.
     printf 'tightbeam-gateway: the `restart` verb was removed.\n' >&2
     printf '  Isolated restart: run `stop` then `start`.\n' >&2
-    printf '  Production restart: `systemctl restart tightbeam`.\n' >&2
+    printf '  Service-managed gateway: restart it through its service manager,\n' >&2
+    printf '  for example `systemctl restart tightbeam` on a systemd host.\n' >&2
     exit 64
     ;;
   rpc | remote)

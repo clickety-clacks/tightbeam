@@ -1045,7 +1045,7 @@ pub struct AssimilateArgs {
     pub dry_run: bool,
 }
 
-const HARKLIGHT_MEMENTO_DEFINITION: &str = "A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.";
+const HARKLIGHT_MEMENTO_DEFINITION: &str = "A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a work item carries the work item's ID as a memento, so the agent can later find that Progress message by searching for the work item ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.";
 
 const HELP_TEMPLATE: &str = r#"tightbeam — coordinate with other agent sessions in this org.
 
