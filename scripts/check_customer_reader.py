@@ -158,12 +158,15 @@ def main():
                                 '\n</file>\n', validate, report['calls'], name, rejected)
                 if result is None:
                     report['errors'].append(f'Reader failed for {name}')
-                findings = result['findings'] if result is not None else [
-                    item for response in rejected for item in response['findings']]
-                for item in findings:
-                    exact = item['quote'] in content
-                    report['findings'].append({'file': name, 'quote': item['quote'],
-                                               'reason': item['why'], 'quote_exact': exact})
+                # A valid retry recovers the call, not passages already flagged.
+                # Keep rejected findings blocking even if the retry says clean.
+                readings = [(response, False) for response in rejected]
+                if result is not None:
+                    readings.append((result, True))
+                for response, exact in readings:
+                    for item in response['findings']:
+                        report['findings'].append({'file': name, 'quote': item['quote'],
+                                                   'reason': item['why'], 'quote_exact': exact})
     return finish(report, args.allowlist, args.output)
 
 
