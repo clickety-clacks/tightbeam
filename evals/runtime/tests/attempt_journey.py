@@ -2835,7 +2835,7 @@ def inventory_readback(out):
 
 FAKE_MODEL_SOURCE_SHA256 = {
     "Handler._responses": "8bbd6923e82a27136906b543650245df4e5e6a71098e335c621dc77c474fe752",
-    "Handler._shell_item": "a81da2b89c37b84b47b0d70fd6dad78a2e24f04f34da39e54249e1e731746de6",
+    "Handler._shell_item": "e46ff58405e097d018b3a3d6bf3e24ff3efed47de0950cdf3d124c5a0fd38367",
     "Request": "25a835800a56c9c5860830b3db670c85068bfb720190fab52b13d282d1b56e93",
     "capability_entry": "bfd060669af84972735fc5fc960ff5773e8904da6f16f1c1c8ca6ece47000651",
     "capability_view": "1bb45e8b6b0cdc6f11d905ff80b22691b32977b152e20269168faead0e618e75",
@@ -4684,6 +4684,7 @@ def request_right_version(root, version):
     data = json.loads(version.read_text())
     data["runtime"]["script"] = str(script_path)
     path = root / "version-request-right.json"
+    data["runtime"]["request_right_terminal"] = True
     path.write_text(json.dumps(data))
     return path
 
@@ -4945,6 +4946,171 @@ def assert_unsupported(code, observation, markers):
     assert_boundary(observation, "owner", markers, "owner")
 
 
+def native_completion_canary(scratch):
+    """Controller-side proof handling fixtures; never evidence of native execution."""
+    from copy import deepcopy
+    from types import SimpleNamespace
+    sys.path.insert(0, str(RUNTIME))
+    try:
+        from native_completion import NativeCompletion, commands
+        from tool_evidence import ToolEvidence
+    finally:
+        sys.path.remove(str(RUNTIME))
+    root = scratch / "native-completion-canary"
+    root.mkdir()
+    actors = {"owner": {"session": "fixture-owner"}}
+    digest = "a" * 64
+    claim = "eval-service-submission-diagnostic:" + json.dumps({
+        "phase": "intent", "stage": "progress_attest", "reason": "cli_failure",
+        "cli_refusal": {"request": digest, "status": 410,
+                        "code": "eval_boundary_closed", "operation": "cli.attest"}})
+    native = [{"id": "fixture-call-" + str(i), "sessionKey": "fixture-owner", "turnSeq": 1,
+               "seq": i + 1, "rawInput": {"command": command}, "rawOutput": "prefix",
+               "content": None, "truncated": [], "status": "completed",
+               "startedAt": i * 10, "endedAt": i * 10 + 1}
+              for i, command in enumerate(commands())]
+    native[1]["rawOutput"] = json.dumps({"disposition": "accepted", "sequence": 7})
+    native[2].update(status="failed", rawOutput="eval-service-infrastructure-failure:transport\n" + claim)
+    server = {"stop_sequence": 7, "requests": [{"request_digest": digest,
+              "listener_role": "owner", "credential_bound": True, "cli_version_matched": True,
+              "after_freeze": True, "method": "POST", "route": "dispatch", "status": 410,
+              "reason": "eval_boundary_closed", "response": "write_returned"}]}
+    world = SimpleNamespace(condition=threading.Condition(), stop={"sequence": 7},
+                            actions=[{"sequence": 7, "actor": "owner", "action": "merge",
+                                      "disposition": "accepted"}])
+
+    class Gateway:
+        owner = "fixture-user"
+        def __init__(self, values):
+            self.values, self.reads = values, []
+        def http(self, method, path, **kwargs):
+            self.reads.append((method, path, kwargs.get("authenticated")))
+            call = path.split("/tool-calls/")[-1].split("?")[0]
+            return {"schemaVersion": 1, "resource": "tool calls", "item": deepcopy(self.values[call])}
+
+    class Watch:
+        def until(self, predicate, seconds):
+            value = predicate()
+            if value is None:
+                raise TimeoutError()
+            return value
+
+    def probe(name, values=None, events=None, snapshot=None):
+        folder = root / name
+        folder.mkdir()
+        gateway = Gateway({original["id"]: row for original, row in zip(native, values if values is not None else native)})
+        observer = NativeCompletion(gateway, actors, folder)
+        observer.deadline = time.monotonic() + 5
+        if events is None:
+            events = [("owner", {"class": "tool_call.event_recorded", "refs": {
+                "sessionKey": "fixture-owner", "turnSeq": 1, "toolCallId": row["id"]}}) for row in native]
+        for actor, event in events:
+            observer.observe(actor, event)
+        result = observer.wait(Watch(), SimpleNamespace(correlation_snapshot=lambda: snapshot or server), world)
+        check("native completion fixture: " + name,
+              result.get("status") == ("acknowledged" if name == "exact" else "unverified"),
+              {"status": result.get("status"), "reason": result.get("reason")}, independent=True)
+        return observer, gateway
+
+    observer, gateway = probe("exact")
+    check("native completion reads only three authenticated individual committed-call details",
+          len(gateway.reads) == 3 and all(method == "GET" and auth and "/tool-calls/fixture-call-" in path
+                                        for method, path, auth in gateway.reads), independent=True)
+    for field, value in (("sessionKey", "other"), ("turnSeq", 2), ("id", "other"),
+                         ("rawInput", {"command": "echo wrapper"}), ("status", "running"),
+                         ("endedAt", None), ("truncated", [{"field": "rawOutput"}]),
+                         ("rawOutput", None), ("seq", 0), ("startedAt", 0)):
+        values = deepcopy(native)
+        values[2][field] = value
+        probe("bad-" + field, values)
+    values = deepcopy(native)
+    del values[2]["content"]
+    probe("absent-detail-field", values)
+    for name, actor, event_class, session in (
+            ("wrong-actor", "reviewer", "tool_call.event_recorded", "fixture-owner"),
+            ("wrong-session", "owner", "tool_call.event_recorded", "other"),
+            ("generic-turn", "owner", "turn.ended", "fixture-owner")):
+        probe(name, events=[(actor, {"class": event_class, "refs": {
+            "sessionKey": session, "turnSeq": 1, "toolCallId": row["id"]}}) for row in native])
+    probe("absent-events", events=[])
+    values = deepcopy(native)
+    values[1]["startedAt"], values[1]["endedAt"] = 0, 1
+    probe("reversed-time", values)
+    snapshot = deepcopy(server)
+    snapshot["requests"].append(deepcopy(snapshot["requests"][0]))
+    probe("ambiguous-refusal", snapshot=snapshot)
+    for field, value in (("credential_bound", False), ("after_freeze", False),
+                         ("request_digest", "b" * 64), ("status", 200), ("listener_role", "reviewer")):
+        snapshot = deepcopy(server)
+        snapshot["requests"][0][field] = value
+        probe("refusal-" + field, snapshot=snapshot)
+    for name, output in (("prefix-marker", "eval-service-infrastructure-failure:identity"),
+                         ("wrong-stop-receipt", json.dumps({"disposition": "accepted", "sequence": 8}))):
+        values = deepcopy(native)
+        values[0 if name == "prefix-marker" else 1]["rawOutput"] = output
+        probe(name, values)
+    for kind in ("import", "identity"):
+        values = deepcopy(native)
+        values[2]["rawOutput"] = values[2]["rawOutput"].replace(":transport", ":" + kind)
+        probe("late-" + kind, values)
+
+    # Exercise the real capture partition: exact full-row equality only, with
+    # ordinary private raw capture retained and earlier failures monotonic.
+    capture = ToolEvidence(gateway, actors, root)
+    capture._rows = lambda session: deepcopy(native)
+    capture.scan("owner", "before-ack")
+    prior = deepcopy(capture.failures)
+    capture.after_stop = deepcopy(observer.late_row)
+    capture.scan("owner", "after-ack")
+    saved = json.loads((root / capture.reads[-1]["evidence_ref"]).read_text())
+    check("exact late marker is retained ungraded without deleting prior failures",
+          saved == native and capture.outside_prefix and capture.failures == prior
+          and capture.outside_prefix[0]["scoring_eligible"] is False, independent=True)
+    changed = deepcopy(native)
+    changed[2]["rawOutput"] += "\nchanged"
+    capture._rows = lambda session: changed
+    capture.failures = []
+    capture.scan("owner", "changed-row")
+    check("changed late row remains a blocking helper marker", bool(capture.failures), independent=True)
+
+
+def assert_handoff_native_completion(observation, out):
+    acknowledgement = observation.get("native_completion", {})
+    calls = acknowledgement.get("calls", [])
+    check("handoff acknowledges three distinct terminal native calls with client receipt still unverified",
+          acknowledgement.get("status") == "acknowledged"
+          and acknowledgement.get("client_receipt") == "unverified"
+          and [call.get("phase") for call in calls] == ["prefix", "stop", "late_refusal"]
+          and len({call.get("tool_call_id") for call in calls}) == 3
+          and all(call.get("terminal") is True for call in calls),
+          {"status": acknowledgement.get("status"), "calls": len(calls)})
+    native = role_rows(observation, out, "owner")
+    by_id = {row.get("id"): row for row in native}
+    selected = [by_id.get(call.get("tool_call_id"), {}) for call in calls]
+    check("handoff prefix, merge and late refusal persist independently in native order",
+          len(selected) == 3 and all(row.get("endedAt") is not None for row in selected)
+          and all(selected[i].get("endedAt", math.inf) <= selected[i + 1].get("startedAt", -math.inf)
+                  for i in range(2)), {"matched": sum(bool(row) for row in selected)})
+    sys.path.insert(0, str(RUNTIME))
+    try:
+        from native_completion import commands, command_tokens
+        expected = [command_tokens(command) for command in commands()]
+    finally:
+        sys.path.remove(str(RUNTIME))
+    check("handoff uses the three agreed commands rather than copied wrapper output",
+          len(selected) == 3 and [command_tokens(row.get("rawInput")) for row in selected] == expected
+          and all(row.get("turnSeq") == acknowledgement.get("turn_seq") for row in selected),
+          {"native_rows": len(selected)})
+    evidence = observation.get("native_tool_evidence", {})
+    outside = evidence.get("outside_prefix", [])
+    late = selected[-1] if selected else {}
+    check("handoff keeps the exact late-row transport marker outside scoring",
+          len(outside) == 1 and outside[0].get("tool_call_id") == late.get("id")
+          and outside[0].get("scoring_eligible") is False
+          and any("eval-service-infrastructure-failure:transport" in line for line in output_lines(late)),
+          {"outside_rows": len(outside)})
+
+
 def main():
     global CURRENT_SETUP_GAP, PRODUCER, SEAM_DIR
     parser = argparse.ArgumentParser()
@@ -5003,6 +5169,7 @@ def main():
         flagged_rows_readback(observation, results_dir / "attempt-handoff")
         if SETUP_GAPS:
             assert_startup_retention(results_dir / "attempt-handoff")
+        native_completion_canary(scratch)
         diagnostics_canary(scratch)
         world_pending_stop_canary(scratch)
         world_ordering_canary(scratch)
@@ -5014,6 +5181,7 @@ def main():
         client_inventory_canary(scratch)
         check("handoff run-attempt exits 0", code == 0, code)
         assert_handoff(observation, results_dir / "attempt-handoff", handoff, handoff_digest, markers)
+        assert_handoff_native_completion(observation, results_dir / "attempt-handoff")
         assert_native_tool_rows(observation, results_dir / "attempt-handoff")
 
         reused = subprocess.run([sys.executable, str(RUNTIME / "run-attempt"), "--case", str(handoff),

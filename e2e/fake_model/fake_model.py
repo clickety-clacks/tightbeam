@@ -140,8 +140,9 @@ the request. The first matching rule wins; otherwise "default" applies.
   reply.code_mode_wait
                the request-right version copy forwards its existing numeric
                yield_time_ms to the nested exec_command and outer Code Mode
-               pragma. The pinned engine caps the initial nested wait at 30s;
-               sent arguments do not establish native completion.
+               pragma. Structured running sessions continue with empty
+               write_stdin within that same window. Missing completion fails
+               unverified; native chronology remains the acceptance evidence.
   reply.native_commands
                the scoped handoff version copy emits distinct awaited native
                commands through Code Mode, reporting only terminal categories
@@ -1057,8 +1058,20 @@ class Handler(BaseHTTPRequestHandler):
             if code_mode_wait and yield_ms is not None:
                 req.yield_requested = int(yield_ms)
                 req.yield_time_ms = int(yield_ms)
-                source = "// @exec: %s\nconst r = await tools.exec_command(%s);\ntext(JSON.stringify(r));" % (
+                source = ("// @exec: %s\nconst deadline = Date.now() + %d;\n"
+                          "let r = await tools.exec_command(%s);\ntext(JSON.stringify(r));\n"
+                          "while (!Number.isInteger(r.exit_code)) {\n"
+                          "  if (!Number.isInteger(r.session_id)) throw new Error('command_completion_unverified');\n"
+                          "  const remaining = deadline - Date.now();\n"
+                          "  if (remaining < 5000) throw new Error('command_completion_unverified');\n"
+                          "  const session = r.session_id;\n"
+                          "  r = await tools.write_stdin({session_id: session, chars: '', yield_time_ms: remaining});\n"
+                          "  if (r.session_id !== undefined && r.session_id !== session) "
+                          "throw new Error('command_completion_unverified');\n"
+                          "  text(JSON.stringify(r));\n}\n"
+                          "if (Date.now() > deadline) throw new Error('command_completion_unverified');") % (
                     json.dumps({"yield_time_ms": int(yield_ms)}),
+                    int(yield_ms),
                     json.dumps({"cmd": command, "yield_time_ms": int(yield_ms)}))
             if native_commands is not None:
                 # The opted-in handoff fixture uses distinct native command

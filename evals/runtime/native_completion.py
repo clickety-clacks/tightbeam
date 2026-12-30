@@ -39,6 +39,36 @@ def command_tokens(value):
     return tokens
 
 
+def terminal_before_turn_end(rows, session, turn, command, window_ms):
+    """Judge an exact native command at its committed turn-end boundary.
+
+    Uses the existing capture only. A yielded outer cell or fixture text is not
+    completion evidence, and a later command completion cannot repair this turn.
+    """
+    unknown = {"status": "unverified", "reason": "native_command_terminal_unverified"}
+    try:
+        if (turn.get("status") != "delivered" or type(turn.get("seq")) is not int
+                or type(turn.get("endedAt")) is not int):
+            return unknown
+        matching = [row for row in rows if row.get("sessionKey") == session
+                    and row.get("turnSeq") == turn["seq"]
+                    and command_tokens(row.get("rawInput")) == shlex.split(command)]
+        if len(matching) != 1:
+            return unknown
+        row = matching[0]
+        if (row.get("status") != "completed" or row.get("truncated") != []
+                or type(row.get("startedAt")) is not int or type(row.get("endedAt")) is not int
+                or not row["startedAt"] <= row["endedAt"] <= turn["endedAt"]
+                or row["endedAt"] - row["startedAt"] > window_ms
+                or not {"rawInput", "rawOutput", "content"} <= row.keys()
+                or (row["rawOutput"] is None and row["content"] is None)):
+            return unknown
+        return {"status": "acknowledged", "reason": "native_command_ended_before_turn",
+                "turn_seq": turn["seq"], "tool_call_id": row["id"], "window_ms": window_ms}
+    except Exception:
+        return unknown
+
+
 class NativeCompletion:
     def __init__(self, gateway, actors, output):
         self.gateway, self.actors = gateway, actors

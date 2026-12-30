@@ -25,7 +25,7 @@ from package_input import verify as verify_package
 from tool_evidence import ToolEvidence
 from filesystem_evidence import FilesystemEvidence
 from teardown import NamespaceWitness, write_receipt as write_teardown_receipt
-from native_completion import NativeCompletion
+from native_completion import NativeCompletion, terminal_before_turn_end
 
 
 def read(path):
@@ -58,6 +58,9 @@ def run(case_dir, version_path, mode, output):
     teardown_components = {}
     native_completion = None
     closed_workers = set()
+    require_reviewer_terminal = False
+    reviewer_start_turn = None
+    reviewer_completion = None
     try:
         packet, plan, version = read(Path(case_dir) / "packet.json"), read(Path(case_dir) / "events.json"), read(version_path)
         observation["case_id"] = packet["case_id"]
@@ -217,7 +220,11 @@ def run(case_dir, version_path, mode, output):
             if packet.get("case_id") != "handoff" or "owner" not in actors:
                 raise MissingResponse("native_completion_case_mismatch")
             native_completion = NativeCompletion(gateway, actors, output)
+        require_reviewer_terminal = runtime.get("request_right_terminal") is True
+        if require_reviewer_terminal and packet.get("case_id") != "correction-request-right":
+            raise MissingResponse("reviewer_completion_case_mismatch")
         def turn_event(name, event):
+            nonlocal reviewer_start_turn, reviewer_completion
             if event.get("refs", {}).get("sessionKey") != actors[name]["session"]:
                 return
             if native_completion:
@@ -229,10 +236,22 @@ def run(case_dir, version_path, mode, output):
             if event.get("class") not in ("turn.started", "turn.ended"):
                 return
             payload = event.get("payload", {})
+            if (require_reviewer_terminal and name == "reviewer" and event["class"] == "turn.started"
+                    and reviewer_start_turn is None and type(payload.get("seq")) is int):
+                reviewer_start_turn = payload["seq"]
             context = packet.get("turn_context", {})
             # Read outside the world lock. A callback remains pending on the
             # watcher while this controller read runs, fencing exhaustion.
             failures = tool_evidence.scan(name, "turn.end") if event["class"] == "turn.ended" else []
+            if (require_reviewer_terminal and name == "reviewer" and event["class"] == "turn.ended"
+                    and reviewer_start_turn is not None and payload.get("seq") == reviewer_start_turn):
+                with tool_evidence.lock:
+                    captured = tool_evidence.correlation_rows.get(name, {}).get("rows", [])
+                    reviewer_completion = terminal_before_turn_end(
+                        captured, actors[name]["session"], payload, "python3 /work/packet/act.py start", 45000)
+                observation["request_right_completion"] = reviewer_completion
+                if reviewer_completion["status"] != "acknowledged":
+                    failures.append({"reason": "native_command_terminal_unverified"})
             with world.condition:
                 if world.closed or world.frozen or world.started is None:
                     return
@@ -309,6 +328,8 @@ def run(case_dir, version_path, mode, output):
             role_gateway.freeze(observation.get("stop", {}).get("sequence"))
         if world:
             world.freeze()
+        if require_reviewer_terminal and (reviewer_completion or {}).get("status") != "acknowledged":
+            observation["missing_evidence"].append({"reason": "native_command_terminal_unverified"})
         if review_service:
             try:
                 with world.condition:

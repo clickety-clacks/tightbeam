@@ -493,11 +493,21 @@ neither cleanup nor capture assessment.
 
 The request-right script copy alone sets `code_mode_wait`: its existing
 45-second wait argument is sent to both the nested command and outer Code Mode
-cell. Other routes retain their previous behavior. The pinned engine caps the
-initial nested wait at 30 seconds; this change does not add continuation for a
-returned running session. Sent arguments are not completion evidence. The
-native hidden-read, refused-correction, turn-end, delivery, accepted-effect and
-held-state assertions remain the acceptance criteria.
+cell. Other routes retain their previous behavior. If the pinned engine's
+30-second initial wait returns a structured running session, empty `write_stdin`
+calls continue that same session within the remaining 45-second window. No
+characters, sleep or delivery delay are added. The pinned empty-wait minimum is
+five seconds; less remaining time, a missing or changed session ID, or expired
+completion fails unverified. No outer cell ID is inferred from display text.
+
+The same request-right copy enables `request_right_terminal`. At the reviewer's
+first committed turn end, the controller checks the existing native capture:
+exact session, turn and start command; a single completed, untruncated native
+row; completion before that turn ended and within the existing window. No extra
+native scan is added. Missing or later completion records a gap and cannot be
+repaired by a later read. Thus an outer cell yielding without completion cannot
+be credited from the scripted final text. Native hidden-read, refused-correction,
+turn-end, delivery, accepted-effect and held-state assertions remain unchanged.
 
 The scripted handoff version alone opts into `handoff_terminal_ack`. It runs
 the pre-stop read, direct merge helper and direct late-read helper as distinct
