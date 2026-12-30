@@ -122,6 +122,11 @@ def check(args, root, report, env, room):
 
     def help_for(command):
         if command not in helps:
+            if command in {'help', 'version'}:
+                # These aliases are described in the top-level help footer;
+                # they have no separate command-help entry.
+                helps[command] = helps.get('')
+                return helps[command]
             result = subprocess.run([cli, *(['help', command] if command else ['--help'])],
                                     cwd=room, env=env, text=True, capture_output=True)
             helps[command] = result.stdout if result.returncode == 0 else None
@@ -134,7 +139,8 @@ def check(args, root, report, env, room):
     global_flags = set(FLAGS.findall(top.split('COMMANDS:')[0])) | {'--help', '--version'}
     # Read every command entry in the packaged CLI's help as shipped text too.
     for command in re.findall(r'^  ([a-z][a-z0-9-]*)(?:\s|$)', top, re.M):
-        help_for(command)
+        if command != 'tightbeam':
+            help_for(command)
     material = list(texts(root, report['skipped_files'])) + [('bin/tightbeam --help', top)] + [
         (f'bin/tightbeam {command} --help', value) for command, value in helps.items()
         if command and value]
@@ -154,6 +160,8 @@ def check(args, root, report, env, room):
                 # A command is a literal/code invocation or a known CLI name;
                 # merely saying what the product "can" do is not an invocation.
                 prefix = line[:match.start()].rstrip()
+                if prefix.rfind('<') > prefix.rfind('>'):
+                    continue  # The mention is inside one placeholder token.
                 literal = prefix.endswith('`') or not prefix or prefix == 'exec'
                 help_text = help_for(command)
                 if help_text is None and not literal:
@@ -193,6 +201,9 @@ def check(args, root, report, env, room):
                 if placeholder(value, line) or '\\' in value:
                     continue
                 host = urlsplit(value).hostname
+                if host and any(host == domain or host.endswith('.' + domain)
+                                for domain in ('example.org', 'example.com', 'example.net')):
+                    continue  # Reserved documentation domains are placeholder tokens.
                 local = host == 'localhost'
                 try:
                     local = local or ipaddress.ip_address(host).is_loopback

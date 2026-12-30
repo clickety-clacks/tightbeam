@@ -28,7 +28,7 @@ On a new executive, a missed turn, or watcher downtime, reconcile directly with 
      --memento "uncle-enzo/github-issue=$issue_link"
    ```
 
-   Set `issue_link` to compact JSON such as `{"id":12345,"url":"https://github.com/example/widget/issues/42"}`. Read the returned item using `work-item-get`. Initialize its body with `work-item-update <id> --body <text>` only if missing, before handoff. Preserve the original request and constraints in the reporter's words. For a long original, record the full text using `artifact-record` and reference it in the body. Keep that original and local decisions when applying later changes.
+   Set `issue_link` to compact JSON such as `{"id":12345,"url":"https://github.com/<owner>/<repository>/issues/<number>"}`. Read the returned item using `work-item-get`. Initialize its body with `work-item-update <id> --body <text>` only if missing, before handoff. Preserve the original request and constraints in the reporter's words. For a long original, record the full text using `artifact-record` and reference it in the body. Keep that original and local decisions when applying later changes.
 
 2. For open work without a delivery owner, choose a deliverator and use `work-item-handoff --work-item <id> --delivery-owner <session> --brief <text>`. Include the original ask, repository procedures and comment authority, and any pending changes or questions. For an item reopened without an open owner assignment, hand it back to the current owner or an available replacement. After an uncertain handoff, read the owner and open assignments before retrying. An owner with its open coordination assignment establishes that handoff committed. A transfer can already have selected a different owner by the time you read the item.
 
