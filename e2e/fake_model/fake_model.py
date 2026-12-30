@@ -87,6 +87,10 @@ A rule matches when its "when.text" occurs in the latest user-authored text of
 the request. The first matching rule wins; otherwise "default" applies.
 
   reply.text   answer with that text.
+  reply.barrier
+               Responses only: {"entered": path, "release": path}. Create the
+               entered marker, then withhold the response until the test creates
+               the release file. Paths belong to the disposable sandbox.
   reply.slow   with reply.text: take that many seconds, streaming the text a
                line at a time (a turn long enough to cancel, interrupt or
                overlap). A plain JSON reply waits, then answers.
@@ -1092,6 +1096,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _responses(self, req):
         rule, reply = choose(self.script, req)
+        if "barrier" in reply:
+            barrier = reply["barrier"]
+            with open(barrier["entered"], "w") as entered:
+                entered.write("entered\n")
+            while not os.path.exists(barrier["release"]):
+                time.sleep(0.05)
         # Evidence only: whether the chosen reply asked for a wait, read as is.
         req.reply_wait = reply.get("yield_time_ms") if "shell" in reply else None
         item = self._shell_item(req, reply["shell"], reply.get("yield_time_ms"),

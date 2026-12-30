@@ -72,6 +72,8 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
     helper = get_in(created, ["stream", "sessionKey"]) || created["sessionKey"]
     assert status in [200, 201] and is_binary(helper)
     gate = Path.join(ctx.sandbox.dir, "release-normal-success")
+    entered = Path.join(ctx.sandbox.dir, "normal-success-entered")
+    on_exit(fn -> File.write(gate, "release") end)
 
     # Keep a healthy turn in flight before the route is held. Releasing it
     # exercises normal-turn recovery, rather than the scheduled probe path.
@@ -80,8 +82,10 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
         %{
           "id" => "normal restoration",
           "when" => %{"text" => "restore normally"},
-          "reply" => %{"shell" => "while [ ! -f '#{gate}' ]; do sleep 1; done"},
-          "then" => %{"text" => "RESTORED"}
+          "reply" => %{
+            "text" => "RESTORED",
+            "barrier" => %{"entered" => entered, "release" => gate}
+          }
         }
         | @usage_limit["rules"]
       ],
@@ -91,12 +95,20 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
     {:ok, client, healthy_id} = SimClient.post(ctx.client, helper, "restore normally")
     ctx = %{ctx | client: client}
 
-    assert await_query(ctx, """
-           SELECT seq FROM turns WHERE sessionKey='#{helper}' AND status='running'
-           """) != []
+    assert Tightbeam.E2E.Accounts.await(fn -> File.exists?(entered) end),
+           "the helper did not enter the model response barrier"
+
+    assert %{"status" => "running"} =
+             Substrate.turn_for_client_message(ctx.base_dir, healthy_id)
+
     {:ok, client, _original_id} = SimClient.post(ctx.client, ctx.main_key, "use it up")
     ctx = %{ctx | client: client}
     assert await_hold(ctx, "open", 60_000) == "open"
+    refute File.exists?(gate)
+
+    assert %{"status" => "running"} =
+             Substrate.turn_for_client_message(ctx.base_dir, healthy_id)
+
     File.touch!(gate)
 
     assert {:ok, %{"status" => "delivered"}} =
