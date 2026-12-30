@@ -32,9 +32,10 @@ class NonBlankReader(Exception):
     pass
 
 
-def reader(command, prompt, validate, errors, label):
+def reader(command, prompt, validate, errors, label, rejected=None):
     # One retry: a provider failure is evidence of a failed call, never a clean read.
     for attempt in range(1, 3):
+        value = None
         try:
             with tempfile.TemporaryDirectory(prefix='customer-reader-') as room:
                 env = {key: value for key, value in os.environ.items() if not key.startswith(
@@ -53,8 +54,16 @@ def reader(command, prompt, validate, errors, label):
                     call['recovered'] = True
             return value
         except (OSError, ValueError, TypeError, KeyError) as error:
-            errors.append({'file': label, 'attempt': attempt, 'error': str(error),
-                           'recovered': False})
+            call = {'file': label, 'attempt': attempt, 'error': str(error), 'recovered': False}
+            if rejected is not None and isinstance(value, dict):
+                try:
+                    validate_findings(value)
+                except (ValueError, TypeError, KeyError):
+                    pass
+                else:
+                    call['findings'] = value['findings']
+                    rejected.append(value)
+            errors.append(call)
             print(f'{label}: reader attempt {attempt} failed: {error}', flush=True)
     return None
 
@@ -96,6 +105,8 @@ def main():
                       source_commit=args.source_commit or source_commit(root))
 
         def blank(value):
+            if not isinstance(value, dict):
+                raise ValueError('Blankness response must be a JSON object')
             if value.get('tools') != [] or value.get('known_terms') != []:
                 raise NonBlankReader('Reader is not blank: tools or private organization knowledge present')
 
@@ -135,18 +146,24 @@ def main():
             for name, content in material:
                 print(f'Reading {name}', flush=True)
                 report['files_read'].append(name)
+                rejected = []
+
+                def validate(value):
+                    validate_findings(value)
+                    if any(item['quote'] not in content for item in value['findings']):
+                        raise ValueError('Reader quote is not an exact passage; response retained')
+
                 result = reader(command, context + QUESTION + '\nFile path in the package: ' + name +
                                 '\n<file>\n' + content +
-                                '\n</file>\n', validate_findings, report['calls'], name)
+                                '\n</file>\n', validate, report['calls'], name, rejected)
                 if result is None:
                     report['errors'].append(f'Reader failed for {name}')
-                    continue
-                for item in result['findings']:
+                findings = result['findings'] if result is not None else [
+                    item for response in rejected for item in response['findings']]
+                for item in findings:
                     exact = item['quote'] in content
                     report['findings'].append({'file': name, 'quote': item['quote'],
                                                'reason': item['why'], 'quote_exact': exact})
-                    if not exact:
-                        report['errors'].append(f'Reader quote is not exact in {name}; finding retained')
     return finish(report, args.allowlist, args.output)
 
 

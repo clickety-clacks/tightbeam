@@ -45,6 +45,8 @@ of the privately supplied terms. The product inputs are only the public
 README, the package file list, and one shipped text file at a time. A failed
 reader call is reported and retried; two failed attempts leave the report
 blocked. Findings contain the file, exact passage and reason.
+An inexact quote is retried too. Rejected findings remain in the failed-call
+evidence; if no exact response is obtained, they remain blocking findings.
 
 `--reader-command 'command arguments'` (or `CUSTOMER_READER_COMMAND`) selects
 another reader that accepts a prompt on stdin and emits the same JSON. Its
