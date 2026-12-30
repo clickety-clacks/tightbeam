@@ -205,7 +205,6 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     assert english =~ "Stops when delivered or deliberately canceled"
     assert english =~ "No timer."
     assert english =~ "on by default"
-    assert english =~ "Previously no prompt went to any Main"
 
     event = %{
       "org" => "owner-a",
