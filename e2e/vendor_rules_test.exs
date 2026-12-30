@@ -202,6 +202,9 @@ defmodule Tightbeam.E2E.VendorRulesTest do
     ctx = journey_ctx(context, fn _ -> [{"TIGHTBEAM_SUBTREE_RULES", "true"}] end)
     {ctx, rows} = walk(ctx, ["J0"])
     lead = session!(ctx, "lead", "codex")
+    worker = session!(ctx, "worker", "codex")
+    cli!(ctx, ["session-reparent", "--session", worker, "--parent", lead, "--key", "worker-under-lead"])
+    outsider = session!(ctx, "outsider", "codex")
 
     before = assign!(ctx, lead, "Before the rule")
     complete!(ctx, lead, before)
@@ -209,6 +212,10 @@ defmodule Tightbeam.E2E.VendorRulesTest do
     set_rule!(ctx, lead, "code", "Code waits for the freeze to end.")
     code = assign!(ctx, lead, "Code")
     refused!(ctx, lead, code, "Code waits for the freeze to end.")
+    under = assign!(ctx, worker, "Code under the lead")
+    refused!(ctx, worker, under, "Code waits for the freeze to end.")
+    outside = assign!(ctx, outsider, "Code outside the subtree")
+    complete!(ctx, outsider, outside)
     evidence = assign!(ctx, lead, "Evidence", "evidence")
     complete!(ctx, lead, evidence)
 
