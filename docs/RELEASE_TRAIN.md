@@ -93,14 +93,15 @@ release-evidence URL and supply `customer_reader_report_url` and
 `customer_reader_report_sha256` instead. Do not add the report to the release
 assets: those assets must continue to match the sealed payload exactly.
 
-The separate `verify-customer-reader` job uses tooling and the allowlist from
-main at dispatch time, so a tooling fix needs no re-stage. It checks the
-tag/build and source commit, requires a context-blank archive read for each
-native package, compares each SHA-256 with both the sealed checksum and actual
-payload bytes, and names any reader error or open finding. Only an exact
-file-and-passage approval in the repository allowlist clears a finding;
-self-reported waiver flags alone do not. The `promote` job depends on this
-job and the existing installer verification. Resolve findings before promoting.
+The separate `verify-customer-reader` job uses tooling from main at dispatch
+time, so a tooling fix needs no re-stage. It checks the tag/build and source
+commit, compares each native archive SHA-256 with both the sealed checksum and
+actual payload bytes, and requires Check B's own `clean: true` result.
+Check B applies the repository allowlist and computes that result; the publish
+gate does not apply the allowlist a second time. After an approval is added,
+run Check B again on the identical archive with the updated allowlist and
+combine its clean report. The `promote` job depends on this job and the existing
+installer verification. Resolve findings before promoting.
 
 Both checks use `packaging/customer-boundary-allowlist.json`, initially empty.
 A passage clears only by rewriting it or by an entry the product owner

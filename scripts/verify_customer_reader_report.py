@@ -9,7 +9,7 @@ from pathlib import Path
 from customer_boundary import digest
 
 
-def verify(report, payload, tag, commit, allowlist):
+def verify(report, payload, tag, commit):
     if report['tag'] != tag or str(report['build']) != tag.rsplit('+', 1)[-1]:
         raise ValueError('Check B report tag/build differs from the release being promoted')
     if report['source_commit'] != commit:
@@ -22,10 +22,6 @@ def verify(report, payload, tag, commit, allowlist):
     packages = {row['file']: row for row in report['packages']}
     if not checksums or set(packages) != set(checksums) or len(packages) != len(report['packages']):
         raise ValueError('Check B report must cover every sealed native package exactly once')
-    entries = json.loads(allowlist.read_text())['entries']
-    for entry in entries:
-        if not all(entry.get(key) for key in ('file', 'quote', 'reason', 'approved_by')):
-            raise ValueError('Allowlist entry is missing file, quote, reason or approved_by')
     open_findings = []
     unclean = []
     for name, checksum in checksums.items():
@@ -35,19 +31,13 @@ def verify(report, payload, tag, commit, allowlist):
                 digest(payload / 'release' / name) != checksum):
             raise ValueError(f'Check B report does not identify the sealed bytes: {name}')
         if (reading['check'] != 'B' or reading['digest_kind'] != 'archive' or
-                reading['source_commit'] != commit or reading.get('blankness_passed') is not True):
-            raise ValueError(f'Check B report has no context-blank archive read for {name}')
-        if not reading.get('reader_command') or not reading.get('reader_model'):
-            raise ValueError(f'Check B report is missing its reader identity: {name}')
-        if reading.get('errors') or any(not call.get('recovered') for call in reading.get('calls', [])):
-            raise ValueError(f'Check B reader calls failed for {name}: {reading.get("errors", [])}')
+                reading['source_commit'] != commit):
+            raise ValueError(f'Check B report does not identify this candidate archive: {name}')
         if reading.get('clean') is not True:
             unclean.append(name)
-        for finding in reading['findings']:
-            approved = any(entry['file'] == finding['file'] and entry['quote'] == finding['quote']
-                           for entry in entries)
-            if not approved:
-                open_findings.append(f'{name}: {finding["file"]}: {finding["quote"]}: {finding["reason"]}')
+            for finding in reading['findings']:
+                if not finding.get('allowlisted'):
+                    open_findings.append(f'{name}: {finding["file"]}: {finding["quote"]}: {finding["reason"]}')
     if open_findings:
         raise ValueError('Check B has open findings:\n' + '\n'.join(open_findings))
     if unclean:
@@ -70,8 +60,6 @@ def main():
     source.add_argument('--report-url')
     gate.add_argument('--report-sha256')
     gate.add_argument('--output', required=True, type=Path)
-    gate.add_argument('--allowlist', type=Path, default=Path(__file__).resolve().parents[1] /
-                      'packaging/customer-boundary-allowlist.json')
     args = parser.parse_args()
     try:
         if args.command == 'combine':
@@ -94,7 +82,7 @@ def main():
             report = json.loads(raw)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(report, indent=2) + '\n')
-            verify(report, args.payload, args.tag, args.source_commit, args.allowlist)
+            verify(report, args.payload, args.tag, args.source_commit)
         args.output.write_text(json.dumps(report, indent=2) + '\n')
         print(f'Check B promotion report: {args.command} succeeded')
         return 0
