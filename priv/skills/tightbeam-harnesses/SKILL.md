@@ -133,7 +133,7 @@ The full support table is in `harness-support.md`.
   adapter reports that a prompt could not start because its unused
   conversation disappeared, Tightbeam replaces it and retries the same
   prompt. See
-  `docs/provider-accounts.md`.
+  [docs/provider-accounts.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/provider-accounts.md).
 - Steer current turn: only Codex steers (codex-acp 2.18.0, codex `turn/steer`
   with the running turn as `expectedTurnId`). Each running adapter reports
   support from its own `initialize` reply through `live_steering/1`. Claude
@@ -142,7 +142,7 @@ The full support table is in `harness-support.md`.
   pi-acp 0.0.36 can answer `injected` for a message pi delivers with the next
   prompt. OpenCode `DIV-STEER-OPENCODE-NO-ACCEPTANCE`; Cursor
   `DIV-STEER-CURSOR-NO-EVIDENCE`; Antigravity documents no acceptance reply.
-  See `docs/steer-current-turn.md`.
+  See [docs/steer-current-turn.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/steer-current-turn.md).
 - CAP-021 archetype sandbox: with `TIGHTBEAM_ARCHETYPE_SANDBOX` on (off by
   default), an archetype's `[sandbox]` runs its agents in an operating system
   sandbox on Linux and macOS hosts. Every adapter declares what its
@@ -152,7 +152,7 @@ The full support table is in `harness-support.md`.
   conversations on the same account are hidden. Codex, Antigravity, Cursor and OpenCode
   agents start a fresh conversation when they enter or leave a sandbox. Do not
   rely on sandboxed Cursor agents, or sandboxed Antigravity on Google's live
-  model, until you have checked them on your installation. See `docs/SANDBOX.md`.
+  model, until you have checked them on your installation. See [docs/SANDBOX.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/SANDBOX.md).
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 

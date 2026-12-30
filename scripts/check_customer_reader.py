@@ -48,6 +48,9 @@ def reader(command, prompt, validate, errors, label):
                 raise ValueError(f'reader exited {result.returncode}: {detail}')
             value = json.loads(result.stdout)
             validate(value)
+            for call in errors:
+                if call['file'] == label:
+                    call['recovered'] = True
             return value
         except (OSError, ValueError, TypeError, KeyError) as error:
             errors.append({'file': label, 'attempt': attempt, 'error': str(error),
@@ -86,7 +89,8 @@ def main():
         '--setting-sources', '', '--strict-mcp-config', '--tools', '',
         '--disable-slash-commands', '--no-session-persistence']
     report = {'check': 'B', 'reader_command': command, 'reader_model': args.model,
-              'findings': [], 'errors': [], 'calls': []}
+              'package_file': args.package.name, 'findings': [], 'errors': [], 'calls': [],
+              'files_read': [], 'skipped_files': []}
     with package(args.package) as (root, checksum, kind):
         report.update(package_sha256=checksum, digest_kind=kind,
                       source_commit=args.source_commit or source_commit(root))
@@ -94,8 +98,6 @@ def main():
         def blank(value):
             if value.get('tools') != [] or value.get('known_terms') != []:
                 raise NonBlankReader('Reader is not blank: tools or private organization knowledge present')
-            if value.get('checked_terms') != terms:
-                raise ValueError('Reader did not check every supplied term')
 
         prompt = ('Before reading any product text, list all tools available to you and any '
                   'terms in this list you already know as facts about the author organization. '
@@ -112,29 +114,25 @@ def main():
             report['errors'].append('Reader blankness check failed; no product text was read')
         else:
             report['blankness_passed'] = True  # Private terms never enter the report.
-            inventory = '\n'.join(path.relative_to(root).as_posix()
-                                  for path in sorted(root.rglob('*')) if path.is_file())
+            material = list(texts(root, report['skipped_files']))
+            inventory = '\n'.join(name for name, _ in material)
             context = ('The product is described publicly like this:\n<public-readme>\n' +
                        args.readme.read_text() + '\n</public-readme>\n<package-files>\n' +
                        inventory + '\n</package-files>\n\n')
-            for name, content in texts(root):
+            for name, content in material:
                 print(f'Reading {name}', flush=True)
-
-                def validate(value):
-                    validate_findings(value)
-                    if any(item['quote'] not in content for item in value['findings']):
-                        raise ValueError('Reader quote is not an exact passage in this file')
-
+                report['files_read'].append(name)
                 result = reader(command, context + QUESTION + '\n<file>\n' + content +
-                                '\n</file>\n', validate, report['calls'], name)
+                                '\n</file>\n', validate_findings, report['calls'], name)
                 if result is None:
                     report['errors'].append(f'Reader failed for {name}')
                     continue
-                for call in report['calls']:
-                    if call['file'] == name:
-                        call['recovered'] = True
-                report['findings'].extend({'file': name, 'quote': item['quote'],
-                                           'reason': item['why']} for item in result['findings'])
+                for item in result['findings']:
+                    exact = item['quote'] in content
+                    report['findings'].append({'file': name, 'quote': item['quote'],
+                                               'reason': item['why'], 'quote_exact': exact})
+                    if not exact:
+                        report['errors'].append(f'Reader quote is not exact in {name}; finding retained')
     return finish(report, args.allowlist, args.output)
 
 

@@ -147,7 +147,7 @@ Use `--browser link` for a remote or headless agent. The person signs in,
 checks the name and selects Connect. Preserve existing named/default settings
 and existing-server trust. Apply gateway configuration and stop/start changes
 only with the installation owner's approval. See Connecting Harklight in
-`docs/AGENTS-AND-SETTINGS.md` for the named account and reconnect steps.
+[docs/AGENTS-AND-SETTINGS.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/AGENTS-AND-SETTINGS.md) for the named account and reconnect steps.
 
 `tightbeam harklight-agent <args>` runs the Harklight Agent bundled with this
 Tightbeam, for example to connect an account with `setup`. Without

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Check A: resolve customer-facing references against a built release package."""
 import argparse
+import ast
+import ipaddress
 import json
 import os
 import re
 import subprocess
 import tempfile
 import urllib.request
+from urllib.parse import urlsplit
 from pathlib import Path
 
 from customer_boundary import finish, package, source_commit, texts
@@ -14,7 +17,7 @@ from customer_boundary import finish, package, source_commit, texts
 RECORD = re.compile(r'\b(?:wi|asg|att|art|dr|s)_[0-9a-f]{8}(?:-[0-9a-f-]{27,})?\b')
 FLAGS = re.compile(r'(?<![\w-])--[a-z][a-z0-9-]*')
 COMMAND = re.compile(r'(?<![\w/-])tightbeam\s+([a-z][a-z0-9-]*)([^\n`]*|$)')
-URL = re.compile(r'https?://[^\s<>`"\)\]]+')
+URL = re.compile(r'''https?://[^\s<>`"'\)\]]+''')
 INCLUDE = re.compile(r'#include\s+"([^"]+)"')
 PATH = re.compile(r'`((?:~/|/|\./|\.\./|priv/|docs/|skills/|guidance/|kungfu/)[^`\n]+)`')
 LINK = re.compile(r'\[[^\]]*\]\(([^\s)]+)\)')
@@ -23,8 +26,35 @@ PROSE_NAME = re.compile(r'\b(archetype|role|bundle|skill|rule)\s+[`"]([a-z][\w.:
 
 
 def placeholder(value, line=''):
-    return ('<' in value or '>' in value or '${' in value or '$' in value or
-            bool(re.search(r'\b(?:example|placeholder|e\.g\.)\b', line, re.I)))
+    # Examples can contain real leaks. Exempt only a placeholder token itself.
+    return bool(re.search(r'<[^>]*>|\$\{[^}]+\}|\{[^}]+\}|\$[A-Za-z_][A-Za-z_0-9]*', value))
+
+
+def reference_lines(name, content):
+    """Source strings are code, not prose links or command invocations.
+
+    Human comments and Python docstrings are still customer text. Literal shell
+    invocations are checked as commands. All bytes are scanned for record IDs.
+    """
+    suffix = Path(name).suffix
+    source = content.startswith('#!') or suffix in {'.py', '.sh', '.cjs', '.js'}
+    if suffix in {'.json', '.app', '.rel', '.config', '.args'}:
+        return []
+    if not source:
+        return content.splitlines()
+    lines = [line.lstrip()[1:].strip() for line in content.splitlines()
+             if line.lstrip().startswith('#') and not line.startswith('#!')]
+    if 'python' in content.splitlines()[0] or suffix == '.py':
+        try:
+            tree = ast.parse(content)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    lines.extend((ast.get_docstring(node) or '').splitlines())
+        except SyntaxError:
+            pass
+    lines.extend(line for line in content.splitlines()
+                 if re.match(r'^\s*(?:exec\s+)?tightbeam\s+', line))
+    return lines
 
 
 def installed_inventory(root, env, room):
@@ -92,7 +122,7 @@ def check(args, root, report, env, room):
 
     def help_for(command):
         if command not in helps:
-            result = subprocess.run([cli, *([command] if command else []), '--help'],
+            result = subprocess.run([cli, *(['help', command] if command else ['--help'])],
                                     cwd=room, env=env, text=True, capture_output=True)
             helps[command] = result.stdout if result.returncode == 0 else None
         return helps[command]
@@ -105,7 +135,7 @@ def check(args, root, report, env, room):
     # Read every command entry in the packaged CLI's help as shipped text too.
     for command in re.findall(r'^  ([a-z][a-z0-9-]*)(?:\s|$)', top, re.M):
         help_for(command)
-    material = list(texts(root)) + [('bin/tightbeam --help', top)] + [
+    material = list(texts(root, report['skipped_files'])) + [('bin/tightbeam --help', top)] + [
         (f'bin/tightbeam {command} --help', value) for command, value in helps.items()
         if command and value]
     report['files_read'] = [name for name, _ in material]
@@ -114,21 +144,32 @@ def check(args, root, report, env, room):
         source = root / name
         for line in content.splitlines():
             for match in RECORD.finditer(line):
-                if not placeholder(match.group(), line):
-                    finding(name, match.group(), 'Internal record identifier in shipped text')
+                finding(name, match.group(), 'Internal record identifier in shipped text')
+        for line in reference_lines(name, content):
+            command_spans = []
             for match in COMMAND.finditer(line):
                 command, tail = match.groups()
                 if placeholder(command, line):
                     continue
+                # A command is a literal/code invocation or a known CLI name;
+                # merely saying what the product "can" do is not an invocation.
+                prefix = line[:match.start()].rstrip()
+                literal = prefix.endswith('`') or not prefix or prefix == 'exec'
                 help_text = help_for(command)
+                if help_text is None and not literal:
+                    continue
+                command_spans.append(match.group())
                 if help_text is None:
                     finding(name, match.group(), f'Command {command} is absent from packaged CLI help')
                 else:
                     for flag in FLAGS.findall(tail):
-                        if flag not in help_text and flag not in global_flags:
+                        if flag not in set(FLAGS.findall(help_text)) and flag not in global_flags:
                             finding(name, match.group(), f'Flag {flag} is absent from packaged CLI help for {command}')
-            for match in [*NAME.finditer(line), *PROSE_NAME.finditer(line)]:
+            flag_names = [match for span in command_spans for match in NAME.finditer(span)]
+            for match in [*flag_names, *PROSE_NAME.finditer(line)]:
                 kind, value = match.groups()
+                if kind == 'role' and any(span.startswith('tightbeam transcript') for span in command_spans):
+                    continue  # Transcript message roles are filters, not organization offices.
                 if not placeholder(value, line) and value not in names[kind]:
                     finding(name, match.group(), f'{kind} {value} does not resolve after blank install/learn')
             paths = INCLUDE.findall(line) + PATH.findall(line) + [
@@ -137,6 +178,9 @@ def check(args, root, report, env, room):
                 value = value.split('#')[0]
                 if not value or placeholder(value, line):
                     continue
+                if value.startswith('/') and (('?' in value) or
+                        ('/' not in value[1:] and not Path(value).suffix) or ' ' in value):
+                    continue  # Slash commands and HTTP routes are not file paths.
                 candidates = [source.parent / value, root / value]
                 # Identity includes and runtime paths may be relative to an installed tree.
                 suffix = value.removeprefix('~/.tightbeam/').removeprefix('./')
@@ -146,7 +190,17 @@ def check(args, root, report, env, room):
                     finding(name, value, 'File path/include does not resolve in the package or blank installation')
             for value in URL.findall(line):
                 value = value.rstrip('.,;:')
-                if placeholder(value, line):
+                if placeholder(value, line) or '\\' in value:
+                    continue
+                host = urlsplit(value).hostname
+                local = host == 'localhost'
+                try:
+                    local = local or ipaddress.ip_address(host).is_loopback
+                except ValueError:
+                    pass
+                if local:
+                    report['runtime_references'].append({'file': name, 'quote': value,
+                        'reason': 'Loopback service address, not a public-web link'})
                     continue
                 if value not in urls:
                     try:
@@ -170,7 +224,7 @@ def main():
     parser.add_argument('--allowlist', type=Path, default=Path(__file__).resolve().parents[1] /
                         'packaging/customer-boundary-allowlist.json')
     args = parser.parse_args()
-    report = {'check': 'A', 'findings': [], 'errors': []}
+    report = {'check': 'A', 'findings': [], 'errors': [], 'skipped_files': [], 'runtime_references': []}
     with package(args.package) as (root, checksum, kind), tempfile.TemporaryDirectory(
             prefix='customer-reference-') as directory:
         room = Path(directory)

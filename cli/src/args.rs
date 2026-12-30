@@ -1087,6 +1087,11 @@ IDS:
   When several rows match, the command is refused with the matching ids.
 
 COMMANDS:
+  watch-updates
+      Run the packaged updates sentinel until its stdin closes. The gateway
+      supplies TIGHTBEAM_BASE_DIR, TIGHTBEAM_AS_PROCESS,
+      TIGHTBEAM_RUNNING_VERSION and TIGHTBEAM_UPDATE_FEED_URL. It reports a
+      newer release to the gateway and never installs it.
   gateway-version
       Read the selected gateway's version, build, sha, protocolVersion, and
       advertised features as JSON. Fields absent from the gateway reply are
@@ -1156,7 +1161,7 @@ COMMANDS:
       omitted. The class orders and marks messages in the batch. A scheduled
       time controls when the wake becomes eligible for delivery.
       Immediate:
-        tightbeam wake --role owner --prompt "check the next step" --as coder
+        tightbeam wake --role <role> --prompt "check the next step" --as <callerRole>
       Immediate with an assignment reference:
         tightbeam wake --session agent:recipient:example --assignment <assignmentId> \
           --prompt "review is ready"

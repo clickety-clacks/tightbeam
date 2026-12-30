@@ -1,4 +1,5 @@
-# The date the agent guidance (shipped skills, the operating manual, seeded and
+2026-12-30
+# 2026-12-30: Resolved installed guidance links through public documentation and documented the packaged updates sentinel.
 # kungfu guidance) was last updated for a change in agent-facing behavior.
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.

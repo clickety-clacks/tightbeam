@@ -476,5 +476,5 @@ package and executable target, and staged version/hash before atomic promotion,
 then reads back installed version/build. A missing exact-tag target archive or
 an untagged cross-target source build fails explicitly. Current or newer builds
 of the same version are kept. Check every host outcome; a gateway upgrade alone
-does not prove satellites were upgraded. See `docs/UPGRADE.md` for target naming
+does not prove satellites were upgraded. See [docs/UPGRADE.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/UPGRADE.md) for target naming
 and published-asset availability.

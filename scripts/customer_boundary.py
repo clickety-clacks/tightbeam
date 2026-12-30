@@ -37,7 +37,7 @@ def package(path):
             yield Path(directory) / 'tightbeam', digest(path), 'archive'
 
 
-def texts(root):
+def texts(root, skipped=None):
     """Read product text from the package inventory, including new directories.
 
     Exclude the bundled VM and third-party libraries. Product files are selected
@@ -47,15 +47,27 @@ def texts(root):
         if not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
+        if 'THIRD_PARTY_NOTICES' in path.name:
+            if skipped is not None:
+                skipped.append({'file': relative, 'reason': 'Third-party dependency license notices'})
+            continue
         if relative.startswith('release/erts-'):
+            if skipped is not None:
+                skipped.append({'file': relative, 'reason': 'Bundled virtual machine, not product text'})
             continue
         if relative.startswith('release/lib/') and not relative.startswith('release/lib/tightbeam-'):
+            if skipped is not None:
+                skipped.append({'file': relative, 'reason': 'Third-party runtime library'})
             continue
         try:
             value = path.read_text(encoding='utf-8')
             if '\0' not in value:
                 yield relative, value
+            elif skipped is not None:
+                skipped.append({'file': relative, 'reason': 'Binary file (NUL bytes)'})
         except UnicodeError:
+            if skipped is not None:
+                skipped.append({'file': relative, 'reason': 'Not UTF-8 text'})
             continue
 
 
