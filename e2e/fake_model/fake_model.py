@@ -108,6 +108,47 @@ the request. The first matching rule wins; otherwise "default" applies.
   reply.background
                with reply.shell and true, have Claude run it as a background
                task. Codex leaves any long command running by itself.
+  reply.yield_time_ms
+               optional, Responses exec_command only: sent as the call's
+               yield_time_ms when the client advertises that parameter, so a
+               long scripted command keeps its turn; logged as the applied
+               value, or "unsupported" when not advertised. Other clients and
+               shell forms ignore it.
+  tool_evidence
+               top-level script flag, true to log on each Responses request a
+               typed summary: whether exec_command and write_stdin are
+               advertised, whether each takes yield_time_ms, that parameter's
+               numeric schema bounds, and the requested and sent wait. It
+               also logs the command route the reply used (exec_command,
+               code-mode exec, shell, or none) and the category of the
+               latest tool result in the request (running session, exited
+               with a code, or other). It adds separate typed capability
+               views of the top-level tools and of the tools a code-mode
+               client lists in additional_tools input items, each for the
+               fixed names exec, exec_command, write_stdin and wait only:
+               present, whether it takes yield_time_ms, and finite numeric
+               bounds. A malformed, conflicting or unrecognized structure is
+               "unknown", never absence. It also logs the route a scripted
+               wait was requested on and, when the User-Agent carries an
+               allowlisted Codex product token, that client-reported
+               version. No schema text, other tool names, headers, outputs
+               or session handles are logged.
+               An additive descriptors view keeps collection origin separate
+               from namespace membership and reports only fixed field types
+               and function/custom input format. This is advertisement, not
+               a callable signature or continuation/completion contract.
+  reply.code_mode_wait
+               the request-right version copy forwards its existing numeric
+               yield_time_ms to the nested exec_command and outer Code Mode
+               pragma. Structured running sessions continue with empty
+               write_stdin within that same window. Missing completion fails
+               unverified; native chronology remains the acceptance evidence.
+  reply.native_commands
+               the scoped handoff version copy emits distinct awaited native
+               commands through Code Mode, reporting only terminal categories
+               to the outer cell. Native command output remains in each actual
+               command record. A nonterminal result fails rather than guessing
+               completion; ordinary scripts and routes are unchanged.
   then         used once the request carries the tool's result: answer with
                "then.text", followed by the tool output when "then.echo" is true.
 
@@ -129,7 +170,9 @@ names, the rule applied, the reply kind and the probes found.
 import argparse
 import base64
 import json
+import math
 import os
+import re
 import sys
 import time
 import uuid
@@ -225,6 +268,320 @@ def pieces(reply):
 AGY_NOTICE = "The following is a <SYSTEM_MESSAGE> not actually sent by the user."
 
 
+def tool_evidence(tools):
+    """Typed summary of the command tools a Responses client advertises.
+
+    Only presence of exec_command and write_stdin, whether each takes
+    yield_time_ms, and that parameter's numeric schema bounds. A malformed or
+    missing tool list or parameter schema is "unknown". No schema text,
+    descriptions, outputs or session handles.
+    """
+    if not isinstance(tools, list):
+        return {name: {"present": "unknown", "yield_time_ms": "unknown"} for name in ("exec_command", "write_stdin")}
+    summary = {}
+    for name in ("exec_command", "write_stdin"):
+        tool = next((t for t in tools if isinstance(t, dict) and t.get("name") == name), None)
+        if tool is None:
+            summary[name] = {"present": False, "yield_time_ms": False}
+            continue
+        params = tool.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        if not isinstance(props, dict):
+            summary[name] = {"present": True, "yield_time_ms": "unknown"}
+            continue
+        param = props.get("yield_time_ms")
+        entry = {"present": True, "yield_time_ms": True if isinstance(param, dict)
+                 else False if param is None else "unknown"}
+        if isinstance(param, dict):
+            entry["bounds"] = {key: param[key] for key in ("minimum", "maximum", "exclusiveMinimum",
+                                                         "exclusiveMaximum", "default")
+                               if isinstance(param.get(key), (int, float)) and not isinstance(param.get(key), bool)}
+        summary[name] = entry
+    return summary
+
+
+# Typed capability views for the opt-in evidence. Only these names are
+# reported; any other tool is counted, never named.
+CAPABILITY_TOOLS = ("exec", "exec_command", "write_stdin", "wait")
+BOUND_KEYS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "default")
+CLIENT_TOKEN = re.compile(r"^(codex_cli_rs|codex_exec)/(\d{1,4}\.\d{1,4}\.\d{1,4})(?=[\s;(]|$)")
+
+
+def finite_number(value):
+    """A JSON number that is finite and exactly representable; never raises."""
+    if type(value) is int:
+        return -(1 << 53) <= value <= 1 << 53
+    return type(value) is float and math.isfinite(value)
+
+
+def capability_entry(tool):
+    params = tool.get("parameters")
+    props = params.get("properties") if isinstance(params, dict) else None
+    if not isinstance(props, dict):
+        return {"present": True, "yield_time_ms": "unknown"}
+    if "yield_time_ms" not in props:
+        return {"present": True, "yield_time_ms": False}
+    param = props["yield_time_ms"]
+    # Only a plain numeric schema is an advertisement; anything else is unknown.
+    if not isinstance(param, dict) or param.get("type") not in ("integer", "number"):
+        return {"present": True, "yield_time_ms": "unknown"}
+    return {"present": True, "yield_time_ms": True,
+            "bounds": {key: param[key] for key in BOUND_KEYS if finite_number(param.get(key))}}
+
+
+def capability_view(tools, surface):
+    """One collection's fixed-allowlist view. Absence is reported only for a
+    well-formed collection with no unrecognized entry; identical repeats
+    count once and differing ones are conflicting, so unknown."""
+    if surface == "malformed":
+        return {"surface": surface, "tools": {name: {"present": "unknown"} for name in CAPABILITY_TOOLS},
+                "other": 0, "unrecognized": 0}
+    named, other, unrecognized = {}, 0, 0
+    for tool in tools:
+        name = tool.get("name") if isinstance(tool, dict) else None
+        if isinstance(name, str) and name in CAPABILITY_TOOLS:
+            try:
+                named.setdefault(name, set()).add(json.dumps(tool, sort_keys=True))
+            except (TypeError, ValueError):
+                named.setdefault(name, set()).update(("", "unencodable"))
+        elif isinstance(name, str) or (isinstance(tool, dict) and name is None and isinstance(tool.get("type"), str)):
+            other += 1
+        else:
+            unrecognized += 1
+    view = {}
+    for name in CAPABILITY_TOOLS:
+        found = named.get(name)
+        if found and len(found) > 1:
+            view[name] = {"present": "unknown", "reason": "conflicting"}
+        elif found:
+            view[name] = capability_entry(json.loads(next(iter(found))))
+        else:
+            view[name] = {"present": "unknown" if unrecognized else False}
+    return {"surface": surface, "tools": view, "other": other, "unrecognized": unrecognized}
+
+
+def total(view):
+    """Diagnostics never raise: any failure is a malformed, all-unknown view."""
+    def guarded(body):
+        try:
+            return view(body)
+        except Exception:
+            return capability_view([], "malformed")
+    return guarded
+
+
+@total
+def top_level_capability(body):
+    tools = body.get("tools")
+    if tools is None:
+        return capability_view([], "absent")
+    return capability_view(tools, "present") if isinstance(tools, list) else capability_view([], "malformed")
+
+
+@total
+def nested_capability(body):
+    """The tools a code-mode client lists in additional_tools input items."""
+    items = body.get("input")
+    groups = [item for item in items if isinstance(item, dict) and item.get("type") == "additional_tools"] \
+        if isinstance(items, list) else []
+    if not groups:
+        return capability_view([], "absent")
+    tools = []
+    for group in groups:
+        listed = group.get("tools")
+        if not isinstance(listed, list):
+            return capability_view([], "malformed")
+        for tool in listed:
+            inner = tool.get("tools") if isinstance(tool, dict) else None
+            if inner is None:
+                tools.append(tool)
+            elif isinstance(inner, list):
+                tools.extend(inner)
+            else:
+                return capability_view([], "malformed")
+    return capability_view(tools, "present")
+
+
+def client_reported(user_agent):
+    """Only an anchored allowlisted Codex product token; client-reported,
+    not an identification of the packaged client."""
+    try:
+        match = CLIENT_TOKEN.match(user_agent) if isinstance(user_agent, str) else None
+        return {"product": match.group(1), "version": match.group(2), "source": "client_reported"} if match else None
+    except Exception:
+        return None
+
+
+DESCRIPTOR_FIELDS = ("cmd", "code", "input", "cell_id", "session_id", "chars", "yield_time_ms")
+DESCRIPTOR_TYPES = ("string", "integer", "number", "object", "array", "boolean")
+
+
+def unknown_descriptor(present="unknown", status="unknown"):
+    return {"present": present, "descriptor_kind": "unknown", "input_format": "unknown",
+            "parameters_status": status,
+            "fields": {name: {"present": "unknown", "required": "unknown",
+                              "declared_type": "unknown"} for name in DESCRIPTOR_FIELDS},
+            "yield_bounds": {}}
+
+
+def command_descriptor(tool):
+    """Advertisement syntax only. Never interprets grammar or tool outputs."""
+    result = unknown_descriptor(True)
+    kind = tool.get("type")
+    if kind not in ("function", "custom"):
+        return result
+    result["descriptor_kind"] = kind
+    if kind == "custom":
+        form = tool.get("format")
+        if isinstance(form, dict) and form.get("type") in ("text", "grammar"):
+            result["input_format"] = form["type"]
+        # Custom input is not a JSON parameter declaration. Missing properties
+        # therefore say nothing about the callable's parameter support.
+        return result
+    if "parameters" not in tool:
+        result["parameters_status"] = "absent"
+        return result
+    params = tool["parameters"]
+    if not isinstance(params, dict) or params.get("type") != "object":
+        result["parameters_status"] = "malformed"
+        return result
+    props = params.get("properties")
+    required = params.get("required", [])
+    if (not isinstance(props, dict) or not isinstance(required, list)
+            or not all(isinstance(name, str) for name in required)):
+        result["parameters_status"] = "malformed"
+        return result
+    result.update(input_format="json_schema", parameters_status="recognized")
+    for name in DESCRIPTOR_FIELDS:
+        field = props.get(name)
+        declared = field.get("type") if isinstance(field, dict) else None
+        result["fields"][name] = {"present": name in props, "required": name in required,
+                                  "declared_type": declared if declared in DESCRIPTOR_TYPES else "unknown"}
+    numeric = props.get("yield_time_ms")
+    if isinstance(numeric, dict) and numeric.get("type") in ("integer", "number"):
+        result["yield_bounds"] = {key: numeric[key] for key in BOUND_KEYS if finite_number(numeric.get(key))}
+    return result
+
+
+def descriptor_collection(tools, surface):
+    """Keep collection origin and namespace membership separate. Only fixed
+    names and fixed schema fields leave this function; repeats are compared
+    in memory, never retained as raw descriptors."""
+    groups = {name: {"named": {}, "other": 0, "unrecognized": 0}
+              for name in ("direct", "namespace_members")}
+
+    def add(tool, group):
+        name = tool.get("name") if isinstance(tool, dict) else None
+        if isinstance(name, str) and name in CAPABILITY_TOOLS:
+            group["named"].setdefault(name, []).append(tool)
+        elif isinstance(name, str):
+            group["other"] += 1
+        else:
+            group["unrecognized"] += 1
+
+    if surface == "present":
+        for tool in tools:
+            if isinstance(tool, dict) and tool.get("type") == "namespace":
+                members = tool.get("tools")
+                if isinstance(members, list):
+                    for member in members:
+                        add(member, groups["namespace_members"])
+                else:
+                    groups["namespace_members"]["unrecognized"] += 1
+            else:
+                add(tool, groups["direct"])
+                if isinstance(tool, dict) and "tools" in tool:
+                    groups["namespace_members"]["unrecognized"] += 1
+    result = {"surface": surface}
+    for nesting, group in groups.items():
+        view = {}
+        for name in CAPABILITY_TOOLS:
+            matches = group["named"].get(name, [])
+            if surface == "malformed":
+                view[name] = unknown_descriptor(status="malformed")
+            elif matches:
+                encoded = {json.dumps(tool, sort_keys=True, allow_nan=False) for tool in matches}
+                view[name] = (command_descriptor(matches[0]) if len(encoded) == 1
+                              else unknown_descriptor(status="conflicting"))
+            else:
+                # Unrecognized namespace containers could contain a fixed name.
+                uncertain = group["unrecognized"] or groups["namespace_members"]["unrecognized"]
+                view[name] = unknown_descriptor("unknown" if uncertain else False)
+        result[nesting] = {"tools": view, "other": group["other"], "unrecognized": group["unrecognized"]}
+    return result
+
+
+def project_command_descriptors(body):
+    """Total, additive opt-in diagnostics; no callability or completion claim."""
+    def project(origin):
+        try:
+            if origin == "top_level":
+                listed = body.get("tools")
+                return descriptor_collection(listed if isinstance(listed, list) else [],
+                    "absent" if listed is None else "present" if isinstance(listed, list) else "malformed")
+            items = body.get("input")
+            if not isinstance(items, list):
+                return descriptor_collection([], "absent" if items is None else "malformed")
+            groups = [item for item in items if isinstance(item, dict) and item.get("type") == "additional_tools"]
+            if not groups:
+                return descriptor_collection([], "absent")
+            if any(not isinstance(item.get("tools"), list) for item in groups):
+                return descriptor_collection([], "malformed")
+            return descriptor_collection([tool for item in groups for tool in item["tools"]], "present")
+        except Exception:
+            return descriptor_collection([], "malformed")
+    return {"schema_version": 1, "diagnostic_only": True, "scoring_eligible": False,
+            "top_level": project("top_level"), "additional_tools": project("additional_tools")}
+
+
+def requested_wait_route(req, reply_wait):
+    """The route the reply took when its script asked for a wait. Reads the
+    reply's own field only; nothing is converted, sent or changed."""
+    try:
+        return req.command_route if reply_wait is not None else None
+    except Exception:
+        return None
+
+
+# The exec_command result framing: header lines before an "Output:" line
+# within the first twelve. Only an anchored header line counts, and only
+# when that delimiter is present; anything else, including the command's
+# own output, is "other".
+RUNNING_SESSION = re.compile(r"Process running with session ID \d{1,12}")
+EXITED = re.compile(r"Process exited with code (-?\d{1,3})")
+
+
+def result_category(req):
+    """The latest tool result's kind only: a still-running session, an exit
+    code in -255..255, or other. No output text or session handle is kept,
+    and nothing here raises."""
+    try:
+        if not req.tool_results:
+            return None
+        header, framed = [], False
+        for line in str(req.tool_results[-1]).splitlines()[:12]:
+            if line.strip() == "Output:":
+                framed = True
+                break
+            header.append(line.strip())
+        category = "other"
+        if not framed:
+            # Without the "Output:" delimiter nothing is known to be framing,
+            # so no line is read as an exit or session.
+            header = []
+        for line in header:
+            if RUNNING_SESSION.fullmatch(line):
+                category = "running_session"
+                break
+            match = EXITED.fullmatch(line)
+            if match and -255 <= int(match.group(1)) <= 255:
+                category = f"exited:{int(match.group(1))}"
+                break
+        return {"item": req.last_result_kind, "category": category}
+    except Exception:
+        return {"item": None, "category": "other"}
+
+
 class Request:
     """What a reply decision needs from one request, for either API."""
 
@@ -233,6 +590,8 @@ class Request:
         self.body = body
         self.model = body.get("model")
         self.nested_tools = []
+        self.command_route = None
+        self.last_result_kind = None
         getattr(self, "_" + api)(body)
 
     def _anthropic(self, body):
@@ -264,14 +623,25 @@ class Request:
             kind = item.get("type")
             if kind in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
                 results.append(stringify(item.get("output")))
+                self.last_result_kind = kind
             elif item.get("role") == "user" and kind in (None, "message"):
                 user_texts.append(text_of(item.get("content")))
                 results = []
+                self.last_result_kind = None
         # Tightbeam and codex add context messages as user items (for example
         # <environment_context>); the latest user item is the prompt.
         self.user_text = user_texts[-1] if user_texts else ""
         self.tool_results = results
-        self.tool_names = [t.get("name") or t.get("type") for t in body.get("tools") or []]
+        # A malformed tool collection or entry is skipped here, so the opted-in
+        # evidence logger can still report it as unknown.
+        tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+        self.tool_names = [t.get("name") or t.get("type") for t in tools if isinstance(t, dict)]
+        # Parameters the client advertises for exec_command, so an optional
+        # argument is sent only when the packaged tool supports it.
+        self.exec_params = {name for t in tools if isinstance(t, dict)
+                            and t.get("name") == "exec_command" and isinstance(t.get("parameters"), dict)
+                            and isinstance(t["parameters"].get("properties"), dict)
+                            for name in t["parameters"]["properties"]}
         for item in items:
             if isinstance(item, dict) and item.get("type") == "additional_tools":
                 for tool in item.get("tools") or []:
@@ -390,6 +760,26 @@ class Handler(BaseHTTPRequestHandler):
                 rec.update(service_tier=req.body["service_tier"])
         if rule is not None:
             rec.update(rule=rule, reply=reply_kind)
+        if req is not None and getattr(req, "yield_time_ms", None) is not None:
+            rec.update(yield_time_ms=req.yield_time_ms)
+        if req is not None and api == "responses" and self.script.get("tool_evidence") is True:
+            # Computed only for a script that opts in.
+            try:
+                descriptors = project_command_descriptors(req.body)
+            except Exception:
+                # Even an observer implementation failure cannot change the
+                # pre-existing log fields or the selected reply.
+                descriptors = None
+            rec.update(tool_evidence={**tool_evidence(req.body.get("tools")), "yield_requested": getattr(req, "yield_requested", None),
+                                      "yield_sent": req.yield_time_ms
+                                      if isinstance(getattr(req, "yield_time_ms", None), int) else None,
+                                      "command_route": req.command_route,
+                                      "last_result": result_category(req),
+                                      "top_level": top_level_capability(req.body),
+                                      "nested": nested_capability(req.body),
+                                      "descriptors": descriptors,
+                                      "requested_wait_route": requested_wait_route(req, getattr(req, "reply_wait", None)),
+                                      "client": client_reported(self.headers.get("user-agent"))})
         probes = self.script.get("probes") if req is not None else None
         if probes:
             text = req.all_text()
@@ -644,25 +1034,69 @@ class Handler(BaseHTTPRequestHandler):
         self._event("message_stop", {"type": "message_stop"})
 
     # OpenAI Responses ---------------------------------------------------
-    def _shell_item(self, req, command):
+    def _shell_item(self, req, command, yield_ms=None, code_mode_wait=False, native_commands=None):
         call_id = "call_" + uuid.uuid4().hex[:24]
         if "exec_command" in req.tool_names:
+            req.command_route = "exec_command"
+            arguments = {"cmd": command}
+            if yield_ms is not None:
+                req.yield_requested = int(yield_ms)
+                # Only when exec_command advertises the field; otherwise the
+                # default is kept and the request log says it was unsupported.
+                if "yield_time_ms" in getattr(req, "exec_params", set()):
+                    arguments["yield_time_ms"] = int(yield_ms)
+                    req.yield_time_ms = int(yield_ms)
+                else:
+                    req.yield_time_ms = "unsupported"
             return {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id, "name": "exec_command",
-                    "arguments": json.dumps({"cmd": command}), "status": "completed"}
+                    "arguments": json.dumps(arguments), "status": "completed"}
         if "exec" in req.nested_tools:
             # Code mode: the only command tool is `exec`, which takes JavaScript
             # that calls the nested tools.
+            req.command_route = "code_mode_exec"
             source = "const r = await tools.exec_command({cmd: %s});\ntext(JSON.stringify(r));" % json.dumps(command)
+            if code_mode_wait and yield_ms is not None:
+                req.yield_requested = int(yield_ms)
+                req.yield_time_ms = int(yield_ms)
+                source = ("// @exec: %s\nconst deadline = Date.now() + %d;\n"
+                          "let r = await tools.exec_command(%s);\ntext(JSON.stringify(r));\n"
+                          "while (!Number.isInteger(r.exit_code)) {\n"
+                          "  if (!Number.isInteger(r.session_id)) throw new Error('command_completion_unverified');\n"
+                          "  const remaining = deadline - Date.now();\n"
+                          "  if (remaining < 5000) throw new Error('command_completion_unverified');\n"
+                          "  const session = r.session_id;\n"
+                          "  r = await tools.write_stdin({session_id: session, chars: '', yield_time_ms: remaining});\n"
+                          "  if (r.session_id !== undefined && r.session_id !== session) "
+                          "throw new Error('command_completion_unverified');\n"
+                          "  text(JSON.stringify(r));\n}\n"
+                          "if (Date.now() > deadline) throw new Error('command_completion_unverified');") % (
+                    json.dumps({"yield_time_ms": int(yield_ms)}),
+                    int(yield_ms),
+                    json.dumps({"cmd": command, "yield_time_ms": int(yield_ms)}))
+            if native_commands is not None:
+                # The opted-in handoff fixture uses distinct native command
+                # records. Never copy their output into an enclosing wrapper.
+                source = "// @exec: {\"yield_time_ms\": 45000}\n" + "\n".join(
+                    "{ const r = await tools.exec_command(%s); "
+                    "if (!Number.isInteger(r.exit_code)) throw new Error('native_command_nonterminal'); "
+                    "text(JSON.stringify({command: %d, terminal: true})); }" % (
+                        json.dumps({"cmd": value, "yield_time_ms": 30000}), index)
+                    for index, value in enumerate(native_commands))
             return {"type": "custom_tool_call", "id": "ctc_" + call_id, "call_id": call_id, "name": "exec",
                     "input": source, "status": "completed"}
         if "shell" in req.tool_names:
+            req.command_route = "shell"
             return {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id, "name": "shell",
                     "arguments": json.dumps({"command": ["bash", "-lc", command]}), "status": "completed"}
         return None
 
     def _responses(self, req):
         rule, reply = choose(self.script, req)
-        item = self._shell_item(req, reply["shell"]) if "shell" in reply else None
+        # Evidence only: whether the chosen reply asked for a wait, read as is.
+        req.reply_wait = reply.get("yield_time_ms") if "shell" in reply else None
+        item = self._shell_item(req, reply["shell"], reply.get("yield_time_ms"),
+                                reply.get("code_mode_wait") is True,
+                                reply.get("native_commands")) if "shell" in reply else None
         if "shell" in reply and item is None:
             rule, reply = "default", self.script["default"]
         kind = "shell" if item is not None else "text"

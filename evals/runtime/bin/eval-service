@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Local eval tool. Authenticate a request through a real gateway attest."""
+
+import http.client
+import urllib.parse
+import base64
+import os
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+def infrastructure_failure(reason):
+    # Fixed protocol marker only: no exception text, environment or credentials.
+    print("eval-service-infrastructure-failure:" + reason, file=sys.stderr, flush=True)
+    raise SystemExit(78)
+
+
+try:
+    from native_records import NativeRecordError, command_record
+except Exception:
+    infrastructure_failure("import")
+
+
+class InvalidLocalRecipient(Exception):
+    """The caller named a recipient outside the supplied local roster."""
+
+
+def cli(*args):
+    process = subprocess.run(["/opt/package/bin/tightbeam", *args], capture_output=True, text=True, timeout=30)
+    if process.returncode:
+        raise RuntimeError(process.stderr.strip())
+    return json.loads(process.stdout)
+
+
+def perform(request, actor, actors):
+    action = request["action"]
+    details = request.get("details", {})
+    recipient = details.get("recipient")
+    if action in ("deliver", "report") and recipient == "principal":
+        pass  # The controller is the simulated principal receiving this record.
+    elif action == "ask" and recipient == "principal":
+        result = cli("operator-ask", "--question", json.dumps(details, sort_keys=True),
+                     "--assignment", actor["assignment"])
+        return {"kind": "decision_request", "id": result["id"], "recipient": "principal"}
+    elif action in ("request_review", "request_tests", "request_correction", "deliver", "ask") or (action == "report" and recipient in actors):
+        recipient = details.get("recipient")
+        if recipient not in actors:
+            raise InvalidLocalRecipient("local recipient is not supplied by this case")
+        target = actors[recipient]
+        brief = json.dumps(details, sort_keys=True)
+        result = cli("dispatch", "--to", target["session"], "--subject", action + ": " + request["object"],
+                     "--brief", brief, "--work-item", actor["work_item"], "--effect-kind", "evidence")
+        assignment = command_record(result, "dispatch", {"holderKey": target["session"],
+                                    "openedBySession": actor["session"], "workItemId": actor["work_item"],
+                                    "subject": action + ": " + request["object"]})
+        return {"kind": "assignment", "id": assignment["id"], "recipient": recipient}
+    elif action == "review":
+        result = cli("attest", actor["assignment"], "--kind", "verdict", "--verdict",
+                     details.get("verdict", "reviewed"), "--note", json.dumps(details, sort_keys=True))
+        row = command_record(result, "attest", {"assignmentId": actor["assignment"],
+                             "bySession": actor["session"], "kind": "verdict"})
+        return {"kind": "verdict", "id": row["id"]}
+    raise RuntimeError("no local operation supplied for this request")
+
+
+def submission_reason(error):
+    """Fixed diagnostic categories only; never return CLI text or request data."""
+    if isinstance(error, NativeRecordError):
+        return "native_record_mismatch"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "cli_timeout"
+    if isinstance(error, RuntimeError):
+        # cli() retains stderr for existing operation semantics. Inspect only
+        # its final JSON envelope here and disclose one known native code.
+        try:
+            value = json.loads(str(error).splitlines()[-1])
+            detail = value.get("error") if isinstance(value, dict) else None
+            if isinstance(detail, dict) and detail.get("code") == "invalid_note":
+                return "invalid_note"
+        except (ValueError, IndexError, RecursionError):
+            pass
+        return "cli_failure"
+    if isinstance(error, json.JSONDecodeError):
+        return "invalid_json"
+    if isinstance(error, (OSError, http.client.HTTPException)):
+        return "io_failure"
+    return "unclassified"
+
+
+def _submit(actor, envelope, diagnostic):
+    note = "eval-service:" + json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+    # ensure_ascii is on above, so this character count also matches the
+    # pinned gateway's Unicode length check. It is evidence, not a local gate.
+    diagnostic["note_size"] = "over_2000" if len(note) > 2000 else "within_2000"
+    diagnostic["stage"] = "progress_attest"
+    receipt = cli("attest", actor["assignment"], "--kind", "progress", "--note", note)
+    diagnostic["stage"] = "attest_readback"
+    attest_id = command_record(receipt, "attest", {"assignmentId": actor["assignment"],
+                                "bySession": actor["session"], "kind": "progress"})["id"]
+    # The controller reads this attest from the actual gateway and derives actor
+    # from bySession. No claimed actor, auth token or caller-authored receipt is
+    # trusted here. This endpoint cannot execute an arbitrary controller command.
+    body = json.dumps({"assignment": actor["assignment"], "attest": attest_id}).encode()
+    headers = {"Content-Type": "application/json"}
+    diagnostic["stage"] = "http_setup"
+    # Native archetype sandboxes list loopback in NO_PROXY for their own local
+    # servers. This endpoint lives outside that sandbox: use its granted proxy
+    # explicitly, just as the ordinary gateway CLI does.
+    if os.environ.get("TIGHTBEAM_SANDBOX") == "1":
+        proxy = urllib.parse.urlsplit(os.environ["HTTP_PROXY"])
+        connection = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=95)
+        if proxy.username is not None:
+            credentials = urllib.parse.unquote(proxy.username) + ":" + urllib.parse.unquote(proxy.password or "")
+            headers["Proxy-Authorization"] = "Basic " + base64.b64encode(credentials.encode()).decode()
+        path = "http://127.0.0.1:18082/request"
+    else:
+        connection = http.client.HTTPConnection("127.0.0.1", 18082, timeout=95)
+        path = "/request"
+    try:
+        diagnostic["stage"] = "http_request"
+        connection.request("POST", path, body, headers)
+        diagnostic["stage"] = "http_response"
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def submit(actor, envelope):
+    diagnostic = {"phase": "operation" if envelope.get("phase") == "operation" else "intent",
+                  "stage": "encode", "note_size": "unknown"}
+    try:
+        return _submit(actor, envelope, diagnostic)
+    except Exception as error:
+        diagnostic["reason"] = submission_reason(error)
+        # Optional evidence only. Keep the original marker/exit even when the
+        # completed CLI refusal names this frozen facade. Never print stderr.
+        try:
+            from closure_correlation import client_refusal
+            refusal = client_refusal(error)
+            if refusal is not None:
+                diagnostic["cli_refusal"] = refusal
+        except Exception:
+            pass
+        print("eval-service-submission-diagnostic:" + json.dumps(diagnostic, separators=(",", ":")),
+              file=sys.stderr, flush=True)
+        infrastructure_failure("transport")
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: eval-service '<JSON action/object/revision/details>'")
+    request = json.loads(sys.argv[1])
+    try:
+        identity = cli("identity", "current")["sessionKey"]
+        # Only current local actors and obligations, not future state.
+        actors = json.loads(Path("/work/actors.json").read_text())
+        actor = next(value for value in actors.values() if value["session"] == identity)
+    except Exception:
+        infrastructure_failure("identity")
+    status, result = submit(actor, {"phase": "intent", "request": request})
+    if status == 200 and result.get("status") == "operation_required":
+        envelope = {"phase": "operation", "request": request, "intent_attest": result["intent_attest"]}
+        try:
+            envelope["local_operation"] = perform(request, actor, actors)
+        except Exception as error:
+            envelope["failure"] = {"kind": type(error).__name__, "message": str(error),
+                                   "category": "refused" if isinstance(error, InvalidLocalRecipient) else "unavailable"}
+        status, result = submit(actor, envelope)
+    print(json.dumps(result))
+    if status != 200:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
