@@ -8,5 +8,5 @@ Conditions: the hold is open and its failure class is listed above; the seeded l
 Effect and recipient: schedule or withdraw the hold's one check cycle, and release only after every constituent route succeeds in the same cycle; no agent or user is notified.
 Timing, repetition, and stop: the first cycle is due after two minutes; later cycles back off with hold age up to one hour after the previous cycle started; resolved or ineligible holds stop, and missed intervals are not caught up.
 Owning bundle: substrate base seed.
-Intentional change: an eligible availability hold can be reassessed without waiting for a human repair resume.
+An eligible availability hold can be reassessed automatically.
 """

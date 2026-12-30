@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Engine contract: Pi d57c2d21916eaad1158031526ac6ec860eae5f14.
+// Runs the Pi executable available on PATH.
 // Automatic sources are bounded. This launcher neither reads nor rewrites prompts.
 const fs = require('node:fs');
 const path = require('node:path');
