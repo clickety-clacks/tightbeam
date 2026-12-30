@@ -244,7 +244,7 @@ revision. Use the current revision's manifest when you need a file.
 If an operation is definitively unavailable, use a supported substitute only
 if its actual effects meet the task and you already have authority for those
 effects. Explain the substitution in the message and report the gap to the
-Harklight owner. Resolve an uncertain original operation before substituting.
+person responsible for that connection. Resolve an uncertain original operation before substituting.
 
 Use the conversation handle, item ID, and delivered Tightbeam event ID from
 the wake. Keep the originating session for reads, handoff, and responses. The

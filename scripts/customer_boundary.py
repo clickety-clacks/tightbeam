@@ -47,6 +47,11 @@ def texts(root, skipped=None):
         if not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
+        if relative == 'libexec/harklight-agent':
+            if skipped is not None:
+                skipped.append({'file': relative,
+                                'reason': 'Bundled Harklight Agent and its embedded skill are checked by Harklight Agent release checks'})
+            continue
         if 'THIRD_PARTY_NOTICES' in path.name:
             if skipped is not None:
                 skipped.append({'file': relative, 'reason': 'Third-party dependency license notices'})

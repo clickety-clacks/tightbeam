@@ -9,7 +9,7 @@ Dispatching work: spawn or select the worker, then open the obligation as a row:
 
 Declare `--effect-kind` when opening an assignment with `assign` or `dispatch`, from
 its promised output rather than the holder's role. Use `coordination` for routing,
-accountability and bounded PO consultation or team recommendations; use `evidence`
+accountability and bounded product-owner consultation or team recommendations; use `evidence`
 for read-only findings or assessment. A recommendation about guidance is distinct
 from authoring or publishing an authoritative guidance change, which is `policy`.
 Use `code`, `release` or `live_mutation` for those effects. Independent review is

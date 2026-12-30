@@ -38,8 +38,8 @@ The full support table is in `harness-support.md`.
   enumerated or promised.
 - CAP-004 projected identity: Tightbeam delivers identity as Claude system-prompt append metadata and
   Codex developer-instruction metadata. Apply changed Claude guidance at the
-  next cold load; do not claim guidance-only warm refresh. Retain the dr4409
-  Codex new/resume/load transport anchors until an equivalent channel is
+  next cold load; do not claim guidance-only warm refresh. Retain the
+  Codex new/resume/load transport behavior until an equivalent channel is
   accepted. Keep session guidance separate from skill materialization and
   shared homes. A malformed, missing, or wrong-session identity must fail
   closed; do not use hook source inspection as proof of authenticated
