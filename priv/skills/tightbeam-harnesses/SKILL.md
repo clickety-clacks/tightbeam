@@ -9,7 +9,7 @@ diverges nowhere. Never say "probably" about a row below.
 
 Cursor is gateway-local only. Do not promise remote placement or parity with
 Claude or Codex. The Cursor rows below state only a local contract or a named
-divergence. Cursor support has not been verified with a live Cursor turn.
+divergence; each Cursor capability is local ACP behavior subject to the Cursor adapter.
 
 OpenCode is available on a host when `opencode` is on its `PATH`. It has no
 sign-in of its own and uses the machine's default Anthropic and OpenAI API keys, the
@@ -77,11 +77,11 @@ The full support table is in `harness-support.md`.
   Cursor is API-key-only `DIV-CURSOR-API-KEY-ONLY`.
   Subscription vectors are explicitly unsupported, fail closed, and inject no key.
 - CAP-012 progress: Claude, Codex, Pi, and OpenCode provide rich ACP updates. Cursor has a local
-  ACP contract, not verified with a live Cursor turn.
+  ACP contract, subject to the Cursor adapter.
 - CAP-013 usage telemetry: Claude, Codex, and OpenCode emit usage. Pi has
   `DIV-USAGE-PI-UNPROJECTED` because pi-acp exposes session stats only through
   `/session`, not Tightbeam's usage event channel. Cursor has a local ACP
-  contract, not verified with a live Cursor turn.
+  contract, subject to the Cursor adapter.
 - CAP-014 compaction: Claude `DIV-COMPACTION-CLAUDE-ABSENT`; Codex
   `DIV-COMPACTION-CODEX-UNPROJECTED`; Pi supports `/compact` and `/autocompact`
   but Tightbeam does not project their structured lifecycle, so
@@ -150,9 +150,9 @@ The full support table is in `harness-support.md`.
   harness home starts with through `sandbox_home/2`. Hooks, skills and tool
   servers added to the account's own home do not apply inside. Other agents'
   conversations on the same account are hidden. Codex, Antigravity, Cursor and OpenCode
-  agents start a fresh conversation when they enter or leave a sandbox. Claude,
-  Codex, Pi and Antigravity are verified in it with stand-in models. Sandboxed
-  Cursor agents are not verified; do not promise them. See `docs/SANDBOX.md`.
+  agents start a fresh conversation when they enter or leave a sandbox. Do not
+  rely on sandboxed Cursor agents, or sandboxed Antigravity on Google's live
+  model, until you have checked them on your installation. See `docs/SANDBOX.md`.
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 

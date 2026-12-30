@@ -16,8 +16,8 @@ Claude or Codex. Its column states only a local contract or a named divergence.
 | CAP-009 credential lifecycle | parity | parity | local API-key readiness; no harvest | Readiness and rotation use the banked `auth/cursor/api-key`; Tightbeam harvests no Cursor credential. |
 | CAP-010 token environment | parity | parity | local API-key injection | Cursor injects only `CURSOR_API_KEY`; no subscription longevity is claimed. |
 | CAP-011 onboarding | parity | parity | `DIV-CURSOR-API-KEY-ONLY` | Cursor onboarding requires `--api-key`; subscription launches are unsupported and inject no key. |
-| CAP-012 progress | parity | parity | local ACP contract | Shared ACP seam; Cursor is not verified with a live Cursor turn. |
-| CAP-013 usage telemetry | parity | parity | local ACP contract | Shared ACP seam; Cursor is not verified with a live Cursor turn. |
+| CAP-012 progress | parity | parity | local ACP contract | Shared ACP seam; Cursor's is subject to the Cursor adapter. |
+| CAP-013 usage telemetry | parity | parity | local ACP contract | Shared ACP seam; Cursor's is subject to the Cursor adapter. |
 | CAP-014 compaction | `DIV-COMPACTION-CLAUDE-ABSENT` | `DIV-COMPACTION-CODEX-UNPROJECTED` | `DIV-COMPACTION-CURSOR-UNPROJECTED` | Cursor exposes no projected compaction event. |
 | CAP-015 hash-gated homes | parity | parity | local home projection | Cursor owns only `cli-config.json` and compiled `hooks.json`; everything else in the home is preserved. |
 | CAP-016 harness switching | shared handoff | shared handoff | local handoff contract | Tightbeam retains the session, transcript and assignments. By default, the first destination prompt includes a bounded handoff. |
@@ -25,14 +25,14 @@ Claude or Codex. Its column states only a local contract or a named divergence.
 | CAP-018 credential liveness | authenticated Anthropic models probe | authenticated ChatGPT account probe | `DIV-CREDENTIAL-LIVE-CURSOR-NO-FIXTURES` | Claude and Codex classify a bounded authenticated probe as live, dead, or unknown. Cursor returns `{:unknown, :no_captured_cursor_liveness_fixtures}`; unknown is INCOMPLETE. The fixture harness names `DIV-CREDENTIAL-LIVE-FIXTURE-NO-PROBE`. |
 | CAP-019 quota usage | OAuth usage windows | OAuth usage windows | `DIV-CAPACITY-CURSOR-UNSUPPORTED` | Every harness implements `capacity_reporting?/0` and `capacity_usage/2`; capacity tracking finds probing through the registry. Antigravity reads `agy usage --json` per host. Pi and the fixture harness without a reading answer `{:unsupported, reason}`, which capacity reports as `CAPACITY_UNSUPPORTED`. |
 | CAP-020 provider accounts | own login home per account; `claude auth login` | own login home per account; `codex login --device-auth` | `DIV-CURSOR-MACHINE-WIDE-API-KEY` | Every adapter implements the `Tightbeam.Harness` account callbacks; Pi and Antigravity accounts work the same way. Cursor keeps one API key per machine. |
-| CAP-021 archetype sandbox | sibling conversations hidden | sibling conversations hidden; fresh conversation on entering or leaving | sibling conversations hidden; fresh conversation on entering or leaving; after an upgrade, reinstall its launcher from the new version first | Every adapter declares its needs through `sandbox_needs/3` and its private home through `sandbox_home/2`. Linux and macOS. Verified with stand-in models: Claude and Codex on Linux and macOS, Antigravity on macOS, Pi on both. Sandboxed Cursor agents, and sandboxed Antigravity on Google's live model, are not verified. |
+| CAP-021 archetype sandbox | sibling conversations hidden | sibling conversations hidden; fresh conversation on entering or leaving | sibling conversations hidden; fresh conversation on entering or leaving; the installed Cursor launcher (`/usr/local/libexec/tightbeam-cursor-launcher`) must come from the running Tightbeam release | Every adapter declares its needs through `sandbox_needs/3` and its private home through `sandbox_home/2`. Linux and macOS. Do not rely on sandboxed Cursor agents, or sandboxed Antigravity on Google's live model, until you have checked them on your installation. |
 | Steer current turn | `DIV-STEER-CLAUDE-SETTLING-WINDOW` | codex-acp 2.18.0 `_session/steering` (codex `turn/steer`) | `DIV-STEER-CURSOR-NO-EVIDENCE` | Each running adapter reports support from its own `initialize` reply; only Codex steers. claude-agent-acp 0.120.1 can answer `injected` for a turn that is already ending, and pi-acp 0.0.36 for a message pi delivers with the next prompt, so both report unsupported; Antigravity is unsupported because agy documents no acceptance reply. A steered message joins the running turn; nothing is queued or stopped. `tightbeam steer --session --turn --text` sends one; `steer_delivery_uncertain` (including a bare `failed` reply) may have arrived and must not be resent automatically. See `docs/steer-current-turn.md`. |
 | Parent-attributed subagent markers | claude-agent-acp 0.79.0 native lifecycle updates | codex-acp 2.18.0 native lifecycle updates | `DIV-SUBAGENT-CURSOR-UNSUPPORTED` | Tight Beam consumes public `subagent_spawned` and `subagent_state_update` events without private source rewrites. Cursor start/stop envelopes are skipped; never predicate obligations on subagent markers. |
 
 ## OpenCode
 
 OpenCode runs `opencode acp` from the host's `PATH`, on the gateway and on satellites.
-OpenCode support is verified with OpenCode 1.19.6; other versions may behave differently.
+The behavior below is documented for OpenCode 1.19.6; other versions may behave differently.
 
 | Capability | OpenCode | Mechanism |
 |---|---|---|
@@ -53,5 +53,4 @@ OpenCode support is verified with OpenCode 1.19.6; other versions may behave dif
 | Parent-attributed subagent markers | `DIV-OPENCODE-ACP-NO-SUBAGENT-EVENT` | No start or stop event. |
 | Steer current turn | `DIV-STEER-OPENCODE-NO-ACCEPTANCE` | A second prompt joins the running loop but answers only at idle, so no acceptance is knowable; reported unsupported. |
 
-All Cursor support above is local-only and is not verified with a live Cursor
-turn.
+All Cursor support above is local-only and subject to the Cursor adapter.
