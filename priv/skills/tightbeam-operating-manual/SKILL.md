@@ -115,10 +115,10 @@ A kungfu learned from GitHub is fetched again at its recorded ref; to move it to
 another one, run `tightbeam identity relearn <owner/repo[/path]@ref>`. Read
 `kungfuSources` in the result: `kept` means that bundle could not be fetched and
 did not update, with the reason.
-If it reports conflicts, inspect each named path and compare the installed
-0.1.9 bundle's text with the user's current text. Each reported path is under
+If it reports conflicts, inspect each named path and compare the newly
+installed bundle's text with the user's current text. Each reported path is under
 `<base_dir>/identity/`. For each conflict, tell the user why the two changes
-collide, what the 0.1.9 version intends, and what their version does. Let the
+collide, what the newly installed version intends, and what their version does. Let the
 user choose the resulting text. Write that choice to the conflicted path and
 stage it with `git -C <base_dir>/identity add -A -- <path>`; `identity edit`
 cannot resolve a merge in progress. Repeat for every conflicted path. Only

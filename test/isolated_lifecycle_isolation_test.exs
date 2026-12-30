@@ -245,7 +245,7 @@ defmodule Tightbeam.IsolatedLifecycleIsolationTest do
     assert out =~ "`restart` verb was removed"
     assert out =~ "stop"
     assert out =~ "start"
-    assert out =~ "systemctl restart tightbeam"
+    assert out =~ "restart it through its service manager"
   end
 
   # ── R3 — scrub inherited production identity at the real spawn seam ─────────

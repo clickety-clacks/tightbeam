@@ -19,15 +19,22 @@ section is the complete procedure.
    Adapters are installed at the exact versions the gateway launches with,
    so a new satellite needs no `tightbeam update-clients` afterwards.
 1b. Cross-architecture satellites. The ceremony installs the CLI by
-   shipping its own running binary, gated on identical target triples: a
-   satellite whose OS/CPU differs from the control node SKIPS the CLI
-   step with a warning (the product fix is tracked separately; the warning's
+   shipping its own running binary when the satellite's OS/CPU matches the
+   control node's. From a Linux x86-64 control node to a macOS Apple-silicon
+   satellite, it fetches and verifies the macOS CLI from the same published
+   release instead. Any other mismatch (for example a macOS control node and
+   a Linux satellite) SKIPS the CLI step with a warning. The warning's
    "build for <target> and re-run" hint does not work from the control
-   node — re-running still ships the control node's binary). Build on the
-   satellite instead: copy the repo's cli/ source over (rsync), run
-   `cargo build --release` there (needs a Rust toolchain), install the
-   result at `<base-dir>/bin/tightbeam`, then re-run assimilate — every
-   other step is idempotent.
+   node: re-running still skips. Install the CLI on the satellite from the
+   same release the control node runs (`tightbeam --version` gives its
+   version; the `tag` in its package's `release-provenance.json` names the
+   exact release). From that GitHub release, download the package for the
+   satellite's platform (`tightbeam-<version>-linux-x86_64-<commit>.tgz` or
+   `tightbeam-<version>-darwin-aarch64-<commit>.tgz`) and `SHA256SUMS`, check
+   it with `sha256sum -c SHA256SUMS --ignore-missing` (on macOS,
+   `shasum -a 256 -c SHA256SUMS --ignore-missing`), extract it, and
+   install its `tightbeam/bin/tightbeam` at `<base-dir>/bin/tightbeam`. Then
+   re-run assimilate — every other step is idempotent.
 2. Credentials. Doctrine: every {org, host, harness} gets its OWN grant —
    the ceremony's ONBOARD step runs the harness's login on the satellite,
    which needs an interactive terminal. YOU do not have one: assimilate

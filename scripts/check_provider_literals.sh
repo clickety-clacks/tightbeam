@@ -2,7 +2,7 @@
 set -eu
 
 root=${TIGHTBEAM_PROVIDER_SCAN_ROOT:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
-expected="$root/priv/provider_literal_sites.txt"
+expected="$root/scripts/provider_literal_sites.txt"
 temporary=$(mktemp "${TMPDIR:-/tmp}/tightbeam-provider-sites.XXXXXX")
 trap 'rm -f "$temporary"' EXIT
 

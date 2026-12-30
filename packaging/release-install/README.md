@@ -1,8 +1,10 @@
 # Release installation bundle
 
-Every native Tightbeam package carries this directory. It is a template, not
-permission to install a package. Render a fresh bundle for each candidate or
-published release and its exact supported installed predecessor.
+This directory is maintainer release tooling. It lives in the source checkout
+and is not part of the customer package; the release workflows take it from the
+workflow commit with `git archive`. It is a template, not permission to install
+a package. Render a fresh bundle for each candidate or published release and its
+exact supported installed predecessor.
 
 For the first install, use the main candidate run's
 `release-candidate-stage-<sha>-linux-x86_64` artifact after its Linux test,
@@ -43,10 +45,10 @@ and package identity; approval and soak outcome must be established separately.
    candidate installation, verify the approval names the exact candidate SHA
    and package; before a later install, verify the recorded healthy soak and
    unchanged package SHA.
-4. Render into a new directory:
+4. From the checkout root, render into a new directory:
 
    ```sh
-   python3 release-install/render_release.py exact-release.json release-assets exact-bundle
+   python3 packaging/release-install/render_release.py exact-release.json release-assets exact-bundle
    ```
 
    The output has an exact manifest, launcher, maintenance job, plain-language
