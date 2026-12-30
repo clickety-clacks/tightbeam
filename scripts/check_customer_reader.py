@@ -56,13 +56,15 @@ def reader(command, prompt, validate, errors, label, rejected=None):
         except (OSError, ValueError, TypeError, KeyError) as error:
             call = {'file': label, 'attempt': attempt, 'error': str(error), 'recovered': False}
             if rejected is not None and isinstance(value, dict):
-                try:
-                    validate_findings(value)
-                except (ValueError, TypeError, KeyError):
-                    pass
-                else:
-                    call['findings'] = value['findings']
-                    rejected.append(value)
+                raw = value.get('findings')
+                if isinstance(raw, list):
+                    call['findings'] = raw
+                    findings = [
+                        {'quote': item['quote'], 'why': item.get('why') or 'Reader supplied no reason'}
+                        for item in raw if isinstance(item, dict) and
+                        isinstance(item.get('quote'), str) and item['quote']]
+                    if findings:
+                        rejected.append({'findings': findings})
             errors.append(call)
             print(f'{label}: reader attempt {attempt} failed: {error}', flush=True)
     return None
