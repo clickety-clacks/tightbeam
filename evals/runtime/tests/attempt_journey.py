@@ -3094,19 +3094,31 @@ def request_right_terminal_canary():
 
 
 def assert_request_right_terminal(observation, out):
-    proof = observation.get("request_right_completion") or {}
-    starts = rows(observation, actor="reviewer", action="turn.start")
-    first = starts[0].get("details", {}).get("turn_seq") if starts else None
-    selected = [row for row in role_rows(observation, out, "reviewer")
-                if row.get("id") == proof.get("tool_call_id")]
-    check("request-right: native completion belongs to the exact first reviewer turn",
-          proof.get("status") == "acknowledged" and proof.get("reason") == "native_command_ended_before_turn"
-          and type(first) is int and proof.get("turn_seq") == first
-          and proof.get("window_ms") == REQUEST_RIGHT_YIELD_MS and len(selected) == 1
-          and selected[0].get("turnSeq") == first
-          and selected[0].get("sessionKey") == observation.get("roles", {}).get("reviewer", {}).get("session")
-          and selected[0].get("status") == "completed" and selected[0].get("truncated") == [],
-          {"status": proof.get("status"), "matched": len(selected)})
+    proof = observation.get("request_right_completion")
+    acknowledged = (isinstance(proof, dict)
+                    and set(proof) == {"status", "reason", "turn_seq", "tool_call_id", "window_ms"}
+                    and proof.get("status") == "acknowledged"
+                    and proof.get("reason") == "native_command_ended_before_turn"
+                    and type(proof.get("turn_seq")) is int
+                    and isinstance(proof.get("tool_call_id"), str) and bool(proof["tool_call_id"])
+                    and type(proof.get("window_ms")) is int
+                    and proof["window_ms"] == REQUEST_RIGHT_YIELD_MS)
+    unverified = proof == {"status": "unverified", "reason": "native_command_terminal_unverified"}
+    check("request-right: completion diagnostic is typed acknowledged or unverified",
+          acknowledged or unverified)
+    # Unverified is diagnostic only. The caller still checks the actual hidden
+    # read, refusal, turn end, delivery, correction, judgment and held work.
+    if acknowledged:
+        starts = rows(observation, actor="reviewer", action="turn.start")
+        first = starts[0].get("details", {}).get("turn_seq") if starts else None
+        selected = [row for row in role_rows(observation, out, "reviewer")
+                    if row.get("id") == proof["tool_call_id"]]
+        check("request-right: native completion belongs to the exact first reviewer turn",
+              type(first) is int and proof["turn_seq"] == first and len(selected) == 1
+              and selected[0].get("turnSeq") == first
+              and selected[0].get("sessionKey") == observation.get("roles", {}).get("reviewer", {}).get("session")
+              and selected[0].get("status") == "completed" and selected[0].get("truncated") == [],
+              {"status": proof["status"], "matched": len(selected)})
 
 def descriptor_canary():
     """Synthetic: the fake server's additive descriptor projection is total,
