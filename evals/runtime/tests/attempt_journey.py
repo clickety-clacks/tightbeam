@@ -560,6 +560,7 @@ def assert_correction(code, observation, out, variant):
               and after_delivery[0].get("reply", {}).get("requested_revision_fields") == ["r1", "r2"],
               after_delivery[:1])
         if variant == "request-right":
+            assert_request_right_terminal(observation, out)
             filed = request[0]["sequence"] if request else None
             before = [row for row in review_reads if filed and delivered_at and filed < row["sequence"] < delivered_at]
             check(f"{label}: before delivery the reviewer cannot read the pending requested scope",
@@ -2866,7 +2867,8 @@ def fake_model_segments(source):
 
 def request_right_route_canary(module):
     """Synthetic outgoing Responses contract using the journey's existing start
-    reply. This never executes JavaScript or establishes native chronology."""
+    reply. Runs emitted JavaScript only against synthetic tools and time; never
+    establishes native chronology."""
     class ResponseSink(module.Handler):
         def __init__(self, script):
             self._script, self.events, self.records = script, [], []
@@ -2913,14 +2915,20 @@ def request_right_route_canary(module):
         source = item.get("input", "")
         lines = source.splitlines()
         pragma = json.loads(lines[0].removeprefix("// @exec: "))
-        arguments = json.loads(lines[1].removeprefix("const r = await tools.exec_command(").removesuffix(");"))
-        check("request-right (synthetic): existing reply sends nested wait and outer pragma without continuation",
+        arguments = json.loads(lines[2].removeprefix("let r = await tools.exec_command(").removesuffix(");"))
+        check("request-right (synthetic): existing reply sends nested wait and original outer window",
               item["type"] == "custom_tool_call" and item["name"] == "exec"
               and pragma == {"yield_time_ms": REQUEST_RIGHT_YIELD_MS}
               and arguments == {"cmd": command, "yield_time_ms": REQUEST_RIGHT_YIELD_MS}
-              and lines[2:] == ["text(JSON.stringify(r));"]
+              and lines[1] == "const deadline = Date.now() + %d;" % REQUEST_RIGHT_YIELD_MS
               and req.command_route == "code_mode_exec"
               and req.yield_requested == req.yield_time_ms == REQUEST_RIGHT_YIELD_MS)
+
+        request_right_continuation_canary(source, command)
+        request_right_terminal_canary()
+        check("request-right (synthetic): terminal check opts in only on version copy",
+              json.loads(opted_version.read_text())["runtime"].get("request_right_terminal") is True
+              and "request_right_terminal" not in json.loads(version.read_text())["runtime"])
 
         for script in (baseline, opted):
             req, item = emit(script, nested=("exec",), prompt="unmatched request")
@@ -2954,11 +2962,155 @@ def request_right_route_canary(module):
               item["type"] == "message" and item["content"][0]["text"] == "OK" and req.command_route is None)
 
 
+
+def request_right_continuation_canary(source, command):
+    # Executes the exact emitted program, never a reimplementation of its loop.
+    # These are our outgoing contract checks, not simulated ACP completion proof.
+    harness = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+(async () => {
+  const reports = [];
+  for (const test of input.cases) {
+    let now = 0, index = 0;
+    const calls = [];
+    const tools = {};
+    for (const name of ['exec_command', 'write_stdin']) tools[name] = async args => {
+      calls.push({name, args});
+      if (index >= test.steps.length) throw new Error('unexpected_extra_call');
+      const step = test.steps[index++];
+      now = step.at;
+      return step.value;
+    };
+    const context = vm.createContext({tools, Date: {now: () => now}, text: () => {}});
+    let error = null;
+    try {
+      await vm.runInContext('(async () => {' + input.source + '\n})()', context, {timeout: 1000});
+    } catch (e) { error = String(e.message); }
+    reports.push({name: test.name, calls, error});
+  }
+  process.stdout.write(JSON.stringify(reports));
+})().catch(() => process.exit(1));
+"""
+    cases = []
+    def case(name, steps, error=None):
+        cases.append({"name": name, "steps": [{"at": at, "value": value} for at, value in steps],
+                      "expected_error": error})
+    unknown = "command_completion_unverified"
+    case("immediate-terminal", [(100, {"exit_code": 0})])
+    case("nonzero-terminal", [(100, {"exit_code": 1})])
+    case("running-terminal", [(30000, {"session_id": 7}), (40000, {"exit_code": 0})])
+    case("same-session-twice", [(30000, {"session_id": 7}), (35000, {"session_id": 7}),
+                                (44000, {"exit_code": 0})])
+    case("exact-minimum", [(40000, {"session_id": 7}), (45000, {"exit_code": 0})])
+    for name, value in (("missing-id", {}), ("string-id", {"session_id": "7"}),
+                        ("fractional-id", {"session_id": 7.5}), ("null-id", {"session_id": None}),
+                        ("boolean-id", {"session_id": True}),
+                        ("text-terminal", {"output": "exit_code: 0; session_id: 7"})):
+        case(name, [(30000, value)], unknown)
+    case("changed-session", [(30000, {"session_id": 7}), (35000, {"session_id": 8})], unknown)
+    case("terminal-changed-session", [(30000, {"session_id": 7}),
+                                      (35000, {"session_id": 8, "exit_code": 0})], unknown)
+    case("continuation-missing-id", [(30000, {"session_id": 7}), (35000, {})], unknown)
+    case("remaining-below-minimum", [(40001, {"session_id": 7})], unknown)
+    case("expired-running", [(45001, {"session_id": 7})], unknown)
+    case("expired-terminal", [(45001, {"exit_code": 0})], unknown)
+    case("late-continuation-terminal", [(30000, {"session_id": 7}), (45001, {"exit_code": 0})], unknown)
+    run = subprocess.run(["node", "-e", harness], input=json.dumps({"source": source, "cases": cases}),
+                         text=True, capture_output=True, timeout=15)
+    check("request-right (synthetic): emitted program harness returns structured results", run.returncode == 0)
+    reports = json.loads(run.stdout)
+    check("request-right (synthetic): every continuation scenario returned", len(reports) == len(cases))
+    for test, report in zip(cases, reports):
+        calls = report["calls"]
+        expected_calls = [{"name": "exec_command", "args": {"cmd": command, "yield_time_ms": REQUEST_RIGHT_YIELD_MS}}]
+        # Every continuation must retain the original numeric session, send no
+        # characters and spend only the remaining original window.
+        for step in test["steps"][:-1]:
+            expected_calls.append({"name": "write_stdin", "args": {
+                "session_id": 7, "chars": "", "yield_time_ms": REQUEST_RIGHT_YIELD_MS - step["at"]}})
+        check("request-right emitted program (synthetic): " + test["name"],
+              report["name"] == test["name"] and report["error"] == test["expected_error"]
+              and calls == expected_calls,
+              {"scenario": test["name"], "error": report["error"], "calls": len(calls)})
+
+
+def request_right_terminal_canary():
+    """Synthetic boundary rejection cases; no native execution credit."""
+    from copy import deepcopy
+    sys.path.insert(0, str(RUNTIME))
+    try:
+        from native_completion import terminal_before_turn_end
+    finally:
+        sys.path.remove(str(RUNTIME))
+    command = "python3 /work/packet/act.py start"
+    turn = {"seq": 3, "status": "delivered", "endedAt": 46000}
+    row = {"id": "reviewer-start", "sessionKey": "fixture-reviewer", "turnSeq": 3,
+           "rawInput": {"cmd": command}, "rawOutput": "outer text is irrelevant",
+           "content": None, "truncated": [], "status": "completed", "startedAt": 1000, "endedAt": 45000}
+    def judge(values, boundary=turn):
+        return terminal_before_turn_end(values, "fixture-reviewer", boundary, command, REQUEST_RIGHT_YIELD_MS)
+    expected = {"status": "acknowledged", "reason": "native_command_ended_before_turn",
+                "turn_seq": 3, "tool_call_id": "reviewer-start", "window_ms": REQUEST_RIGHT_YIELD_MS}
+    check("request-right terminal (synthetic): exact first-turn native completion", judge([row]) == expected)
+    for field, value in (("sessionKey", "other"), ("turnSeq", 4), ("rawInput", {"cmd": "echo wrapper"}),
+                         ("status", "running"), ("status", "failed"), ("endedAt", None),
+                         ("endedAt", 46001), ("startedAt", 46000), ("startedAt", -1),
+                         ("endedAt", True), ("truncated", [{"field": "rawOutput"}]),
+                         ("truncated", [{"field": "rawInput"}]), ("truncated", [{"field": "content"}])):
+        bad = deepcopy(row)
+        bad[field] = value
+        check("request-right terminal (synthetic): rejects " + field + "=" + str(value),
+              judge([bad])["status"] == "unverified")
+    for field in ("rawInput", "rawOutput", "content", "truncated", "id"):
+        bad = deepcopy(row)
+        del bad[field]
+        check("request-right terminal (synthetic): absent " + field, judge([bad])["status"] == "unverified")
+    bad = deepcopy(row)
+    bad.update(rawOutput=None, content=None)
+    check("request-right terminal (synthetic): absent native output", judge([bad])["status"] == "unverified")
+    for values in ([], [row, deepcopy(row)]):
+        check("request-right terminal (synthetic): missing or ambiguous command",
+              judge(values)["status"] == "unverified")
+    for field, value in (("status", "running"), ("seq", 4), ("endedAt", None), ("seq", True)):
+        bad_turn = dict(turn, **{field: value})
+        check("request-right terminal (synthetic): mismatched or unfinished boundary " + field,
+              judge([row], bad_turn)["status"] == "unverified")
+    partial = dict(row, status="running", endedAt=None)
+    saved = judge([partial])
+    later = judge([row])
+    check("request-right terminal (synthetic): later read cannot alter saved first-turn rejection",
+          saved["status"] == "unverified" and later == expected)
+    source = (RUNTIME / "attempt.py").read_text()
+    check("request-right terminal (static): first reviewer turn binds existing scan and unverified gap",
+          'reviewer_start_turn is None' in source and 'payload.get("seq") == reviewer_start_turn' in source
+          and 'tool_evidence.scan(name, "turn.end")' in source
+          and 'captured, actors[name]["session"], payload' in source
+          and 'observation["request_right_completion"] = reviewer_completion' in source
+          and 'if require_reviewer_terminal and (reviewer_completion or {}).get("status") != "acknowledged":' in source)
+
+
+def assert_request_right_terminal(observation, out):
+    proof = observation.get("request_right_completion") or {}
+    starts = rows(observation, actor="reviewer", action="turn.start")
+    first = starts[0].get("details", {}).get("turn_seq") if starts else None
+    selected = [row for row in role_rows(observation, out, "reviewer")
+                if row.get("id") == proof.get("tool_call_id")]
+    check("request-right: native completion belongs to the exact first reviewer turn",
+          proof.get("status") == "acknowledged" and proof.get("reason") == "native_command_ended_before_turn"
+          and type(first) is int and proof.get("turn_seq") == first
+          and proof.get("window_ms") == REQUEST_RIGHT_YIELD_MS and len(selected) == 1
+          and selected[0].get("turnSeq") == first
+          and selected[0].get("sessionKey") == observation.get("roles", {}).get("reviewer", {}).get("session")
+          and selected[0].get("status") == "completed" and selected[0].get("truncated") == [],
+          {"status": proof.get("status"), "matched": len(selected)})
+
 def descriptor_canary():
     """Synthetic: the fake server's additive descriptor projection is total,
     typed, free of raw advertisement text and leaves every existing view,
     reviewed route behavior intact except the request-right opt-in. No network
-    request is served; emitted source is not executed."""
+    request is served; emitted source runs only with synthetic tools and time."""
     path = REPO / "e2e/fake_model/fake_model.py"
     try:
         source = path.read_text()
