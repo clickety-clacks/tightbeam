@@ -8821,7 +8821,10 @@ defmodule Tightbeam.GatewayTest do
     assert capabilities =~ "| Capability | What adoption provides | Conversation watch-fors |"
 
     preferred_models = File.read!(Path.join(identity_dir, "kungfu/demo/preferred-models.md"))
-    assert preferred_models =~ "| Activity | Wants | Minds, in order (park if none) |"
+    assert preferred_models =~
+             "| Activity | Demands | Model and effort choices, in preference order |"
+
+    assert preferred_models =~ "park the work if none of"
 
     intake = File.read!(Path.join(identity_dir, "kungfu/demo/intake.md"))
     assert intake =~ "Destination: `identity/kungfu/demo/capabilities.md`"
