@@ -614,6 +614,90 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(observer.completed_requirements(required, [ci, macos])[0]["attempts"], [ci])
 
 
+BUILD_WATCH = PROGRAM.with_name("build-watch")
+
+
+class WitnessSampleTest(unittest.TestCase):
+    """Current-state samples within one launch: lost replies and returning demand."""
+
+    def test_pull_head_lost_reply_and_returning_demand_post_fresh_samples(self):
+        watch = load(PROGRAM)
+        scope = '{"pull":7,"repo":"github.com/example/widget"}'
+        selected = [{"kind": PREFIX + "pr.head", "filter": {"scope": [scope]}}]
+
+        class Runner:
+            def __init__(self):
+                self.demand, self.head, self.lost, self.posts = selected, HEAD, False, []
+
+            def tightbeam_json(self, args):
+                if args[:2] == ["sentinel", "demand"]:
+                    return {"demand": self.demand}
+                if args[:2] == ["sentinel", "post"]:
+                    self.posts.append(json.loads(args[-1].removeprefix("witness=")))
+                    if self.lost:
+                        raise watch.ReadError("tightbeam failed: reply lost after filing")
+                return {}
+
+            def rest(self, endpoint):
+                return {"head": {"sha": self.head}, "base": {"ref": "main"}, "state": "open"}
+
+        runner = Runner()
+        with tempfile.TemporaryDirectory() as cursors:
+            observer = watch.Observer(runner, Path(cursors))
+            observer.poll()
+            runner.head, runner.lost = HEAD2, True
+            self.assertFalse(observer.poll())
+            runner.head, runner.lost = HEAD, False
+            observer.poll()
+            observer.poll()
+            runner.demand = []
+            observer.poll()
+            runner.demand = selected
+            observer.poll()
+        heads = [post["result"]["head"] for post in runner.posts]
+        orders = [post["order"]["value"] for post in runner.posts]
+        self.assertEqual(heads, [HEAD, HEAD2, HEAD, HEAD])
+        self.assertEqual(orders, sorted(set(orders)))
+
+    def test_route_lost_reply_and_returning_demand_post_fresh_samples(self):
+        watch = load(BUILD_WATCH)
+        scope = '{"route":"staging"}'
+        selected = [{"kind": watch.ROUTE_EVENT, "filter": {"scope": [scope]}}]
+        state = {"demand": selected, "tag": "v1", "lost": False}
+        posts = []
+
+        def tightbeam(args):
+            if args[:2] == ["sentinel", "demand"]:
+                return {"demand": state["demand"]}
+            if args[:2] == ["sentinel", "post"]:
+                posts.append(json.loads(args[-1].removeprefix("witness=")))
+                if state["lost"]:
+                    raise RuntimeError("reply lost after filing")
+            return {}
+
+        def urlopen(endpoint, timeout):
+            build = {"product": "widget", "tag": state["tag"], "sourceCommit": HEAD}
+            return io.BytesIO(json.dumps(build).encode())
+
+        observer = watch.Observer({"staging": "http://staging.invalid/version"}, None)
+        observer.tightbeam = tightbeam
+        with unittest.mock.patch.object(watch, "urlopen", urlopen):
+            observer.poll()
+            state.update(tag="v2", lost=True)
+            self.assertFalse(observer.poll())
+            state.update(tag="v1", lost=False)
+            observer.poll()
+            observer.poll()
+            state["demand"] = []
+            observer.poll()
+            state["demand"] = selected
+            observer.poll()
+        tags = [post["result"]["build"]["tag"] for post in posts]
+        orders = [post["order"]["value"] for post in posts]
+        self.assertEqual(tags, ["v1", "v2", "v1", "v1"])
+        self.assertEqual(orders, sorted(set(orders)))
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--gh-fixture":
         with open(os.environ["ENZO_FIXTURE_READS"], "a", encoding="utf-8") as reads:

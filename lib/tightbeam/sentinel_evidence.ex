@@ -29,10 +29,17 @@ defmodule Tightbeam.SentinelEvidence do
 
   | type | mode | subject | order | result |
   | --- | --- | --- | --- | --- |
-  | `github.pull.head/v1` | current | repo, pull | serialized sample | state, head, base |
+  | `github.pull.head/v1` | current | repo, pull | serialized sample | state, head, base; or unavailable with reason |
   | `github.pull.merge/v1` | occurrence | repo, pull | provider | mergeCommit, base, observedHead or null, mergedAt |
-  | `github.check.attempt/v1` | occurrence | repo, commit, app, job | provider attempt | attempt, status, conclusion |
+  | `github.check.attempt/v1` | occurrence | repo, commit, app, job | provider run | attempt or null, suite or null, status, conclusion |
   | `route.build/v1` | current | route | serialized sample | serving with build, or unavailable with reason |
+
+  A check run is its own occurrence, identified and ordered by its GitHub run
+  ID. `suite` is the GitHub check suite that ran it, or null when GitHub did
+  not say. Runs in different suites are not reruns of one another, so order
+  runs only within one suite; when the suite is null, which run is a rerun of
+  which is unknown. A check correction may name only a run in its own proven
+  suite.
 
   A current sample is ordered by the gateway's launch sequence, never by a
   clock, then by its serialized value within that launch.
@@ -175,7 +182,8 @@ defmodule Tightbeam.SentinelEvidence do
 
   `{:ok, obs, coverage}`: the newest ordered sample answers, and its launch is
   still running. `{:unknown, reason, last}`: the newest sample cannot answer.
-  The reason is `"route-unavailable"` (the watcher could not read the target),
+  The reason is `"route-unavailable"` (the watcher could not read the route),
+  `"read-unavailable"` (the watcher could not read the pull request head),
   `"coverage-lapsed"` (the launch that took it has ended or was replaced, and
   the current launch has not yet read it, including after a gateway restart),
   `"withdrawn"` (a correction withdrew it) or `"conflicting"` (two launches that
@@ -214,7 +222,7 @@ defmodule Tightbeam.SentinelEvidence do
         {:unknown, "withdrawn", last_answer(source, params)}
 
       unavailable?(newest) ->
-        {:unknown, "route-unavailable", last_answer(source, params)}
+        {:unknown, unavailable_reason(newest.witness), last_answer(source, params)}
 
       is_integer(newest.origin.ended_at) ->
         {:unknown, "coverage-lapsed", newest}
@@ -370,6 +378,9 @@ defmodule Tightbeam.SentinelEvidence do
 
   defp unavailable?(obs), do: obs.result["state"] == "unavailable"
 
+  defp unavailable_reason("route.build/v1"), do: "route-unavailable"
+  defp unavailable_reason(_witness), do: "read-unavailable"
+
   defp recorded(txn, event, scope, occurrence) do
     case Txn.q(
            txn,
@@ -383,11 +394,29 @@ defmodule Tightbeam.SentinelEvidence do
 
   defp correction_target(_txn, _event, _scope, %{"corrects" => nil}), do: :ok
 
-  defp correction_target(txn, event, scope, %{"corrects" => target}) do
-    if recorded(txn, event, scope, target),
-      do: :ok,
-      else: denial("invalid", "correction must name a recorded occurrence of the same selection")
+  defp correction_target(txn, event, scope, %{"corrects" => target} = observation) do
+    case recorded(txn, event, scope, target) do
+      nil ->
+        denial("invalid", "correction must name a recorded occurrence of the same selection")
+
+      {_fact_id, stored} ->
+        if same_suite?(observation, JSON.decode!(stored)),
+          do: :ok,
+          else: denial("invalid", "a check correction must name a run in the same proven suite")
+    end
   end
+
+  # Runs in different suites, or with no suite GitHub named, are unrelated: a
+  # check correction may withdraw only a run in its own proven suite.
+  defp same_suite?(
+         %{"type" => "github.check.attempt/v1", "result" => %{"suite" => suite}},
+         %{"result" => %{"suite" => suite}}
+       )
+       when is_integer(suite),
+       do: true
+
+  defp same_suite?(%{"type" => "github.check.attempt/v1"}, _stored), do: false
+  defp same_suite?(_observation, _stored), do: true
 
   defp decode(text) when is_binary(text) do
     case JSON.decode(text) do
@@ -428,8 +457,15 @@ defmodule Tightbeam.SentinelEvidence do
   end
 
   defp typed?("github.pull.head/v1", subject, result) do
-    pull?(subject) and keys?(result, ~w(base head state)) and
-      result["state"] in ~w(open closed merged) and oid?(result["head"]) and ref?(result["base"])
+    pull?(subject) and
+      case result do
+        %{"state" => "unavailable", "reason" => reason} ->
+          keys?(result, ~w(reason state)) and nonempty?(reason)
+
+        _ ->
+          keys?(result, ~w(base head state)) and result["state"] in ~w(open closed merged) and
+            oid?(result["head"]) and ref?(result["base"])
+      end
   end
 
   defp typed?("github.pull.merge/v1", subject, result) do
@@ -441,8 +477,10 @@ defmodule Tightbeam.SentinelEvidence do
   defp typed?("github.check.attempt/v1", subject, result) do
     keys?(subject, ~w(app commit job repo)) and repo?(subject["repo"]) and
       oid?(subject["commit"]) and nonempty?(subject["app"]) and nonempty?(subject["job"]) and
-      keys?(result, ~w(attempt conclusion status)) and is_integer(result["attempt"]) and
-      result["attempt"] >= 1 and result["status"] in ~w(queued in_progress completed) and
+      keys?(result, ~w(attempt conclusion status suite)) and
+      (is_nil(result["attempt"]) or (is_integer(result["attempt"]) and result["attempt"] >= 1)) and
+      (is_nil(result["suite"]) or (is_integer(result["suite"]) and result["suite"] >= 1)) and
+      result["status"] in ~w(queued in_progress completed) and
       ((result["status"] == "completed" and nonempty?(result["conclusion"])) or
          (result["status"] != "completed" and is_nil(result["conclusion"])))
   end

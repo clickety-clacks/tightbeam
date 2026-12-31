@@ -98,6 +98,33 @@ details = [
 ]
 
 [[sentinels.events]]
+name = "pr.head"
+description = "A demanded pull request's head, base and state as GitHub reported them, or that the pull request could not be read; sent when it changes, after each watcher start and when demand resumes."
+witness = "github.pull.head/v1"
+details = [
+  { name = "scope", description = "Canonical JSON {\"pull\":<number>,\"repo\":\"github.com/<owner>/<repo>\"}." },
+  { name = "witness", description = "Typed observation JSON; see docs/AGENTS-AND-SETTINGS.md." },
+]
+
+[[sentinels.events]]
+name = "pr.merge"
+description = "A demanded pull request's merge: GitHub's integration commit, base and, only where GitHub ties it to that commit, the merged head."
+witness = "github.pull.merge/v1"
+details = [
+  { name = "scope", description = "Canonical JSON {\"pull\":<number>,\"repo\":\"github.com/<owner>/<repo>\"}." },
+  { name = "witness", description = "Typed observation JSON; see docs/AGENTS-AND-SETTINGS.md." },
+]
+
+[[sentinels.events]]
+name = "check.attempt"
+description = "Each observed GitHub check run of one app and job on an exact commit, with its status, conclusion and check suite when GitHub names one. Runs are identified and ordered by GitHub run ID; the attempt number is unknown, and runs in different suites are not reruns of each other."
+witness = "github.check.attempt/v1"
+details = [
+  { name = "scope", description = "Canonical JSON {\"app\":\"<app slug>\",\"commit\":\"<full OID>\",\"job\":\"<check name>\",\"repo\":\"github.com/<owner>/<repo>\"}." },
+  { name = "witness", description = "Typed observation JSON; see docs/AGENTS-AND-SETTINGS.md." },
+]
+
+[[sentinels.events]]
 name = "issue.changed"
 description = "A selected GitHub issue was observed or changed, including comments and reopening."
 details = [
@@ -163,6 +190,15 @@ records = ["work_item"]
 name = "build-watch"
 command = "sentinels/build-watch"
 requires = ["BUILD_WATCH_TARGETS"]
+
+[[sentinels.events]]
+name = "route.build"
+description = "The build a configured route actually returned, even a different one, or that the route could not be read; sent when it changes, after each watcher start and when demand resumes."
+witness = "route.build/v1"
+details = [
+  { name = "scope", description = "Canonical JSON {\"route\":\"<configured route>\"}." },
+  { name = "witness", description = "Typed observation JSON; see docs/AGENTS-AND-SETTINGS.md." },
+]
 
 [[sentinels.events]]
 name = "build.observed"
