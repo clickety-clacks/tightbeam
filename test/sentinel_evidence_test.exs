@@ -301,8 +301,16 @@ defmodule Tightbeam.SentinelEvidenceTest do
     post!(ctx, @check, credential, check_obs(check, "a-run", 1, "failure"))
     post!(ctx, @check, credential, in_suite.(check_obs(check, "loose", 2, "failure"), nil))
 
-    for {occurrence, suite, target} <- [{"b-fix", 2, "a-run"}, {"nil-fix", nil, "a-run"}, {"to-loose", 1, "loose"}] do
-      correction = %{in_suite.(check_obs(check, occurrence, 3, "success"), suite) | "corrects" => target}
+    for {occurrence, suite, target} <- [
+          {"b-fix", 2, "a-run"},
+          {"nil-fix", nil, "a-run"},
+          {"to-loose", 1, "loose"}
+        ] do
+      correction = %{
+        in_suite.(check_obs(check, occurrence, 3, "success"), suite)
+        | "corrects" => target
+      }
+
       assert %{code: "invalid"} = post(ctx, @check, credential, correction)
     end
 

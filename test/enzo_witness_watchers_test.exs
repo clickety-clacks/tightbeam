@@ -273,7 +273,9 @@ defmodule Tightbeam.EnzoWitnessWatchersTest do
 
     assert length(SentinelEvidence.observations(ctx.db, merge)) == 1
     assert length(SentinelEvidence.observations(ctx.db, checks)) == 4
-    assert %{result: %{"suite" => 2}} = SentinelEvidence.occurrence(ctx.db, checks, "13/completed")
+
+    assert %{result: %{"suite" => 2}} =
+             SentinelEvidence.occurrence(ctx.db, checks, "13/completed")
 
     assert %{result: %{"attempt" => nil, "conclusion" => "failure"}, order: %{value: 32}} =
              SentinelEvidence.occurrence(ctx.db, checks, "10/completed")
