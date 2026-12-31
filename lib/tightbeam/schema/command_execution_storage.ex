@@ -117,13 +117,30 @@ defmodule Tightbeam.Schema.CommandExecutionStorage do
   stdoutSha256, stderrBytes, stderrSha256, lastError
   """
 
+  @doc false
+  # The upgrade plan reads the stored shape with the same test install_v2
+  # makes. Boot installs v1 storage on a database without the table first.
+  def upgrade_shape(txn) do
+    case columns(txn) do
+      columns when columns == %{} -> :absent
+      columns ->
+        if v2?(columns),
+          do: :command_execution_storage_v2,
+          else: :command_execution_storage_v1
+    end
+  end
+
+  defp columns(txn) do
+    Txn.q(txn, "SELECT name, \"notnull\" FROM pragma_table_info('command_executions')")
+    |> Map.new(fn [name, notnull] -> {name, notnull} end)
+  end
+
+  defp v2?(columns),
+    do: columns["assignmentId"] == 0 and Map.has_key?(columns, "witnessMeasurement")
+
   def install_v2(db) do
     case DB.migration_transaction(db, :command_execution_storage_v2, [], [], fn txn ->
-           columns =
-             Txn.q(txn, "SELECT name, \"notnull\" FROM pragma_table_info('command_executions')")
-             |> Map.new(fn [name, notnull] -> {name, notnull} end)
-
-           if columns["assignmentId"] == 0 and Map.has_key?(columns, "witnessMeasurement") do
+           if v2?(columns(txn)) do
              :ok
            else
              :ok = Txn.exec(txn, @v2_ddl)
