@@ -551,7 +551,8 @@ defmodule Tightbeam.ToolCalls do
                Tightbeam.TurnEvents.record_tool_event_in_txn(
                  txn,
                  if(terminal?, do: "tool.ended", else: "tool.started"),
-                 row
+                 row,
+                 activity(fields, row, terminal?)
                )
 
                publish_tool_call_in_txn(txn, row, terminal?)
@@ -571,7 +572,12 @@ defmodule Tightbeam.ToolCalls do
                if terminal_status?(Map.get(attributes, :status)) do
                  update_terminal_in_txn(txn, row, attributes)
                  updated = fetch_by_harness_id_in_txn(txn, session_key, harness_tool_call_id)
-                 Tightbeam.TurnEvents.record_tool_event_in_txn(txn, "tool.ended", updated)
+                 Tightbeam.TurnEvents.record_tool_event_in_txn(
+                   txn,
+                   "tool.ended",
+                   updated,
+                   activity(fields, updated, true)
+                 )
                  publish_tool_call_in_txn(txn, updated, true)
 
                  if updated.status == "completed" and is_binary(compaction_from) do
@@ -593,6 +599,17 @@ defmodule Tightbeam.ToolCalls do
 
   def observe(_db, _session_key, _turn_seq, _harness_tool_call_id, _fields, _pending, _from),
     do: {:error, :invalid_tool_call_context}
+
+  # The block describes the notification that produced this event, so only its
+  # own mapped input is read, never input folded from earlier updates.
+  defp activity(fields, row, terminal?) do
+    Tightbeam.ToolActivity.build(
+      Map.get(fields, :activity_input),
+      if(terminal?, do: "ended", else: "started"),
+      row.kind,
+      if(terminal?, do: row.ended_at, else: row.started_at)
+    )
+  end
 
   @doc false
   def query_by_id(db, id) do

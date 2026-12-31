@@ -63,6 +63,7 @@ core Tightbeam.Spinup
 core Tightbeam.Spinup.Flight
 core Tightbeam.SubagentMarkers
 core Tightbeam.SubmissionSize
+core Tightbeam.ToolActivity
 core Tightbeam.ToolCalls
 core Tightbeam.Transcript
 core Tightbeam.TurnEvents

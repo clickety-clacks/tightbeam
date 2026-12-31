@@ -4,6 +4,11 @@ defmodule Tightbeam.TurnEvents do
 
   Events are appended at the ACP receive seam. Tool lifecycle events are written
   in the same transaction as the current tool-call projection they describe.
+
+  A tool event may carry a versioned `activity` block: what the adapter
+  reported for that notification, built by `Tightbeam.ToolActivity` from mapped
+  structured fields only. The column is added after predecessor migrations
+  succeed and stamped by `turn_event_activity_migration`.
   """
 
   alias Tightbeam.{DB, Keyset, StateResources}
@@ -52,6 +57,20 @@ defmodule Tightbeam.TurnEvents do
   )
   """
 
+  @activity_shape "turn-event-activity-v1"
+
+  @activity_column """
+  activity TEXT CHECK (activity IS NULL OR (kind IN ('tool.started','tool.ended') AND json_valid(activity) AND json_type(activity) = 'object' AND json_type(activity, '$.v') = 'integer'))
+  """
+
+  @activity_stamp_ddl """
+  CREATE TABLE turn_event_activity_migration (
+    id        INTEGER PRIMARY KEY CHECK (id = 0),
+    shape     TEXT NOT NULL CHECK (shape = '#{@activity_shape}'),
+    appliedAt INTEGER NOT NULL CHECK (appliedAt >= 0)
+  )
+  """
+
   defp select_sql(source) do
     {:ok, storage} =
       DB.query(source, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'")
@@ -65,7 +84,7 @@ defmodule Tightbeam.TurnEvents do
 
     """
     SELECT te.id, te.sessionKey, te.turnSeq, te.turnEventSeq, te.kind,
-           te.messageId, te.toolCallId, te.content, te.toolCall, te.rowVersion,
+           te.messageId, te.toolCallId, te.content, te.toolCall, te.activity, te.rowVersion,
            t.assignmentId, #{columns}
     FROM turn_events AS te
     LEFT JOIN turns AS t ON t.seq = te.turnSeq AND t.sessionKey = te.sessionKey
@@ -79,6 +98,65 @@ defmodule Tightbeam.TurnEvents do
     case DB.migration_transaction(db, :turn_event_records, [], [], &migrate_in_txn/1) do
       {:ok, _result} -> :ok
       {:error, error} -> raise error
+    end
+  end
+
+  @doc """
+  Add the activity column to turn events. Boot runs this after every
+  predecessor migration has succeeded, so a refused upgrade leaves the older
+  table untouched.
+  """
+  @spec ensure_activity_schema(DB.server()) :: :ok
+  def ensure_activity_schema(db \\ DB) do
+    case DB.migration_transaction(db, :turn_event_activity, [], [], &activity_in_txn/1) do
+      {:ok, _result} -> :ok
+      {:error, error} -> raise error
+    end
+  end
+
+  defp activity_in_txn(%Txn{} = txn) do
+    case activity_migration_status!(txn) do
+      :applied ->
+        :already_applied
+
+      :missing ->
+        :ok = Txn.exec(txn, "ALTER TABLE turn_events ADD COLUMN " <> String.trim(@activity_column))
+        :ok = Txn.exec(txn, @activity_stamp_ddl)
+
+        Txn.q(
+          txn,
+          "INSERT INTO turn_event_activity_migration (id, shape, appliedAt) VALUES (0, ?1, ?2)",
+          [@activity_shape, System.system_time(:millisecond)]
+        )
+
+        validate_applied_shape!(txn)
+        :applied
+    end
+  end
+
+  @doc false
+  def activity_migration_status!(%Txn{} = txn) do
+    case Txn.q(
+           txn,
+           "SELECT sql FROM sqlite_master WHERE type='table' AND name='turn_event_activity_migration'"
+         ) do
+      [] ->
+        :missing
+
+      [[sql]] ->
+        unless normalize_schema_sql(sql) == normalize_schema_sql(@activity_stamp_ddl) do
+          raise Tightbeam.Schema.ShapeError,
+            message: "incompatible_turn_event_activity_migration_ddl: #{inspect(sql)}"
+        end
+
+        case Txn.q(txn, "SELECT id, shape, appliedAt FROM turn_event_activity_migration") do
+          [[0, @activity_shape, applied_at]] when is_integer(applied_at) and applied_at >= 0 ->
+            :applied
+
+          rows ->
+            raise Tightbeam.Schema.ShapeError,
+              message: "incompatible_turn_event_activity_migration_stamp: #{inspect(rows)}"
+        end
     end
   end
 
@@ -151,8 +229,14 @@ defmodule Tightbeam.TurnEvents do
   end
 
   defp validate_applied_shape!(txn) do
+    table_sql =
+      case activity_migration_status!(txn) do
+        :missing -> first_statement(@ddl)
+        :applied -> with_activity_column(first_statement(@ddl))
+      end
+
     expected = [
-      {"table", "turn_events", first_statement(@ddl)},
+      {"table", "turn_events", table_sql},
       {"index", "turn_events_session_order",
        "CREATE INDEX turn_events_session_order ON turn_events (sessionKey, turnSeq, turnEventSeq, id)"},
       {"trigger", "turn_events_no_update",
@@ -186,6 +270,14 @@ defmodule Tightbeam.TurnEvents do
 
   defp first_statement(sql), do: sql |> String.split(";", parts: 2) |> hd()
 
+  # SQLite's ADD COLUMN inserts ", <definition>" before the table's closing
+  # parenthesis in the stored statement.
+  defp with_activity_column(table_sql) do
+    trimmed = String.trim_trailing(table_sql)
+    true = String.ends_with?(trimmed, ")")
+    String.slice(trimmed, 0, String.length(trimmed) - 1) <> ", " <> String.trim(@activity_column) <> ")"
+  end
+
   @doc "Commit one received assistant content chunk as an immutable turn event."
   @spec append_assistant_segment(DB.server(), String.t(), pos_integer(), String.t(), map()) ::
           {:ok, map()} | {:error, term()}
@@ -216,15 +308,17 @@ defmodule Tightbeam.TurnEvents do
     do: {:error, :invalid_turn_event_context}
 
   @doc false
-  def record_tool_event_in_txn(%Txn{} = txn, kind, tool_call)
-      when kind in ["tool.started", "tool.ended"] and is_map(tool_call) do
+  def record_tool_event_in_txn(%Txn{} = txn, kind, tool_call, activity \\ nil)
+      when kind in ["tool.started", "tool.ended"] and is_map(tool_call) and
+             (is_nil(activity) or is_map(activity)) do
     event =
       insert_in_txn(txn, %{
         session_key: tool_call.session_key,
         turn_seq: tool_call.turn_seq,
         kind: kind,
         tool_call_id: tool_call.id,
-        tool_call: StateResources.tool_call(tool_call)
+        tool_call: StateResources.tool_call(tool_call),
+        activity: activity
       })
 
     publish_in_txn(txn, event)
@@ -341,8 +435,8 @@ defmodule Tightbeam.TurnEvents do
       """
       INSERT INTO turn_events (
         id, sessionKey, turnSeq, turnEventSeq, kind, messageId, toolCallId,
-        content, toolCall, rowVersion
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+        content, toolCall, activity, rowVersion
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
       """,
       [
         id,
@@ -353,7 +447,8 @@ defmodule Tightbeam.TurnEvents do
         Map.get(attrs, :message_id),
         Map.get(attrs, :tool_call_id),
         encode_json(content),
-        encode_json(tool_call)
+        encode_json(tool_call),
+        encode_json(Map.get(attrs, :activity))
       ]
     )
 
@@ -412,6 +507,7 @@ defmodule Tightbeam.TurnEvents do
          tool_call_id,
          content,
          tool_call,
+         activity,
          row_version,
          assignment_id,
          account_id,
@@ -427,6 +523,7 @@ defmodule Tightbeam.TurnEvents do
       tool_call_id: tool_call_id,
       content: decode_json(content),
       tool_call: decode_json(tool_call),
+      activity: decode_json(activity),
       row_version: row_version,
       assignment_id: assignment_id
     }

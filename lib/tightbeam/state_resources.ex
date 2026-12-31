@@ -392,6 +392,7 @@ defmodule Tightbeam.StateResources do
     {"tool calls", "truncated"} => {:array, :tool_call_truncation, :preserve},
     {"turn events", "content"} => :json,
     {"turn events", "toolCall"} => :json,
+    {"turn events", "activity"} => :json,
     {"identity", "sessionRevisions"} => :string_map,
     {"identity", "staleness"} => {:array, :string, :sort},
     {"identity", "conflicts"} => {:array, :string, :sort},
@@ -2608,6 +2609,13 @@ defmodule Tightbeam.StateResources do
       "rowVersion" => required_integer!(row, :row_version)
     }
 
+    # Present only on a tool event whose adapter report was mapped.
+    item =
+      case value(row, :activity) do
+        nil -> item
+        activity when is_map(activity) -> Map.put(item, "activity", activity)
+      end
+
     item =
       case value(row, :account_id) do
         nil ->
@@ -2932,7 +2940,10 @@ defmodule Tightbeam.StateResources do
   end
 
   defp conditional_fields!("turn events", fields, item) do
-    if Map.has_key?(item, "accountId"), do: fields, else: fields -- ~w(accountId accountLabel)
+    fields =
+      if Map.has_key?(item, "accountId"), do: fields, else: fields -- ~w(accountId accountLabel)
+
+    if Map.has_key?(item, "activity"), do: fields, else: fields -- ~w(activity)
   end
 
   defp conditional_fields!("sessions", fields, item), do: account_fields(fields, item)
@@ -3364,6 +3375,12 @@ defmodule Tightbeam.StateResources do
                  is_nil(item["content"]) do
           raise ArgumentError, "tool turn event has an invalid snapshot"
         end
+
+        case item do
+          %{"activity" => %{"v" => v}} when is_integer(v) -> :ok
+          %{"activity" => _} -> raise ArgumentError, "tool turn event has an invalid activity block"
+          _ -> :ok
+        end
     end
   end
 
@@ -3472,7 +3489,7 @@ defmodule Tightbeam.StateResources do
   defp encode_item_field("tool calls", field, value) when field in ~w(rawInput rawOutput content),
     do: encode_j!(value)
 
-  defp encode_item_field("turn events", field, value) when field in ~w(content toolCall),
+  defp encode_item_field("turn events", field, value) when field in ~w(content toolCall activity),
     do: encode_j!(value)
 
   defp encode_item_field("tool calls", "truncated", value) do

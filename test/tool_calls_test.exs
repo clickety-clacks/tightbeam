@@ -17,7 +17,7 @@ defmodule Tightbeam.ToolCallsTest do
   }
 
   alias Tightbeam.Firehose.{Hub, Publisher}
-  alias Tightbeam.ToolCalls
+  alias Tightbeam.{ToolActivity, ToolCalls}
   alias Tightbeam.Wire.Router
 
   setup context do
@@ -482,6 +482,170 @@ defmodule Tightbeam.ToolCallsTest do
            ) == [1, 2, 3, 4, 5]
   end
 
+  # Shapes follow the adapters' own renderers at the pinned versions:
+  # codex-acp 2.18.0 AcpToolCallRenderer (terminal_output_delta client, so a
+  # command's end carries _meta.terminal_exit) and claude-agent-acp 0.120.1
+  # sdk-to-acp (status from the SDK result's is_error, no exit code).
+  test "tool events carry the adapter's mapped activity and unmapped reports stay unwitnessed",
+       ctx do
+    :ok = subscribe(ctx, "tool-activity", ["tool_call.event_recorded"])
+    codex = ToolActivity.mapping(:codex, Tightbeam.Harness.Codex.adapter_version())
+    claude = ToolActivity.mapping(:claude, Tightbeam.Harness.Claude.adapter_version())
+    assert codex == "codex-acp@2.18.0"
+    assert claude == "claude-agent-acp@0.120.1"
+    assert ToolActivity.mapping(:pi, Tightbeam.Harness.Pi.adapter_version()) == nil
+    assert ToolActivity.mapping(:codex, "2.19.0") == nil
+
+    observe = fn call_id, mapping, update, pending ->
+      fields = ToolCalls.normalize_notification(update)
+
+      fields =
+        if mapping,
+          do: Map.put(fields, :activity_input, ToolActivity.input(mapping, update)),
+          else: fields
+
+      result = ToolCalls.observe(ctx.db, ctx.session_key, ctx.turn_seq, call_id, fields, pending, nil)
+      {result, receive_notice("tool_call.event_recorded")["payload"]}
+    end
+
+    codex_start = %{
+      "sessionUpdate" => "tool_call",
+      "toolCallId" => "call-exec-1",
+      "kind" => "execute",
+      "title" => "mix test",
+      "status" => "in_progress",
+      "rawInput" => %{"command" => "mix test", "cwd" => "/work"}
+    }
+
+    assert {{:ok, :started}, started} = observe.("call-exec-1", codex, codex_start, %{})
+    row = raw_row(ctx.db, ctx.session_key, "call-exec-1")
+
+    assert started["activity"] == %{
+             "v" => 1,
+             "mapping" => "codex-acp@2.18.0/tool",
+             "phase" => "started",
+             "reportedStatus" => "in_progress",
+             "termination" => nil,
+             "covers" => ["reportedStatus"],
+             "omitted" => [],
+             "observedAt" => row.started_at
+           }
+
+    codex_end = %{
+      "sessionUpdate" => "tool_call_update",
+      "toolCallId" => "call-exec-1",
+      "status" => "failed",
+      "_meta" => %{
+        "terminal_output_delta" => %{"data" => "1 failure", "terminal_id" => "call-exec-1"},
+        "terminal_exit" => %{"exit_code" => 2, "signal" => nil, "terminal_id" => "call-exec-1"}
+      }
+    }
+
+    assert {{:ok, :ended}, ended} = observe.("call-exec-1", codex, codex_end, %{})
+    row = raw_row(ctx.db, ctx.session_key, "call-exec-1")
+
+    assert ended["activity"] == %{
+             "v" => 1,
+             "mapping" => "codex-acp@2.18.0/execute",
+             "phase" => "ended",
+             "reportedStatus" => "failed",
+             "termination" => %{"kind" => "exit", "exitCode" => 2},
+             "covers" => ["reportedStatus", "termination"],
+             "omitted" => [],
+             "observedAt" => row.ended_at
+           }
+
+    # A report already terminal is not replaced by a later update.
+    assert {:ok, :unchanged} =
+             ToolCalls.observe(
+               ctx.db,
+               ctx.session_key,
+               ctx.turn_seq,
+               "call-exec-1",
+               ToolCalls.normalize_notification(%{codex_end | "status" => "completed"}),
+               %{},
+               nil
+             )
+
+    # An exit code of the wrong type is not coerced; the gap is named.
+    {:ok, :started} = elem(observe.("call-exec-2", codex, %{codex_start | "toolCallId" => "call-exec-2"}, %{}), 0)
+
+    {_, untyped} =
+      observe.(
+        "call-exec-2",
+        codex,
+        %{codex_end | "toolCallId" => "call-exec-2", "_meta" => %{"terminal_exit" => %{"exit_code" => "0"}}},
+        %{}
+      )
+
+    assert untyped["activity"]["termination"] == nil
+    assert untyped["activity"]["omitted"] == ["termination"]
+
+    # Claude reports a status only; an exit-shaped field is not mapped for it.
+    claude_start = %{
+      "sessionUpdate" => "tool_call",
+      "toolCallId" => "toolu-1",
+      "kind" => "execute",
+      "title" => "`mix test`",
+      "status" => "pending",
+      "rawInput" => %{"command" => "mix test"},
+      "_meta" => %{"claudeCode" => %{"toolName" => "Bash"}}
+    }
+
+    {{:ok, :started}, _} = observe.("toolu-1", claude, claude_start, %{})
+
+    claude_end = %{
+      "sessionUpdate" => "tool_call_update",
+      "toolCallId" => "toolu-1",
+      "status" => "completed",
+      "rawOutput" => "ok",
+      "_meta" => %{"claudeCode" => %{"toolName" => "Bash"}, "terminal_exit" => %{"exit_code" => 0}}
+    }
+
+    {{:ok, :ended}, claude_ended} = observe.("toolu-1", claude, claude_end, %{})
+
+    assert Map.take(claude_ended["activity"], ~w(mapping reportedStatus termination covers omitted)) ==
+             %{
+               "mapping" => "claude-agent-acp@0.120.1/tool",
+               "reportedStatus" => "completed",
+               "termination" => nil,
+               "covers" => ["reportedStatus"],
+               "omitted" => []
+             }
+
+    # No mapping: the event is recorded as before, with no activity at all.
+    {{:ok, :ended}, unmapped} =
+      observe.("pi-call-1", nil, %{codex_end | "toolCallId" => "pi-call-1"}, %{})
+
+    refute Map.has_key?(unmapped, "activity")
+
+    # Replay: REST detail and collection return the same committed block.
+    detail = get(ctx, "/api/sessions/#{ctx.session_key}/turn-events/#{ended["id"]}")
+    assert detail.status == 200, detail.resp_body
+    assert JSON.decode!(detail.resp_body)["item"] == ended
+
+    collection = get(ctx, "/api/sessions/#{ctx.session_key}/turn-events?turnSeq=#{ctx.turn_seq}")
+    assert collection.status == 200, collection.resp_body
+    items = JSON.decode!(collection.resp_body)["items"]
+    assert Enum.find(items, &(&1["id"] == ended["id"])) == ended
+    refute Map.has_key?(Enum.find(items, &(&1["id"] == unmapped["id"])), "activity")
+
+    # The stored block is immutable and only tool events may carry one.
+    assert {:error, _} =
+             DB.query(ctx.db, "UPDATE turn_events SET activity=NULL WHERE id=?1", [ended["id"]])
+
+    assert {:error, _} =
+             DB.query(
+               ctx.db,
+               """
+               INSERT INTO turn_events
+                 (id, sessionKey, turnSeq, turnEventSeq, kind, messageId, content, activity, rowVersion)
+               VALUES (?1, ?2, ?3, 999, 'assistant.segment', 's_x', '{}', '{"v":1}', 1)
+               """,
+               ["te_" <> Tightbeam.Id.uuid4(), ctx.session_key, ctx.turn_seq]
+             )
+  end
+
   test "bounds each canonical JSON field and reports the original byte lengths", ctx do
     input = %{"v" => String.duplicate("🙂", 17_000)}
     output = %{"result" => String.duplicate("x", 70_000)}
@@ -714,6 +878,16 @@ defmodule Tightbeam.ToolCallsTest do
 
     assert {:ok, [[0, "turn-event-order-v1"]]} =
              DB.query(ctx.db, "SELECT id, shape FROM turn_event_migration", [])
+
+    assert {:ok, [[0, "turn-event-activity-v1"]]} =
+             DB.query(ctx.db, "SELECT id, shape FROM turn_event_activity_migration", [])
+
+    assert {:ok, [_ | _] = columns} = DB.query(ctx.db, "PRAGMA table_info(turn_events)", [])
+    assert Enum.any?(columns, &match?([_, "activity" | _], &1))
+
+    # The applied shape is checked again on the next start.
+    assert :ok = TurnEvents.ensure_schema(ctx.db)
+    assert :ok = TurnEvents.ensure_activity_schema(ctx.db)
 
     assert {:ok, [[1]]} =
              DB.query(

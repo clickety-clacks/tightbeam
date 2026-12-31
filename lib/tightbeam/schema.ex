@@ -3508,6 +3508,7 @@ defmodule Tightbeam.Schema do
     # Keep the historical work-item shape until predecessor migrations succeed.
     :ok = Tightbeam.WorkItems.ensure_close_reason_schema(db)
     :ok = Tightbeam.WorkItems.ensure_plan_history_schema(db)
+    :ok = Tightbeam.TurnEvents.ensure_activity_schema(db)
     :ok = Tightbeam.Ledger.ensure_provider_column(db)
 
     :ok = ensure_wake_cancellation_replacement_index(db)

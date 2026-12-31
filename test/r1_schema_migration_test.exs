@@ -89,6 +89,7 @@ defmodule Tightbeam.R1SchemaMigrationTest do
     assert_raise DB.Error, fn -> Schema.ensure_all(db) end
     assert snapshot(db) == before
     assert plan_history_objects(db) == []
+    refute "activity" in columns(db, "turn_events")
     assert rows(db, "PRAGMA table_info(work_items)") == old_columns
     assert rows(db, "SELECT * FROM work_items") == old_items
 
@@ -117,6 +118,8 @@ defmodule Tightbeam.R1SchemaMigrationTest do
 
     assert_columns(db)
     assert ["closeReason"] -- columns(db, "work_items") == []
+    assert "activity" in columns(db, "turn_events")
+    assert rows(db, "SELECT id,shape FROM turn_event_activity_migration") == [[0, "turn-event-activity-v1"]]
 
     assert rows(db, "SELECT #{old_fields},closeReason FROM work_items") ==
              Enum.map(old_items, &(&1 ++ [nil]))
