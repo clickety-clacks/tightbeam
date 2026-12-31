@@ -1256,6 +1256,11 @@ COMMANDS:
       The same --key with the same request returns the existing execution and
       never runs it again. Exits with the command's status (128+signal for a
       signal), 125 when it did not run, 124 when no trustworthy result is known.
+      A stream still open at exit is partial until it closes, and unknown if the
+      gateway loses the launch first. Only sessions on a registered host where
+      the gateway runs are supported for now; sandboxed sessions, Cursor
+      sessions under their dedicated account, satellite hosts and unregistered
+      hosts are refused before launch.
   run --witness --receipt <executionId>
       Print the recorded receipt for one execution.
   harklight-connect <name> [--server <https-origin>] [--ca-file <pem-file>]

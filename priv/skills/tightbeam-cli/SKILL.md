@@ -518,9 +518,13 @@ with the same `--key` and command returns the existing execution and does not
 run it again; a different command under that key is refused. The exit status is
 the command's (128+signal after a signal), 125 when it did not run and 124 when
 no trustworthy result is known. A stream still open when the command exits is
-`partial` until it closes. If the gateway loses the launch, the receipt stays
-`started_unknown`; it never becomes a successful result. Satellite and sandboxed
-sessions are refused before launch for now.
+`partial` until it closes. If the gateway loses the launch or restarts before
+then, that stream becomes `unknown` and the recorded exit stays. If it loses the
+launch before the exit, the receipt stays `started_unknown`; it never becomes a
+successful result. Only sessions on a registered host where the gateway itself
+runs are supported for now. Sandboxed sessions, Cursor sessions under their
+dedicated account, satellite hosts and unregistered hosts are refused before
+launch.
 
 ## Refresh satellite CLIs after deployment
 
