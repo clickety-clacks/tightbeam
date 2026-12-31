@@ -120,7 +120,9 @@ defmodule Tightbeam.TurnEvents do
         :already_applied
 
       :missing ->
-        :ok = Txn.exec(txn, "ALTER TABLE turn_events ADD COLUMN " <> String.trim(@activity_column))
+        :ok =
+          Txn.exec(txn, "ALTER TABLE turn_events ADD COLUMN " <> String.trim(@activity_column))
+
         :ok = Txn.exec(txn, @activity_stamp_ddl)
 
         Txn.q(
@@ -275,7 +277,9 @@ defmodule Tightbeam.TurnEvents do
   defp with_activity_column(table_sql) do
     trimmed = String.trim_trailing(table_sql)
     true = String.ends_with?(trimmed, ")")
-    String.slice(trimmed, 0, String.length(trimmed) - 1) <> ", " <> String.trim(@activity_column) <> ")"
+
+    String.slice(trimmed, 0, String.length(trimmed) - 1) <>
+      ", " <> String.trim(@activity_column) <> ")"
   end
 
   @doc "Commit one received assistant content chunk as an immutable turn event."

@@ -66,11 +66,16 @@ defmodule Tightbeam.ToolActivity do
 
   def build(%{mapping: mapping} = input, phase, kind, observed_at)
       when phase in ["started", "ended"] and is_binary(kind) and is_integer(observed_at) do
-    execute? = phase == "ended" and kind == "execute" and String.starts_with?(mapping, "codex-acp@")
+    execute? =
+      phase == "ended" and kind == "execute" and String.starts_with?(mapping, "codex-acp@")
+
     covers = if execute?, do: ["reportedStatus", "termination"], else: ["reportedStatus"]
 
     status = if input.status in @statuses, do: input.status
-    termination = if execute? and is_integer(input.exit_code), do: %{"kind" => "exit", "exitCode" => input.exit_code}
+
+    termination =
+      if execute? and is_integer(input.exit_code),
+        do: %{"kind" => "exit", "exitCode" => input.exit_code}
 
     omitted =
       Enum.filter(covers, fn

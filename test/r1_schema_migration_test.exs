@@ -119,7 +119,11 @@ defmodule Tightbeam.R1SchemaMigrationTest do
     assert_columns(db)
     assert ["closeReason"] -- columns(db, "work_items") == []
     assert "activity" in columns(db, "turn_events")
-    assert rows(db, "SELECT id,shape FROM turn_event_activity_migration") == [[0, "turn-event-activity-v1"]]
+
+    assert rows(db, "SELECT id,shape FROM turn_event_activity_migration") == [
+             [0, "turn-event-activity-v1"]
+           ]
+
 
     assert rows(db, "SELECT #{old_fields},closeReason FROM work_items") ==
              Enum.map(old_items, &(&1 ++ [nil]))

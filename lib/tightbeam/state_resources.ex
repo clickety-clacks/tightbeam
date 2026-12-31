@@ -3377,9 +3377,14 @@ defmodule Tightbeam.StateResources do
         end
 
         case item do
-          %{"activity" => %{"v" => v}} when is_integer(v) -> :ok
-          %{"activity" => _} -> raise ArgumentError, "tool turn event has an invalid activity block"
-          _ -> :ok
+          %{"activity" => %{"v" => v}} when is_integer(v) ->
+            :ok
+
+          %{"activity" => _} ->
+            raise ArgumentError, "tool turn event has an invalid activity block"
+
+          _ ->
+            :ok
         end
     end
   end

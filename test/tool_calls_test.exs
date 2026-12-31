@@ -504,7 +504,9 @@ defmodule Tightbeam.ToolCallsTest do
           do: Map.put(fields, :activity_input, ToolActivity.input(mapping, update)),
           else: fields
 
-      result = ToolCalls.observe(ctx.db, ctx.session_key, ctx.turn_seq, call_id, fields, pending, nil)
+      result =
+        ToolCalls.observe(ctx.db, ctx.session_key, ctx.turn_seq, call_id, fields, pending, nil)
+
       {result, receive_notice("tool_call.event_recorded")["payload"]}
     end
 
@@ -568,13 +570,18 @@ defmodule Tightbeam.ToolCallsTest do
              )
 
     # An exit code of the wrong type is not coerced; the gap is named.
-    {:ok, :started} = elem(observe.("call-exec-2", codex, %{codex_start | "toolCallId" => "call-exec-2"}, %{}), 0)
+    {:ok, :started} =
+      elem(observe.("call-exec-2", codex, %{codex_start | "toolCallId" => "call-exec-2"}, %{}), 0)
 
     {_, untyped} =
       observe.(
         "call-exec-2",
         codex,
-        %{codex_end | "toolCallId" => "call-exec-2", "_meta" => %{"terminal_exit" => %{"exit_code" => "0"}}},
+        %{
+          codex_end
+          | "toolCallId" => "call-exec-2",
+            "_meta" => %{"terminal_exit" => %{"exit_code" => "0"}}
+        },
         %{}
       )
 
@@ -599,12 +606,18 @@ defmodule Tightbeam.ToolCallsTest do
       "toolCallId" => "toolu-1",
       "status" => "completed",
       "rawOutput" => "ok",
-      "_meta" => %{"claudeCode" => %{"toolName" => "Bash"}, "terminal_exit" => %{"exit_code" => 0}}
+      "_meta" => %{
+        "claudeCode" => %{"toolName" => "Bash"},
+        "terminal_exit" => %{"exit_code" => 0}
+      }
     }
 
     {{:ok, :ended}, claude_ended} = observe.("toolu-1", claude, claude_end, %{})
 
-    assert Map.take(claude_ended["activity"], ~w(mapping reportedStatus termination covers omitted)) ==
+    assert Map.take(
+             claude_ended["activity"],
+             ~w(mapping reportedStatus termination covers omitted)
+           ) ==
              %{
                "mapping" => "claude-agent-acp@0.120.1/tool",
                "reportedStatus" => "completed",

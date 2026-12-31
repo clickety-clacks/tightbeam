@@ -572,12 +572,14 @@ defmodule Tightbeam.ToolCalls do
                if terminal_status?(Map.get(attributes, :status)) do
                  update_terminal_in_txn(txn, row, attributes)
                  updated = fetch_by_harness_id_in_txn(txn, session_key, harness_tool_call_id)
+
                  Tightbeam.TurnEvents.record_tool_event_in_txn(
                    txn,
                    "tool.ended",
                    updated,
                    activity(fields, updated, true)
                  )
+
                  publish_tool_call_in_txn(txn, updated, true)
 
                  if updated.status == "completed" and is_binary(compaction_from) do
