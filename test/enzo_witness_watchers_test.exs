@@ -183,6 +183,10 @@ defmodule Tightbeam.EnzoWitnessWatchersTest do
       "repos/example/widget/commits/#{@head}/check-runs" => %{
         "check_runs" => [
           run(11, "completed", "success"),
+          # The same app and job on the same commit in a separate suite, and a
+          # run whose suite GitHub does not name.
+          run(13, "completed", "failure", 2),
+          run(14, "in_progress", nil, nil),
           run(12, "queued", nil) |> Map.put("name", "macos")
         ]
       }
@@ -193,11 +197,20 @@ defmodule Tightbeam.EnzoWitnessWatchersTest do
     assert {:ok, %{result: %{"head" => @head, "state" => "open", "base" => "refs/heads/main"}}, _} =
              SentinelEvidence.current(ctx.db, head)
 
-    # The run list does not prove which attempt a run is; each run keeps its own identity.
-    assert %{result: %{"attempt" => nil, "conclusion" => "success"}, order: %{value: 35}} =
-             SentinelEvidence.occurrence(ctx.db, checks, "11/completed")
+    # The run list does not prove which attempt a run is; each run keeps its
+    # own identity and its suite, so a run in another suite is not its rerun.
+    assert %{
+             result: %{"attempt" => nil, "suite" => 1, "conclusion" => "success"},
+             order: %{value: 35}
+           } = SentinelEvidence.occurrence(ctx.db, checks, "11/completed")
 
-    assert length(SentinelEvidence.observations(ctx.db, checks)) == 1
+    assert %{result: %{"attempt" => nil, "suite" => 2, "conclusion" => "failure"}} =
+             SentinelEvidence.occurrence(ctx.db, checks, "13/completed")
+
+    assert %{result: %{"suite" => nil, "status" => "in_progress"}} =
+             SentinelEvidence.occurrence(ctx.db, checks, "14/in_progress")
+
+    assert length(SentinelEvidence.observations(ctx.db, checks)) == 3
     assert SentinelEvidence.observations(ctx.db, merge) == []
 
     # A head that cannot be read is reported as such, in order; the previous
@@ -259,7 +272,8 @@ defmodule Tightbeam.EnzoWitnessWatchersTest do
            ]) == Map.take(first_check, [:fact_id, :observed_at])
 
     assert length(SentinelEvidence.observations(ctx.db, merge)) == 1
-    assert length(SentinelEvidence.observations(ctx.db, checks)) == 2
+    assert length(SentinelEvidence.observations(ctx.db, checks)) == 4
+    assert %{result: %{"suite" => 2}} = SentinelEvidence.occurrence(ctx.db, checks, "13/completed")
 
     assert %{result: %{"attempt" => nil, "conclusion" => "failure"}, order: %{value: 32}} =
              SentinelEvidence.occurrence(ctx.db, checks, "10/completed")
@@ -309,9 +323,10 @@ defmodule Tightbeam.EnzoWitnessWatchersTest do
     assert {:unknown, "route-unavailable", _} = SentinelEvidence.current(ctx.db, route)
   end
 
-  defp run(id, status, conclusion) do
+  defp run(id, status, conclusion, suite \\ 1) do
     %{
       "id" => id,
+      "check_suite" => if(suite, do: %{"id" => suite}),
       "name" => "linux",
       "head_sha" => @head,
       "status" => status,

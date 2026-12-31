@@ -215,6 +215,17 @@ def millis(text):
     return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * 1000)
 
 
+def suite_id(row):
+    """The GitHub check suite a run belongs to, or None when GitHub does not say.
+
+    Separate suites (for example a merge-group and a push workflow) can run the
+    same app and job on one commit; their runs are not reruns of one another.
+    """
+    suite = row.get("check_suite")
+    value = suite.get("id") if isinstance(suite, dict) else None
+    return value if type(value) is int and value > 0 else None
+
+
 def witness_subject(short, scope):
     """The typed subject a witness demand selects, or None when malformed."""
     try:
@@ -432,7 +443,7 @@ class Observer:
                 "occurrence": f"{row['id']}/{status}", "observedAt": int(time.time() * 1000),
                 "providerAt": millis(when) if when else None,
                 "order": {"basis": "provider", "value": row["id"] * 3 + CHECK_STATUS.get(status, 0)},
-                "result": {"attempt": None, "status": status,
+                "result": {"attempt": None, "status": status, "suite": suite_id(row),
                            "conclusion": row.get("conclusion") if status == "completed" else None},
                 "corrects": None,
             })

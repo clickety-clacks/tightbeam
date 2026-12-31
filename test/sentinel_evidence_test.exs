@@ -378,6 +378,7 @@ defmodule Tightbeam.SentinelEvidenceTest do
       observation("github.check.attempt/v1", check, occurrence, attempt, 1_000, %{
         "attempt" => attempt,
         "status" => "completed",
+        "suite" => 1,
         "conclusion" => conclusion
       })
       | "order" => %{"basis" => "provider", "value" => attempt}

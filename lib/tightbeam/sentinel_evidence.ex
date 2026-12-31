@@ -31,8 +31,14 @@ defmodule Tightbeam.SentinelEvidence do
   | --- | --- | --- | --- | --- |
   | `github.pull.head/v1` | current | repo, pull | serialized sample | state, head, base; or unavailable with reason |
   | `github.pull.merge/v1` | occurrence | repo, pull | provider | mergeCommit, base, observedHead or null, mergedAt |
-  | `github.check.attempt/v1` | occurrence | repo, commit, app, job | provider run | attempt or null, status, conclusion |
+  | `github.check.attempt/v1` | occurrence | repo, commit, app, job | provider run | attempt or null, suite or null, status, conclusion |
   | `route.build/v1` | current | route | serialized sample | serving with build, or unavailable with reason |
+
+  A check run is its own occurrence, identified and ordered by its GitHub run
+  ID. `suite` is the GitHub check suite that ran it, or null when GitHub did
+  not say. Runs in different suites are not reruns of one another, so order
+  runs only within one suite; when the suite is null, which run is a rerun of
+  which is unknown.
 
   A current sample is ordered by the gateway's launch sequence, never by a
   clock, then by its serialized value within that launch.
@@ -452,8 +458,9 @@ defmodule Tightbeam.SentinelEvidence do
   defp typed?("github.check.attempt/v1", subject, result) do
     keys?(subject, ~w(app commit job repo)) and repo?(subject["repo"]) and
       oid?(subject["commit"]) and nonempty?(subject["app"]) and nonempty?(subject["job"]) and
-      keys?(result, ~w(attempt conclusion status)) and
+      keys?(result, ~w(attempt conclusion status suite)) and
       (is_nil(result["attempt"]) or (is_integer(result["attempt"]) and result["attempt"] >= 1)) and
+      (is_nil(result["suite"]) or (is_integer(result["suite"]) and result["suite"] >= 1)) and
       result["status"] in ~w(queued in_progress completed) and
       ((result["status"] == "completed" and nonempty?(result["conclusion"])) or
          (result["status"] != "completed" and is_nil(result["conclusion"])))
