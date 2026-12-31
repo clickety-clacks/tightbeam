@@ -75,18 +75,24 @@ defmodule Tightbeam.WorkItemPlans do
 
   defp edit(txn, id, old, %{plan_patch: patch, principal: principal})
        when is_map(patch) and not is_nil(old) do
-    with :ok <- keys(patch, ~w(currentStepId stepId title status failureReason confirmations)),
-         true <- Map.has_key?(patch, "currentStepId") or Map.has_key?(patch, "stepId"),
-         true <- Map.has_key?(patch, "stepId") or Map.keys(patch) == ["currentStepId"],
+    with :ok <-
+           keys(
+             patch,
+             ~w(currentStepId currentStepIds stepId title status failureReason confirmations sessionKeys assignmentIds)
+           ),
+         true <- Enum.any?(~w(currentStepId currentStepIds stepId), &Map.has_key?(patch, &1)),
+         true <-
+           Map.has_key?(patch, "stepId") or
+             Enum.all?(Map.keys(patch), &(&1 in ~w(currentStepId currentStepIds))),
          true <-
            not Map.has_key?(patch, "stepId") or
              Enum.any?(old["steps"], &(&1["id"] == patch["stepId"])) do
       steps =
         Enum.map(old["steps"], fn step ->
-          input = Map.take(step, ~w(id title status failureReason))
+          input = Map.take(step, ~w(id title status failureReason sessionKeys assignmentIds))
 
           if step["id"] == patch["stepId"] do
-            input = Map.merge(input, Map.drop(patch, ~w(currentStepId stepId)))
+            input = Map.merge(input, Map.drop(patch, ~w(currentStepId currentStepIds stepId)))
 
             if Map.has_key?(patch, "status") and patch["status"] != "failed" and
                  not Map.has_key?(patch, "failureReason"),
@@ -103,12 +109,17 @@ defmodule Tightbeam.WorkItemPlans do
         old,
         %{
           "steps" => steps,
-          "currentStepId" => Map.get(patch, "currentStepId", old["currentStepId"])
+          "currentStepIds" =>
+            if(Enum.any?(~w(currentStepIds currentStepId), &Map.has_key?(patch, &1)),
+              do: active_ids(patch),
+              else: old["currentStepIds"]
+            )
         },
         principal
       )
     else
-      _ -> invalid("planPatch requires an existing plan and stepId, or currentStepId")
+      _ ->
+        invalid("planPatch requires an existing plan and stepId, or currentStepIds/currentStepId")
     end
   end
 
@@ -117,13 +128,13 @@ defmodule Tightbeam.WorkItemPlans do
   defp replace(_txn, _id, _old, nil, _principal), do: {:ok, nil}
 
   defp replace(txn, id, old, plan, principal) when is_map(plan) do
-    with :ok <- keys(plan, ~w(steps currentStepId)),
+    with :ok <- keys(plan, ~w(steps currentStepId currentStepIds)),
          steps when is_list(steps) <- plan["steps"],
          true <- Enum.all?(steps, &is_map/1),
          ids = Enum.map(steps, & &1["id"]),
          true <- Enum.all?(ids, &text?/1) and length(Enum.uniq(ids)) == length(ids),
-         current = plan["currentStepId"],
-         true <- is_nil(current) or current in ids do
+         current = active_ids(plan),
+         true <- is_list(current) and Enum.all?(current, &(&1 in ids)) do
       previous = Map.new((old && old["steps"]) || [], &{&1["id"], &1})
 
       result =
@@ -136,9 +147,13 @@ defmodule Tightbeam.WorkItemPlans do
 
       case result do
         {:ok, steps} ->
-          candidate = %{"steps" => steps, "currentStepId" => current}
+          candidate = %{
+            "steps" => steps,
+            "currentStepIds" => current,
+            "currentStepId" => List.first(current)
+          }
 
-          if old && Map.take(old, ~w(steps currentStepId)) == candidate,
+          if old && Map.take(old, ~w(steps currentStepId currentStepIds)) == candidate,
             do: {:ok, old},
             else: {:ok, Map.merge(candidate, attribution(principal))}
 
@@ -148,7 +163,7 @@ defmodule Tightbeam.WorkItemPlans do
     else
       _ ->
         invalid(
-          "plan requires steps with unique nonblank ids and a currentStepId belonging to the plan (or null)"
+          "plan requires steps with unique nonblank ids and currentStepIds belonging to the plan (or legacy currentStepId/null)"
         )
     end
   end
@@ -159,9 +174,11 @@ defmodule Tightbeam.WorkItemPlans do
     status = Map.get(input, "status", "pending")
     reason = input["failureReason"]
 
-    with :ok <- keys(input, ~w(id title status failureReason confirmations)),
+    with :ok <-
+           keys(input, ~w(id title status failureReason confirmations sessionKeys assignmentIds)),
          true <- text?(input["title"]) and status in ~w(pending done failed),
-         true <- is_nil(reason) or (status == "failed" and is_binary(reason)) do
+         true <- is_nil(reason) or (status == "failed" and is_binary(reason)),
+         true <- Enum.all?(~w(sessionKeys assignmentIds), &valid_links?(input, &1)) do
       same_claim = old && normalize(old["title"]) == normalize(input["title"])
       retained = if same_claim, do: old, else: nil
 
@@ -191,7 +208,7 @@ defmodule Tightbeam.WorkItemPlans do
       with true <- is_list(refs),
            {:ok, refs} <- references(txn, item_id, refs, actors, since) do
         candidate =
-          Map.merge(Map.take(input, ~w(id title)), %{
+          Map.merge(Map.take(input, ~w(id title sessionKeys assignmentIds)), %{
             "status" => status,
             "failureReason" => reason,
             "confirmations" => refs,
@@ -209,7 +226,7 @@ defmodule Tightbeam.WorkItemPlans do
     else
       _ ->
         invalid(
-          "step requires id, title, pending/done/failed status and an optional failureReason on failed steps"
+          "step requires id, title, pending/done/failed status and an optional failureReason on failed steps; sessionKeys/assignmentIds are lists of nonblank strings"
         )
     end
   end
@@ -294,7 +311,7 @@ defmodule Tightbeam.WorkItemPlans do
   defp project(_, _, nil), do: nil
 
   defp project(db, id, plan) do
-    Map.update!(plan, "steps", fn steps ->
+    Map.update!(normalize_active(plan), "steps", fn steps ->
       Enum.map(steps, fn step ->
         confirmations =
           Enum.flat_map(step["confirmations"], fn ref ->
@@ -513,9 +530,29 @@ defmodule Tightbeam.WorkItemPlans do
 
   defp load(txn, id) do
     case Txn.q(txn, "SELECT document FROM work_item_plans WHERE workItemId=?1", [id]) do
-      [[doc]] -> JSON.decode!(doc)
+      [[doc]] -> normalize_active(JSON.decode!(doc))
       [] -> nil
     end
+  end
+
+  # Read legacy documents without rewriting them. The explicit list, including [],
+  # wins over the singular spelling on writes and readback.
+  defp active_ids(plan) do
+    if Map.has_key?(plan, "currentStepIds"),
+      do: plan["currentStepIds"],
+      else: if(is_nil(plan["currentStepId"]), do: [], else: [plan["currentStepId"]])
+  end
+
+  defp normalize_active(nil), do: nil
+
+  defp normalize_active(plan) do
+    ids = active_ids(plan)
+    Map.merge(plan, %{"currentStepIds" => ids, "currentStepId" => List.first(ids)})
+  end
+
+  defp valid_links?(input, field) do
+    not Map.has_key?(input, field) or
+      (is_list(input[field]) and Enum.all?(input[field], &text?/1))
   end
 
   defp keys(map, allowed),

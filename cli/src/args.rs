@@ -1559,10 +1559,20 @@ COMMANDS:
       iceboxed items do not receive a card.
   work-item-plan <workItemId> --plan '<plan-or-null>' | --file <path>
     Replace the ordered plan. Steps have stable id, title, status (pending/done/failed),
-    optional failureReason and confirmations; currentStepId names a step or is null.
-  work-item-plan <workItemId> --current <stepId> | --clear-current
+    optional failureReason, confirmations, sessionKeys and assignmentIds.
+    currentStepIds is the ordered active list (always present on non-null readback).
+    Legacy currentStepId writes remain supported; reads return the first active id or null.
+    Explicit currentStepIds takes precedence over currentStepId when both are supplied.
+  work-item-plan <workItemId> --current <stepId> [--current <stepId> ...] | --clear-current
   work-item-plan <workItemId> --step <id> [--title <text>] [--status pending|done|failed]
     [--reason <text>] [--confirm '<source-reference-array>']
+    [--session <sessionKey> ... | --clear-sessions]
+    [--assignment <assignmentId> ... | --clear-assignments]
+    Repeated --current replaces the active list in order; --clear-current empties it.
+    Step links are ordered, primary first; omitted fields stay unchanged.
+    --session/--assignment replace their list; clear flags empty it. Empty/absent means no links.
+    updatedBySession identifies the editor, independently of explicit sessionKeys.
+    Read the plan with work-item-get or the work items firehose.
     Confirmation references contain only sourceType (attest/conditionFact/decisionRequest)
     and sourceId. Positive attest kinds: reviewed-clean, verified, merged, release-approved.
     Human choice/answer values: approve, allow, yes, accept, confirmed; statute allow also
@@ -2188,6 +2198,8 @@ fn opens_entry(line: &str, command: &str) -> bool {
 
 const BOOLEAN_FLAGS: &[&str] = &[
     "clear-current",
+    "clear-sessions",
+    "clear-assignments",
     "no-notices",
     "abort",
     "admin",
@@ -2352,7 +2364,11 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
                         | "supersedes"
                         | "detail"
                         | "where"
-                ) {
+                ) || (positional
+                    .first()
+                    .is_some_and(|verb| verb == "work-item-plan")
+                    && matches!(name, "current" | "session" | "assignment"))
+                {
                     repeated
                         .entry(name.to_owned())
                         .or_default()
@@ -5224,7 +5240,7 @@ fn parse_flags(
             })
         }
         "work-item-plan" => {
-            let usage = "usage: tightbeam work-item-plan <workItemId> (--plan '<plan-or-null>' | --file <path> | --current <stepId> | --clear-current | --step <id> [--title <text>] [--status pending|done|failed] [--reason <text>] [--confirm '<source-reference-array>'])";
+            let usage = "usage: tightbeam work-item-plan <workItemId> (--plan '<plan-or-null>' | --file <path> | --current <stepId> [--current <stepId> ...] | --clear-current | --step <id> [--title <text>] [--status pending|done|failed] [--reason <text>] [--confirm '<source-reference-array>'] [--session <sessionKey> ... | --clear-sessions] [--assignment <assignmentId> ... | --clear-assignments])";
             if parsed.positional.len() != 2 || !parsed.missing_values.is_empty() {
                 return Err(usage.to_owned());
             }
@@ -5237,11 +5253,21 @@ fn parse_flags(
                 "status",
                 "reason",
                 "confirm",
+                "session",
+                "assignment",
+                "clear-sessions",
+                "clear-assignments",
             ]
             .iter()
             .any(|flag| flags.contains_key(*flag));
             if replacement && focused
-                || flags.contains_key("current") && flags.contains_key("clear-current")
+                || [
+                    ("current", "clear-current"),
+                    ("session", "clear-sessions"),
+                    ("assignment", "clear-assignments"),
+                ]
+                .iter()
+                .any(|(set, clear)| flags.contains_key(*set) && flags.contains_key(*clear))
             {
                 return Err(usage.to_owned());
             }
@@ -5261,7 +5287,6 @@ fn parse_flags(
             } else {
                 let mut patch = serde_json::Map::new();
                 for (flag, field) in [
-                    ("current", "currentStepId"),
                     ("step", "stepId"),
                     ("title", "title"),
                     ("status", "status"),
@@ -5271,8 +5296,16 @@ fn parse_flags(
                         patch.insert(field.to_owned(), value.clone().into());
                     }
                 }
-                if flags.contains_key("clear-current") {
-                    patch.insert("currentStepId".to_owned(), serde_json::Value::Null);
+                for (flag, clear, field) in [
+                    ("current", "clear-current", "currentStepIds"),
+                    ("session", "clear-sessions", "sessionKeys"),
+                    ("assignment", "clear-assignments", "assignmentIds"),
+                ] {
+                    if let Some(values) = parsed.repeated.get(flag) {
+                        patch.insert(field.to_owned(), serde_json::json!(values));
+                    } else if flags.contains_key(clear) {
+                        patch.insert(field.to_owned(), serde_json::json!([]));
+                    }
                 }
                 if let Some(value) = flags.get("confirm") {
                     patch.insert(
