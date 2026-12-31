@@ -800,6 +800,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
              :harness_health,
              :harklight_briefing_multi_binding,
              :decision_request_concise_ask,
+             :turn_event_activity,
              :turn_provider
            ] = Enum.map(steps, & &1.name)
 
