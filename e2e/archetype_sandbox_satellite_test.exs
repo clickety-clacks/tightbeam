@@ -144,8 +144,8 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
 
     # Fail only the workspace preparation command for two fresh agents. A task
     # crash opens a harness-health incident once two sessions on the same
-    # harness and host report it. SSH, the gateway, recovery probes, adapter and
-    # model server otherwise stay real.
+    # harness and host report it. SSH, the gateway, adapter and model server
+    # otherwise stay real.
     defp workspace_failure!(ctx, satellite, placed) do
       agents =
         for {name, letter} <- [{"workspace-failure", "W"}, {"workspace-failure-2", "X"}],
@@ -198,10 +198,20 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
                  WHERE host='satellite' AND failureClass='task_crash' AND state='open'
                  """)
 
+        # A normal turn on the same harness and host resolves the incident and
+        # redelivers the failed wakes.
         File.rm!(armed)
-        cli!(ctx, ["harness-health-retry", incident])
+        restored = spawn!(ctx, "workspace-restored", placed.("open"))
+        wake(ctx, restored, "Y")
+        answered!(ctx, restored, "Y")
 
         for {agent, letter} <- agents, do: answered!(ctx, agent, letter)
+
+        assert [%{"state" => "resolved"}] =
+                 Substrate.query(
+                   ctx.base_dir,
+                   "SELECT state FROM harness_health_incidents WHERE id='#{incident}'"
+                 )
 
         # Once recovery settles, each original wake has exactly one answer.
         for {agent, letter} <- agents do
