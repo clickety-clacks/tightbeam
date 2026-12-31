@@ -89,9 +89,18 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
     assert fact_id(again) == fact
     assert again["postOrigin"] == %{"kind" => "launch", "launchId" => launch}
 
-    # A later reading of the same occurrence keeps the first read time.
+    # A later reading of the same occurrence, under the same wire key or a
+    # fresh one, returns the committed fact with its first read time.
     reread = first |> JSON.decode!() |> Map.put("observedAt", 9_999) |> canonical()
-    assert fact_id(watcher_post!(ctx, "reread", @head, "k-reread", scope, reread)) == fact
+
+    for {name, key} <- [{"reread-same-key", "k-first"}, {"reread-new-key", "k-reread"}] do
+      kept = watcher_post!(ctx, name, @head, key, scope, reread)
+      assert fact_id(kept) == fact
+      assert kept["event"]["ts"] == posted["event"]["ts"]
+      assert kept["event"]["payload"] == posted["event"]["payload"]
+      assert JSON.decode!(kept["event"]["payload"]["witness"])["observedAt"] == 1_001
+      assert kept["postOrigin"] == %{"kind" => "launch", "launchId" => launch}
+    end
 
     ok!(ctx, ["sentinel", "disable", @sentinel])
     ok!(ctx, ["sentinel", "enable", @sentinel])
