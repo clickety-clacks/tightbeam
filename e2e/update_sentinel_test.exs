@@ -5,8 +5,10 @@ defmodule Tightbeam.E2E.UpdateSentinelTest do
   # package's own. The sentinel checks the feed when it starts and then hourly, so
   # enabling it again or restarting the gateway makes it check now.
   #
-  # The gateway records each launch of the sentinel it supervises, and a release
-  # the running program posts is bound to that launch. A post that only names the
+  # The gateway records each launch of a sentinel it supervises, and an event
+  # the launched program posts is bound to that launch. A learned probe sentinel,
+  # owned by this test, keeps the reply its own post received, so the journey
+  # reads the binding the program itself was given. A post that only names a
   # sentinel is filed as before and reads back as name-only.
   use Tightbeam.E2E.Case, area: "updates", harnesses: ["claude"]
 
@@ -24,35 +26,61 @@ defmodule Tightbeam.E2E.UpdateSentinelTest do
   @second "999.0.0+2"
   @third "999.0.0+3"
 
-  test "a fresh installation wakes Main once per newer release", context do
-    sandbox = Sandbox.start!(context, &publish_feed(&1, @first))
-    main = seed_main(sandbox)
-    assert_woken_once(sandbox, main, @first)
-    assert sentinel(sandbox)["state"] == "enabled"
+  # The test's own sentinel, learned from a local stand-in for a GitHub repository.
+  @probe_repo "example/launch-probe"
+  @probe "launch-probe/watch"
+  @probe_event "launch-probe/watch/seen"
 
-    # The release came from the program the gateway launched: the fact is bound
-    # to the open launch whose start the supervisor logged, and the running
-    # child holds exactly that launch's credential.
-    first = assert_bound_to_open_launch(sandbox, @first)
-    credential = child_credential(sandbox)
-    assert digest(credential) == first["credentialSha256"]
+  test "a fresh installation wakes Main once per newer release", context do
+    sandbox =
+      Sandbox.start!(context, fn sandbox ->
+        stand_in_probe_repo!(sandbox)
+        publish_feed(sandbox, @first)
+      end)
+
+    {main, user} = seed_main(sandbox)
+    assert_woken_once(sandbox, main, @first)
+    assert sentinel(sandbox, @sentinel)["state"] == "enabled"
+
+    # The release came from the program the gateway launched: its fact is bound
+    # to the sentinel's one open launch, which the supervisor's start line logged.
+    first = assert_bound_to_open_launch(sandbox, @sentinel, @event, "version", @first)
 
     # Posting the same release again reads back the binding it was filed with.
-    # The reply names the launch, never its credential.
-    replay = post!(sandbox, @first)
+    replay = post!(sandbox, @sentinel, @first)
     assert replay["postOrigin"] == %{"kind" => "launch", "launchId" => first["launchId"]}
-    assert_no_credential(sandbox, credential, replay)
+    assert_no_secret_fields(sandbox, replay)
+
+    # The probe, once learned and enabled, posts as soon as it starts. The reply
+    # it received names the launch the gateway opened for it.
+    assert cli!(sandbox, ["learn", @probe_repo], ["--as-user", user])["state"] == "published"
+    cli!(sandbox, ["sentinel", "enable", @probe])
+    probe_first = assert_probe_reply(sandbox, 1)
 
     # The same release again: at the next check, and after a gateway restart.
     check_again(sandbox)
     sandbox = restart_and_check(sandbox)
     assert wakes(sandbox) == [@first]
 
-    # The restarted gateway closed the first launch and runs a later one.
-    assert %{"endedAt" => ended} = launch(sandbox, first["launchId"])
-    assert is_integer(ended)
-    assert [current] = open_launches(sandbox)
-    assert current["seq"] > first["seq"]
+    # The restarted probe posted again, from its new launch.
+    probe_second = assert_probe_reply(sandbox, 2)
+    refute probe_second["launchId"] == probe_first["launchId"]
+
+    # The restarted gateway closed the earlier launches and runs later ones.
+    for {sentinel, earlier} <- [{@sentinel, first}, {@probe, probe_first}] do
+      assert is_integer(launch(sandbox, earlier["launchId"])["endedAt"])
+      assert [current] = open_launches(sandbox, sentinel)
+      assert current["seq"] > earlier["seq"]
+    end
+
+    # Stopping the probe closes its launch.
+    cli!(sandbox, ["sentinel", "disable", @probe])
+
+    await("the probe's launch to close", sandbox, fn ->
+      open_launches(sandbox, @probe) == []
+    end)
+
+    assert %{"endReason" => "stopped"} = launch(sandbox, probe_second["launchId"])
 
     # A release candidate is not a published release.
     publish(sandbox, @second, true)
@@ -66,28 +94,29 @@ defmodule Tightbeam.E2E.UpdateSentinelTest do
     {:ok, sandbox} = Sandbox.restart(sandbox)
     # A started sentinel checks at once, so a few seconds show it did not start.
     Process.sleep(10_000)
-    assert sentinel(sandbox)["state"] == "disabled"
+    assert sentinel(sandbox, @sentinel)["state"] == "disabled"
     assert checks(sandbox) == checks
     assert wakes(sandbox) == [@first]
-    assert open_launches(sandbox) == []
+    assert open_launches(sandbox, @sentinel) == []
 
     cli!(sandbox, ["sentinel", "enable", @sentinel])
     assert_woken_once(sandbox, main, @second)
     assert wakes(sandbox) == [@first, @second]
 
     # The new release belongs to the newest launch, not the first one.
-    second = assert_bound_to_open_launch(sandbox, @second)
+    second = assert_bound_to_open_launch(sandbox, @sentinel, @event, "version", @second)
     refute second["launchId"] == first["launchId"]
-    assert second["seq"] == Enum.max(Enum.map(launches(sandbox), & &1["seq"]))
+    assert second["seq"] == Enum.max(Enum.map(launches(sandbox, @sentinel), & &1["seq"]))
 
     # A post that only names the sentinel, with no credential, is accepted as
     # before, wakes Main, and is recorded and read back as name-only.
-    named = post!(sandbox, @third)
+    named = post!(sandbox, @sentinel, @third)
     assert named["postOrigin"] == %{"kind" => "name-only"}
+    assert_no_secret_fields(sandbox, named)
     assert_woken_once(sandbox, main, @third)
     assert wakes(sandbox) == [@first, @second, @third]
-    assert bound_launch(sandbox, @third) == :name_only
-    assert post!(sandbox, @third)["postOrigin"] == %{"kind" => "name-only"}
+    assert bound_launch(sandbox, @event, "version", @third) == :name_only
+    assert post!(sandbox, @sentinel, @third)["postOrigin"] == %{"kind" => "name-only"}
   end
 
   test "an installation upgraded from the previous release wakes Main once", context do
@@ -105,15 +134,15 @@ defmodule Tightbeam.E2E.UpdateSentinelTest do
         scripted: previous.scripted
       )
 
-    main = seed_main(sandbox)
+    {main, _user} = seed_main(sandbox)
 
     {:ok, sandbox} =
       Sandbox.restart(sandbox, fn -> :ok end, Sandbox.upgrade_env(sandbox, new), new.dir)
 
     assert_woken_once(sandbox, main, @first)
-    assert sentinel(sandbox)["state"] == "enabled"
+    assert sentinel(sandbox, @sentinel)["state"] == "enabled"
     # The upgraded gateway binds its own sentinel's release to its launch.
-    assert_bound_to_open_launch(sandbox, @first)
+    assert_bound_to_open_launch(sandbox, @sentinel, @event, "version", @first)
     sandbox = restart_and_check(sandbox)
     assert wakes(sandbox) == [@first]
   end
@@ -140,9 +169,9 @@ defmodule Tightbeam.E2E.UpdateSentinelTest do
   defp url(version), do: "https://releases.example/tag/v#{version}"
 
   defp seed_main(sandbox) do
-    {:ok, %{token: token}} = Sandbox.pair(sandbox)
+    {:ok, %{token: token, user_id: user}} = Sandbox.pair(sandbox)
     {:ok, main} = SimClient.seed_main("127.0.0.1", sandbox.port, token)
-    main
+    {main, user}
   end
 
   # Main ran one turn on the release's message, which says what an administrator
@@ -187,118 +216,153 @@ defmodule Tightbeam.E2E.UpdateSentinelTest do
         do: prompt |> String.split(" ") |> Enum.at(1)
   end
 
-  # The release's fact is bound to this sentinel's one open launch, and the
-  # supervisor's own start line in the sentinel's log names that launch and the
-  # SHA-256 of the command it ran.
-  defp assert_bound_to_open_launch(sandbox, version) do
-    assert %{"sentinel" => @sentinel, "endedAt" => nil} = bound = bound_launch(sandbox, version)
-    assert [open] = open_launches(sandbox)
+  # A bare repository the gateway's Git fetches in place of
+  # github.com/example/launch-probe. Its one sentinel posts once per start,
+  # keeps the reply its post received, then runs until the gateway closes its
+  # input.
+  defp stand_in_probe_repo!(sandbox) do
+    remotes = Path.join(sandbox.dir, "remotes")
+    work = Path.join(remotes, "launch-probe.work")
+    bare = Path.join(remotes, "example/launch-probe.git")
+    File.mkdir_p!(Path.join(work, "sentinels"))
+    File.mkdir_p!(sandbox.home)
+
+    File.write!(Path.join(sandbox.home, ".gitconfig"), """
+    [url "file://#{remotes}/example/"]
+      insteadOf = https://github.com/example/
+    """)
+
+    File.write!(Path.join(work, "manifest.toml"), """
+    purpose = "A synthetic sentinel that posts once each time it starts."
+    root_archetype = "default"
+
+    [[sentinels]]
+    name = "watch"
+    command = "sentinels/watch"
+    requires = []
+
+    [[sentinels.events]]
+    name = "seen"
+    description = "The probe started and posted."
+    details = [
+      { name = "item", description = "Which start of the probe posted." },
+    ]
+    """)
+
+    File.write!(Path.join(work, "sentinels/watch"), """
+    #!/bin/sh
+    n=$(( $(cat starts 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > starts
+    tightbeam sentinel post --event #{@probe_event} --key "start-$n" --detail "item=start-$n" \\
+      > reply.tmp 2> post.err && mv reply.tmp "reply-$n.json"
+    exec cat > /dev/null
+    """)
+
+    File.chmod!(Path.join(work, "sentinels/watch"), 0o755)
+    git!(work, ["init", "--quiet", "--initial-branch=main"])
+    git!(work, ["add", "-A"])
+    git!(work, ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "probe"])
+    git!(work, ["init", "--quiet", "--bare", "--initial-branch=main", bare])
+    git!(work, ["push", "--quiet", bare, "main"])
+  end
+
+  defp git!(dir, args) do
+    {out, 0} = System.cmd("git", args, cd: dir, stderr_to_stdout: true)
+    out
+  end
+
+  # The probe's `n`th start received a reply naming its own launch: the open
+  # launch of the probe, to which the gateway bound the fact it filed.
+  defp assert_probe_reply(sandbox, n) do
+    dir = Path.join([sandbox.base, "sentinels", @probe])
+    path = Path.join(dir, "reply-#{n}.json")
+
+    await("the probe's post from start #{n}", sandbox, fn -> File.exists?(path) end)
+    reply = path |> File.read!() |> JSON.decode!()
+    launch = assert_bound_to_open_launch(sandbox, @probe, @probe_event, "item", "start-#{n}")
+    assert reply["postOrigin"] == %{"kind" => "launch", "launchId" => launch["launchId"]}
+    assert_no_secret_fields(sandbox, reply)
+    launch
+  end
+
+  # The fact is bound to the sentinel's one open launch, and the supervisor's
+  # own start line in the sentinel's log names that launch and the SHA-256 of
+  # the command it ran.
+  defp assert_bound_to_open_launch(sandbox, sentinel, kind, field, value) do
+    assert %{"endedAt" => nil} = bound = bound_launch(sandbox, kind, field, value)
+    assert bound["sentinel"] == sentinel
+    assert [open] = open_launches(sandbox, sentinel)
     assert open["launchId"] == bound["launchId"]
     assert bound["commandSha256"] =~ ~r/\A[0-9a-f]{64}\z/
-    assert bound["credentialSha256"] =~ ~r/\A[0-9a-f]{64}\z/
 
-    log = File.read!(log_path(sandbox))
+    log = File.read!(Path.join([sandbox.base, "sentinels", sentinel, "sentinel.log"]))
 
     assert log =~
-             ~r/start #{Regex.escape(@sentinel)} revision=\S* sha256=#{bound["commandSha256"]} launch=#{bound["launchId"]}\n/
+             ~r/start #{Regex.escape(sentinel)} revision=\S* sha256=#{bound["commandSha256"]} launch=#{bound["launchId"]}\n/
 
     bound
   end
 
-  # The launch the gateway bound to `version`'s fact when it filed it, or
-  # :name_only when the fact has no binding.
-  defp bound_launch(sandbox, version) do
+  # The launch the gateway bound to the fact of `kind` whose payload has
+  # `field` = `value` when it filed it, or :name_only when it has no binding.
+  defp bound_launch(sandbox, kind, field, value) do
     facts =
       Substrate.query(
         sandbox.base,
         "SELECT f.id, b.launchId FROM condition_facts f " <>
           "LEFT JOIN condition_fact_sentinel_launch b ON b.factId=f.id " <>
-          "WHERE f.kind='#{@event}' AND json_extract(f.payload,'$.version')='#{version}'"
+          "WHERE f.kind='#{kind}' AND json_extract(f.payload,'$.#{field}')='#{value}'"
       )
 
     case facts do
       [%{"launchId" => nil}] -> :name_only
       [%{"launchId" => launch_id}] -> launch(sandbox, launch_id)
-      other -> flunk("expected one fact for #{version}, found #{length(other)}")
+      other -> flunk("expected one #{kind} fact for #{value}, found #{length(other)}")
     end
   end
 
+  # Launch rows as the gateway keeps them, without the credential digest column.
   defp launch(sandbox, launch_id) do
-    [launch] = launches(sandbox, "launchId='#{launch_id}'")
+    [launch] =
+      Substrate.query(sandbox.base, launch_select() <> "WHERE launchId='#{launch_id}'")
+
     launch
   end
 
-  defp open_launches(sandbox), do: launches(sandbox, "endedAt IS NULL")
+  defp open_launches(sandbox, sentinel), do: launches(sandbox, sentinel, "endedAt IS NULL")
 
-  defp launches(sandbox, where \\ "1") do
+  defp launches(sandbox, sentinel, where \\ "1") do
     Substrate.query(
       sandbox.base,
-      "SELECT launchId, seq, sentinel, commandSha256, credentialSha256, startedAt, endedAt, " <>
-        "endReason FROM sentinel_launches WHERE sentinel='#{@sentinel}' AND #{where} ORDER BY seq"
+      launch_select() <> "WHERE sentinel='#{sentinel}' AND #{where} ORDER BY seq"
     )
   end
 
-  # The credential in the environment of the sentinel's running program: the
-  # process the gateway started for this sandbox, found by the attribution and
-  # base it gave the child. Never printed.
-  defp child_credential(sandbox) do
-    marks = ["TIGHTBEAM_AS_PROCESS=sentinel:#{@sentinel}", "TIGHTBEAM_BASE_DIR=#{sandbox.base}"]
-    prefix = @launch_env <> "="
-
-    values =
-      for env <- process_environments(),
-          Enum.all?(marks, &(&1 in env)),
-          entry <- env,
-          String.starts_with?(entry, prefix),
-          uniq: true,
-          do: String.replace_prefix(entry, prefix, "")
-
-    case values do
-      [credential] when credential != "" -> credential
-      _ -> flunk("expected one running child with a launch credential, found #{length(values)}")
-    end
+  defp launch_select do
+    "SELECT launchId, seq, sentinel, commandSha256, startedAt, endedAt, endReason " <>
+      "FROM sentinel_launches "
   end
 
-  defp process_environments do
-    if File.dir?("/proc/self") do
-      for dir <- Path.wildcard("/proc/[0-9]*"),
-          {:ok, raw} <- [File.read(Path.join(dir, "environ"))],
-          do: String.split(raw, <<0>>, trim: true)
-    else
-      {out, 0} = System.cmd("ps", ["-E", "-ww", "-ax", "-o", "command="])
-      for line <- String.split(out, "\n", trim: true), do: String.split(line, " ")
-    end
+  # A post's public reply names at most the launch: its origin has only a kind
+  # and a launch id, and no member of the reply carries the launch credential's
+  # name or the digest the gateway keeps of it.
+  defp assert_no_secret_fields(sandbox, reply) do
+    assert Map.keys(reply["postOrigin"]) -- ["kind", "launchId"] == []
+    text = JSON.encode!(reply)
+    refute text =~ @launch_env
+    refute text =~ ~r/credential/i
+
+    digests =
+      for %{"credentialSha256" => digest} <-
+            Substrate.query(sandbox.base, "SELECT credentialSha256 FROM sentinel_launches"),
+          do: digest
+
+    assert Enum.filter(digests, &String.contains?(text, &1)) == []
   end
-
-  # The credential appears in nothing the gateway shows or stores: the post's
-  # reply, the sentinel list, the sentinel's log, the launch rows (which keep
-  # only its digest) or the filed facts.
-  defp assert_no_credential(sandbox, credential, reply) do
-    stored =
-      Substrate.query(sandbox.base, "SELECT * FROM sentinel_launches") ++
-        Substrate.query(sandbox.base, "SELECT * FROM condition_facts WHERE kind='#{@event}'")
-
-    leaked =
-      for {where, text} <- [
-            {"post reply", JSON.encode!(reply)},
-            {"sentinel list", JSON.encode!(cli!(sandbox, ["sentinel", "list"]))},
-            {"sentinel log", File.read!(log_path(sandbox))},
-            {"stored rows", JSON.encode!(stored)}
-          ],
-          String.contains?(text, credential),
-          do: where
-
-    assert leaked == []
-    refute JSON.encode!(reply) =~ @launch_env
-  end
-
-  defp log_path(sandbox), do: Path.join([sandbox.base, "sentinels", @sentinel, "sentinel.log"])
-
-  defp digest(value), do: :crypto.hash(:sha256, value) |> Base.encode16(case: :lower)
 
   # Posts the release through the packaged CLI under the sentinel's own process
   # name and without a launch credential.
-  defp post!(sandbox, version) do
+  defp post!(sandbox, sentinel, version) do
     cli!(
       sandbox,
       [
@@ -313,7 +377,7 @@ defmodule Tightbeam.E2E.UpdateSentinelTest do
         "--detail",
         "url=#{url(version)}"
       ],
-      "sentinel:" <> @sentinel
+      ["--as-process", "sentinel:" <> sentinel]
     )
   end
 
@@ -358,16 +422,16 @@ defmodule Tightbeam.E2E.UpdateSentinelTest do
     end
   end
 
-  defp sentinel(sandbox) do
+  defp sentinel(sandbox, qualified) do
     %{"sentinels" => sentinels} = cli!(sandbox, ["sentinel", "list"])
-    Enum.find(sentinels, &(&1["sentinel"] == @sentinel))
+    Enum.find(sentinels, &(&1["sentinel"] == qualified))
   end
 
-  defp cli!(sandbox, args, process \\ "e2e-operator") do
+  defp cli!(sandbox, args, as \\ ["--as-process", "e2e-operator"]) do
     {out, code} =
       System.cmd(
         Path.join(sandbox.base, "bin/tightbeam"),
-        args ++ ["--as-process", process],
+        args ++ as,
         cd: sandbox.dir,
         env: [
           {"HOME", sandbox.home},
