@@ -152,6 +152,41 @@ defmodule Tightbeam.SentinelEvidenceTest do
     assert {:unknown, "conflicting", nil} = SentinelEvidence.current(ctx.db, selection)
   end
 
+  test "conflicts and the last answer are read over the whole selection, not a window", ctx do
+    pull = %{"repo" => @repo, "pull" => 12}
+    selection = %{event: @head, scope: SentinelEvidence.selection(pull)}
+    {_a, a} = launch!(ctx, "witness/github")
+    post!(ctx, @head, a, head_obs(pull, "a1", 1, @a, 1))
+    {_b, b} = launch!(ctx, "witness/github", host: "elsewhere")
+
+    for n <- 1..51 do
+      post!(ctx, @head, b, head_obs(pull, "b#{n}", n, @b, n))
+    end
+
+    assert {:unknown, "conflicting", nil} = SentinelEvidence.current(ctx.db, selection)
+
+    # An older launch still open that samples only after the newer one is a rival too.
+    other = %{"repo" => @repo, "pull" => 13}
+    late = %{event: @head, scope: SentinelEvidence.selection(other)}
+    post!(ctx, @head, b, head_obs(other, "b-first", 100, @b, 100))
+    older = post!(ctx, @head, a, head_obs(other, "a-late", 2, @a, 2))
+    assert SentinelEvidence.get(ctx.db, older.event.fact_id).delayed
+    assert {:unknown, "conflicting", nil} = SentinelEvidence.current(ctx.db, late)
+
+    {_r, r} = launch!(ctx, "witness/route")
+    route = %{"route" => "busy"}
+    busy = %{event: @route, scope: SentinelEvidence.selection(route)}
+    post!(ctx, @route, r, route_obs(route, "ok", 1, serving("v3", @c)))
+    down = %{"state" => "unavailable", "reason" => "timeout"}
+
+    for n <- 2..52 do
+      post!(ctx, @route, r, route_obs(route, "down#{n}", n, down))
+    end
+
+    assert {:unknown, "route-unavailable", %{occurrence: "ok", observed_at: 1}} =
+             SentinelEvidence.current(ctx.db, busy)
+  end
+
   test "a rerun is its own occurrence and a merge keeps the integration commit", ctx do
     {_launch, credential} = launch!(ctx, "witness/github")
     check = %{"repo" => @repo, "commit" => @a, "app" => "github-actions", "job" => "linux"}
