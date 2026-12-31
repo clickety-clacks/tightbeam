@@ -248,8 +248,18 @@ defmodule Tightbeam.SentinelEvidenceTest do
     assert post!(ctx, @check, second, reread, "reread-key").event.fact_id ==
              original.event.fact_id
 
+    # The same reread under the key it was first filed with is the same fact too.
+    assert post!(ctx, @check, second, reread, "retry-key").event.fact_id ==
+             original.event.fact_id
+
     selection = %{event: @check, scope: SentinelEvidence.selection(check)}
     assert %{observed_at: 1_000} = SentinelEvidence.occurrence(ctx.db, selection, "run-1")
+
+    # A genuinely changed result under a reused key still conflicts, as does a
+    # changed read time from a post that is not bound to the launch.
+    changed = %{check_obs(check, "run-1", 1, "failure") | "observedAt" => 9_000}
+    assert %{code: "conflict"} = post(ctx, @check, second, changed, "retry-key")
+    assert %{code: "conflict"} = post(ctx, @check, nil, reread, "retry-key")
 
     assert %{code: "conflict"} =
              post(ctx, @check, second, check_obs(check, "run-1", 1, "failure"), "other-key")

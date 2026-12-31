@@ -296,6 +296,13 @@ defmodule Tightbeam.ConditionFacts do
 
   defp sentinel_binding_in_txn(_txn, input), do: {:ok, input}
 
+  # A launch-bound reread of a recorded typed occurrence under its original key
+  # differs from the stored payload only in its read time; it is the same fact.
+  defp typed_key_replay?(txn, %{sentinel_event: %{}} = input, %{fact_id: fact_id}),
+    do: match?(%{fact_id: ^fact_id}, sentinel_binding_in_txn(txn, input))
+
+  defp typed_key_replay?(_txn, _input, _fact), do: false
+
   defp consequence_admission(txn, %{kind: "obligation-consequence-changed"} = input) do
     payload = input[:payload]
     scope = input[:scope]
@@ -632,7 +639,8 @@ defmodule Tightbeam.ConditionFacts do
 
                      if input[:payload] &&
                           (is_nil(fact) || fact.kind != input.kind || fact.scope != input[:scope] ||
-                             fact.payload != input[:payload]) do
+                             (fact.payload != input[:payload] and
+                                not typed_key_replay?(txn, input, fact))) do
                        {:error,
                         %{
                           code: "conflict",
