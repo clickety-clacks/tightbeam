@@ -35,7 +35,8 @@ defmodule Tightbeam.WitnessedCommandTest do
         ssh: "satellite.invalid",
         base_dir: base_dir,
         cli_bin: Path.dirname(@binary)
-      }
+      },
+      "witness-bare-satellite" => %{ssh: "bare.invalid", base_dir: base_dir, cli_bin: nil}
     })
 
     {:ok, _} =
@@ -333,17 +334,9 @@ defmodule Tightbeam.WitnessedCommandTest do
   test "a satellite run launches its own supervisor over the host's ssh destination", ctx do
     satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
 
-    assert {"out", 3} =
-             cli(satellite, [
-               "run",
-               "--witness",
-               "--key",
-               "s1",
-               "--",
-               "sh",
-               "-c",
-               "printf out; exit 3"
-             ])
+    script = "printf out; printf err >&2; printf x >> runs; exit 3"
+    run = ["run", "--witness", "--key", "s1", "--", "sh", "-c", script]
+    assert {"out", 3} = cli(satellite, run)
 
     assert File.read!(ctx.ssh.destinations) == "satellite.invalid\n"
     %{execution_id: id} = row = only_row(ctx)
@@ -352,28 +345,93 @@ defmodule Tightbeam.WitnessedCommandTest do
     assert row.request["placement"] == %{"kind" => "satellite", "host" => "witness-satellite"}
     assert row.request["channel"] == "gateway-ssh"
 
-    assert row.measurement["streams"]["stdout"] == %{
-             "state" => "complete",
-             "bytes" => 3,
-             "sha256" => sha("out")
+    # The satellite's supervisor measured the caller's directory and both
+    # streams, as a local run does.
+    assert row.measurement["cwd"] == real(satellite.workdir)
+
+    assert row.measurement["streams"] == %{
+             "stdout" => %{"state" => "complete", "bytes" => 3, "sha256" => sha("out")},
+             "stderr" => %{"state" => "complete", "bytes" => 3, "sha256" => sha("err")}
            }
 
     {receipt, 0} = cli(satellite, ["run", "--witness", "--receipt", id])
-    assert %{"state" => "finished", "measured" => %{"exitCode" => 3}} = JSON.decode!(receipt)
+
+    assert %{
+             "state" => "finished",
+             "holderSessionKey" => "witness-satellite-holder",
+             "measured" => %{"exitCode" => 3}
+           } = JSON.decode!(receipt)
+
+    # The same key and request is the same execution: it returns the
+    # recorded exit and opens no second ssh connection.
+    assert {"", 3} = cli(satellite, run)
+    assert File.read!(Path.join(satellite.workdir, "runs")) == "x"
+    assert File.read!(ctx.ssh.destinations) == "satellite.invalid\n"
+    assert [_] = rows(ctx)
   end
 
   test "a satellite whose acknowledgement is lost still has its committed exit", ctx do
     satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
     File.write!(ctx.ssh.mode, "drop-ack")
 
-    {output, 4} =
-      cli(satellite, ["run", "--witness", "--", "sh", "-c", "printf ok; exit 4"],
-        stderr_to_stdout: true
-      )
+    script = "printf x >> runs; printf ok; exit 4"
+    run = ["run", "--witness", "--key", "ack", "--", "sh", "-c", script]
+
+    {output, 4} = cli(satellite, run, stderr_to_stdout: true)
 
     assert output =~ "ok"
     assert output =~ "has not confirmed it recorded this result"
-    assert %{state: "finished", exit_code: 4} = only_row(ctx)
+    assert %{state: "finished", exit_code: 4, execution_id: id} = only_row(ctx)
+
+    # Retrying after the caller saw no confirmation returns the committed
+    # exit; the command is not run a second time.
+    File.write!(ctx.ssh.mode, "normal")
+    assert {"", 4} = cli(satellite, run)
+    assert File.read!(Path.join(satellite.workdir, "runs")) == "x"
+    assert [%{execution_id: ^id}] = rows(ctx)
+
+    {receipt, 0} = cli(satellite, ["run", "--witness", "--receipt", id])
+    assert %{"state" => "finished", "measured" => %{"exitCode" => 4}} = JSON.decode!(receipt)
+  end
+
+  test "a satellite that could not start the command differs from one never reached", ctx do
+    satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
+
+    # The satellite's supervisor ran and reported that the program could not
+    # be executed: the run provably did not start.
+    assert {"", 125} =
+             cli(satellite, ["run", "--witness", "--", "tightbeam-witness-no-such-program"])
+
+    assert %{state: "not_started", last_error: "exec failed: " <> _} = only_row(ctx)
+
+    # An ssh connection that fails before the supervisor reports anything
+    # cannot show that nothing ran, so the receipt is unknown, never
+    # not_started. The caller waits for an attach that never comes, so it
+    # is stopped once the gateway's record is read.
+    File.write!(ctx.ssh.mode, "unreachable")
+
+    caller =
+      Task.async(fn ->
+        cli(satellite, ["run", "--witness", "--", "sh", "-c", "printf x >> runs"])
+      end)
+
+    unreached =
+      eventually(fn ->
+        row = newest(ctx)
+        row.state == "started_unknown" && row
+      end)
+
+    Task.shutdown(caller, :brutal_kill)
+    assert unreached.last_error =~ "launch channel"
+    assert is_nil(unreached.exit_code) and is_nil(unreached.finished_at)
+    refute File.exists?(Path.join(satellite.workdir, "runs"))
+    assert File.read!(ctx.ssh.destinations) == "satellite.invalid\nsatellite.invalid\n"
+
+    # A satellite with no registered CLI is refused before any connection.
+    bare = session_on(ctx, "witness-bare-holder", "witness-bare-satellite")
+    assert {"", 125} = cli(bare, ["run", "--witness", "--", "true"])
+    assert length(rows(ctx)) == 2
+    refute File.read!(ctx.ssh.destinations) =~ "bare.invalid"
   end
 
   test "a satellite transport lost mid-run is unknown and is never run again", ctx do
@@ -442,7 +500,8 @@ defmodule Tightbeam.WitnessedCommandTest do
   # destination and hands the remote command line to a shell. "drop-ack"
   # passes only the manifest to the remote side, so the gateway's
   # acknowledgement never arrives; "lose" relays the first two frames and
-  # then ends, as a dropped connection does while the command still runs.
+  # then ends, as a dropped connection does while the command still runs;
+  # "unreachable" exits 255 at once, as ssh does when it cannot connect.
   defp fake_ssh!(base_dir) do
     dir = Path.join(base_dir, "fake-ssh")
     File.mkdir_p!(dir)
@@ -476,6 +535,9 @@ defmodule Tightbeam.WitnessedCommandTest do
           IFS= read -r second; printf '%s\\n' "$second"
         }
         ;;
+      unreachable)
+        exit 255
+        ;;
       *)
         exec sh -c "$*"
         ;;
@@ -488,6 +550,65 @@ defmodule Tightbeam.WitnessedCommandTest do
 
   defp drop_times(tree),
     do: Map.new(tree, fn {side, seen} -> {side, Map.delete(seen, "observedAt")} end)
+
+  test "a run in a repository records a before and after working-tree observation", ctx do
+    repo = ctx.workdir
+    git!(repo, ["init", "-q"])
+    git!(repo, ["remote", "add", "origin", "https://reader:hunter2@example.invalid/org/repo.git"])
+    File.write!(Path.join(repo, "tracked.txt"), "one\n")
+    File.write!(Path.join(repo, ".gitignore"), "*.log\n")
+    git!(repo, ["add", "tracked.txt", ".gitignore"])
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+    git!(repo, identity ++ ["commit", "-qm", "c"])
+    commit = String.trim(git!(repo, ["rev-parse", "HEAD"]))
+    File.write!(Path.join(repo, "build.log"), "ignored")
+    nested = Path.join(repo, "vendor/inner")
+    File.mkdir_p!(nested)
+    git!(nested, ["init", "-q"])
+    index = File.read!(Path.join(repo, ".git/index"))
+
+    script = "printf two >> tracked.txt; printf new > new.txt"
+    assert {"", 0} = cli(ctx, ["run", "--witness", "--", "sh", "-c", script])
+
+    {receipt, 0} = cli(ctx, ["run", "--witness", "--receipt", only_row(ctx).execution_id])
+    tree = JSON.decode!(receipt)["measured"]["workingTree"]
+
+    # The remote label keeps no user information, and the commit is the one
+    # seen before the command ran.
+    assert tree["repo"] == "https://example.invalid/org/repo.git"
+    assert tree["commit"] == commit
+
+    assert tree["coverage"] == %{
+             "tracked" => "content",
+             "staged" => "content",
+             "untracked" => "content",
+             "ignored" => "count",
+             "nested" => "count"
+           }
+
+    %{"before" => earlier, "after" => later} = tree
+    assert earlier["state"] == "observed" and later["state"] == "observed"
+    assert earlier["root"] == real(repo) and later["commit"] == commit
+    assert is_integer(earlier["observedAt"]) and later["observedAt"] >= earlier["observedAt"]
+
+    # The edit to a tracked file and the new untracked file are seen; the
+    # index, the ignored file and the nested repository are unchanged.
+    assert earlier["tracked"]["changed"] == false and later["tracked"]["changed"] == true
+    assert earlier["tracked"]["sha256"] != later["tracked"]["sha256"]
+    assert %{"state" => "complete", "files" => 0} = earlier["untracked"]
+    assert %{"state" => "complete", "files" => 1} = later["untracked"]
+    assert earlier["untracked"]["sha256"] != later["untracked"]["sha256"]
+    assert earlier["index"] == later["index"] and earlier["index"]["entries"] == 2
+    assert earlier["staged"] == later["staged"] and earlier["staged"]["changed"] == false
+    assert earlier["ignored"] == %{"entries" => 1} and later["ignored"] == %{"entries" => 1}
+    assert earlier["nested"] == %{"submodules" => 0, "repositories" => 1}
+
+    # Observing wrote nothing to the repository, and no credential reached
+    # the record.
+    assert File.read!(Path.join(repo, ".git/index")) == index
+    {:ok, [[stored]]} = DB.query(ctx.db, "SELECT witnessMeasurement FROM command_executions")
+    refute stored =~ "hunter2"
+  end
 
   test "the observed repository is the command's own directory, trailing space included",
        ctx do
