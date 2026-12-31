@@ -99,7 +99,7 @@ details = [
 
 [[sentinels.events]]
 name = "pr.head"
-description = "A demanded pull request's head, base and state as GitHub reported them, sent when they change and once after each watcher start."
+description = "A demanded pull request's head, base and state as GitHub reported them, or that the pull request could not be read; sent when it changes, after each watcher start and when demand resumes."
 witness = "github.pull.head/v1"
 details = [
   { name = "scope", description = "Canonical JSON {\"pull\":<number>,\"repo\":\"github.com/<owner>/<repo>\"}." },
@@ -117,7 +117,7 @@ details = [
 
 [[sentinels.events]]
 name = "check.attempt"
-description = "Each attempt of one GitHub check job on an exact commit, with its attempt number and status; a rerun is a new attempt."
+description = "Each observed GitHub check run of one app and job on an exact commit, with its status, conclusion and check suite when GitHub names one. Runs are identified and ordered by GitHub run ID; the attempt number is unknown, and runs in different suites are not reruns of each other."
 witness = "github.check.attempt/v1"
 details = [
   { name = "scope", description = "Canonical JSON {\"app\":\"<app slug>\",\"commit\":\"<full OID>\",\"job\":\"<check name>\",\"repo\":\"github.com/<owner>/<repo>\"}." },
@@ -193,7 +193,7 @@ requires = ["BUILD_WATCH_TARGETS"]
 
 [[sentinels.events]]
 name = "route.build"
-description = "The build a configured route actually returned, even a different one, or that the route could not be read; sent when it changes and once after each watcher start."
+description = "The build a configured route actually returned, even a different one, or that the route could not be read; sent when it changes, after each watcher start and when demand resumes."
 witness = "route.build/v1"
 details = [
   { name = "scope", description = "Canonical JSON {\"route\":\"<configured route>\"}." },
