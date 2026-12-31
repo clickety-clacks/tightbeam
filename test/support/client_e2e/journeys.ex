@@ -100,6 +100,17 @@ defmodule Tightbeam.ClientE2E.Journeys do
     },
     %{
       journey: "J1",
+      step: "4c",
+      label: "tool activity",
+      action:
+        "read step 4's tool turn events from GET /api/sessions/:key/turn-events?turnSeq=, each event's detail route, and the tool_call.event_recorded notices on the change stream",
+      client:
+        "each tool event carries a v1 `activity` block with exactly the v1 keys, mapped for the leg's pinned adapter (codex-acp@2.18.0 or claude-agent-acp@0.120.1); phase matches the event kind; the ended block reports `completed`; on codex an execute call's ended block reports exit code 0 under `termination`, on claude `termination` is null and not covered; observedAt is the tool call's own startedAt/endedAt; the notice payload equals the stored item; the turn's assistant segments carry no `activity`",
+      substrate:
+        "the events' sessionKey, turnSeq and toolCallId are the gateway's own: Main, step 4's turn seq and the tool call's id"
+    },
+    %{
+      journey: "J1",
       step: "4b",
       label: "image and file",
       action:
@@ -561,8 +572,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
           Scorecard.pass("4", "tool use", journey: "J1")
       end
 
+    {ctx, activity} = j1_tool_activity(ctx, result)
     {ctx, files} = j1_files(ctx)
-    {ctx, [converse, tool, files]}
+    {ctx, [converse, tool, activity, files]}
   end
 
   # --- J2: lifecycle -----------------------------------------------------------
@@ -3110,6 +3122,161 @@ defmodule Tightbeam.ClientE2E.Journeys do
   end
 
   # --- J1 helpers -------------------------------------------------------------
+
+  # The v1 block's keys. Nothing else rides on it: no OS receipt, execution
+  # join or work-plan match is part of this block.
+  @activity_keys ~w(v mapping phase reportedStatus termination covers omitted observedAt)
+  @activity_mappings %{"codex" => "codex-acp@2.18.0", "claude" => "claude-agent-acp@0.120.1"}
+
+  # Step 4c: what the leg's pinned ACP adapter reported for step 4's tool call,
+  # read back from the stored turn events and the change stream. Only the
+  # structured block is read, never the tool's title, command or output.
+  defp j1_tool_activity(ctx, result) do
+    turn = result.turn || %{}
+    harness = turn["harness"]
+    seq = turn["seq"]
+
+    error =
+      cond do
+        result.error ->
+          "step 4's turn did not complete: #{result.error}"
+
+        not is_integer(seq) ->
+          "step 4's turn row has no seq: #{inspect(turn)}"
+
+        not Map.has_key?(@activity_mappings, harness) ->
+          "step 4 ran on #{inspect(harness)}, which has no mapped adapter for this check"
+
+        true ->
+          tool_activity_error(ctx, result, harness, seq)
+      end
+
+    if error,
+      do: {ctx, Scorecard.fail("4c", "tool activity", error, journey: "J1")},
+      else: {ctx, Scorecard.pass("4c", "tool activity", journey: "J1")}
+  end
+
+  defp tool_activity_error(ctx, result, harness, seq) do
+    path = "/api/sessions/#{URI.encode(ctx.main_key, &URI.char_unreserved?/1)}/turn-events"
+
+    case SimClient.get(ctx.client, path, turnSeq: seq) do
+      {200, %{"items" => items}} when is_list(items) ->
+        tools = Enum.filter(items, &(&1["kind"] in ["tool.started", "tool.ended"]))
+        others = items -- tools
+
+        notices =
+          result.frames
+          |> Enum.map(&SimClient.notice(&1, "tool_call.event_recorded"))
+          |> Enum.filter(&(is_map(&1) and &1["sessionKey"] == ctx.main_key))
+          |> Map.new(&{&1["id"], &1})
+
+        cond do
+          tools == [] ->
+            "no tool turn events for turn #{seq}: #{inspect(items)}"
+
+          bad = Enum.find(others, &Map.has_key?(&1, "activity")) ->
+            "a non-tool turn event carries activity: #{inspect(bad)}"
+
+          true ->
+            Enum.find_value(tools, &tool_event_error(ctx, path, &1, seq, harness, notices)) ||
+              ended_error(tools, harness)
+        end
+
+      other ->
+        "GET #{path}?turnSeq=#{seq} → #{inspect(other)}"
+    end
+  end
+
+  defp tool_event_error(ctx, path, event, seq, harness, notices) do
+    activity = event["activity"]
+    tool_call = event["toolCall"] || %{}
+    phase = if event["kind"] == "tool.started", do: "started", else: "ended"
+    execute? = harness == "codex" and phase == "ended" and tool_call["kind"] == "execute"
+    mapping = @activity_mappings[harness] <> if(execute?, do: "/execute", else: "/tool")
+    covers = if execute?, do: ["reportedStatus", "termination"], else: ["reportedStatus"]
+    observed = if phase == "started", do: tool_call["startedAt"], else: tool_call["endedAt"]
+
+    cond do
+      event["sessionKey"] != ctx.main_key or event["turnSeq"] != seq or
+          not is_binary(event["toolCallId"]) or event["toolCallId"] != tool_call["id"] ->
+        "tool event is not bound to Main, turn #{seq} and its own call: #{inspect(event)}"
+
+      not is_map(activity) ->
+        "#{event["kind"]} on #{harness} carries no activity block: #{inspect(event)}"
+
+      Enum.sort(Map.keys(activity)) != Enum.sort(@activity_keys) ->
+        "activity keys are not the v1 set: #{inspect(activity)}"
+
+      activity["v"] != 1 or activity["mapping"] != mapping or activity["phase"] != phase or
+          activity["covers"] != covers ->
+        "activity does not match #{mapping} for #{event["kind"]}: #{inspect(activity)}"
+
+      activity["reportedStatus"] not in [nil | ~w(pending in_progress completed failed)] ->
+        "activity reports a status outside ACP's: #{inspect(activity)}"
+
+      # A covered field the adapter did not supply is named, never filled in.
+      activity["omitted"] != Enum.filter(covers, &is_nil(activity[&1])) ->
+        "omitted does not name exactly the missing covered fields: #{inspect(activity)}"
+
+      not execute? and not is_nil(activity["termination"]) ->
+        "termination reported where #{mapping} maps none: #{inspect(activity)}"
+
+      execute? and not exit_or_nil?(activity["termination"]) ->
+        "termination is not an integer exit: #{inspect(activity)}"
+
+      not is_integer(observed) or activity["observedAt"] != observed ->
+        "observedAt is not the call's #{phase} time #{inspect(observed)}: #{inspect(activity)}"
+
+      notice_error(Map.get(notices, event["id"]), event) ->
+        "the tool_call.event_recorded notice differs from the stored event: " <>
+          inspect(Map.get(notices, event["id"]))
+
+      true ->
+        detail_error(ctx, path, event)
+    end
+  end
+
+  defp detail_error(ctx, path, event) do
+    detail = path <> "/" <> URI.encode(event["id"], &URI.char_unreserved?/1)
+
+    case SimClient.get(ctx.client, detail) do
+      {200, %{"item" => ^event}} -> nil
+      other -> "turn-event detail differs from the collection item: #{inspect(other)}"
+    end
+  end
+
+  defp exit_or_nil?(nil), do: true
+  defp exit_or_nil?(%{"kind" => "exit", "exitCode" => code} = termination),
+    do: is_integer(code) and map_size(termination) == 2
+
+  defp exit_or_nil?(_termination), do: false
+
+  # The notice is the same committed event: same binding and the same block.
+  defp notice_error(nil, _event), do: true
+
+  defp notice_error(notice, event) do
+    Map.take(notice, ~w(id sessionKey turnSeq kind toolCallId activity)) !=
+      Map.take(event, ~w(id sessionKey turnSeq kind toolCallId activity))
+  end
+
+  # The call ended as the adapter reported it, and on codex the shell call was
+  # reported as an execute tool whose exit code (uname's 0) was read.
+  defp ended_error(tools, harness) do
+    ended = Enum.filter(tools, &(&1["kind"] == "tool.ended"))
+    exit_zero = %{"kind" => "exit", "exitCode" => 0}
+
+    cond do
+      not Enum.any?(ended, &(&1["activity"]["reportedStatus"] == "completed")) ->
+        "no tool.ended block reports completed: #{inspect(ended)}"
+
+      harness == "codex" and
+          not Enum.any?(ended, &(&1["activity"]["termination"] == exit_zero)) ->
+        "no codex tool.ended block reports uname's exit code 0: #{inspect(ended)}"
+
+      true ->
+        nil
+    end
+  end
 
   # Step 4b: a person sends an image and a text file in one message. Only an
   # agent that was given the file can report the one-time text inside it.
