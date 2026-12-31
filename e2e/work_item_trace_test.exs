@@ -136,6 +136,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     check_scoped_reads(ctx, user, as_other, item)
     check_help(ctx)
     check_linked_review(ctx, user, lead, worker, other)
+    check_second_reviewer(ctx, user, lead, worker)
     check_restricted_review(ctx, other, as_other)
     check_artifact_digest(ctx, user, lead, worker, other, as_other)
     check_plan(ctx, user, lead, worker, item, first, other)
@@ -370,6 +371,91 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert List.last(judged)["id"] == withdrawn
     assert Enum.map(Enum.at(judged, 1)["commitRefs"], &Map.take(&1, ~w(repo commit))) == exact
     assert Enum.any?(timeline, &(&1["type"] == "attest" and &1["assignmentId"] == producer))
+  end
+
+  # A plan step without a declared review is confirmed by hand with one
+  # reviewer's approval of the build. Two reviews are linked to that build. A
+  # request for changes on a review of some other build leaves the seal in
+  # place. A later request for changes from the second reviewer, on their own
+  # review of the same build, withdraws it: the approval no longer counts,
+  # cannot be used to confirm the step again, and stays in the history.
+  defp check_second_reviewer(ctx, user, lead, worker) do
+    person = ctx.sandbox.dir
+    claimant = session_dir(ctx, lead)
+    first = spawn!(ctx, "first reviewer", user)
+    second = spawn!(ctx, "second reviewer", user)
+    first_dir = session_dir(ctx, first)
+    second_dir = session_dir(ctx, second)
+    exact = [%{"repo" => "github.com/example/sprocket", "commit" => String.duplicate("f", 40)}]
+
+    title = ["work-item-create", "--title", "Twice reviewed build"]
+    item = cli!(ctx, person, title ++ user)["id"]
+    open = ["assign", "--work-item", item] ++ user
+    producer = cli!(ctx, person, open ++ ["--subject", "Build", "--session", worker])["id"]
+    spare = ["--subject", "Spare build", "--session", worker]
+    unrelated = cli!(ctx, person, open ++ spare)["id"]
+
+    card = fn holder, target ->
+      ["--subject", "Review", "--session", holder, "--reviews", target]
+    end
+
+    first_review = cli!(ctx, person, open ++ card.(first, producer))
+    second_review = cli!(ctx, person, open ++ card.(second, producer))
+    spare_review = cli!(ctx, person, open ++ card.(second, unrelated))
+    assert first_review["reviewsAssignmentId"] == producer
+    assert second_review["reviewsAssignmentId"] == producer
+    assert spare_review["reviewsAssignmentId"] == unrelated
+    [first_review, second_review, spare_review] =
+      Enum.map([first_review, second_review, spare_review], & &1["id"])
+
+    read = fn ->
+      assert {200, %{"item" => value}} = SimClient.get(ctx.client, "/api/work-items/#{item}")
+      hd(value["plan"]["steps"])
+    end
+
+    verdict = fn dir, assignment, kind ->
+      args = ["attest", assignment, "--kind", "verdict", "--verdict", kind, "--note", kind]
+      out = cli!(ctx, dir, args ++ ["--commit-refs", JSON.encode!(exact)])
+      id = out["id"] || get_in(out, ["attest", "id"])
+      assert is_binary(id), inspect(out)
+      id
+    end
+
+    confirm = fn source ->
+      ["work-item-plan", item, "--step", "built", "--confirm"] ++
+        [JSON.encode!([%{"sourceType" => "attest", "sourceId" => source}])]
+    end
+
+    step = %{"id" => "built", "title" => "Build reviewed", "status" => "pending"}
+    cli!(ctx, claimant, ["work-item-plan", item, "--plan", JSON.encode!(%{"steps" => [step]})])
+    cli!(ctx, claimant, ["work-item-plan", item, "--step", "built", "--assignment", producer])
+    cli!(ctx, claimant, ["work-item-plan", item, "--step", "built", "--status", "done"])
+
+    approval = verdict.(first_dir, first_review, "reviewed-clean")
+    cli!(ctx, claimant, confirm.(approval))
+    assert [seal] = read.()["confirmations"]
+    assert seal["sourceId"] == approval
+    assert seal["confirmedBySession"] == first
+
+    # Changes requested on a different build's review leave the seal.
+    verdict.(second_dir, spare_review, "changes-requested")
+    assert [%{"sourceId" => ^approval}] = read.()["confirmations"]
+
+    # The second reviewer of the same build asks for changes afterwards.
+    withdrawn = verdict.(second_dir, second_review, "changes-requested")
+    step = read.()
+    assert step["confirmations"] == []
+    assert step["status"] == "done"
+    assert step["assignmentIds"] == [producer]
+    refused!(ctx, claimant, confirm.(approval))
+    assert read.()["confirmations"] == []
+
+    shown = cli!(ctx, claimant, ["work-item-get", item])["workItem"]["plan"]["steps"]
+    assert hd(shown)["confirmations"] == []
+
+    timeline = cli!(ctx, person, ["work-item-trace", item] ++ user)["timeline"]
+    traced = for %{"type" => "attest"} = entry <- timeline, do: entry["id"]
+    assert approval in traced and withdrawn in traced
   end
 
   # A person reads their own reviewed step, but the review that decided it was
