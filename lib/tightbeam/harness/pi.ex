@@ -1178,6 +1178,8 @@ defmodule Tightbeam.Harness.Pi do
     const settings = JSON.parse(Buffer.from(#{JSON.encode!(encoded)}, "base64").toString("utf8"));
     const identityPath = join(process.cwd(), #{JSON.encode!(@identity_relative)});
 
+    #{Tightbeam.Harness.Intent.javascript()}
+
     function identityGuidance() {
       try {
         return readFileSync(identityPath, "utf8").replace(/^---\\n[\\s\\S]*?\\n---\\n?/, "").trim();
@@ -1194,7 +1196,7 @@ defmodule Tightbeam.Harness.Pi do
       });
 
       pi.on("before_agent_start", async (event) => {
-        const guidance = identityGuidance();
+        const guidance = [identityGuidance(), agentIntent(sessionWorkdir || process.cwd())].filter(Boolean).join("\\n\\n");
         if (!guidance) return undefined;
         return { systemPrompt: `${event.systemPrompt}\\n\\n${guidance}` };
       });
