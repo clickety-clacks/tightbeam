@@ -22,7 +22,10 @@ defmodule Tightbeam.SentinelEvidence do
   with sorted keys. The selection is the event (which names the watcher) plus
   that scope. An occurrence is unique within its selection. A retry of the same
   occurrence with identical content returns the original fact, even from a later
-  launch. A retry with different content is a conflict.
+  launch. Only `observedAt` may differ: a later read of the same occurrence
+  returns the original fact, which keeps the time it was first read. A retry
+  with any other difference is a conflict. A launch-bound post whose observation
+  is malformed is refused and files nothing.
 
   | type | mode | subject | order | result |
   | --- | --- | --- | --- | --- |
@@ -108,7 +111,7 @@ defmodule Tightbeam.SentinelEvidence do
           end
 
         {fact_id, stored} ->
-          if stored == canonical(decoded),
+          if immutable(JSON.decode!(stored)) == immutable(decoded),
             do: {:replay, fact_id},
             else: denial("conflict", "occurrence already has different immutable content")
       end
@@ -488,6 +491,10 @@ defmodule Tightbeam.SentinelEvidence do
     do: "[" <> Enum.map_join(list, ",", &canonical/1) <> "]"
 
   defp canonical(value), do: JSON.encode!(value)
+
+  # A later read of the same occurrence carries a later `observedAt`; the
+  # occurrence itself is unchanged, so the read time is not compared.
+  defp immutable(observation), do: observation |> Map.delete("observedAt") |> canonical()
 
   defp rows(%Txn{} = txn, sql, params), do: Txn.q(txn, sql, params)
 
