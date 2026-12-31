@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib.parse import quote, unquote
 
 PREFIX = "uncle-enzo/github-watch/"
@@ -28,6 +29,13 @@ KINDS = {
     "release.published": "release",
     "issue.changed": "issues",
 }
+# Typed witness events: the scope is the canonical JSON of the subject.
+WITNESS = {
+    "pr.head": "github.pull.head/v1",
+    "pr.merge": "github.pull.merge/v1",
+    "check.attempt": "github.check.attempt/v1",
+}
+CHECK_STATUS = {"queued": 0, "requested": 0, "waiting": 0, "pending": 0, "in_progress": 1, "completed": 2}
 POLL_SECONDS = 60
 MAX_BACKOFF_SECONDS = 900
 CLAIM_RENEW_SECONDS = 900
@@ -198,6 +206,52 @@ def demands(response):
     return grouped
 
 
+def canonical(value):
+    """The gateway's canonical JSON: sorted keys, no spaces, unescaped text."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def millis(text):
+    return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def witness_subject(short, scope):
+    """The typed subject a witness demand selects, or None when malformed."""
+    try:
+        value = json.loads(scope)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, dict) or canonical(value) != scope:
+        return None
+    repo = value.get("repo")
+    if not isinstance(repo, str) or not re.fullmatch(rf"github\.com/{REPO}", repo):
+        return None
+    if short in ("pr.head", "pr.merge"):
+        pull = value.get("pull")
+        if set(value) == {"repo", "pull"} and type(pull) is int and pull > 0:
+            return value
+    elif short == "check.attempt":
+        if (set(value) == {"repo", "commit", "app", "job"}
+                and isinstance(value["commit"], str) and re.fullmatch(r"[0-9a-f]{40}", value["commit"])
+                and all(isinstance(value[name], str) and value[name] for name in ("app", "job"))):
+            return value
+    return None
+
+
+def witness_demands(response):
+    selected = set()
+    for entry in response.get("demand", []):
+        kind = entry.get("kind", "") if isinstance(entry, dict) else ""
+        short = kind.removeprefix(PREFIX) if isinstance(kind, str) else ""
+        if short not in WITNESS:
+            continue
+        filters = entry.get("filter", {})
+        for scope in filters.get("scope", []) if isinstance(filters, dict) else []:
+            if isinstance(scope, str) and witness_subject(short, scope):
+                selected.add((short, scope))
+    return sorted(selected)
+
+
 def issue_demands(response):
     """Repository/label pairs are independent of concrete subject demand."""
     pairs = set()
@@ -221,13 +275,18 @@ class Observer:
         self.runner = runner
         self.cursor_dir = cursor_dir
         self.claimed_at = None
+        # Samples are ordered within this launch; the gateway orders launches.
+        self.run_id = uuid.uuid4().hex
+        self.sample = 0
+        self.last_sample = {}
+        self.witnessed = set()
 
     def claim(self):
         now = time.monotonic()
         if self.claimed_at is not None and now - self.claimed_at < CLAIM_RENEW_SECONDS:
             return
         args = ["fact-producer-claim", "--producer", "uncle-enzo/github-watch", "--live-for", "1h"]
-        for kind in KINDS:
+        for kind in [*KINDS, *WITNESS]:
             args.extend(["--kind", PREFIX + kind])
         self.runner.tightbeam_json(args)
         self.claimed_at = now
@@ -243,6 +302,13 @@ class Observer:
                 self.observe(scope, kinds)
             except (ReadError, KeyError, TypeError, ValueError, OSError, AttributeError) as error:
                 print(f"github-watch: incomplete observation for {scope}: {error}", file=sys.stderr)
+                failed = True
+        for short, scope in witness_demands(response):
+            try:
+                self.claim()
+                self.witness(short, scope)
+            except (ReadError, KeyError, TypeError, ValueError, OSError, AttributeError) as error:
+                print(f"github-watch: incomplete {short} observation for {scope}: {error}", file=sys.stderr)
                 failed = True
         for repo, label in issue_demands(response):
             try:
@@ -263,6 +329,104 @@ class Observer:
 
     def read(self, endpoint):
         return self.runner.rest(endpoint)
+
+    def witness_post(self, short, scope, observation):
+        key = "enzo-witness:" + digest([PREFIX + short, scope, observation["occurrence"]])
+        if key in self.witnessed:
+            return
+        self.runner.tightbeam_json([
+            "sentinel", "post", "--event", PREFIX + short, "--key", key,
+            "--detail", "scope=" + scope, "--detail", "witness=" + canonical(observation),
+        ])
+        self.witnessed.add(key)
+
+    def witness_sample(self, short, scope, subject_value, result):
+        """Post a current-state sample when it differs from this launch's last one."""
+        if self.last_sample.get((short, scope)) == result:
+            return
+        self.sample += 1
+        self.witness_post(short, scope, {
+            "v": 1, "type": WITNESS[short], "subject": subject_value,
+            "occurrence": f"{self.run_id}-{self.sample}",
+            "observedAt": int(time.time() * 1000), "providerAt": None,
+            "order": {"basis": "serialized", "value": self.sample},
+            "result": result, "corrects": None,
+        })
+        self.last_sample[(short, scope)] = result
+
+    def pull_head(self, scope, value, endpoint):
+        """Sample the head, or report in order that it could not be read."""
+        try:
+            before = self.read(endpoint)
+            after = self.read(endpoint)
+            if self.pull_identity(after) != self.pull_identity(before) or \
+                    bool(after.get("merged_at")) != bool(before.get("merged_at")):
+                raise ReadError("pull request moved during read")
+            head, base, state = self.pull_identity(after)
+        except (ReadError, KeyError, TypeError, ValueError, AttributeError) as error:
+            # A failed read must not leave the previous head current.
+            reason = str(error) if str(error) == "pull request moved during read" else \
+                "read failed: " + type(error).__name__
+            self.witness_sample("pr.head", scope, value, {"state": "unavailable", "reason": reason})
+            raise
+        self.witness_sample("pr.head", scope, value, {
+            "state": "merged" if after.get("merged_at") else state,
+            "head": head, "base": "refs/heads/" + base,
+        })
+
+    def witness(self, short, scope):
+        value = witness_subject(short, scope)
+        repository = value["repo"].removeprefix("github.com/")
+        if short == "check.attempt":
+            return self.check_attempts(scope, value, repository)
+        endpoint = f"repos/{repository}/pulls/{value['pull']}"
+        if short == "pr.head":
+            return self.pull_head(scope, value, endpoint)
+        before = self.read(endpoint)
+        if not before.get("merged_at"):
+            return
+        for _, rows in self.pages(f"repos/{repository}/issues/{value['pull']}/timeline"):
+            for row in rows:
+                if row.get("event") != "merged":
+                    continue
+                commit = row.get("commit_id") or ""
+                if not re.fullmatch(r"[0-9a-f]{40}", commit):
+                    raise ReadError("merge timeline event has no integration commit")
+                merged_at = millis(row["created_at"])
+                # The head is proven only when GitHub names this commit as the PR's merge.
+                proven = before.get("merge_commit_sha") == commit
+                self.witness_post(short, scope, {
+                    "v": 1, "type": WITNESS[short], "subject": value,
+                    "occurrence": str(row["id"]), "observedAt": int(time.time() * 1000),
+                    "providerAt": merged_at, "order": {"basis": "provider", "value": merged_at},
+                    "result": {"mergeCommit": commit, "base": "refs/heads/" + before["base"]["ref"],
+                               "observedHead": before["head"]["sha"] if proven else None,
+                               "mergedAt": merged_at},
+                    "corrects": None,
+                })
+
+    def check_attempts(self, scope, value, repository):
+        root = f"repos/{repository}/commits/{value['commit']}/check-runs?filter=all"
+        runs = []
+        for _, page in self.pages(root, "check_runs"):
+            for row in page:
+                app = (row.get("app") or {}).get("slug")
+                if app == value["app"] and row.get("name") == value["job"] \
+                        and row.get("head_sha", value["commit"]) == value["commit"]:
+                    runs.append(row)
+        # GitHub gives each rerun a new, larger run ID; that is the attempt order.
+        for attempt, row in enumerate(sorted(runs, key=lambda run: run["id"]), start=1):
+            status = row["status"] if row["status"] in ("in_progress", "completed") else "queued"
+            when = row.get("completed_at") or row.get("started_at")
+            self.witness_post("check.attempt", scope, {
+                "v": 1, "type": WITNESS["check.attempt"], "subject": value,
+                "occurrence": f"{row['id']}/{status}", "observedAt": int(time.time() * 1000),
+                "providerAt": millis(when) if when else None,
+                "order": {"basis": "provider", "value": attempt * 3 + CHECK_STATUS.get(status, 0)},
+                "result": {"attempt": attempt, "status": status,
+                           "conclusion": row.get("conclusion") if status == "completed" else None},
+                "corrects": None,
+            })
 
     def pages(self, endpoint, field=None, start=1):
         page = start

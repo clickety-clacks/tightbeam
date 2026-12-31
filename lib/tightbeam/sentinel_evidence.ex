@@ -29,7 +29,7 @@ defmodule Tightbeam.SentinelEvidence do
 
   | type | mode | subject | order | result |
   | --- | --- | --- | --- | --- |
-  | `github.pull.head/v1` | current | repo, pull | serialized sample | state, head, base |
+  | `github.pull.head/v1` | current | repo, pull | serialized sample | state, head, base; or unavailable with reason |
   | `github.pull.merge/v1` | occurrence | repo, pull | provider | mergeCommit, base, observedHead or null, mergedAt |
   | `github.check.attempt/v1` | occurrence | repo, commit, app, job | provider attempt | attempt, status, conclusion |
   | `route.build/v1` | current | route | serialized sample | serving with build, or unavailable with reason |
@@ -175,7 +175,8 @@ defmodule Tightbeam.SentinelEvidence do
 
   `{:ok, obs, coverage}`: the newest ordered sample answers, and its launch is
   still running. `{:unknown, reason, last}`: the newest sample cannot answer.
-  The reason is `"route-unavailable"` (the watcher could not read the target),
+  The reason is `"route-unavailable"` (the watcher could not read the route),
+  `"read-unavailable"` (the watcher could not read the pull request head),
   `"coverage-lapsed"` (the launch that took it has ended or was replaced, and
   the current launch has not yet read it, including after a gateway restart),
   `"withdrawn"` (a correction withdrew it) or `"conflicting"` (two launches that
@@ -214,7 +215,7 @@ defmodule Tightbeam.SentinelEvidence do
         {:unknown, "withdrawn", last_answer(source, params)}
 
       unavailable?(newest) ->
-        {:unknown, "route-unavailable", last_answer(source, params)}
+        {:unknown, unavailable_reason(newest.witness), last_answer(source, params)}
 
       is_integer(newest.origin.ended_at) ->
         {:unknown, "coverage-lapsed", newest}
@@ -370,6 +371,9 @@ defmodule Tightbeam.SentinelEvidence do
 
   defp unavailable?(obs), do: obs.result["state"] == "unavailable"
 
+  defp unavailable_reason("route.build/v1"), do: "route-unavailable"
+  defp unavailable_reason(_witness), do: "read-unavailable"
+
   defp recorded(txn, event, scope, occurrence) do
     case Txn.q(
            txn,
@@ -428,8 +432,15 @@ defmodule Tightbeam.SentinelEvidence do
   end
 
   defp typed?("github.pull.head/v1", subject, result) do
-    pull?(subject) and keys?(result, ~w(base head state)) and
-      result["state"] in ~w(open closed merged) and oid?(result["head"]) and ref?(result["base"])
+    pull?(subject) and
+      case result do
+        %{"state" => "unavailable", "reason" => reason} ->
+          keys?(result, ~w(reason state)) and nonempty?(reason)
+
+        _ ->
+          keys?(result, ~w(base head state)) and result["state"] in ~w(open closed merged) and
+            oid?(result["head"]) and ref?(result["base"])
+      end
   end
 
   defp typed?("github.pull.merge/v1", subject, result) do

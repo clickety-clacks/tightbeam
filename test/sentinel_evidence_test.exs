@@ -265,6 +265,34 @@ defmodule Tightbeam.SentinelEvidenceTest do
              post(ctx, @check, second, check_obs(check, "run-1", 1, "failure"), "other-key")
   end
 
+  test "an unreadable pull request head withholds the previous head until a fresh read", ctx do
+    {_launch, credential} = launch!(ctx, "witness/github")
+    pull = %{"repo" => @repo, "pull" => 14}
+    selection = %{event: @head, scope: SentinelEvidence.selection(pull)}
+    post!(ctx, @head, credential, head_obs(pull, "s1", 1, @a, 1_000))
+
+    down = %{"state" => "unavailable", "reason" => "read failed: ReadError"}
+    post!(ctx, @head, credential, observation("github.pull.head/v1", pull, "s2", 2, 2_000, down))
+
+    assert {:unknown, "read-unavailable", %{occurrence: "s1", result: %{"head" => @a}}} =
+             SentinelEvidence.current(ctx.db, selection)
+
+    assert %{code: "invalid"} =
+             post(
+               ctx,
+               @head,
+               credential,
+               observation("github.pull.head/v1", pull, "s3", 3, 3_000, %{
+                 "state" => "unavailable"
+               })
+             )
+
+    post!(ctx, @head, credential, head_obs(pull, "s4", 4, @b, 4_000))
+
+    assert {:ok, %{occurrence: "s4", result: %{"head" => @b}}, _} =
+             SentinelEvidence.current(ctx.db, selection)
+  end
+
   test "a correction withdraws the current answer it names", ctx do
     {_launch, credential} = launch!(ctx, "witness/github")
     pull = %{"repo" => @repo, "pull" => 8}

@@ -6,11 +6,14 @@ from http.client import HTTPException
 import json
 import os
 import subprocess
+import re
 import sys
 import time
+import uuid
 from urllib.request import urlopen
 
 EVENT = "uncle-enzo/build-watch/build.observed"
+ROUTE_EVENT = "uncle-enzo/build-watch/route.build"
 PRODUCER = "uncle-enzo/build-watch"
 HTTP_TIMEOUT = 120
 TIGHTBEAM_TIMEOUT = 60
@@ -20,11 +23,20 @@ def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def canonical(value):
+    """The gateway's canonical JSON: sorted keys, no spaces, unescaped text."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 class Observer:
     def __init__(self, targets, as_process):
         self.targets = targets
         self.as_process = as_process
         self.claimed_at = None
+        # Samples are ordered within this launch; the gateway orders launches.
+        self.run_id = uuid.uuid4().hex
+        self.sample = 0
+        self.last_sample = {}
 
     def tightbeam(self, args):
         command = ["tightbeam", *args]
@@ -40,7 +52,7 @@ class Observer:
         now = time.monotonic()
         if self.claimed_at is None or now - self.claimed_at >= 900:
             self.tightbeam(["fact-producer-claim", "--producer", PRODUCER,
-                            "--kind", EVENT, "--live-for", "1h"])
+                            "--kind", EVENT, "--kind", ROUTE_EVENT, "--live-for", "1h"])
             self.claimed_at = now
 
     def observe(self, scope):
@@ -64,13 +76,55 @@ class Observer:
                         "--detail", "scope=" + scope, "--detail", "tag=" + tag,
                         "--detail", "revision=" + revision])
 
+    def route_build(self, scope):
+        """Sample what a configured route actually returns, whatever build it is."""
+        try:
+            subject = json.loads(scope)
+        except ValueError:
+            return
+        if not isinstance(subject, dict) or set(subject) != {"route"} or canonical(subject) != scope:
+            return
+        endpoint = self.targets.get(subject["route"])
+        if endpoint is None:
+            return
+        try:
+            with urlopen(endpoint, timeout=HTTP_TIMEOUT) as response:
+                observed = json.load(response)
+            build = {name: observed.get(name) for name in ("product", "tag", "sourceCommit")}
+            if (all(isinstance(value, str) and value for value in build.values())
+                    and re.fullmatch(r"[0-9a-f]{40}", build["sourceCommit"])):
+                result = {"state": "serving", "build": build}
+            else:
+                result = {"state": "unavailable", "reason": "the route returned no complete build identity"}
+        except (OSError, HTTPException, ValueError, AttributeError) as error:
+            result = {"state": "unavailable", "reason": "read failed: " + type(error).__name__}
+        if self.last_sample.get(scope) == result:
+            return
+        self.sample += 1
+        observation = {
+            "v": 1, "type": "route.build/v1", "subject": subject,
+            "occurrence": f"{self.run_id}-{self.sample}",
+            "observedAt": int(time.time() * 1000), "providerAt": None,
+            "order": {"basis": "serialized", "value": self.sample},
+            "result": result, "corrects": None,
+        }
+        key = "enzo-route:" + hashlib.sha256(compact([ROUTE_EVENT, scope, observation["occurrence"]]).encode()).hexdigest()
+        self.claim()
+        self.tightbeam(["sentinel", "post", "--event", ROUTE_EVENT, "--key", key,
+                        "--detail", "scope=" + scope, "--detail", "witness=" + canonical(observation)])
+        self.last_sample[scope] = result
+
     def poll(self):
         self.claim()
-        demand = self.tightbeam(["sentinel", "demand", "--kind-prefix", EVENT])
+        demand = self.tightbeam(["sentinel", "demand", "--kind-prefix", EVENT,
+                                 "--kind-prefix", ROUTE_EVENT])
         scopes = set()
+        routes = set()
         for entry in demand["demand"]:
             if entry["kind"] == EVENT:
                 scopes.update(entry.get("filter", {}).get("scope", []))
+            elif entry["kind"] == ROUTE_EVENT:
+                routes.update(entry.get("filter", {}).get("scope", []))
         complete = True
         for scope in sorted(scopes):
             try:
@@ -78,6 +132,12 @@ class Observer:
             except (OSError, HTTPException, subprocess.TimeoutExpired,
                     ValueError, TypeError, AttributeError, RuntimeError) as error:
                 print(f"build-watch: observation failed: {error}", file=sys.stderr)
+                complete = False
+        for scope in sorted(routes):
+            try:
+                self.route_build(scope)
+            except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, RuntimeError) as error:
+                print(f"build-watch: route sample not posted: {error}", file=sys.stderr)
                 complete = False
         return complete
 
