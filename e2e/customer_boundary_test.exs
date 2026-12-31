@@ -254,7 +254,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
       System.cmd("python3", args, stderr_to_stdout: true, env: env, cd: Path.dirname(output))
 
     assert File.regular?(output), "the check wrote no report (exit #{code}):\n#{out}"
-    %{code: code, out: out, output: output, report: Jason.decode!(File.read!(output))}
+    %{code: code, out: out, output: output, report: JSON.decode!(File.read!(output))}
   end
 
   # A sealed promotion payload as publish-release.yml downloads it: the native
@@ -363,7 +363,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
 
   defp allowlist!(work, name, entries) do
     path = Path.join(work, "allowlist-#{name}.json")
-    File.write!(path, Jason.encode!(%{"policy" => "journey fixture", "entries" => entries}))
+    File.write!(path, JSON.encode!(%{"policy" => "journey fixture", "entries" => entries}))
     path
   end
 
