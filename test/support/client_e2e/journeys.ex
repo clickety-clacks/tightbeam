@@ -3292,6 +3292,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
   end
 
   defp exit_or_nil?(nil), do: true
+
   defp exit_or_nil?(%{"kind" => "exit", "exitCode" => code} = termination),
     do: is_integer(code) and map_size(termination) == 2
 
