@@ -118,6 +118,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
       ~r/\AALTER TABLE decision_requests ADD COLUMN current(Raiser|Expecter)SessionKey TEXT REFERENCES sessions\(sessionKey\)\z/,
       ~r/\AALTER TABLE harklight_(wake_deliveries|wake_handles|send_operations) ADD COLUMN current(Recipient|Receiver)SessionKey TEXT REFERENCES sessions\(sessionKey\)\z/
     ],
+    {:stored_shape, :command_execution_storage} => [
+      ~r/\ADROP TABLE command_executions\z/
+    ],
     {:stamp, "decision-request-concise-ask-v1"} => [
       ~r/\AALTER TABLE decision_requests ADD COLUMN conciseAsk TEXT\z/
     ],
@@ -800,6 +803,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
              :harness_health,
              :harklight_briefing_multi_binding,
              :decision_request_concise_ask,
+             :command_execution_storage,
              :turn_provider
            ] = Enum.map(steps, & &1.name)
 
@@ -1411,6 +1415,22 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
        do:
          {stamp,
           [{:unrecognized_schema_transition, "UPDATE sqlite_master table " <> table} | steps]}
+
+  defp observe_query(
+         "ALTER TABLE command_executions_v2 RENAME TO command_executions",
+         [],
+         stamp,
+         steps
+       ) do
+    step =
+      observed_step(
+        {:stored_shape, :command_execution_storage},
+        :command_execution_storage_v1,
+        :command_execution_storage_v2
+      )
+
+    {stamp, [step | steps]}
+  end
 
   defp observe_query(sql, _params, stamp, steps) do
     # Fail the comparison if a new destructive change is introduced without a
