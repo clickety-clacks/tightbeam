@@ -5,7 +5,7 @@ defmodule Tightbeam.E2E.AgentIntentTest do
   alias Tightbeam.E2E.Scripted
 
   @heading "Per-agent intent (intent.md; archetype instructions take precedence on conflict)"
-  @initial "Intent journey initial instruction: preserve the blue notebook."
+  @initial "Intent journey initial instruction: preserve the blue notebook and literal $$ $& $` $' tokens."
   @compacted "Intent journey edited instruction: preserve the amber notebook."
   @refreshed "Intent journey refreshed instruction: preserve the violet notebook."
 

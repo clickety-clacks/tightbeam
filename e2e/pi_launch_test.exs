@@ -37,6 +37,89 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     answers_a_turn!(context, [{"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}])
   end
 
+  test "native overflow compaction reloads edited intent before continuing the same turn",
+       context do
+    {sandbox, cli} = boot_pi_gateway(context, [])
+    session = spawn_pi!(cli)
+    workdir = Tightbeam.Placement.host_workdir_path(%{base_dir: sandbox.base}, session)
+    File.mkdir_p!(workdir)
+    intent = Path.join(workdir, "intent.md")
+    initial = "Pi intent before overflow: keep the copper notebook.\n"
+    fresh = "Pi intent after overflow: keep the silver notebook.\n"
+    File.write!(intent, initial)
+    answers!(sandbox, cli, session)
+    answers!(sandbox, cli, session)
+
+    script_path = Path.join(sandbox.dir, "model-script.json")
+    original = script_path |> File.read!() |> JSON.decode!()
+    entered = Path.join(sandbox.dir, "overflow-entered")
+    release = Path.join(sandbox.dir, "overflow-release")
+    marker = "PI-INTENT-COMPACT"
+    overflow = %{
+      "id" => "intent-overflow",
+      "when" => %{"text" => marker},
+      "reply" => %{
+        "barrier" => %{"entered" => entered, "release" => release},
+        "refuse" => %{
+          "status" => 400,
+          "body" => %{"error" => %{"message" => "maximum context length exceeded",
+                                     "type" => "invalid_request_error",
+                                     "code" => "context_length_exceeded"}}
+        }
+      }
+    }
+    probes = %{"initial" => initial, "fresh" => fresh}
+    write_script = fn rules ->
+      content = original |> Map.put("rules", rules) |> Map.put("probes", probes)
+      File.write!(script_path <> ".tmp", JSON.encode!(content))
+      File.rename!(script_path <> ".tmp", script_path)
+    end
+    write_script.([overflow])
+    before_turns = length(Substrate.turns_for_session(sandbox.base, session))
+    answered = answers(sandbox.base, session)
+    cli!(cli, ["wake", "--session", session, "--prompt", marker, "--as-user", @user])
+    assert await_until(fn -> File.exists?(entered) end), "Pi never reached the overflow request"
+
+    # The request is in flight. Change the file before allowing the provider
+    # overflow response to trigger Pi's native compact-and-continue lifecycle.
+    File.write!(intent, fresh)
+    summary_rules =
+      for text <- ["Create a structured context checkpoint", "Create a concise checkpoint"] do
+        %{"id" => "intent-summary", "when" => %{"text" => text},
+          "reply" => %{"text" => "The notebook task remains in progress."}}
+      end
+    continuation = %{"id" => "intent-continued", "when" => %{"text" => marker},
+                     "reply" => %{"text" => @reply}}
+    write_script.(summary_rules ++ [continuation])
+    File.write!(release, "release\n")
+    assert await_reply(sandbox.base, session, answered) == :ok
+
+    requests =
+      Path.join(sandbox.dir, "model-requests.jsonl")
+      |> File.read!()
+      |> String.split("\n", trim: true)
+      |> Enum.map(&JSON.decode!/1)
+    assert Enum.any?(requests, &(&1["rule"] == "intent-overflow" and
+                                 "initial" in (&1["probes"] || [])))
+    assert Enum.any?(requests, &(&1["rule"] == "intent-summary")),
+           "Pi did not request a native compaction summary"
+    continued = Enum.filter(requests, &(&1["rule"] == "intent-continued"))
+    assert [next] = continued
+    assert "fresh" in next["probes"], "continuation used stale intent without another prompt"
+    refute "initial" in next["probes"], "continuation retained stale intent instructions"
+    assert File.read!(intent) == fresh
+    assert length(Substrate.turns_for_session(sandbox.base, session)) == before_turns + 1,
+           "the check must finish inside the original turn"
+
+    native_entries =
+      Path.wildcard(Path.join(sandbox.base, "homes/**/*.jsonl"))
+      |> Enum.flat_map(fn path ->
+        path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+      end)
+    assert Enum.any?(native_entries, &(&1["type"] == "compaction")),
+           "no persisted native Pi compaction established the compact/continue path"
+  end
+
   # With provider accounts on, the gateway keeps account sign-in, removal and key
   # replacement apart from running harnesses. Pi runs a readiness process and a
   # process for each session in its shared login's home, and one process for an
