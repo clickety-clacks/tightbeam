@@ -66,8 +66,11 @@ defmodule Tightbeam.E2E.CoreTest do
   # reads the same messages without pairing again, the harness is still ready,
   # the work is still open with the same holder, a decision request filed
   # before the upgrade reads back with no concise ask, one filed after it keeps
-  # its concise ask, and Main answers a further turn. J7 covers a restart of
-  # the same package.
+  # its concise ask, and Main answers a further turn. The open work also carries
+  # a plan made on the previous release: after the upgrade its step order,
+  # statuses, current step and confirmation read back the same, the plan stays
+  # editable, and Main's verdict from before the upgrade still confirms a step.
+  # J7 covers a restart of the same package.
   test "restart", context do
     previous =
       case E2E.config().previous do
@@ -125,6 +128,43 @@ defmodule Tightbeam.E2E.CoreTest do
       )
 
     old_request_id = request_id(old_request)
+
+    # A plan on the open work, as the previous release stores it: the owner
+    # orders two steps and reports the first done, and Main's verdict on its
+    # assignment confirms that step.
+    plan = %{
+      "currentStepId" => "draft",
+      "steps" => [
+        %{"id" => "draft", "title" => "Draft before the upgrade", "status" => "pending"},
+        %{"id" => "ship", "title" => "Ship after the upgrade", "status" => "pending"}
+      ]
+    }
+
+    cli!(ctx, ["work-item-plan", item["id"], "--plan", JSON.encode!(plan)] ++ owner)
+    cli!(ctx, ["work-item-plan", item["id"], "--step", "draft", "--status", "done"] ++ owner)
+
+    verdict =
+      cli!(ctx, main_dir, [
+        "attest",
+        assignment["id"],
+        "--kind",
+        "verdict",
+        "--verdict",
+        "verified",
+        "--note",
+        "Draft verified before the upgrade",
+        "--commit-refs",
+        JSON.encode!([%{"repo" => "fixture:/project", "commit" => String.duplicate("a", 40)}])
+      ])
+
+    source = verdict["id"] || get_in(verdict, ["attest", "id"])
+    assert is_binary(source), inspect(verdict)
+    confirm = JSON.encode!([%{"sourceType" => "attest", "sourceId" => source}])
+    cli!(ctx, ["work-item-plan", item["id"], "--step", "draft", "--confirm", confirm] ++ owner)
+
+    old_plan = plan!(ctx, item["id"])
+    assert old_plan["currentStepId"] == "draft"
+    assert [%{"sourceId" => ^source}] = hd(old_plan["steps"])["confirmations"]
 
     {ctx, before} =
       Journeys.turn_completes(
@@ -186,6 +226,41 @@ defmodule Tightbeam.E2E.CoreTest do
 
     assert holder == ctx.main_key
 
+    # The upgrade's start adds the plan result history beside the plan without
+    # rewriting the plan. A plan with no witness declarations has no history.
+    tables =
+      Tightbeam.ClientE2E.Substrate.query(
+        ctx.base_dir,
+        "SELECT name FROM sqlite_master WHERE name IN " <>
+          "('work_item_plans','work_item_plan_history','work_item_plan_current') ORDER BY name"
+      )
+
+    assert Enum.map(tables, & &1["name"]) ==
+             ~w(work_item_plan_current work_item_plan_history work_item_plans)
+
+    assert plan_history(ctx, item["id"]) == 0
+
+    # The previous release's single current step reads as the current list.
+    carried = plan!(ctx, item["id"])
+    assert carried["currentStepId"] == "draft"
+    assert carried["currentStepIds"] == ["draft"]
+    assert plan_steps(carried) == plan_steps(old_plan), "the plan changed across the upgrade"
+
+    # The carried plan stays editable, and Main's verdict from before the
+    # upgrade still confirms a step.
+    cli!(ctx, ["work-item-plan", item["id"], "--step", "ship", "--status", "done"] ++ owner)
+    cli!(ctx, ["work-item-plan", item["id"], "--current", "ship"] ++ owner)
+    cli!(ctx, ["work-item-plan", item["id"], "--step", "ship", "--confirm", confirm] ++ owner)
+
+    edited = plan!(ctx, item["id"])
+    assert edited["currentStepId"] == "ship"
+    assert edited["currentStepIds"] == ["ship"]
+    assert Enum.map(edited["steps"], &{&1["id"], &1["status"]}) ==
+             [{"draft", "done"}, {"ship", "done"}]
+    assert hd(plan_steps(edited)) == hd(plan_steps(old_plan))
+    assert [%{"sourceId" => ^source}] = List.last(edited["steps"])["confirmations"]
+    assert plan_history(ctx, item["id"]) == 0
+
     # The request filed before the upgrade reads back unchanged, with no
     # concise ask; one filed after it keeps the concise ask it was given.
     assert %{"id" => ^old_request_id, "question" => ^old_question, "conciseAsk" => nil} =
@@ -241,6 +316,36 @@ defmodule Tightbeam.E2E.CoreTest do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0", "J8"])
     assert_rows(ctx, rows)
+  end
+
+  # The work item's plan as the paired app reads it.
+  defp plan!(ctx, id) do
+    assert {200, %{"item" => item}} = SimClient.get(ctx.client, "/api/work-items/#{id}")
+    assert is_map(item["plan"]), "work item #{id} has no plan: #{inspect(item)}"
+    item["plan"]
+  end
+
+  # What a reader relies on in each step, in order, leaving out fields a newer
+  # release may add.
+  defp plan_steps(plan) do
+    Enum.map(plan["steps"], fn step ->
+      step
+      |> Map.take(~w(id title status failureReason))
+      |> Map.put(
+        "confirmations",
+        Enum.map(step["confirmations"], &Map.take(&1, ~w(sourceType sourceId confirmedAt)))
+      )
+    end)
+  end
+
+  defp plan_history(ctx, id) do
+    [%{"n" => n}] =
+      Tightbeam.ClientE2E.Substrate.query(
+        ctx.base_dir,
+        "SELECT COUNT(*) AS n FROM work_item_plan_history WHERE workItemId='#{id}'"
+      )
+
+    n
   end
 
   # The running gateway is `package`: its build stamp names the package's commit.
