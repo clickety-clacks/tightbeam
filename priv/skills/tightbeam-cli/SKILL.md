@@ -431,9 +431,18 @@ Tightbeam does not add a search command or bypass the Agent for readback.
 ## Work item plans
 
 `work-item-plan <id> --file <path>` (or `--plan '<json-or-null>'`) replaces an
-ordered plan. Use `--current <stepId>` / `--clear-current`, or `--step <id>` with
+ordered plan. Repeat `--current <stepId>` to replace the ordered active list, or
+use `--clear-current` to empty it. Readback always includes `currentStepIds` on
+non-null plans and legacy `currentStepId` as its first item or null. Singular
+writes and stored plans remain supported; explicit `currentStepIds` wins when
+both spellings occur. Use `--step <id>` with
 `--title`, `--status pending|done|failed`, `--reason` and `--confirm '<references>'`
-for focused edits. Confirmation references contain only sourceType/sourceId;
+for focused edits. Optional step `sessionKeys` and `assignmentIds` arrays are
+ordered, primary first. With `--step`, repeat `--session <sessionKey>` or
+`--assignment <assignmentId>` to replace that list; `--clear-sessions` and
+`--clear-assignments` empty them. Omitted fields stay unchanged; absent/empty
+links mean no explicit links. `updatedBySession` keeps its editor meaning.
+Confirmation references contain only sourceType/sourceId;
 source types are attest, conditionFact and decisionRequest. The gateway resolves
 independent positive evidence on the same work item. Keep step IDs when reordering;
 a changed claim clears inherited confirmations. Plan edits use the existing
