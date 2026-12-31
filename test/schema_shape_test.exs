@@ -390,6 +390,7 @@ defmodule Tightbeam.SchemaShapeTest do
 
     assert :ok =
              DB.execute(db, """
+             DROP TABLE sentinel_observations;
              DROP TABLE condition_fact_sentinel_launch;
              DROP TABLE sentinel_launches;
              """)
@@ -422,7 +423,9 @@ defmodule Tightbeam.SchemaShapeTest do
              ["table", "condition_fact_sentinel_launch"],
              ["index", "condition_fact_sentinel_launch_by_launch"],
              ["table", "sentinel_launches"],
-             ["index", "sentinel_launches_open"]
+             ["index", "sentinel_launches_open"],
+             ["table", "sentinel_observations"],
+             ["index", "sentinel_observations_order"]
            ]
   end
 
@@ -1332,7 +1335,8 @@ defmodule Tightbeam.SchemaShapeTest do
       DB.query(db, """
       SELECT type, name FROM sqlite_master
       WHERE name IN ('sentinel_launches', 'sentinel_launches_open',
-                     'condition_fact_sentinel_launch', 'condition_fact_sentinel_launch_by_launch')
+                     'condition_fact_sentinel_launch', 'condition_fact_sentinel_launch_by_launch',
+                     'sentinel_observations', 'sentinel_observations_order')
       ORDER BY name
       """)
 
