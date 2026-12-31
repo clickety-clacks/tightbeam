@@ -336,7 +336,8 @@ paths = [
 [area.work-item-trace]
 # A work item's history through the packaged CLI, including the decision
 # requests filed on it and their concise asks, with the short ids, session key
-# forms, attest --assignment and artifact-get agents commonly type
+# forms, attest --assignment and artifact-get agents commonly type, and a plan
+# step's fixed review with its scoped witness history
 # (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/job_trace.ex",
@@ -347,6 +348,7 @@ paths = [
   "lib/tightbeam/work_item_plans/**",
   "lib/tightbeam/work_items.ex",
   "lib/tightbeam/work_item_summary.ex",
+  "lib/tightbeam/state_resources/witnesses.ex",
 ]
 
 [area.rules]
