@@ -35,13 +35,15 @@ defmodule Tightbeam.E2E.AgentIntentTest do
     # The new bytes never occur in a chat message or scripted reply. Only a
     # fresh read of the agent-owned file can put them in a model request.
     File.write!(path, @compacted <> "\n")
+
     {ctx, compact_row} =
       Journeys.turn_completes(ctx, ctx.main_key, "/compact", "compact", "compact", "intent")
 
     assert Substrate.query(ctx.base_dir, """
            SELECT id FROM messages
            WHERE sessionKey='#{ctx.main_key}' AND markerKind='context-compacted'
-           """) != [], "the harness did not establish compaction"
+           """) != [],
+           "the harness did not establish compaction"
 
     {ctx, after_compact} = turn_with_intent(ctx, "Continue the notebook journey.", "compacted")
     assert File.read!(path) == @compacted <> "\n"
@@ -66,20 +68,29 @@ defmodule Tightbeam.E2E.AgentIntentTest do
     {ctx, row} = Journeys.turn_completes(ctx, ctx.main_key, prompt, probe, probe, "intent")
 
     requests = ctx.sandbox.scripted |> Scripted.requests() |> Enum.drop(before)
+
     assert Enum.any?(requests, fn request ->
              probes = request["probes"] || []
              probe in probes and "heading" in probes
-           end), "fresh #{probe} intent and precedence heading never reached the model"
+           end),
+           "fresh #{probe} intent and precedence heading never reached the model"
 
     {ctx, row}
   end
 
   defp cli!(ctx, args) do
-    {out, code} = System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"),
-      args ++ ["--as-user", ctx.client.user_id],
-      cd: ctx.sandbox.dir,
-      env: [{"HOME", ctx.sandbox.home}, {"TMPDIR", ctx.sandbox.tmp},
-            {"TIGHTBEAM_BASE_DIR", ctx.base_dir}])
+    {out, code} =
+      System.cmd(
+        Path.join(ctx.base_dir, "bin/tightbeam"),
+        args ++ ["--as-user", ctx.client.user_id],
+        cd: ctx.sandbox.dir,
+        env: [
+          {"HOME", ctx.sandbox.home},
+          {"TMPDIR", ctx.sandbox.tmp},
+          {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
+        ]
+      )
+
     assert code == 0, "identity command failed: #{out}"
     JSON.decode!(out)
   end
@@ -93,22 +104,37 @@ defmodule Tightbeam.E2E.AgentIntentTest do
         settings = path |> File.read!() |> JSON.decode!()
         get_in(settings, ["hooks", "SessionStart", Access.at(0), "hooks", Access.at(0)])
       end)
+
     assert is_map(handler), "no projected Codex SessionStart hook found"
 
     snapshot =
       Path.wildcard(Path.join(ctx.base_dir, "codex-context/*"))
       |> Enum.find(fn path -> Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, Path.basename(path)) end)
+
     assert is_binary(snapshot), "no projected Codex identity snapshot found"
     event = Path.join(ctx.sandbox.tmp, "intent-session-start.json")
-    File.write!(event, JSON.encode!(%{
-      session_id: Path.basename(snapshot), cwd: workdir,
-      hook_event_name: "SessionStart", source: "compact"
-    }))
-    {output, code} = System.cmd("/bin/sh",
-      ["-c", "exec " <> handler["command"] <> " < \"$1\"", "sh", event],
-      cd: workdir,
-      env: [{"TIGHTBEAM_HOME", ctx.base_dir},
-            {"TIGHTBEAM_SESSION_IDENTITY_DIR", Path.dirname(snapshot)}])
+
+    File.write!(
+      event,
+      JSON.encode!(%{
+        session_id: Path.basename(snapshot),
+        cwd: workdir,
+        hook_event_name: "SessionStart",
+        source: "compact"
+      })
+    )
+
+    {output, code} =
+      System.cmd(
+        "/bin/sh",
+        ["-c", "exec " <> handler["command"] <> " < \"$1\"", "sh", event],
+        cd: workdir,
+        env: [
+          {"TIGHTBEAM_HOME", ctx.base_dir},
+          {"TIGHTBEAM_SESSION_IDENTITY_DIR", Path.dirname(snapshot)}
+        ]
+      )
+
     assert code == 0, "emitted SessionStart command failed: #{output}"
     text = get_in(JSON.decode!(output), ["hookSpecificOutput", "additionalContext"])
     assert is_binary(text), "SessionStart did not emit its identity: #{output}"

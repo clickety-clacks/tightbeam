@@ -47,33 +47,53 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     initial = "Pi intent before overflow: keep the copper notebook.\n"
     fresh = "Pi intent after overflow: keep the silver notebook.\n"
     File.write!(intent, initial)
+    script_path = Path.join(sandbox.dir, "model-script.json")
+    original = script_path |> File.read!() |> JSON.decode!()
+
+    seed_rule = %{
+      "id" => "intent-seed",
+      "when" => %{"text" => String.trim(initial)},
+      "reply" => %{"text" => @reply}
+    }
+
+    File.write!(
+      script_path,
+      original |> Map.update!("rules", &[seed_rule | &1]) |> JSON.encode!()
+    )
+
     answers!(sandbox, cli, session)
     answers!(sandbox, cli, session)
 
-    script_path = Path.join(sandbox.dir, "model-script.json")
-    original = script_path |> File.read!() |> JSON.decode!()
     entered = Path.join(sandbox.dir, "overflow-entered")
     release = Path.join(sandbox.dir, "overflow-release")
     marker = "PI-INTENT-COMPACT"
+
     overflow = %{
       "id" => "intent-overflow",
-      "when" => %{"text" => marker},
+      "when" => %{"text" => String.trim(initial)},
       "reply" => %{
         "barrier" => %{"entered" => entered, "release" => release},
         "refuse" => %{
           "status" => 400,
-          "body" => %{"error" => %{"message" => "maximum context length exceeded",
-                                     "type" => "invalid_request_error",
-                                     "code" => "context_length_exceeded"}}
+          "body" => %{
+            "error" => %{
+              "message" => "maximum context length exceeded",
+              "type" => "invalid_request_error",
+              "code" => "context_length_exceeded"
+            }
+          }
         }
       }
     }
+
     probes = %{"initial" => initial, "fresh" => fresh}
+
     write_script = fn rules ->
       content = original |> Map.put("rules", rules) |> Map.put("probes", probes)
       File.write!(script_path <> ".tmp", JSON.encode!(content))
       File.rename!(script_path <> ".tmp", script_path)
     end
+
     write_script.([overflow])
     before_turns = length(Substrate.turns_for_session(sandbox.base, session))
     answered = answers(sandbox.base, session)
@@ -83,13 +103,22 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     # The request is in flight. Change the file before allowing the provider
     # overflow response to trigger Pi's native compact-and-continue lifecycle.
     File.write!(intent, fresh)
+
     summary_rules =
       for text <- ["Create a structured context checkpoint", "Create a concise checkpoint"] do
-        %{"id" => "intent-summary", "when" => %{"text" => text},
-          "reply" => %{"text" => "The notebook task remains in progress."}}
+        %{
+          "id" => "intent-summary",
+          "when" => %{"text" => text},
+          "reply" => %{"text" => "The notebook task remains in progress."}
+        }
       end
-    continuation = %{"id" => "intent-continued", "when" => %{"text" => marker},
-                     "reply" => %{"text" => @reply}}
+
+    continuation = %{
+      "id" => "intent-continued",
+      "when" => %{"text" => String.trim(fresh)},
+      "reply" => %{"text" => @reply}
+    }
+
     write_script.(summary_rules ++ [continuation])
     File.write!(release, "release\n")
     assert await_reply(sandbox.base, session, answered) == :ok
@@ -99,15 +128,22 @@ defmodule Tightbeam.E2E.PiLaunchTest do
       |> File.read!()
       |> String.split("\n", trim: true)
       |> Enum.map(&JSON.decode!/1)
-    assert Enum.any?(requests, &(&1["rule"] == "intent-overflow" and
-                                 "initial" in (&1["probes"] || [])))
+
+    assert Enum.any?(
+             requests,
+             &(&1["rule"] == "intent-overflow" and
+                 "initial" in (&1["probes"] || []))
+           )
+
     assert Enum.any?(requests, &(&1["rule"] == "intent-summary")),
            "Pi did not request a native compaction summary"
+
     continued = Enum.filter(requests, &(&1["rule"] == "intent-continued"))
     assert [next] = continued
     assert "fresh" in next["probes"], "continuation used stale intent without another prompt"
     refute "initial" in next["probes"], "continuation retained stale intent instructions"
     assert File.read!(intent) == fresh
+
     assert length(Substrate.turns_for_session(sandbox.base, session)) == before_turns + 1,
            "the check must finish inside the original turn"
 
@@ -116,6 +152,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
       |> Enum.flat_map(fn path ->
         path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
       end)
+
     assert Enum.any?(native_entries, &(&1["type"] == "compaction")),
            "no persisted native Pi compaction established the compact/continue path"
   end
