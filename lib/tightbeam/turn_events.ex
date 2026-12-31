@@ -8,7 +8,7 @@ defmodule Tightbeam.TurnEvents do
   A tool event may carry a versioned `activity` block: what the adapter
   reported for that notification, built by `Tightbeam.ToolActivity` from mapped
   structured fields only. The column is added after predecessor migrations
-  succeed and stamped by `turn_event_activity_migration`.
+  succeed; its exact definition is checked on every start.
   """
 
   alias Tightbeam.{DB, Keyset, StateResources}
@@ -57,18 +57,8 @@ defmodule Tightbeam.TurnEvents do
   )
   """
 
-  @activity_shape "turn-event-activity-v1"
-
   @activity_column """
   activity TEXT CHECK (activity IS NULL OR (kind IN ('tool.started','tool.ended') AND json_valid(activity) AND json_type(activity) = 'object' AND json_type(activity, '$.v') = 'integer'))
-  """
-
-  @activity_stamp_ddl """
-  CREATE TABLE turn_event_activity_migration (
-    id        INTEGER PRIMARY KEY CHECK (id = 0),
-    shape     TEXT NOT NULL CHECK (shape = '#{@activity_shape}'),
-    appliedAt INTEGER NOT NULL CHECK (appliedAt >= 0)
-  )
   """
 
   defp select_sql(source) do
@@ -117,49 +107,25 @@ defmodule Tightbeam.TurnEvents do
   defp activity_in_txn(%Txn{} = txn) do
     case activity_migration_status!(txn) do
       :applied ->
+        validate_applied_shape!(txn)
         :already_applied
 
       :missing ->
         :ok =
           Txn.exec(txn, "ALTER TABLE turn_events ADD COLUMN " <> String.trim(@activity_column))
 
-        :ok = Txn.exec(txn, @activity_stamp_ddl)
-
-        Txn.q(
-          txn,
-          "INSERT INTO turn_event_activity_migration (id, shape, appliedAt) VALUES (0, ?1, ?2)",
-          [@activity_shape, System.system_time(:millisecond)]
-        )
-
         validate_applied_shape!(txn)
         :applied
     end
   end
 
+  # The column's exact definition is checked with the whole table statement
+  # in validate_applied_shape!/1, so presence alone selects the shape here.
   @doc false
   def activity_migration_status!(%Txn{} = txn) do
-    case Txn.q(
-           txn,
-           "SELECT sql FROM sqlite_master WHERE type='table' AND name='turn_event_activity_migration'"
-         ) do
-      [] ->
-        :missing
-
-      [[sql]] ->
-        unless normalize_schema_sql(sql) == normalize_schema_sql(@activity_stamp_ddl) do
-          raise Tightbeam.Schema.ShapeError,
-            message: "incompatible_turn_event_activity_migration_ddl: #{inspect(sql)}"
-        end
-
-        case Txn.q(txn, "SELECT id, shape, appliedAt FROM turn_event_activity_migration") do
-          [[0, @activity_shape, applied_at]] when is_integer(applied_at) and applied_at >= 0 ->
-            :applied
-
-          rows ->
-            raise Tightbeam.Schema.ShapeError,
-              message: "incompatible_turn_event_activity_migration_stamp: #{inspect(rows)}"
-        end
-    end
+    if Enum.any?(Txn.q(txn, "PRAGMA table_info(turn_events)"), &match?([_, "activity" | _], &1)),
+      do: :applied,
+      else: :missing
   end
 
   defp migrate_in_txn(%Txn{} = txn) do

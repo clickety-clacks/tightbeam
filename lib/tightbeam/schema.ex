@@ -2641,6 +2641,7 @@ defmodule Tightbeam.Schema do
             else: :predecessor
         end),
       work_item_close_reason: column_shape(table_columns.("work_items"), ["closeReason"]),
+      turn_event_activity: column_shape(table_columns.("turn_events"), ["activity"]),
       turn_provider: column_shape(turn_columns, ["provider"])
     }
   end

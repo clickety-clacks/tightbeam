@@ -892,9 +892,6 @@ defmodule Tightbeam.ToolCallsTest do
     assert {:ok, [[0, "turn-event-order-v1"]]} =
              DB.query(ctx.db, "SELECT id, shape FROM turn_event_migration", [])
 
-    assert {:ok, [[0, "turn-event-activity-v1"]]} =
-             DB.query(ctx.db, "SELECT id, shape FROM turn_event_activity_migration", [])
-
     assert {:ok, [_ | _] = columns} = DB.query(ctx.db, "PRAGMA table_info(turn_events)", [])
     assert Enum.any?(columns, &match?([_, "activity" | _], &1))
 
