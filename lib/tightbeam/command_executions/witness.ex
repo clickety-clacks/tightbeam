@@ -87,41 +87,49 @@ defmodule Tightbeam.CommandExecutions.Witness do
          {:ok, cwd} <- label(params[:cwd], "cwd"),
          {:ok, key} <- key(params[:idempotency_key]),
          {:ok, rendezvous} <- label(params[:rendezvous], "rendezvous"),
-         {:ok, step} <- optional_label(params[:step_id], "stepId"),
-         {:ok, session} <- session(deps, session_key),
-         {:ok, placement} <- deps.placement.(session) do
+         {:ok, assignment} <- optional_label(params[:assignment_id], "assignmentId"),
+         {:ok, step} <- optional_label(params[:step_id], "stepId") do
       stored_key = "#{@operation}:#{session_key}:#{key}"
 
+      # A retry is the same request when the caller asked for the same thing.
+      # It is compared before anything that can change after launch (open
+      # assignments, plan steps, placement), so an identical retry returns its
+      # execution whatever those have done since.
+      fingerprint = sha256(JSON.encode!([argv_sha256(argv), cwd, assignment, step]))
+
+      {:ok, prior} = DB.transaction(db, &prior_in_txn(&1, stored_key, fingerprint))
+
+      case prior do
+        {:existing, row} ->
+          {:ok, receipt(row), nil}
+
+        {:error, _} = error ->
+          error
+
+        :none ->
+          admit(db, deps, %{
+            session_key: session_key,
+            stored_key: stored_key,
+            fingerprint: fingerprint,
+            argv: argv,
+            cwd: cwd,
+            rendezvous: rendezvous,
+            assignment: assignment,
+            step: step
+          })
+      end
+    end
+  end
+
+  # A new execution: the current session, placement, accounting and step are
+  # validated now and bound to it.
+  defp admit(db, deps, request) do
+    with {:ok, session} <- session(deps, request.session_key),
+         {:ok, placement} <- deps.placement.(session) do
       case DB.transaction(db, fn txn ->
-             with {:ok, assignment_id} <-
-                    accounting(txn, session_key, params[:assignment_id]),
-                  :ok <- step_bound(txn, assignment_id, step) do
-               witness_request = %{
-                 "v" => 1,
-                 "argv" => %{
-                   "encoding" => @argv_encoding,
-                   "count" => length(argv),
-                   "sha256" => argv_sha256(argv)
-                 },
-                 "cwd" => cwd,
-                 "stepId" => step,
-                 "placement" => Map.take(placement, ["kind", "host"]),
-                 "channel" => placement["channel"]
-               }
-
-               fingerprint =
-                 sha256(
-                   JSON.encode!([
-                     witness_request["argv"]["sha256"],
-                     cwd,
-                     assignment_id,
-                     step,
-                     witness_request["placement"]
-                   ])
-                 )
-
-               witness_request = Map.put(witness_request, "requestSha256", fingerprint)
-               admit_in_txn(txn, stored_key, session_key, assignment_id, witness_request)
+             case prior_in_txn(txn, request.stored_key, request.fingerprint) do
+               :none -> admit_in_txn(txn, request, placement)
+               prior -> prior
              end
            end) do
         {:ok, {:existing, row}} ->
@@ -134,9 +142,9 @@ defmodule Tightbeam.CommandExecutions.Witness do
             env: Map.get(placement, "env", %{}),
             manifest: %{
               "executionId" => row.execution_id,
-              "argv" => Enum.map(argv, &Base.encode64/1),
+              "argv" => Enum.map(request.argv, &Base.encode64/1),
               "argvSha256" => row.request["argv"]["sha256"],
-              "rendezvous" => rendezvous,
+              "rendezvous" => request.rendezvous,
               "host" => placement["host"]
             }
           }
@@ -152,7 +160,7 @@ defmodule Tightbeam.CommandExecutions.Witness do
     end
   end
 
-  defp admit_in_txn(txn, stored_key, session_key, assignment_id, witness_request) do
+  defp prior_in_txn(txn, stored_key, fingerprint) do
     case Txn.q(
            txn,
            "SELECT #{@columns} FROM command_executions WHERE idempotencyKey = ?1",
@@ -161,53 +169,92 @@ defmodule Tightbeam.CommandExecutions.Witness do
       [row] ->
         row = decode(row)
 
-        if row.request["requestSha256"] == witness_request["requestSha256"] do
-          {:existing, row}
-        else
-          error("idempotency_conflict", "idempotency key conflicts with a prior request")
-        end
+        if row.request["requestSha256"] == fingerprint,
+          do: {:existing, row},
+          else: error("idempotency_conflict", "idempotency key conflicts with a prior request")
 
       [] ->
-        id = Id.ulid()
-        root = Path.join(["/", ".tightbeam-witness-keeps-no-receipt-files", id])
-        now = now()
+        :none
+    end
+  end
 
-        # The legacy receipt-path columns are NOT NULL. Witness runs keep no
-        # receipt files, so these name paths that are never created; the
-        # file-receipt reconciler skips rows that carry a witness request.
-        Txn.q(
-          txn,
-          """
-          INSERT INTO command_executions
-            (executionId, idempotencyKey, holderSessionKey, assignmentId, turnIntent,
-             turnSeq, host, cwd, commandJson, commandSha256, cause, principal,
-             preparedPath, claimPath, launcherIdentityPath, startedPath, stdoutPath,
-             stderrPath, notStartedPath, terminalPath, state, preparedAt, witnessRequest)
-          VALUES
-            (?1, ?2, ?3, ?4, 'run-witness', NULL, ?5, ?6, ?7, ?8, 'run-witness', ?9,
-             ?10, ?10, ?10, ?10, ?10, ?10, ?10, ?10, 'prepared', ?11, ?12)
-          """,
-          [
-            id,
-            stored_key,
-            session_key,
-            assignment_id,
-            witness_request["placement"]["host"],
-            witness_request["cwd"],
-            # Never the raw argv: only its encoding, count and digest.
-            JSON.encode!(witness_request["argv"]),
-            witness_request["argv"]["sha256"],
-            "session:" <> session_key,
-            root,
-            now,
-            JSON.encode!(witness_request)
-          ]
-        )
+  defp admit_in_txn(txn, request, placement) do
+    with {:ok, assignment_id} <- accounting(txn, request.session_key, request.assignment),
+         :ok <- step_bound(txn, assignment_id, request.step) do
+      witness_request = %{
+        "v" => 1,
+        "argv" => %{
+          "encoding" => @argv_encoding,
+          "count" => length(request.argv),
+          "sha256" => argv_sha256(request.argv)
+        },
+        "cwd" => request.cwd,
+        "stepId" => request.step,
+        "placement" => Map.take(placement, ["kind", "host"]),
+        "channel" => placement["channel"],
+        "requestSha256" => request.fingerprint,
+        # Which running gateway owns the launch channel; boot reconciliation
+        # leaves a live channel of this same gateway alone.
+        "launchOwner" => launch_owner()
+      }
 
-        [row] =
-          Txn.q(txn, "SELECT #{@columns} FROM command_executions WHERE executionId = ?1", [id])
+      id = Id.ulid()
+      root = Path.join(["/", ".tightbeam-witness-keeps-no-receipt-files", id])
+      now = now()
 
-        {:new, decode(row)}
+      # The legacy receipt-path columns are NOT NULL. Witness runs keep no
+      # receipt files, so these name paths that are never created; the
+      # file-receipt reconciler skips rows that carry a witness request.
+      Txn.q(
+        txn,
+        """
+        INSERT INTO command_executions
+          (executionId, idempotencyKey, holderSessionKey, assignmentId, turnIntent,
+           turnSeq, host, cwd, commandJson, commandSha256, cause, principal,
+           preparedPath, claimPath, launcherIdentityPath, startedPath, stdoutPath,
+           stderrPath, notStartedPath, terminalPath, state, preparedAt, witnessRequest)
+        VALUES
+          (?1, ?2, ?3, ?4, 'run-witness', NULL, ?5, ?6, ?7, ?8, 'run-witness', ?9,
+           ?10, ?10, ?10, ?10, ?10, ?10, ?10, ?10, 'prepared', ?11, ?12)
+        """,
+        [
+          id,
+          request.stored_key,
+          request.session_key,
+          assignment_id,
+          witness_request["placement"]["host"],
+          witness_request["cwd"],
+          # Never the raw argv: only its encoding, count and digest.
+          JSON.encode!(witness_request["argv"]),
+          witness_request["argv"]["sha256"],
+          "session:" <> request.session_key,
+          root,
+          now,
+          JSON.encode!(witness_request)
+        ]
+      )
+
+      [row] =
+        Txn.q(txn, "SELECT #{@columns} FROM command_executions WHERE executionId = ?1", [id])
+
+      {:new, decode(row)}
+    end
+  end
+
+  @doc """
+  The identity of this running gateway for the launch channels it owns. It
+  is new for every gateway start and the same for the life of one.
+  """
+  @spec launch_owner() :: String.t()
+  def launch_owner do
+    case :persistent_term.get({__MODULE__, :launch_owner}, nil) do
+      nil ->
+        owner = "gateway-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+        :persistent_term.put({__MODULE__, :launch_owner}, owner)
+        owner
+
+      owner ->
+        owner
     end
   end
 
@@ -378,6 +425,27 @@ defmodule Tightbeam.CommandExecutions.Witness do
     :ok
   end
 
+  @doc """
+  The launch channel provably never started the supervisor (its task or its
+  port could not start), so a prepared execution did not start.
+  """
+  @spec never_launched(DB.server(), String.t(), String.t()) :: :ok
+  def never_launched(db, execution_id, reason) do
+    {:ok, _} =
+      DB.transaction(db, fn txn ->
+        Txn.q(
+          txn,
+          """
+          UPDATE command_executions SET state='not_started', finishedAt=?2, lastError=?3
+           WHERE executionId=?1 AND state='prepared'
+          """,
+          [execution_id, now(), reason]
+        )
+      end)
+
+    :ok
+  end
+
   # A partial stream whose channel closed can no longer complete.
   defp close_open_streams_in_txn(txn, row) do
     streams = (row.measurement || %{})["streams"] || %{}
@@ -407,7 +475,9 @@ defmodule Tightbeam.CommandExecutions.Witness do
 
   @doc """
   Boot: a witness launch channel cannot survive a gateway restart, so every
-  unresolved witness row becomes unknown. Nothing is relaunched.
+  unresolved witness row an earlier gateway launched becomes unknown. A
+  channel this same gateway still owns (for example across a coordinator
+  restart) is left to finish. Nothing is relaunched.
   """
   @spec reconcile(DB.server()) :: :ok
   def reconcile(db) do
@@ -417,12 +487,14 @@ defmodule Tightbeam.CommandExecutions.Witness do
         """
         SELECT executionId FROM command_executions
          WHERE witnessRequest IS NOT NULL
+           AND json_extract(witnessRequest, '$.launchOwner') IS NOT ?1
            AND (state IN ('prepared','started')
                 OR (state = 'finished'
                     AND json_extract(witnessMeasurement, '$.streams.stdout.state') = 'partial')
                 OR (state = 'finished'
                     AND json_extract(witnessMeasurement, '$.streams.stderr.state') = 'partial'))
-        """
+        """,
+        [launch_owner()]
       )
 
     Enum.each(rows, fn [id] ->
@@ -540,9 +612,6 @@ defmodule Tightbeam.CommandExecutions.Witness do
       [] -> error("unknown_assignment", "unknown assignment #{id}")
     end
   end
-
-  defp accounting(_txn, _session_key, _id),
-    do: error("invalid_params", "assignmentId must be a string")
 
   # A step binds only when requested, and only to a step on the plan of the
   # accounting assignment's work item.

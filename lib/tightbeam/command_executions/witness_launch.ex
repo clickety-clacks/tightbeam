@@ -24,7 +24,7 @@ defmodule Tightbeam.CommandExecutions.WitnessLaunch do
         :ok
 
       {:error, reason} ->
-        Witness.channel_closed(
+        Witness.never_launched(
           db,
           launch.execution_id,
           "launch channel could not start: #{inspect(reason)}"
@@ -53,7 +53,7 @@ defmodule Tightbeam.CommandExecutions.WitnessLaunch do
         ])
       rescue
         error ->
-          Witness.channel_closed(
+          Witness.never_launched(
             db,
             id,
             "launch channel could not open: #{Exception.message(error)}"

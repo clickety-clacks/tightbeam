@@ -1253,8 +1253,9 @@ COMMANDS:
       With no --assignment, a single open assignment you hold supplies accounting;
       otherwise the run belongs to your session alone. --step needs that
       assignment's work-item plan to have the step.
-      The same --key with the same request returns the existing execution and
-      never runs it again. Exits with the command's status (128+signal for a
+      The same --key with the same request (command, directory, --assignment,
+      --step) returns the existing execution and never runs it again, even if
+      assignments or the plan changed since. Exits with the command's status (128+signal for a
       signal), 125 when it did not run, 124 when no trustworthy result is known.
       A stream still open at exit is partial until it closes, and unknown if the
       gateway loses the launch first. Only sessions on a registered host where

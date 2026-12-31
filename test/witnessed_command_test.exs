@@ -87,7 +87,7 @@ defmodule Tightbeam.WitnessedCommandTest do
       })
     )
 
-    ctx = %{db: db, workdir: workdir}
+    ctx = %{db: db, workdir: workdir, base_dir: base_dir, url: "http://127.0.0.1:#{port}"}
     {created, 0} = cli(ctx, ["work-item-create", "--title", "witnessed run"])
     item = JSON.decode!(created)["id"]
 
@@ -222,14 +222,62 @@ defmodule Tightbeam.WitnessedCommandTest do
              JSON.decode!(receipt)
   end
 
-  test "a launch channel lost before a terminal leaves the execution unknown", ctx do
+  test "an identical retry returns its execution after its accounting changes", ctx do
+    runs = Path.join(ctx.workdir, "runs")
+    explicit = ["run", "--witness", "--assignment", ctx.assignment, "--key", "explicit", "--"]
+    assert {"", 0} = cli(ctx, explicit ++ ["sh", "-c", "printf x >> runs"])
+
+    # The explicit assignment ends; the retry still names the same request.
+    {_, 0} = cli(ctx, ["revoke-assignment", ctx.assignment, "--reason", "done"])
+    assert {"", 0} = cli(ctx, explicit ++ ["sh", "-c", "printf x >> runs"])
+    assert File.read!(runs) == "x"
+
+    # With no open assignment the run belongs to the session alone. Opening
+    # one afterwards would change automatic accounting for a new run, not
+    # for this retry.
+    automatic = ["run", "--witness", "--key", "automatic", "--", "sh", "-c", "printf y >> runs"]
+    assert {"", 0} = cli(ctx, automatic)
+    {_, 0} = cli(ctx, ["assign", "--session", "witness-holder", "--subject", "later"])
+    assert {"", 0} = cli(ctx, automatic)
+    assert File.read!(runs) == "xy"
+
+    assert [%{assignment_id: assigned}, %{assignment_id: nil}] = rows(ctx)
+    assert assigned == ctx.assignment
+
+    # A changed request under a used key is still refused and runs nothing.
+    assert {"", 125} = cli(ctx, ["run", "--witness", "--key", "automatic", "--", "true"])
+    assert length(rows(ctx)) == 2
+  end
+
+  test "another session cannot read a session-only receipt", ctx do
+    {_, 0} = cli(ctx, ["revoke-assignment", ctx.assignment, "--reason", "done"])
+    assert {"", 0} = cli(ctx, ["run", "--witness", "--", "true"])
+    %{execution_id: id, assignment_id: nil} = only_row(ctx)
+
+    other = other_session(ctx)
+    assert {_, status} = cli(other, ["run", "--witness", "--receipt", id])
+    assert status != 0
+  end
+
+  test "a lost launch channel is unknown; one that never opened did not start", ctx do
     {_, 0} = cli(ctx, ["run", "--witness", "--", "true"])
     row = only_row(ctx)
+    rewind(ctx, row.execution_id, "started")
 
+    # A coordinator restart inside the same gateway leaves a channel that
+    # gateway still owns alone.
+    :ok = Witness.reconcile(ctx.db)
+    assert get(ctx, row.execution_id).state == "started"
+
+    # After a gateway restart the channel belonged to an earlier gateway.
     {:ok, _} =
       DB.query(
         ctx.db,
-        "UPDATE command_executions SET state='started', exitCode=NULL, finishedAt=NULL WHERE executionId=?1",
+        """
+        UPDATE command_executions
+           SET witnessRequest = json_set(witnessRequest, '$.launchOwner', 'gateway-earlier')
+         WHERE executionId = ?1
+        """,
         [row.execution_id]
       )
 
@@ -238,6 +286,58 @@ defmodule Tightbeam.WitnessedCommandTest do
     assert unknown.state == "started_unknown"
     assert unknown.last_error =~ "launch channel ended"
     assert is_nil(unknown.exit_code)
+
+    # A supervisor that could not be spawned provably never ran.
+    {_, 0} = cli(ctx, ["run", "--witness", "--", "true"])
+    second = newest(ctx)
+    rewind(ctx, second.execution_id, "prepared")
+
+    :ok =
+      WitnessLaunch.run(ctx.db, %{
+        execution_id: second.execution_id,
+        command: [Path.join(ctx.workdir, "no-such-supervisor")],
+        manifest: %{}
+      })
+
+    assert %{state: "not_started", last_error: "launch channel could not open" <> _} =
+             get(ctx, second.execution_id)
+  end
+
+  defp rewind(ctx, id, state) do
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        """
+        UPDATE command_executions SET state=?2, exitCode=NULL, signal=NULL, finishedAt=NULL
+         WHERE executionId=?1
+        """,
+        [id, state]
+      )
+  end
+
+  defp other_session(ctx) do
+    session =
+      Org.create(ctx.db, %{
+        session_key: "witness-other",
+        display_name: "Witness Other",
+        owner_user_id: "carla",
+        origin: "user:carla",
+        archetype: "default",
+        host: Tightbeam.Placement.local_host_name(),
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    dir = Path.join(ctx.base_dir, "work/other")
+    File.mkdir_p!(dir)
+
+    File.write!(
+      Path.join(dir, ".tightbeam-session"),
+      JSON.encode!(%{url: ctx.url, token: session.cli_token, sessionKey: session.session_key})
+    )
+
+    %{ctx | workdir: dir}
   end
 
   defp cli(ctx, args) do

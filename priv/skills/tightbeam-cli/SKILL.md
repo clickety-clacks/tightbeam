@@ -514,8 +514,10 @@ tightbeam run --witness --receipt <executionId>
 If you hold exactly one open assignment it supplies accounting; otherwise the
 run belongs to your session alone unless you pass `--assignment`. Pass
 `--step <stepId>` to bind the run to a step on that assignment's work-item plan. A retry
-with the same `--key` and command returns the existing execution and does not
-run it again; a different command under that key is refused. The exit status is
+with the same `--key` and request (command, directory, `--assignment` and
+`--step`) returns the existing execution and does not run it again, even if
+your assignments or the plan changed since; a different request under that key
+is refused. The exit status is
 the command's (128+signal after a signal), 125 when it did not run and 124 when
 no trustworthy result is known. A stream still open when the command exits is
 `partial` until it closes. If the gateway loses the launch or restarts before
