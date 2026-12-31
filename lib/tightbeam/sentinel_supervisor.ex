@@ -393,7 +393,7 @@ defmodule Tightbeam.SentinelSupervisor do
           end
         end
 
-        if Port.info(child.port), do: Port.close(child.port)
+        close_port(child.port)
 
         IO.binwrite(
           child.log,
@@ -408,6 +408,14 @@ defmodule Tightbeam.SentinelSupervisor do
 
   # An overloaded or already stopped database defers the close; the next launch
   # of the same sentinel or the next supervisor start closes it instead.
+  # The signalled child can exit, closing its port, between any check and the
+  # close itself; a port that is already closed needs nothing more.
+  defp close_port(port) do
+    Port.close(port)
+  rescue
+    ArgumentError -> true
+  end
+
   defp close_launch(state, launch_id, reason) do
     DB.background_pass(fn -> SentinelLaunches.close(state.db, launch_id, reason) end)
   catch

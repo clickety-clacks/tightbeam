@@ -403,7 +403,8 @@ defmodule Tightbeam.SchemaShapeTest do
 
     error = assert_raise Schema.ShapeError, fn -> Schema.ensure_all(db) end
     assert error.message =~ "expected both legacy delivery-scope history tables or neither"
-    assert schema_objects(db) == before
+    after_refusal = schema_objects(db)
+    assert {after_refusal -- before, before -- after_refusal} == {[], []}
     assert sentinel_launch_objects(db) == []
 
     assert :ok = DB.execute(db, "DROP TABLE work_item_delivery_scope_events")
