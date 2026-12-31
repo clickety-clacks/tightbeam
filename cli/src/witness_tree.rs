@@ -125,9 +125,17 @@ const DIFF: &[&str] = &[
 
 fn observe_repository(cwd: RawFd, env: &[Vec<u8>]) -> Result<Value, Absent> {
     let git = Git { dir: cwd, env };
+    // Only git's own answer "false" observes that there is no working tree.
+    // A refusal (outside any repository, an unsafe or unreadable repository,
+    // a bad GIT_DIR) is a git failure, not an observation.
     match git.run(&["rev-parse", "--is-inside-work-tree"])? {
         (true, output) if line(&output) == b"true" => {}
-        _ => return Err(Absent::NoWorkingTree),
+        (true, output) if line(&output) == b"false" => return Err(Absent::NoWorkingTree),
+        _ => {
+            return Err(Absent::Unavailable(
+                "git rev-parse --is-inside-work-tree failed".into(),
+            ));
+        }
     }
     let root_name = String::from_utf8(
         line(&git.require(&["rev-parse", "--show-toplevel"])?).to_vec(),
@@ -219,8 +227,9 @@ fn open_directory_at(dir: RawFd, path: &[u8]) -> Result<OwnedFd, Absent> {
 }
 
 /// Digest of every untracked path with its kind and bytes, each read relative
-/// to the repository root descriptor. A file that changes kind or disappears
-/// while it is read makes the digest unstable, never a guess.
+/// to the repository root descriptor. An entry that disappears or changes kind
+/// while it is read makes the digest `unstable`; any other failure to read one
+/// makes it `unreadable`. Either way there is no digest, never a guess.
 fn untracked_files(root: RawFd, paths: &[&[u8]]) -> Value {
     let mut hasher = Sha256::new();
     hasher.update(b"tightbeam-untracked-v1\0");
@@ -228,8 +237,8 @@ fn untracked_files(root: RawFd, paths: &[&[u8]]) -> Value {
     for path in paths {
         hasher.update((path.len() as u64).to_be_bytes());
         hasher.update(path);
-        if hash_entry(root, path, &mut hasher).is_none() {
-            return json!({"state": "unstable", "files": paths.len(), "sha256": null});
+        if let Err(state) = hash_entry(root, path, &mut hasher) {
+            return json!({"state": state, "files": paths.len(), "sha256": null});
         }
     }
     json!({
@@ -239,11 +248,24 @@ fn untracked_files(root: RawFd, paths: &[&[u8]]) -> Value {
     })
 }
 
-fn hash_entry(root: RawFd, path: &[u8], hasher: &mut Sha256) -> Option<()> {
-    let name = CString::new(path).ok()?;
+const UNSTABLE: &str = "unstable";
+const UNREADABLE: &str = "unreadable";
+
+/// The entry vanished or is no longer the kind it was: `unstable`.
+fn failure(error: std::io::Error) -> &'static str {
+    match error.raw_os_error() {
+        Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::ELOOP) | Some(libc::EINVAL) => {
+            UNSTABLE
+        }
+        _ => UNREADABLE,
+    }
+}
+
+fn hash_entry(root: RawFd, path: &[u8], hasher: &mut Sha256) -> Result<(), &'static str> {
+    let name = CString::new(path).map_err(|_| UNREADABLE)?;
     let mut seen: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatat(root, name.as_ptr(), &mut seen, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        return None;
+        return Err(failure(std::io::Error::last_os_error()));
     }
     match seen.st_mode & libc::S_IFMT {
         libc::S_IFLNK => {
@@ -266,19 +288,21 @@ fn hash_entry(root: RawFd, path: &[u8], hasher: &mut Sha256) -> Option<()> {
                 )
             };
             if fd == -1 {
-                return None;
+                return Err(failure(std::io::Error::last_os_error()));
             }
             let mut file = unsafe { File::from_raw_fd(fd) };
             let mut opened: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(fd, &mut opened) } != 0
-                || opened.st_mode & libc::S_IFMT != libc::S_IFREG
+            if unsafe { libc::fstat(fd, &mut opened) } != 0 {
+                return Err(UNREADABLE);
+            }
+            if opened.st_mode & libc::S_IFMT != libc::S_IFREG
                 || opened.st_dev != seen.st_dev
                 || opened.st_ino != seen.st_ino
             {
-                return None;
+                return Err(UNSTABLE);
             }
             let mut content = Sha256::new();
-            let length = std::io::copy(&mut file, &mut content).ok()?;
+            let length = std::io::copy(&mut file, &mut content).map_err(|_| UNREADABLE)?;
             hasher.update(b"f");
             hasher.update(length.to_be_bytes());
             hasher.update(content.finalize());
@@ -288,10 +312,10 @@ fn hash_entry(root: RawFd, path: &[u8], hasher: &mut Sha256) -> Option<()> {
         libc::S_IFIFO => hasher.update(b"p"),
         _ => hasher.update(b"o"),
     }
-    Some(())
+    Ok(())
 }
 
-fn read_link_at(dir: RawFd, name: &CString) -> Option<Vec<u8>> {
+fn read_link_at(dir: RawFd, name: &CString) -> Result<Vec<u8>, &'static str> {
     let mut buffer = vec![0_u8; 4096];
     loop {
         let length = unsafe {
@@ -303,12 +327,12 @@ fn read_link_at(dir: RawFd, name: &CString) -> Option<Vec<u8>> {
             )
         };
         if length < 0 {
-            return None;
+            return Err(failure(std::io::Error::last_os_error()));
         }
         let length = length as usize;
         if length < buffer.len() {
             buffer.truncate(length);
-            return Some(buffer);
+            return Ok(buffer);
         }
         buffer.resize(buffer.len() * 2, 0);
     }

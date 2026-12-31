@@ -139,8 +139,9 @@ defmodule Tightbeam.WitnessedCommandTest do
              "stderr" => %{"state" => "complete", "bytes" => 3, "sha256" => sha("err")}
            }
 
-    # Outside a repository both observations say so and nothing else.
-    outside = %{"state" => "no_working_tree"}
+    # Outside any repository git refuses to answer; that is a git failure
+    # with a fixed reason, not an observation that there is no working tree.
+    outside = %{"state" => "unavailable", "reason" => "git rev-parse --is-inside-work-tree failed"}
 
     assert %{"before" => ^outside, "after" => ^outside} =
              drop_times(row.measurement["workingTree"])
@@ -434,6 +435,33 @@ defmodule Tightbeam.WitnessedCommandTest do
     assert measured["workingTree"]["commit"] == spaced.commit
     assert measured["workingTree"]["before"]["root"] == real(spaced.dir)
     assert measured["workingTree"]["after"]["commit"] == spaced.commit
+  end
+
+  test "git's own answer, not a failure, says there is no working tree", ctx do
+    repo = ctx.workdir
+    git!(repo, ["init", "-q"])
+    inside_git = %{ctx | workdir: Path.join(repo, ".git")}
+    assert {"", 0} = cli(inside_git, ["run", "--witness", "--", "true"])
+
+    none = %{"state" => "no_working_tree"}
+    assert %{"before" => ^none, "after" => ^none} = drop_times(only_row(ctx).measurement["workingTree"])
+  end
+
+  test "an untracked file that cannot be read leaves no untracked digest", ctx do
+    repo = ctx.workdir
+    git!(repo, ["init", "-q"])
+    secret = Path.join(repo, "unreadable.txt")
+    File.write!(secret, "x")
+    File.chmod!(secret, 0o000)
+    on_exit(fn -> File.chmod(secret, 0o600) end)
+
+    assert {"", 0} = cli(ctx, ["run", "--witness", "--", "true"])
+    tree = only_row(ctx).measurement["workingTree"]
+
+    for side <- ["before", "after"] do
+      assert %{"state" => "observed", "untracked" => untracked} = tree[side]
+      assert untracked == %{"state" => "unreadable", "files" => 1, "sha256" => nil}
+    end
   end
 
   defp git!(dir, args) do
