@@ -236,6 +236,18 @@ def verified_settings(config, expected):
         verify_settings(path)
 
 
+def project_intent_hook(request):
+    hooks_path = Path(request["cwd"]) / ".agents" / "hooks.json"
+    try:
+        hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        hooks = {}
+    hooks["tightbeam-intent"] = request["hook"]
+    hooks_path.parent.mkdir(parents=True, exist_ok=True)
+    replace(hooks_path, json.dumps(hooks).encode())
+    return {}
+
+
 def discard_identity_hook(request):
     cwd = Path(request["cwd"])
     if not cwd.is_absolute():
@@ -281,6 +293,8 @@ def main(action, request):
         provision(request)
     elif action == "login":
         login(request)
+    elif action == "project_intent_hook":
+        return project_intent_hook(request)
     elif action == "discard_identity_hook":
         discard_identity_hook(request)
     elif action == "rail":

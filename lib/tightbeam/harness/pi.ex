@@ -1178,6 +1178,8 @@ defmodule Tightbeam.Harness.Pi do
     const settings = JSON.parse(Buffer.from(#{JSON.encode!(encoded)}, "base64").toString("utf8"));
     const identityPath = join(process.cwd(), #{JSON.encode!(@identity_relative)});
 
+    #{Tightbeam.Harness.Intent.javascript()}
+
     function identityGuidance() {
       try {
         return readFileSync(identityPath, "utf8").replace(/^---\\n[\\s\\S]*?\\n---\\n?/, "").trim();
@@ -1197,6 +1199,18 @@ defmodule Tightbeam.Harness.Pi do
         const guidance = identityGuidance();
         if (!guidance) return undefined;
         return { systemPrompt: `${event.systemPrompt}\\n\\n${guidance}` };
+      });
+
+      // Pi can compact and call agent.continue() without before_agent_start.
+      // Its context hook runs before each LLM call, including that continuation.
+      // This transient message follows the served archetype system prompt and
+      // is not persisted into the conversation or its compaction summary.
+      pi.on("context", async (event) => {
+        const intent = agentIntent(sessionWorkdir || process.cwd());
+        if (!intent) return undefined;
+        return { messages: [...event.messages, {
+          role: "user", content: [{ type: "text", text: intent }], timestamp: Date.now()
+        }] };
       });
 
       pi.on("tool_call", async (event) => {

@@ -143,9 +143,42 @@ defmodule GuardAntigravitySwitch do
           }
         end)
 
-        # Every remote command succeeds; only the Antigravity probe has a reply.
+        # Target helper actions return JSON; file transfers have no stdout.
+        parent = self()
+
         sh = fn argv ->
-          if "'probe'" in argv, do: {~s({"version":"1.5.21"}), 0}, else: {"", 0}
+          cond do
+            "'probe'" in argv ->
+              {~s({"version":"1.5.21"}), 0}
+
+            "'project_intent_hook'" in argv ->
+              assert hd(argv) == "ssh"
+              assert @host in argv
+
+              request =
+                argv
+                |> List.last()
+                |> String.trim_leading("'")
+                |> String.trim_trailing("'")
+                |> String.replace("'\\''", "'")
+                |> JSON.decode!()
+
+              assert %{
+                       "cwd" => cwd,
+                       "hook" => %{
+                         "PreInvocation" => [%{"type" => "command", "command" => command}]
+                       }
+                     } = request
+
+              assert String.starts_with?(command, "python3 -I -c ")
+              assert command =~ "intent.md"
+              assert command =~ JSON.encode!(cwd)
+              send(parent, {:intent_hook_projected, cwd})
+              {"{}", 0}
+
+            true ->
+              {"", 0}
+          end
         end
 
         config =
@@ -209,6 +242,8 @@ defmodule GuardAntigravitySwitch do
     revision = session.identity_revision || Identity.live_revision!(base)
     identity = Identity.snapshot_at!(base, revision, "default", :antigravity).guidance
 
+    workdir = Tightbeam.Placement.host_workdir_path(%{base_dir: "/remote/tb"}, key)
+    assert_receive {:intent_hook_projected, ^workdir}, 1_000
     assert_receive {:candidate_guidance, guidance}, 1_000
     assert String.starts_with?(guidance, identity)
     assert guidance =~ "## Cross-harness handoff from durable session records"
@@ -231,6 +266,8 @@ defmodule GuardAntigravitySwitch do
     assert turn.message_id == message.id
     result = runner(config).(Map.put(turn, :session_key, key))
 
+    workdir = Tightbeam.Placement.host_workdir_path(%{base_dir: "/remote/tb"}, key)
+    assert_receive {:intent_hook_projected, ^workdir}, 1_000
     assert_receive {:new_session_guidance, guidance}, 1_000
     assert String.starts_with?(guidance, identity.guidance)
 

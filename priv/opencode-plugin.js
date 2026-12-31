@@ -52,6 +52,8 @@ function runHook(command, payload, directory) {
   })
 }
 
+__TIGHTBEAM_INTENT_READER__
+
 function guidance(directory) {
   try {
     return readFileSync(join(directory, identity), "utf8").replace(/^---\n[\s\S]*?\n---\n?/, "").trim()
@@ -79,7 +81,7 @@ export const Tightbeam = async ({ client, directory, serverUrl }) => {
     },
     "experimental.chat.system.transform": async (request, output) => {
       if (!request.sessionID) return
-      const text = guidance(directory)
+      const text = [guidance(directory), agentIntent(directory)].filter(Boolean).join("\n\n")
       if (!text) return
       // One system message: some local models refuse a second.
       output.system[0] = output.system[0] ? `${output.system[0]}\n\n${text}` : text

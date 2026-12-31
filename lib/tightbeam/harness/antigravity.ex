@@ -1314,8 +1314,23 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   @impl true
-  def materialize_skills(target, cwd, snapshot),
-    do: Tightbeam.Identity.materialize_for_harness!(target, snapshot, cwd, ".agents/skills")
+  def materialize_skills(target, cwd, snapshot) do
+    snapshot =
+      Tightbeam.Identity.materialize_for_harness!(target, snapshot, cwd, ".agents/skills")
+
+    {:ok, _} =
+      Target.run(
+        target.host_config.ssh,
+        "project_intent_hook",
+        %{
+          cwd: cwd,
+          hook: Tightbeam.Harness.Intent.antigravity_hook(cwd)
+        },
+        Map.get(target, :sh, &Support.system_cmd_out/1)
+      )
+
+    snapshot
+  end
 
   @doc "Create the launch settings in a dedicated native home or verify the existing settings."
   def prepare_cli_home(home) when is_binary(home) do

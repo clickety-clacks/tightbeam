@@ -328,6 +328,7 @@ defmodule Tightbeam.Harness.OpenCode do
   defp plugin_source(hooks) do
     @plugin_template
     |> String.replace("__TIGHTBEAM_SETTINGS__", hooks |> JSON.encode!() |> Base.encode64())
+    |> String.replace("__TIGHTBEAM_INTENT_READER__", Tightbeam.Harness.Intent.javascript())
     |> String.replace(
       "__TIGHTBEAM_IDENTITY__",
       Path.join([@skills_path, "tightbeam__#{@identity_skill}", "SKILL.md"])

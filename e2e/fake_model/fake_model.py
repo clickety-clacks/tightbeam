@@ -88,7 +88,7 @@ the request. The first matching rule wins; otherwise "default" applies.
 
   reply.text   answer with that text.
   reply.barrier
-               Responses only: {"entered": path, "release": path}. Create the
+               Responses or Chat Completions: {"entered": path, "release": path}. Create the
                entered marker, then withhold the response until the test creates
                the release file. Paths belong to the disposable sandbox.
   reply.slow   with reply.text: take that many seconds, streaming the text a
@@ -1155,6 +1155,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat(self, req):
         rule, reply = choose(self.script, req)
+        if "barrier" in reply:
+            barrier = reply["barrier"]
+            with open(barrier["entered"], "w") as entered:
+                entered.write("entered\n")
+            while not os.path.exists(barrier["release"]):
+                time.sleep(0.05)
         if "shell" in reply and "bash" not in req.tool_names:
             rule, reply = "default", self.script["default"]
         if reply.get("refuse"):
