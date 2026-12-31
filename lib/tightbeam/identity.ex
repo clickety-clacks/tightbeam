@@ -999,17 +999,8 @@ defmodule Tightbeam.Identity do
         )
 
         case merge_upstream(dir, "learn: #{name}", author, expected_prior, fn ->
-               missing =
-                 Enum.reject(receipt.paths, &File.regular?(Path.join(dir, &1)))
-
-               case missing do
-                 [] ->
-                   write_receipt!(dir, receipt)
-
-                 paths ->
-                   {:error,
-                    "cannot learn #{name}: merged identity is missing shipped bundle paths: " <>
-                      Enum.join(paths, ", ")}
+               with :ok <- validate_learned_paths(dir, receipt) do
+                 write_receipt!(dir, receipt)
                end
              end) do
           {:ok, revision} -> {:ok, revision}
@@ -2516,6 +2507,7 @@ defmodule Tightbeam.Identity do
             {:error, String.trim(output)}
           else
             force_provenance_conflicts!(dir, metadata)
+            restore_learned_paths!(dir, message)
 
             # Keep the exact shipped seed in the product snapshot. An existing
             # org-wide equivalent suppresses only its installation on org main.
@@ -2940,8 +2932,47 @@ defmodule Tightbeam.Identity do
     "\n[source]\n" <> Enum.join(lines)
   end
 
-  defp refresh_receipts_for_merge!(dir, "learn: " <> name),
-    do: write_receipt!(dir, current_bundle_receipt(dir, name))
+  # Unlearn removes files on main, while the product baseline still contains
+  # their previous import. An explicit learn reclaims absent imported paths;
+  # paths still present on main keep their ordinary three-way merge conflicts.
+  # This also handles identities unlearned before this restoration existed.
+  defp restore_learned_paths!(dir, "learn: " <> name) do
+    receipt = imported_bundle_receipt(dir, name)
+    main_paths = tree_paths(dir, "main")
+
+    receipt.paths
+    |> Enum.reject(fn path ->
+      Enum.any?(main_paths, fn existing ->
+        existing == path or String.starts_with?(existing, path <> "/") or
+          String.starts_with?(path, existing <> "/")
+      end)
+    end)
+    |> Enum.each(fn path ->
+      git!(dir, ["checkout", "MERGE_HEAD", "--", path])
+    end)
+  end
+
+  defp restore_learned_paths!(_dir, _message), do: :ok
+
+  defp validate_learned_paths(dir, receipt) do
+    case Enum.reject(receipt.paths, &File.regular?(Path.join(dir, &1))) do
+      [] ->
+        :ok
+
+      paths ->
+        {:error,
+         "cannot learn #{receipt.name}: merged identity is missing imported bundle paths: " <>
+           Enum.join(paths, ", ")}
+    end
+  end
+
+  defp refresh_receipts_for_merge!(dir, "learn: " <> name) do
+    receipt = imported_bundle_receipt(dir, name)
+    case validate_learned_paths(dir, receipt) do
+      :ok -> write_receipt!(dir, receipt)
+      {:error, reason} -> raise ArgumentError, reason
+    end
+  end
 
   defp refresh_receipts_for_merge!(dir, "relearn: " <> _names),
     do: refresh_receipts!(dir, learned_bundle_names(dir))
@@ -2969,15 +3000,18 @@ defmodule Tightbeam.Identity do
     |> get_in(["kungfu_sources", name])
   end
 
-  defp current_bundle_receipt(dir, name) do
-    imported =
-      case incoming_github_import(dir, name) do
-        nil ->
-          bundle_receipt(name, %{dir: bundle_dir(name), source: nil})
+  defp imported_bundle_receipt(dir, name) do
+    case incoming_github_import(dir, name) do
+      nil ->
+        bundle_receipt(name, %{dir: bundle_dir(name), source: nil})
 
-        incoming ->
-          %{name: name, paths: incoming["paths"], source: source_from_strings(incoming["source"])}
-      end
+      incoming ->
+        %{name: name, paths: incoming["paths"], source: source_from_strings(incoming["source"])}
+    end
+  end
+
+  defp current_bundle_receipt(dir, name) do
+    imported = imported_bundle_receipt(dir, name)
 
     previously_owned =
       case receipt_at(dir, "main", name) do
