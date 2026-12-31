@@ -409,6 +409,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     """
     cleanup_deadline=$(($(date +%s) + #{max(div(timeout_ms, 1000) - 1, 1)}))
     device_id() {
+      case "$1" in -*) set -- "./$1" ;; esac
       stat -c '%d' "$1" 2>/dev/null || stat -f '%d' "$1" 2>/dev/null
     }
 
@@ -523,7 +524,7 @@ defmodule Tightbeam.WorkspaceCleanup do
       )
     end
 
-    if report.status != "completed" and not cause_logged? do
+    if report.status != "completed" and not cause_logged? and not intentional_hold?(report) do
       causes = report.blockers |> Enum.map(&cleanup_blocker_cause/1) |> Enum.uniq()
       Logger.warning("workspace cleanup incomplete (#{Enum.join(causes, ", ")})")
     end
@@ -1865,11 +1866,21 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
+  # Exit 2 is also the cleanup protocol's deliberate loss hold. Only a
+  # confirmed hold with no other blocker is exempt from failure diagnostics.
+  defp intentional_hold?(report) do
+    Map.get(report, :command_exit) == 2 and
+      (Map.get(report, :done) == 1 or Map.get(report, :result_confirmed) == true) and
+      report.blockers != [] and Enum.all?(report.blockers, &(&1.reason == "uncaptured_work"))
+  end
+
   defp execution_report({output, status}) when is_binary(output) and is_integer(status) do
     {removed, errors, done, diagnostics, losses} = parse_output(output)
 
     command_errors =
-      if status == 0, do: [], else: [%{reason: "cleanup_command_failed", exit: status}]
+      if status == 0 or intentional_hold?(%{command_exit: status, done: done, blockers: errors}),
+        do: [],
+        else: [%{reason: "cleanup_command_failed", exit: status}]
 
     confirmation_errors =
       if done in [0, 1], do: [], else: [%{reason: "cleanup_result_unconfirmed"}]
@@ -2170,6 +2181,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     }
 
     stat_identity() {
+      case "$1" in -*) set -- "./$1" ;; esac
       stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null
     }
 
