@@ -465,16 +465,14 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     # Older stored documents have only the singular active field. Read them
     # through REST and the CLI, then edit without losing their active state.
     for {legacy_current, expected} <- [{"ship", ["ship"]}, {nil, []}] do
-      legacy_document =
-        read.()["plan"]
-        |> Map.delete("currentStepIds")
-        |> Map.put("currentStepId", legacy_current)
-        |> JSON.encode!()
-        |> String.replace("'", "''")
+      # Preserve private claim metadata and raw confirmation references by
+      # changing only the active fields on the stored document while stopped.
+      current_json = JSON.encode!(legacy_current)
 
       sql =
-        "UPDATE work_item_plans SET document='#{legacy_document}' " <>
-          "WHERE workItemId='#{item}'"
+        "UPDATE work_item_plans SET document=" <>
+          "json_set(json_remove(document, '$.currentStepIds'), " <>
+          "'$.currentStepId', json('#{current_json}')) WHERE workItemId='#{item}'"
 
       assert {:ok, _} =
                Tightbeam.E2E.Sandbox.restart(ctx.sandbox, fn ->
@@ -490,10 +488,12 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
       assert read.()["plan"]["currentStepIds"] == expected
       assert read.()["plan"]["currentStepId"] == legacy_current
+      assert hd(read.()["plan"]["steps"])["confirmations"] == [observation]
       assert cli!(ctx, dir, ["work-item-get", item])["workItem"]["plan"] == read.()["plan"]
       cli!(ctx, dir, ["work-item-plan", item, "--step", "ship", "--status", "done"])
       assert read.()["plan"]["currentStepIds"] == expected
       assert read.()["plan"]["currentStepId"] == legacy_current
+      assert hd(read.()["plan"]["steps"])["confirmations"] == [observation]
     end
 
     cli!(ctx, dir, ["work-item-plan", item, "--plan", "null"])
