@@ -2948,7 +2948,7 @@ defmodule Tightbeam.Identity do
       end)
     end)
     |> Enum.each(fn path ->
-      git!(dir, ["checkout", "MERGE_HEAD", "--", path])
+      git!(dir, ["checkout", "MERGE_HEAD", "--", ":(literal)" <> path])
     end)
   end
 
@@ -2968,8 +2968,9 @@ defmodule Tightbeam.Identity do
 
   defp refresh_receipts_for_merge!(dir, "learn: " <> name) do
     receipt = imported_bundle_receipt(dir, name)
+
     case validate_learned_paths(dir, receipt) do
-      :ok -> write_receipt!(dir, receipt)
+      :ok -> write_receipt!(dir, current_bundle_receipt(dir, name))
       {:error, reason} -> raise ArgumentError, reason
     end
   end
