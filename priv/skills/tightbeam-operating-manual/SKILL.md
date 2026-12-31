@@ -178,6 +178,15 @@ editor. `--step <id> --status done` reports completion, and
 `--status failed --reason <text>` reports
 a failure. `--plan null` removes a plan. Steps and plans are freely editable.
 
+To track independent approval, add a `review.verdict` entry to the step's
+`expects` list in the plan file. The CLI skill shows the JSON. A separate
+reviewer linked to the producer must cover the exact repositories and full
+commit set. Read `step.witness` alongside the report. A later request for
+changes on that set removes approval and keeps the report. Use
+`GET /api/work-items/:id/witnesses` for scoped history and manual references.
+Omit `expects` to preserve it or use `[]` to clear it. Declared steps return
+empty `confirmations` so older clients cannot mistake them for an approval.
+
 Use `--step <id> --confirm '<reference-array>'` to reference independent positive
 same-work-item sources. Each reference has only `sourceType` (`attest`,
 `conditionFact`, `decisionRequest`) and `sourceId`. The gateway derives source

@@ -80,6 +80,12 @@ file, verdict or completion report cannot independently seal your claim. A plan
 is your expectation and progress report; evidence and assignment completion keep
 their own meanings.
 
+A step's optional `expects` list can name a producer assignment and an exact
+set of repositories and commits. The CLI skill shows a `review.verdict`
+example. A separate review linked with `--reviews` can satisfy that expectation.
+`step.witness` shows current approval alongside the report in `step.status`.
+An applicable request for changes removes approval while retaining history.
+
 Positive confirmation sources use these recorded signals: an independent `attest`
 verdict of `reviewed-clean`, `verified`, `merged` or `release-approved`; a process
 condition fact with a positive check outcome, merged state or published release;

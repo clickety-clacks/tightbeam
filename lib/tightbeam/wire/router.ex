@@ -1146,6 +1146,78 @@ defmodule Tightbeam.Wire.Router do
     d2c_work_item_trace(conn, id)
   end
 
+  get "/api/work-items/:id/witnesses", operation: "http.api_work_items.witnesses" do
+    work_item_witnesses(conn, id)
+  end
+
+  defp work_item_witnesses(conn, id) do
+    route = "work-items.witnesses"
+    resource = "work item witnesses"
+
+    with {:ok, auth} <- d1_bearer_auth(conn),
+         {:ok, query} <- d1_query(conn.query_string),
+         {:ok, principal} <- d1_principal(auth, query, conn),
+         {:ok, selectors} <- witness_selectors(query),
+         filters = Map.put(selectors, "workItemId", id),
+         {:ok, limit, boundary} <-
+           state_page_request(
+             query,
+             route,
+             resource,
+             filters,
+             principal,
+             &witness_tuple?/1,
+             @state_default_limit,
+             :latest,
+             :earliest,
+             :latest
+           ),
+         {version, items, flags} <-
+           StateResources.Witnesses.read(db(conn), id, principal, selectors, boundary, limit) do
+      tuple = fn row -> [row["atVersion"], row["stepId"], row["expectationId"]] end
+      page = state_page_metadata(items, flags, tuple, route, resource, filters, principal, :desc)
+
+      d1_send(
+        conn,
+        200,
+        JSON.encode!(%{
+          "schemaVersion" => 1,
+          "workItemId" => id,
+          "rowVersion" => version,
+          "items" => items,
+          "page" => page
+        })
+      )
+    else
+      nil -> d1_error(conn, resource, 404, "not_found", nil)
+      {:error, status, code, message} -> d1_error(conn, resource, status, code, message)
+    end
+  end
+
+  defp witness_tuple?([version, step, id]),
+    do: is_integer(version) and is_binary(step) and is_binary(id)
+
+  defp witness_tuple?(_), do: false
+
+  defp witness_selectors(query) do
+    query
+    |> Map.drop(~w(asUser before limit))
+    |> Enum.reduce_while({:ok, %{}}, fn
+      {key, [value]}, {:ok, acc}
+      when key in ~w(stepId incarnation expectationId) and value != "" ->
+        {:cont, {:ok, Map.put(acc, key, value)}}
+
+      {key, _}, {:ok, acc} when key in ~w(generation bindingVersion) ->
+        case state_nonnegative_integer_filter(query, key) do
+          {:ok, number} -> {:cont, {:ok, Map.put(acc, key, number)}}
+          error -> {:halt, error}
+        end
+
+      _, _ ->
+        {:halt, {:error, 400, "invalid_filter", nil}}
+    end)
+  end
+
   get "/api/execution-map", operation: "http.api_execution_map.get" do
     d2b_execution_map(conn, :flat, nil)
   end

@@ -18,22 +18,29 @@ defmodule Tightbeam.SessionCustodyTransfer do
   defp handle_call(db, %{principal: {:user, owner}} = call), do: handle_owner(db, owner, call)
 
   defp handle_call(db, %{principal: {:session, caller}} = call) do
-    case DB.transaction(db, fn txn ->
-           case Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [caller]) do
-             [[owner]] -> handle_owner_in_txn(txn, owner, call)
-             _ -> refusal("not_authorized")
-           end
-         end) do
-      {:ok, result} -> result
-      {:error, %Refusal{code: code}} -> refusal(code)
-      {:error, error} -> raise error
-    end
+    transfer_transaction(db, fn txn ->
+      case Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [caller]) do
+        [[owner]] -> handle_owner_in_txn(txn, owner, call)
+        _ -> refusal("not_authorized")
+      end
+    end)
   end
 
   defp handle_call(_db, _call), do: refusal("user_principal_required")
 
-  defp handle_owner(db, owner, call) do
-    case DB.transaction(db, &handle_owner_in_txn(&1, owner, call)) do
+  defp handle_owner(db, owner, call),
+    do: transfer_transaction(db, &handle_owner_in_txn(&1, owner, call))
+
+  defp transfer_transaction(db, transfer) do
+    case DB.transaction_then(
+           db,
+           transfer,
+           fn txn, result ->
+             Wakes.row_commit_in_txn(txn, [])
+             result
+           end,
+           data_kind: "row-commit-effects"
+         ) do
       {:ok, result} -> result
       {:error, %Refusal{code: code}} -> refusal(code)
       {:error, error} -> raise error
@@ -308,8 +315,6 @@ defmodule Tightbeam.SessionCustodyTransfer do
         at: at,
         principal: call.principal
       })
-
-      WorkItemSummary.publish_change_in_txn(txn, item_id, call)
     end)
 
     after_state = snapshot(txn, source, selected, captured)
@@ -343,6 +348,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
         })
       )
 
+    WorkItemSummary.publish_custody_changes_in_txn(txn, selected, call)
     :ok = Idempotency.put_custody_in_txn(txn, owner, key, fingerprint, event, response)
 
     selected.holders
