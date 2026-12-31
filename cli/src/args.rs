@@ -1559,10 +1559,20 @@ COMMANDS:
       iceboxed items do not receive a card.
   work-item-plan <workItemId> --plan '<plan-or-null>' | --file <path>
     Replace the ordered plan. Steps have stable id, title, status (pending/done/failed),
-    optional failureReason and confirmations; currentStepId names a step or is null.
-  work-item-plan <workItemId> --current <stepId> | --clear-current
+    optional failureReason, confirmations, sessionKeys and assignmentIds.
+    currentStepIds is the ordered active list (always present on non-null readback).
+    Legacy currentStepId writes remain supported; reads return the first active id or null.
+    Explicit currentStepIds takes precedence over currentStepId when both are supplied.
+  work-item-plan <workItemId> --current <stepId> [--current <stepId> ...] | --clear-current
   work-item-plan <workItemId> --step <id> [--title <text>] [--status pending|done|failed]
     [--reason <text>] [--confirm '<source-reference-array>']
+    [--session <sessionKey> ... | --clear-sessions]
+    [--assignment <assignmentId> ... | --clear-assignments]
+    Repeated --current replaces the active list in order; --clear-current empties it.
+    Step links are ordered, primary first; omitted fields stay unchanged.
+    --session/--assignment replace their list; clear flags empty it. Empty/absent means no links.
+    updatedBySession identifies the editor, independently of explicit sessionKeys.
+    Read the plan with work-item-get or the work items firehose.
     Confirmation references contain only sourceType (attest/conditionFact/decisionRequest)
     and sourceId. Positive attest kinds: reviewed-clean, verified, merged, release-approved.
     Human choice/answer values: approve, allow, yes, accept, confirmed; statute allow also
@@ -2188,6 +2198,8 @@ fn opens_entry(line: &str, command: &str) -> bool {
 
 const BOOLEAN_FLAGS: &[&str] = &[
     "clear-current",
+    "clear-sessions",
+    "clear-assignments",
     "no-notices",
     "abort",
     "admin",
@@ -2319,6 +2331,7 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
     let mut flags = HashMap::new();
     let mut duplicates = HashSet::new();
     let mut repeated: HashMap<String, Vec<String>> = HashMap::new();
+    let mut plan_repeated: HashMap<String, Vec<String>> = HashMap::new();
     let mut missing_values = HashSet::new();
     let mut index = 0;
     while index < args.len() {
@@ -2358,6 +2371,14 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
                         .or_default()
                         .push(value.clone());
                 }
+                // The verb may follow options. Retain their order now and only
+                // expose the extra repeated values for work-item-plan below.
+                if matches!(name, "current" | "session" | "assignment") {
+                    plan_repeated
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(value.clone());
+                }
                 if flags.insert(name.to_owned(), value).is_some() {
                     duplicates.insert(name.to_owned());
                 }
@@ -2369,6 +2390,12 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
             positional.push(arg.clone());
         }
         index += 1;
+    }
+    if positional
+        .first()
+        .is_some_and(|verb| verb == "work-item-plan")
+    {
+        repeated.extend(plan_repeated);
     }
     Flags {
         positional,
@@ -5224,7 +5251,7 @@ fn parse_flags(
             })
         }
         "work-item-plan" => {
-            let usage = "usage: tightbeam work-item-plan <workItemId> (--plan '<plan-or-null>' | --file <path> | --current <stepId> | --clear-current | --step <id> [--title <text>] [--status pending|done|failed] [--reason <text>] [--confirm '<source-reference-array>'])";
+            let usage = "usage: tightbeam work-item-plan <workItemId> (--plan '<plan-or-null>' | --file <path> | --current <stepId> [--current <stepId> ...] | --clear-current | --step <id> [--title <text>] [--status pending|done|failed] [--reason <text>] [--confirm '<source-reference-array>'] [--session <sessionKey> ... | --clear-sessions] [--assignment <assignmentId> ... | --clear-assignments])";
             if parsed.positional.len() != 2 || !parsed.missing_values.is_empty() {
                 return Err(usage.to_owned());
             }
@@ -5237,11 +5264,21 @@ fn parse_flags(
                 "status",
                 "reason",
                 "confirm",
+                "session",
+                "assignment",
+                "clear-sessions",
+                "clear-assignments",
             ]
             .iter()
             .any(|flag| flags.contains_key(*flag));
             if replacement && focused
-                || flags.contains_key("current") && flags.contains_key("clear-current")
+                || [
+                    ("current", "clear-current"),
+                    ("session", "clear-sessions"),
+                    ("assignment", "clear-assignments"),
+                ]
+                .iter()
+                .any(|(set, clear)| flags.contains_key(*set) && flags.contains_key(*clear))
             {
                 return Err(usage.to_owned());
             }
@@ -5261,7 +5298,6 @@ fn parse_flags(
             } else {
                 let mut patch = serde_json::Map::new();
                 for (flag, field) in [
-                    ("current", "currentStepId"),
                     ("step", "stepId"),
                     ("title", "title"),
                     ("status", "status"),
@@ -5271,8 +5307,16 @@ fn parse_flags(
                         patch.insert(field.to_owned(), value.clone().into());
                     }
                 }
-                if flags.contains_key("clear-current") {
-                    patch.insert("currentStepId".to_owned(), serde_json::Value::Null);
+                for (flag, clear, field) in [
+                    ("current", "clear-current", "currentStepIds"),
+                    ("session", "clear-sessions", "sessionKeys"),
+                    ("assignment", "clear-assignments", "assignmentIds"),
+                ] {
+                    if let Some(values) = parsed.repeated.get(flag) {
+                        patch.insert(field.to_owned(), serde_json::json!(values));
+                    } else if flags.contains_key(clear) {
+                        patch.insert(field.to_owned(), serde_json::json!([]));
+                    }
                 }
                 if let Some(value) = flags.get("confirm") {
                     patch.insert(
@@ -8295,6 +8339,63 @@ mod tests {
             command,
             Command::IdentityEdit { content: Some(content), .. } if content == "a\u{fffd}b"
         ));
+    }
+
+    #[test]
+    fn work_item_plan_preserves_prefixed_and_mixed_ordered_flags() {
+        for (argv, expected) in [
+            (
+                strings(&["--current", "draft", "work-item-plan", "fixture-item"]),
+                serde_json::json!({"currentStepIds": ["draft"]}),
+            ),
+            (
+                strings(&[
+                    "--current",
+                    "draft",
+                    "work-item-plan",
+                    "fixture-item",
+                    "--step",
+                    "draft",
+                    "--status",
+                    "done",
+                ]),
+                serde_json::json!({"currentStepIds": ["draft"], "stepId": "draft", "status": "done"}),
+            ),
+            (
+                strings(&[
+                    "--current",
+                    "draft",
+                    "--session",
+                    "primary",
+                    "--assignment",
+                    "first",
+                    "--current",
+                    "review",
+                    "work-item-plan",
+                    "fixture-item",
+                    "--step",
+                    "draft",
+                    "--session",
+                    "other",
+                    "--assignment",
+                    "second",
+                    "--current",
+                    "publish",
+                ]),
+                serde_json::json!({
+                    "currentStepIds": ["draft", "review", "publish"],
+                    "stepId": "draft", "sessionKeys": ["primary", "other"],
+                    "assignmentIds": ["first", "second"],
+                }),
+            ),
+        ] {
+            let (parsed, ignored) = parse_with_ignored_flags(argv);
+            let Command::WorkItemPlan { edit, .. } = parsed.unwrap() else {
+                panic!("expected a plan edit");
+            };
+            assert_eq!(edit, serde_json::json!({"planPatch": expected}));
+            assert!(ignored.is_empty(), "{ignored:?}");
+        }
     }
 
     #[test]

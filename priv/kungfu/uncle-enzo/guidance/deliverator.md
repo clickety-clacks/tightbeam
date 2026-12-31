@@ -33,7 +33,7 @@ and report before recording the next action.
 
 Write the steps you expect to take in the work item's plan. Choose plain names
 that describe this outcome; the substrate does not impose a software workflow.
-Keep stable step IDs as the plan changes, move its current step as work advances,
+Keep stable step IDs as the plan changes, update its active steps as work advances,
 and freely add, reorder, revise or remove steps when the expected route changes.
 Mark done steps and failed steps, explaining a failure when useful. Keep the plan
 on the governing ticket so the person reading it can see what you expect next.
@@ -41,19 +41,36 @@ on the governing ticket so the person reading it can see what you expect next.
 For example, replace a plan inline or from a JSON file:
 
 ```sh
-tightbeam work-item-plan <work-item-id> --plan '{"steps":[{"id":"draft","title":"Draft the change","status":"pending"}],"currentStepId":"draft"}'
+tightbeam work-item-plan <work-item-id> --plan '{"steps":[{"id":"draft","title":"Draft the change","status":"pending"},{"id":"review","title":"Review the change","status":"pending"}],"currentStepIds":["draft"]}'
 tightbeam work-item-plan <work-item-id> --file plan.json
 ```
 
-Update the current step or clear it, and revise a step as work advances:
+Replace the ordered active steps (including parallel work) or clear them, and revise a step as work advances:
 
 ```sh
-tightbeam work-item-plan <work-item-id> --current draft
+tightbeam work-item-plan <work-item-id> --current draft --current review
 tightbeam work-item-plan <work-item-id> --clear-current
 tightbeam work-item-plan <work-item-id> --step draft --title "Draft the change" --status pending
 tightbeam work-item-plan <work-item-id> --step draft --status done --confirm '[{"sourceType":"attest","sourceId":"<verdict-id>"}]'
 tightbeam work-item-plan <work-item-id> --step draft --status failed --reason "Draft needs revision"
 ```
+
+Link a step explicitly to its agents and assignments, primary first:
+
+```sh
+tightbeam work-item-plan <work-item-id> --step draft --session <primary-session-key> --session <other-session-key> --assignment <primary-assignment-id> --assignment <other-assignment-id>
+tightbeam work-item-plan <work-item-id> --step draft --clear-sessions --clear-assignments
+```
+
+Each repeated flag replaces its ordered list; omission keeps that field unchanged.
+In replacement JSON, use optional step `sessionKeys` and `assignmentIds` arrays;
+absent or empty arrays mean no explicit links. These links do not change custody.
+Read the plan with `tightbeam work-item-get <work-item-id>` or the work items
+Firehose projection. Every non-null plan includes ordered `currentStepIds`,
+with `currentStepId` equal to its first item or null. Legacy singular writes
+and stored plans remain supported; an explicit `currentStepIds` list takes
+precedence when both spellings occur. `--clear-current` sets the active list to
+empty. `updatedBySession` still identifies the editor, not the linked agent.
 
 Report progress promptly without waiting for a seal. Attach durable, independent
 positive evidence when it exists: a separate review verdict, a trusted passed

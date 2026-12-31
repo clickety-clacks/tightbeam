@@ -157,10 +157,18 @@ not prove them, and it does not stop a change made another way.
 
 A work item's optional plan records expected steps separately from assignment
 custody and evidence. Use `tightbeam work-item-plan <id> --file <json-path>` to
-replace its ordered steps and nullable `currentStepId`; each step has a stable
+replace its ordered steps and ordered `currentStepIds`; each step has a stable
 `id`, `title` and `status` (`pending`, `done`, `failed`). Keep IDs across reorders.
-Use `--current <stepId>` or `--clear-current` to move progress; `--step <id>
---status done` reports completion, and `--status failed --reason <text>` reports
+Repeat `--current <stepId>` to set parallel active steps or use `--clear-current`
+to empty the list. Legacy `currentStepId` writes and stored plans still work;
+readback includes both fields, with the singular equal to the first active ID
+or null. An explicit list wins over the singular field. Use `--step <id>` with
+repeatable `--session <sessionKey>` and `--assignment <assignmentId>` for optional
+ordered `sessionKeys` and `assignmentIds` links (primary first). Clear them with
+`--clear-sessions` and `--clear-assignments`; omission keeps existing values,
+and absent/empty arrays mean no explicit links. `updatedBySession` remains the
+editor. `--step <id> --status done` reports completion, and
+`--status failed --reason <text>` reports
 a failure. `--plan null` removes a plan. Steps and plans are freely editable.
 
 Use `--step <id> --confirm '<reference-array>'` to reference independent positive
