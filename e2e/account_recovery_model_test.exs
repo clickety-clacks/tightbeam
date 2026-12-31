@@ -8,6 +8,7 @@ defmodule Tightbeam.E2E.AccountRecoveryModelTest do
 
   test "recovery uses an offered model when the held account refuses its saved model", context do
     {ctx, _rows} = start_on_both(context)
+    assert_fence_probe_selection!(ctx)
     cli!(ctx, ["config", "set", "account-switching", "on", "--harness", "codex"])
     other = spawn!(ctx, "waiting")
     wake(ctx, other, "Z")
@@ -68,5 +69,31 @@ defmodule Tightbeam.E2E.AccountRecoveryModelTest do
     script!(ctx, [second()])
     answered!(ctx, other, "C")
     assert answered_by(ctx, "C") == [shared()]
+  end
+
+  # Run the fixture on packaged modules, without starting the gateway or its
+  # recovery scheduler. Its in-memory database contains only synthetic rows.
+  defp assert_fence_probe_selection!(ctx) do
+    fixture = Path.expand("support/fence_probe_fixture.exs", __DIR__)
+
+    {out, code} =
+      System.cmd(
+        Path.join(ctx.sandbox.package, "bin/tightbeam-gateway"),
+        ["eval", "Code.require_file(System.fetch_env!(\"TB_E2E_FENCE_FIXTURE\"))"],
+        cd: ctx.sandbox.dir,
+        env: [
+          {"HOME", ctx.sandbox.home},
+          {"TMPDIR", ctx.sandbox.tmp},
+          {"TIGHTBEAM_BASE_DIR", Path.join(ctx.sandbox.dir, "fence-fixture")},
+          {"RELEASE_NODE", nil},
+          {"TIGHTBEAM_NODE", nil},
+          {"ERL_FLAGS", "+S 2:2 +SDcpu 1 +SDio 1"},
+          {"TB_E2E_FENCE_FIXTURE", fixture}
+        ],
+        stderr_to_stdout: true
+      )
+
+    assert code == 0, out
+    assert out =~ "fence-probe-selection: verified", out
   end
 end
