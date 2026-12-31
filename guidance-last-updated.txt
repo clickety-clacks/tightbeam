@@ -3,6 +3,7 @@
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-31
+# 2026-12-31: Documented satellite placement for tightbeam run --witness.
 # 2026-12-31: Documented working-tree observations in tightbeam run --witness receipts.
 # 2026-12-31: Documented tightbeam run --witness supervised command receipts in the CLI skill and CLI help.
 # 2026-12-31: Document fixed review expectations, step results and scoped history.

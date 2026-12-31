@@ -2361,7 +2361,7 @@ defmodule Tightbeam.Gateway do
         {:error, refuse.("session host #{host} is not registered")}
 
       hosts[host].ssh != nil ->
-        {:error, refuse.("run --witness does not yet launch on satellite hosts")}
+        witness_satellite(hosts[host], host, config, refuse)
 
       is_nil(Map.get(config, :cli_bin)) ->
         {:error, refuse.("the gateway has no installed supervisor to launch")}
@@ -2376,6 +2376,40 @@ defmodule Tightbeam.Gateway do
            # The gateway launches this one itself, so the supervisor checks
            # the manifest's pin against the gateway's own name for the host.
            "env" => %{"TIGHTBEAM_LOCAL_HOST_NAME" => host}
+         }}
+    end
+  end
+
+  # A satellite runs its own installed supervisor over the host's SSH
+  # destination, the same channel harness launches use. The remote shell
+  # receives the host pin in the command line, as remote harness env is.
+  defp witness_satellite(row, host, config, refuse) do
+    ssh = Map.get_lazy(config, :witness_ssh, fn -> System.find_executable("ssh") end)
+
+    cond do
+      is_nil(row.cli_bin) ->
+        {:error, refuse.("satellite host #{host} has no installed CLI registered")}
+
+      is_nil(ssh) ->
+        {:error, refuse.("ssh is not available to reach satellite host #{host}")}
+
+      true ->
+        shell = &("'" <> String.replace(&1, "'", "'\\''") <> "'")
+
+        {:ok,
+         %{
+           "kind" => "satellite",
+           "host" => host,
+           "channel" => "gateway-ssh",
+           "command" =>
+             [ssh, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", row.ssh, "exec", "env"] ++
+               [
+                 shell.("TIGHTBEAM_LOCAL_HOST_NAME=" <> host),
+                 shell.(Path.join(row.cli_bin, "tightbeam")),
+                 "command-exec",
+                 "--witness"
+               ],
+           "env" => %{}
          }}
     end
   end

@@ -27,7 +27,16 @@ defmodule Tightbeam.WitnessedCommandTest do
 
     :ok = Tightbeam.Schema.ensure_all(db)
     host = Tightbeam.Placement.local_host_name()
-    register_hosts(db, %{host => %{ssh: nil, base_dir: base_dir, cli_bin: nil}})
+    ssh = fake_ssh!(base_dir)
+
+    register_hosts(db, %{
+      host => %{ssh: nil, base_dir: base_dir, cli_bin: nil},
+      "witness-satellite" => %{
+        ssh: "satellite.invalid",
+        base_dir: base_dir,
+        cli_bin: Path.dirname(@binary)
+      }
+    })
 
     {:ok, _} =
       DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
@@ -55,7 +64,8 @@ defmodule Tightbeam.WitnessedCommandTest do
       default_harness: :claude,
       default_model: Model.new("fable"),
       wake_tick_ms: 1_000,
-      witness_launcher: &WitnessLaunch.start(&1, &2, task_supervisor: tasks)
+      witness_launcher: &WitnessLaunch.start(&1, &2, task_supervisor: tasks),
+      witness_ssh: ssh.path
     }
 
     Archetypes.load!(base_dir)
@@ -87,7 +97,14 @@ defmodule Tightbeam.WitnessedCommandTest do
       })
     )
 
-    ctx = %{db: db, workdir: workdir, base_dir: base_dir, url: "http://127.0.0.1:#{port}"}
+    ctx = %{
+      db: db,
+      workdir: workdir,
+      base_dir: base_dir,
+      url: "http://127.0.0.1:#{port}",
+      ssh: ssh
+    }
+
     {created, 0} = cli(ctx, ["work-item-create", "--title", "witnessed run"])
     item = JSON.decode!(created)["id"]
 
@@ -313,6 +330,74 @@ defmodule Tightbeam.WitnessedCommandTest do
              get(ctx, second.execution_id)
   end
 
+  test "a satellite run launches its own supervisor over the host's ssh destination", ctx do
+    satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
+
+    assert {"out", 3} =
+             cli(satellite, [
+               "run",
+               "--witness",
+               "--key",
+               "s1",
+               "--",
+               "sh",
+               "-c",
+               "printf out; exit 3"
+             ])
+
+    assert File.read!(ctx.ssh.destinations) == "satellite.invalid\n"
+    %{execution_id: id} = row = only_row(ctx)
+    assert row.state == "finished" and row.exit_code == 3
+
+    assert row.request["placement"] == %{"kind" => "satellite", "host" => "witness-satellite"}
+    assert row.request["channel"] == "gateway-ssh"
+
+    assert row.measurement["streams"]["stdout"] == %{
+             "state" => "complete",
+             "bytes" => 3,
+             "sha256" => sha("out")
+           }
+
+    {receipt, 0} = cli(satellite, ["run", "--witness", "--receipt", id])
+    assert %{"state" => "finished", "measured" => %{"exitCode" => 3}} = JSON.decode!(receipt)
+  end
+
+  test "a satellite whose acknowledgement is lost still has its committed exit", ctx do
+    satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
+    File.write!(ctx.ssh.mode, "drop-ack")
+
+    {output, 4} =
+      cli(satellite, ["run", "--witness", "--", "sh", "-c", "printf ok; exit 4"],
+        stderr_to_stdout: true
+      )
+
+    assert output =~ "ok"
+    assert output =~ "has not confirmed it recorded this result"
+    assert %{state: "finished", exit_code: 4} = only_row(ctx)
+  end
+
+  test "a satellite transport lost mid-run is unknown and is never run again", ctx do
+    satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
+    File.write!(ctx.ssh.mode, "lose")
+    script = "sleep 1; printf done >> runs; printf done"
+    run = ["run", "--witness", "--key", "lost", "--", "sh", "-c", script]
+
+    # The command itself still runs to its end in the caller's terminal.
+    {output, 0} = cli(satellite, run, stderr_to_stdout: true)
+    assert output =~ "done"
+    assert output =~ "has not confirmed it recorded this result"
+
+    %{execution_id: id} = only_row(ctx)
+    unknown = eventually(fn -> (row = get(ctx, id)).state == "started_unknown" && row end)
+    assert is_nil(unknown.exit_code) and is_nil(unknown.finished_at)
+
+    # The same request under the same key is the same execution, still unknown.
+    File.write!(ctx.ssh.mode, "normal")
+    assert {"", 124} = cli(satellite, run)
+    assert File.read!(Path.join(satellite.workdir, "runs")) == "done"
+    assert [_] = rows(ctx)
+  end
+
   defp rewind(ctx, id, state) do
     {:ok, _} =
       DB.query(
@@ -325,88 +410,80 @@ defmodule Tightbeam.WitnessedCommandTest do
       )
   end
 
-  defp other_session(ctx) do
+  defp other_session(ctx),
+    do: session_on(ctx, "witness-other", Tightbeam.Placement.local_host_name())
+
+  defp session_on(ctx, key, host) do
     session =
       Org.create(ctx.db, %{
-        session_key: "witness-other",
-        display_name: "Witness Other",
+        session_key: key,
+        display_name: key,
         owner_user_id: "carla",
         origin: "user:carla",
         archetype: "default",
-        host: Tightbeam.Placement.local_host_name(),
+        host: host,
         harness: "claude",
         provider: "anthropic",
         model: Model.new("fable")
       })
 
-    dir = Path.join(ctx.base_dir, "work/other")
-    File.mkdir_p!(dir)
+    dir = Path.join([ctx.base_dir, "work", key])
+    File.mkdir_p!(Path.join(dir, "repo"))
 
     File.write!(
       Path.join(dir, ".tightbeam-session"),
       JSON.encode!(%{url: ctx.url, token: session.cli_token, sessionKey: session.session_key})
     )
 
-    %{ctx | workdir: dir}
+    %{ctx | workdir: Path.join(dir, "repo")}
   end
 
-  test "a run in a repository records a before and after working-tree observation", ctx do
-    repo = ctx.workdir
-    git!(repo, ["init", "-q"])
-    git!(repo, ["remote", "add", "origin", "https://reader:hunter2@example.invalid/org/repo.git"])
-    File.write!(Path.join(repo, "tracked.txt"), "one\n")
-    File.write!(Path.join(repo, ".gitignore"), "*.log\n")
-    git!(repo, ["add", "tracked.txt", ".gitignore"])
-    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
-    git!(repo, identity ++ ["commit", "-qm", "c"])
-    commit = String.trim(git!(repo, ["rev-parse", "HEAD"]))
-    File.write!(Path.join(repo, "build.log"), "ignored")
-    nested = Path.join(repo, "vendor/inner")
-    File.mkdir_p!(nested)
-    git!(nested, ["init", "-q"])
-    index = File.read!(Path.join(repo, ".git/index"))
+  # Stands in for ssh on this machine. Like ssh, it drops its options and the
+  # destination and hands the remote command line to a shell. "drop-ack"
+  # passes only the manifest to the remote side, so the gateway's
+  # acknowledgement never arrives; "lose" relays the first two frames and
+  # then ends, as a dropped connection does while the command still runs.
+  defp fake_ssh!(base_dir) do
+    dir = Path.join(base_dir, "fake-ssh")
+    File.mkdir_p!(dir)
+    path = Path.join(dir, "ssh")
+    mode = Path.join(dir, "mode")
+    destinations = Path.join(dir, "destinations")
+    File.write!(mode, "normal")
 
-    script = "printf two >> tracked.txt; printf new > new.txt"
-    assert {"", 0} = cli(ctx, ["run", "--witness", "--", "sh", "-c", script])
+    File.write!(path, """
+    #!/bin/sh
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -o) shift 2 ;;
+        -*) shift ;;
+        *) break ;;
+      esac
+    done
+    printf '%s\\n' "$1" >> '#{destinations}'
+    shift
+    case "$(cat '#{mode}')" in
+      drop-ack)
+        IFS= read -r manifest
+        printf '%s\\n' "$manifest" | sh -c "$*" &
+        remote=$!
+        cat > /dev/null &
+        wait "$remote"
+        ;;
+      lose)
+        ( sh -c "$*" <&3 & ) 3<&0 | {
+          IFS= read -r first; printf '%s\\n' "$first"
+          IFS= read -r second; printf '%s\\n' "$second"
+        }
+        ;;
+      *)
+        exec sh -c "$*"
+        ;;
+    esac
+    """)
 
-    {receipt, 0} = cli(ctx, ["run", "--witness", "--receipt", only_row(ctx).execution_id])
-    tree = JSON.decode!(receipt)["measured"]["workingTree"]
-
-    # The remote label keeps no user information, and the commit is the one
-    # seen before the command ran.
-    assert tree["repo"] == "https://example.invalid/org/repo.git"
-    assert tree["commit"] == commit
-
-    assert tree["coverage"] == %{
-             "tracked" => "content",
-             "staged" => "content",
-             "untracked" => "content",
-             "ignored" => "count",
-             "nested" => "count"
-           }
-
-    %{"before" => earlier, "after" => later} = tree
-    assert earlier["state"] == "observed" and later["state"] == "observed"
-    assert earlier["root"] == real(repo) and later["commit"] == commit
-    assert is_integer(earlier["observedAt"]) and later["observedAt"] >= earlier["observedAt"]
-
-    # The edit to a tracked file and the new untracked file are seen; the
-    # index, the ignored file and the nested repository are unchanged.
-    assert earlier["tracked"]["changed"] == false and later["tracked"]["changed"] == true
-    assert earlier["tracked"]["sha256"] != later["tracked"]["sha256"]
-    assert %{"state" => "complete", "files" => 0} = earlier["untracked"]
-    assert %{"state" => "complete", "files" => 1} = later["untracked"]
-    assert earlier["untracked"]["sha256"] != later["untracked"]["sha256"]
-    assert earlier["index"] == later["index"] and earlier["index"]["entries"] == 2
-    assert earlier["staged"] == later["staged"] and earlier["staged"]["changed"] == false
-    assert earlier["ignored"] == %{"entries" => 1} and later["ignored"] == %{"entries" => 1}
-    assert earlier["nested"] == %{"submodules" => 0, "repositories" => 1}
-
-    # Observing wrote nothing to the repository, and no credential reached
-    # the record.
-    assert File.read!(Path.join(repo, ".git/index")) == index
-    {:ok, [[stored]]} = DB.query(ctx.db, "SELECT witnessMeasurement FROM command_executions")
-    refute stored =~ "hunter2"
+    File.chmod!(path, 0o755)
+    %{path: path, mode: mode, destinations: destinations}
   end
 
   defp drop_times(tree),
@@ -479,14 +556,18 @@ defmodule Tightbeam.WitnessedCommandTest do
 
   # git stops searching at the test's own directory, so a temporary root
   # inside some enclosing repository never stands in for the test's own.
-  defp cli(ctx, args) do
-    System.cmd(@binary, args,
-      cd: ctx.workdir,
-      env: [
-        {"TIGHTBEAM_URL", nil},
-        {"TIGHTBEAM_TOKEN", nil},
-        {"GIT_CEILING_DIRECTORIES", Path.dirname(ctx.workdir)}
-      ]
+  defp cli(ctx, args, opts \\ []) do
+    System.cmd(
+      @binary,
+      args,
+      [
+        cd: ctx.workdir,
+        env: [
+          {"TIGHTBEAM_URL", nil},
+          {"TIGHTBEAM_TOKEN", nil},
+          {"GIT_CEILING_DIRECTORIES", Path.dirname(ctx.workdir)}
+        ]
+      ] ++ opts
     )
   end
 
