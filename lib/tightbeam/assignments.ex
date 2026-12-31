@@ -1646,11 +1646,15 @@ defmodule Tightbeam.Assignments do
   def resolved_work_item_id(db, assignment_id) do
     {:ok, work_item_id} =
       DB.transaction(db, fn txn ->
-        resolve_work_item_id_in_txn(txn, assignment_id, MapSet.new())
+        resolved_work_item_id_in_txn(txn, assignment_id)
       end)
 
     work_item_id
   end
+
+  @doc false
+  def resolved_work_item_id_in_txn(%Txn{} = txn, assignment_id),
+    do: resolve_work_item_id_in_txn(txn, assignment_id, MapSet.new())
 
   @doc "Log legacy review/item conflicts without mutating assignment rows."
   @spec audit_review_item_conflicts(DB.server()) :: :ok
@@ -5464,9 +5468,10 @@ defmodule Tightbeam.Assignments do
       "review-coverage checks do not read them, and #{readers}"
   end
 
-  defp canonical_commit_refs(nil), do: {:ok, nil}
+  @doc false
+  def canonical_commit_refs(nil), do: {:ok, nil}
 
-  defp canonical_commit_refs(refs) when is_list(refs) do
+  def canonical_commit_refs(refs) when is_list(refs) do
     with {:ok, canonical} <-
            Enum.reduce_while(refs, {:ok, []}, fn
              ref, {:ok, acc} when is_map(ref) ->
@@ -5506,7 +5511,7 @@ defmodule Tightbeam.Assignments do
     end
   end
 
-  defp canonical_commit_refs(_), do: :error
+  def canonical_commit_refs(_), do: :error
 
   defp applicable_code_completion_in_txn(_txn, _assignment, %{params: %{kind: kind}} = call)
        when kind != "completion",
