@@ -120,7 +120,9 @@ defmodule Tightbeam.R1SchemaMigrationTest do
              ["table", "condition_fact_sentinel_launch"],
              ["index", "condition_fact_sentinel_launch_by_launch"],
              ["table", "sentinel_launches"],
-             ["index", "sentinel_launches_open"]
+             ["index", "sentinel_launches_open"],
+             ["table", "sentinel_observations"],
+             ["index", "sentinel_observations_order"]
            ]
 
     assert_columns(db)
@@ -261,7 +263,8 @@ defmodule Tightbeam.R1SchemaMigrationTest do
     rows(db, """
     SELECT type,name FROM sqlite_master
     WHERE name IN ('sentinel_launches','sentinel_launches_open',
-                   'condition_fact_sentinel_launch','condition_fact_sentinel_launch_by_launch')
+                   'condition_fact_sentinel_launch','condition_fact_sentinel_launch_by_launch',
+                   'sentinel_observations','sentinel_observations_order')
     ORDER BY name
     """)
   end
