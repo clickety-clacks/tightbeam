@@ -2331,6 +2331,7 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
     let mut flags = HashMap::new();
     let mut duplicates = HashSet::new();
     let mut repeated: HashMap<String, Vec<String>> = HashMap::new();
+    let mut plan_repeated: HashMap<String, Vec<String>> = HashMap::new();
     let mut missing_values = HashSet::new();
     let mut index = 0;
     while index < args.len() {
@@ -2364,12 +2365,16 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
                         | "supersedes"
                         | "detail"
                         | "where"
-                ) || (positional
-                    .first()
-                    .is_some_and(|verb| verb == "work-item-plan")
-                    && matches!(name, "current" | "session" | "assignment"))
-                {
+                ) {
                     repeated
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(value.clone());
+                }
+                // The verb may follow options. Retain their order now and only
+                // expose the extra repeated values for work-item-plan below.
+                if matches!(name, "current" | "session" | "assignment") {
+                    plan_repeated
                         .entry(name.to_owned())
                         .or_default()
                         .push(value.clone());
@@ -2385,6 +2390,12 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
             positional.push(arg.clone());
         }
         index += 1;
+    }
+    if positional
+        .first()
+        .is_some_and(|verb| verb == "work-item-plan")
+    {
+        repeated.extend(plan_repeated);
     }
     Flags {
         positional,
@@ -8328,6 +8339,63 @@ mod tests {
             command,
             Command::IdentityEdit { content: Some(content), .. } if content == "a\u{fffd}b"
         ));
+    }
+
+    #[test]
+    fn work_item_plan_preserves_prefixed_and_mixed_ordered_flags() {
+        for (argv, expected) in [
+            (
+                strings(&["--current", "draft", "work-item-plan", "fixture-item"]),
+                serde_json::json!({"currentStepIds": ["draft"]}),
+            ),
+            (
+                strings(&[
+                    "--current",
+                    "draft",
+                    "work-item-plan",
+                    "fixture-item",
+                    "--step",
+                    "draft",
+                    "--status",
+                    "done",
+                ]),
+                serde_json::json!({"currentStepIds": ["draft"], "stepId": "draft", "status": "done"}),
+            ),
+            (
+                strings(&[
+                    "--current",
+                    "draft",
+                    "--session",
+                    "primary",
+                    "--assignment",
+                    "first",
+                    "--current",
+                    "review",
+                    "work-item-plan",
+                    "fixture-item",
+                    "--step",
+                    "draft",
+                    "--session",
+                    "other",
+                    "--assignment",
+                    "second",
+                    "--current",
+                    "publish",
+                ]),
+                serde_json::json!({
+                    "currentStepIds": ["draft", "review", "publish"],
+                    "stepId": "draft", "sessionKeys": ["primary", "other"],
+                    "assignmentIds": ["first", "second"],
+                }),
+            ),
+        ] {
+            let (parsed, ignored) = parse_with_ignored_flags(argv);
+            let Command::WorkItemPlan { edit, .. } = parsed.unwrap() else {
+                panic!("expected a plan edit");
+            };
+            assert_eq!(edit, serde_json::json!({"planPatch": expected}));
+            assert!(ignored.is_empty(), "{ignored:?}");
+        }
     }
 
     #[test]
