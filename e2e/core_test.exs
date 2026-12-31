@@ -9,6 +9,30 @@ defmodule Tightbeam.E2E.CoreTest do
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{ModelSource, Sandbox}
 
+  # Command execution storage as each release lays it out: whether a run must
+  # name an assignment, the witness columns, and each index's key columns with
+  # their sort direction.
+  @execution_indexes %{
+    "command_executions_assignment" => [["assignmentId", 0], ["preparedAt", 1]],
+    "command_executions_holder" => [["holderSessionKey", 0], ["preparedAt", 1]]
+  }
+  @v1_executions %{
+    "assignmentIdNotNull" => 1,
+    "witnessColumns" => [],
+    "indexes" => @execution_indexes
+  }
+  @v2_executions %{
+    "assignmentIdNotNull" => 0,
+    "witnessColumns" => ["witnessMeasurement", "witnessRequest"],
+    "indexes" => @execution_indexes
+  }
+  @legacy_execution "cex_e2e_previous_release"
+  @v1_execution_columns ~w(executionId idempotencyKey holderSessionKey assignmentId turnIntent
+    turnSeq host cwd commandJson commandSha256 cause principal preparedPath claimPath
+    launcherIdentityPath startedPath stdoutPath stderrPath notStartedPath terminalPath state
+    osPid processGroupId preparedAt startedAt finishedAt exitCode signal stdoutBytes
+    stdoutSha256 stderrBytes stderrSha256 lastError)
+
   # The customer's package boots and pairs, and carries none of the
   # publisher's or developers' files: the release-install kit (candidate
   # install, soak and sudo hand-off), the adding-a-harness checklist
@@ -70,6 +94,11 @@ defmodule Tightbeam.E2E.CoreTest do
   # a plan made on the previous release: after the upgrade its step order,
   # statuses, current step and confirmation read back the same, the plan stays
   # editable, and Main's verdict from before the upgrade still confirms a step.
+  # A command execution the previous release finished is carried through its
+  # stop, the upgrade's start and a further restart of the package under test:
+  # it keeps its rowid and every value, both indexes come back on the same
+  # columns, a run may belong to its session alone, and the restart leaves the
+  # rebuilt table in place. Main answers a turn after that restart.
   # J7 covers a restart of the same package.
   test "restart", context do
     previous =
@@ -190,6 +219,18 @@ defmodule Tightbeam.E2E.CoreTest do
              ),
            "the previous release's history has no answered turn: #{inspect(kept)}"
 
+    # A command execution the previous release recorded and finished, bound to
+    # Main and the open work. No packaged command records one yet, so the row
+    # is written into the running previous release's store as its own storage
+    # lays it out: assignmentId required, no witness columns.
+    assert executions_shape(ctx) == @v1_executions,
+           "the previous release does not store command executions as v1: " <>
+             inspect(executions_shape(ctx))
+
+    legacy_execution!(ctx, ctx.main_key, assignment["id"])
+    legacy = executions(ctx)
+    assert [%{"executionId" => @legacy_execution, "state" => "finished"}] = legacy
+
     client = SimClient.disconnect(ctx.client)
 
     sandbox =
@@ -290,6 +331,37 @@ defmodule Tightbeam.E2E.CoreTest do
     assert %{"question" => ^old_question, "conciseAsk" => nil} = listed[old_request_id]
     assert %{"question" => ^new_question, "conciseAsk" => ^new_ask} = listed[new_request_id]
 
+    # The upgrade's start rebuilt the command execution table once: the
+    # previous release's run is unchanged, with no witness request or
+    # measurement, and a run may now belong to its session alone.
+    assert executions(ctx) == legacy, "the upgrade changed the previous release's command run"
+    assert executions_shape(ctx) == @v2_executions
+    assert witness_columns(ctx) == [%{"witnessRequest" => nil, "witnessMeasurement" => nil}]
+    rebuilt = executions_rootpage(ctx)
+
+    # A restart of the package under test keeps the rebuilt table and the run.
+    client = SimClient.disconnect(ctx.client)
+
+    sandbox =
+      case Sandbox.restart(ctx.sandbox) do
+        {:ok, sandbox} -> sandbox
+        {:error, reason} -> flunk("the package under test did not restart: #{inspect(reason)}")
+      end
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    assert_runs!(ctx, new)
+    {:ok, client} = SimClient.reconnect(client)
+    ctx = %{ctx | client: client}
+
+    assert executions(ctx) == legacy, "the restart changed the carried command run"
+    assert executions_shape(ctx) == @v2_executions
+    assert witness_columns(ctx) == [%{"witnessRequest" => nil, "witnessMeasurement" => nil}]
+
+    assert executions_rootpage(ctx) == rebuilt,
+           "the restart rebuilt the command execution table again"
+
+    assert work_item_open?(ctx, item["id"], assignment["id"], owner)
+
     {ctx, after_row} =
       Journeys.turn_completes(
         ctx,
@@ -316,6 +388,102 @@ defmodule Tightbeam.E2E.CoreTest do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0", "J8"])
     assert_rows(ctx, rows)
+  end
+
+  defp legacy_execution!(ctx, holder, assignment) do
+    command = JSON.encode!(["/bin/echo", "carried"])
+    sha = &(:crypto.hash(:sha256, &1) |> Base.encode16(case: :lower))
+    receipts = Path.join([ctx.base_dir, "command-receipts", @legacy_execution])
+    path = &"'#{Path.join(receipts, &1)}'"
+
+    values =
+      ["'#{@legacy_execution}'", "'e2e-previous-release-run'", "'#{holder}'", "'#{assignment}'"] ++
+        ["'e2e-previous-release-turn'", "NULL", "'e2e-host'", "'/'", "'#{command}'"] ++
+        ["'#{sha.(command)}'", "'e2e previous release'", "'e2e'"] ++
+        Enum.map(~w(prepared claim launcher started stdout stderr not-started terminal), path) ++
+        ["'finished'", "4242", "4242", "1", "2", "3", "0", "NULL", "8"] ++
+        ["'#{sha.("carried\n")}'", "0", "'#{sha.("")}'", "NULL"]
+
+    sql =
+      "INSERT INTO command_executions (#{Enum.join(@v1_execution_columns, ", ")}) " <>
+        "VALUES (#{Enum.join(values, ", ")});"
+
+    {out, code} =
+      System.cmd(
+        "sqlite3",
+        ["-cmd", ".timeout 10000", Path.join(ctx.base_dir, "state.db"), sql],
+        stderr_to_stdout: true
+      )
+
+    assert code == 0, out
+  end
+
+  # Every command run with its rowid and the columns the previous release
+  # stores, so a later comparison ignores only the columns added since.
+  defp executions(ctx) do
+    Tightbeam.ClientE2E.Substrate.query(
+      ctx.base_dir,
+      "SELECT rowid AS legacyRowid, #{Enum.join(@v1_execution_columns, ", ")} " <>
+        "FROM command_executions ORDER BY rowid"
+    )
+  end
+
+  defp witness_columns(ctx) do
+    Tightbeam.ClientE2E.Substrate.query(
+      ctx.base_dir,
+      "SELECT witnessRequest, witnessMeasurement FROM command_executions ORDER BY rowid"
+    )
+  end
+
+  defp executions_shape(ctx) do
+    columns =
+      Tightbeam.ClientE2E.Substrate.query(
+        ctx.base_dir,
+        ~s|SELECT name, "notnull" AS nn FROM pragma_table_info('command_executions')|
+      )
+
+    indexes =
+      Tightbeam.ClientE2E.Substrate.query(
+        ctx.base_dir,
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='command_executions' " <>
+          "AND name NOT LIKE 'sqlite_autoindex%' ORDER BY name"
+      )
+      |> Map.new(fn %{"name" => name} ->
+        keys =
+          Tightbeam.ClientE2E.Substrate.query(
+            ctx.base_dir,
+            ~s|SELECT name, "desc" AS d FROM pragma_index_xinfo('#{name}') | <>
+              "WHERE key=1 ORDER BY seqno"
+          )
+
+        {name, Enum.map(keys, &[&1["name"], &1["d"]])}
+      end)
+
+    %{
+      "assignmentIdNotNull" =>
+        Enum.find_value(columns, &(&1["name"] == "assignmentId" && &1["nn"])),
+      "witnessColumns" =>
+        columns |> Enum.map(& &1["name"]) |> Enum.filter(&(&1 =~ ~r/^witness/)) |> Enum.sort(),
+      "indexes" => indexes
+    }
+  end
+
+  # A rebuild gives the table a new root page; an untouched table keeps its own.
+  defp executions_rootpage(ctx) do
+    [%{"rootpage" => page}] =
+      Tightbeam.ClientE2E.Substrate.query(
+        ctx.base_dir,
+        "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='command_executions'"
+      )
+
+    page
+  end
+
+  defp work_item_open?(ctx, item, assignment, owner) do
+    work = cli!(ctx, ["work-item-get", item] ++ owner)
+
+    work["workItem"]["state"] == "open" and
+      Enum.any?(work["assignments"], &(&1["id"] == assignment and &1["state"] == "open"))
   end
 
   # The work item's plan as the paired app reads it.
