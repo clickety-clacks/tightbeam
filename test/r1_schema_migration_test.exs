@@ -89,6 +89,7 @@ defmodule Tightbeam.R1SchemaMigrationTest do
     assert_raise DB.Error, fn -> Schema.ensure_all(db) end
     assert snapshot(db) == before
     assert plan_history_objects(db) == []
+    assert sentinel_launch_objects(db) == []
     refute "activity" in columns(db, "turn_events")
     assert rows(db, "PRAGMA table_info(work_items)") == old_columns
     assert rows(db, "SELECT * FROM work_items") == old_items
@@ -114,6 +115,13 @@ defmodule Tightbeam.R1SchemaMigrationTest do
     assert plan_history_objects(db) == [
              ["index", "work_item_plan_current"],
              ["table", "work_item_plan_history"]
+           ]
+
+    assert sentinel_launch_objects(db) == [
+             ["table", "condition_fact_sentinel_launch"],
+             ["index", "condition_fact_sentinel_launch_by_launch"],
+             ["table", "sentinel_launches"],
+             ["index", "sentinel_launches_open"]
            ]
 
     assert_columns(db)
@@ -252,6 +260,15 @@ defmodule Tightbeam.R1SchemaMigrationTest do
     rows(db, """
     SELECT type,name FROM sqlite_master
     WHERE name IN ('work_item_plan_history','work_item_plan_current') ORDER BY name
+    """)
+  end
+
+  defp sentinel_launch_objects(db) do
+    rows(db, """
+    SELECT type,name FROM sqlite_master
+    WHERE name IN ('sentinel_launches','sentinel_launches_open',
+                   'condition_fact_sentinel_launch','condition_fact_sentinel_launch_by_launch')
+    ORDER BY name
     """)
   end
 
