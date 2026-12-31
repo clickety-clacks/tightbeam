@@ -804,6 +804,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
              :harklight_briefing_multi_binding,
              :decision_request_concise_ask,
              :command_execution_storage,
+             :turn_event_activity,
              :turn_provider
            ] = Enum.map(steps, & &1.name)
 
@@ -1327,6 +1328,16 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
          steps
        ),
        do: {stamp, [column_step(:work_item_close_reason, ["closeReason"]) | steps]}
+
+  defp observe_query(
+         "ALTER TABLE turn_events ADD COLUMN activity TEXT CHECK (activity IS NULL OR " <>
+           "(kind IN ('tool.started','tool.ended') AND json_valid(activity) AND " <>
+           "json_type(activity) = 'object' AND json_type(activity, '$.v') = 'integer'))",
+         [],
+         stamp,
+         steps
+       ),
+       do: {stamp, [column_step(:turn_event_activity, ["activity"]) | steps]}
 
   defp observe_query(
          "ALTER TABLE harness_model_rate_limits RENAME TO harness_model_rate_limits_legacy",
