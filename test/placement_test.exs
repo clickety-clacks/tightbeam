@@ -2465,11 +2465,27 @@ defmodule Tightbeam.PlacementTest do
     assert hooks["hooks"]["PreToolUse"] ==
              get_in(Rails.hook_settings(:codex), ["hooks", "PreToolUse"])
 
-    assert Map.keys(hooks["hooks"]) |> Enum.sort() == ["PreToolUse", "SessionStart"]
+    assert Map.keys(hooks["hooks"]) |> Enum.sort() ==
+             ["PreToolUse", "SessionStart", "UserPromptSubmit"]
+
     assert [%{"hooks" => [handler]}] = hooks["hooks"]["SessionStart"]
     assert handler["type"] == "command"
     assert handler["additionalContextLimit"] == 0
     assert String.starts_with?(handler["command"], "node -e ")
+
+    assert [%{"hooks" => [intent_handler]}] = hooks["hooks"]["UserPromptSubmit"]
+
+    assert Map.keys(intent_handler) |> Enum.sort() == [
+             "additionalContextLimit",
+             "command",
+             "type"
+           ]
+
+    assert intent_handler["type"] == "command"
+    assert intent_handler["additionalContextLimit"] == 0
+    assert String.starts_with?(intent_handler["command"], "node -e ")
+    assert intent_handler["command"] =~ "intent.md"
+    assert intent_handler["command"] =~ "agentIntent(event.cwd || process.cwd())"
   end
 
   test "Cursor delivery keeps the Homes projection outside the execution account home", %{

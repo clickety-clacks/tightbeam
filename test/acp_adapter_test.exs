@@ -1493,6 +1493,16 @@ defmodule Tightbeam.Acp.AdapterTest do
     {adapter, capture_path}
   end
 
+  defp assert_claude_intent_hooks(hooks, cwd) do
+    assert [%{"hooks" => [%{"type" => "command", "command" => command}]}] = hooks["SessionStart"]
+    entry = %{"hooks" => [%{"type" => "command", "command" => command}]}
+    assert hooks == %{"SessionStart" => [entry], "UserPromptSubmit" => [entry]}
+    assert String.starts_with?(command, "node -e ")
+    assert command =~ "intent.md"
+    assert command =~ "agentIntent(#{JSON.encode!(cwd)})"
+    assert command =~ "hookEventName:event.hook_event_name"
+  end
+
   # Booting an adapter spawns `node` and round-trips `initialize`, so how long it takes
   # belongs to the machine, not to us: every fixed assert_receive budget over a boot in
   # this file was a bet on the runner's load, and the 4-core CI runner collected (#83).
@@ -3531,6 +3541,15 @@ defmodule Tightbeam.Acp.AdapterTest do
       created = Enum.find(requests, &(&1["method"] == "session/new"))
       loaded = Enum.find(requests, &(&1["method"] == "session/load"))
 
+      expected =
+        if harness == :claude do
+          hooks = get_in(created, ["meta", "claudeCode", "options", "settings", "hooks"])
+          assert_claude_intent_hooks(hooks, "/tmp")
+          put_in(expected, ["claudeCode", "options", "settings", "hooks"], hooks)
+        else
+          expected
+        end
+
       expected_load =
         if harness == :codex,
           do: Map.put(expected, "developerInstructions", guidance),
@@ -3968,7 +3987,11 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert Enum.at(requests, 3)["sessionId"] == "sess-fork-1"
 
     for request <- requests do
-      assert get_in(request, ["meta", "claudeCode", "options", "settings"]) == %{
+      settings = get_in(request, ["meta", "claudeCode", "options", "settings"])
+      {hooks, settings_without_hooks} = Map.pop(settings, "hooks")
+      assert_claude_intent_hooks(hooks, "/tmp")
+
+      assert settings_without_hooks == %{
                "claudeMdExcludes" => ["/CLAUDE.md", "/.claude/CLAUDE.md", "/CLAUDE.local.md"]
              }
 
