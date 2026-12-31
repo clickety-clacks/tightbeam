@@ -1326,7 +1326,7 @@ defmodule Tightbeam.Harness.Antigravity do
           cwd: cwd,
           hook: Tightbeam.Harness.Intent.antigravity_hook(cwd)
         },
-        target.sh
+        Map.get(target, :sh, &Support.system_cmd_out/1)
       )
 
     snapshot
