@@ -30,6 +30,7 @@ defmodule Tightbeam.E2E.AgentIntentTest do
 
     {ctx, start_row} = turn_with_intent(ctx, "Start the notebook journey.", "initial")
     assert File.read!(path) == @initial <> "\n"
+    if ctx.leg.harness == "codex", do: assert_codex_session_start!(ctx, workdir)
 
     # The new bytes never occur in a chat message or scripted reply. Only a
     # fresh read of the agent-owned file can put them in a model request.
@@ -81,5 +82,37 @@ defmodule Tightbeam.E2E.AgentIntentTest do
             {"TIGHTBEAM_BASE_DIR", ctx.base_dir}])
     assert code == 0, "identity command failed: #{out}"
     JSON.decode!(out)
+  end
+
+  # Check the packaged, projected SessionStart command in isolation: the
+  # UserPromptSubmit hook must not mask literal replacement-token corruption.
+  defp assert_codex_session_start!(ctx, workdir) do
+    handler =
+      Path.wildcard(Path.join(ctx.base_dir, "homes/**/hooks.json"))
+      |> Enum.find_value(fn path ->
+        settings = path |> File.read!() |> JSON.decode!()
+        get_in(settings, ["hooks", "SessionStart", Access.at(0), "hooks", Access.at(0)])
+      end)
+    assert is_map(handler), "no projected Codex SessionStart hook found"
+
+    snapshot =
+      Path.wildcard(Path.join(ctx.base_dir, "codex-context/*"))
+      |> Enum.find(fn path -> Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, Path.basename(path)) end)
+    assert is_binary(snapshot), "no projected Codex identity snapshot found"
+    event = Path.join(ctx.sandbox.tmp, "intent-session-start.json")
+    File.write!(event, JSON.encode!(%{
+      session_id: Path.basename(snapshot), cwd: workdir,
+      hook_event_name: "SessionStart", source: "compact"
+    }))
+    {output, code} = System.cmd("/bin/sh",
+      ["-c", "exec " <> handler["command"] <> " < \"$1\"", "sh", event],
+      cd: workdir,
+      env: [{"TIGHTBEAM_HOME", ctx.base_dir},
+            {"TIGHTBEAM_SESSION_IDENTITY_DIR", Path.dirname(snapshot)}])
+    assert code == 0, "emitted SessionStart command failed: #{output}"
+    text = get_in(JSON.decode!(output), ["hookSpecificOutput", "additionalContext"])
+    assert is_binary(text), "SessionStart did not emit its identity: #{output}"
+    assert text =~ @initial <> "\n", "SessionStart changed literal dollar-bearing Markdown"
+    assert text =~ @heading
   end
 end
