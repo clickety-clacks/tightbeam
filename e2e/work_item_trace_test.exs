@@ -135,11 +135,132 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     check_artifacts(ctx, user, as_other, lead, worker_dir, item, short_item)
     check_scoped_reads(ctx, user, as_other, item)
     check_help(ctx)
+    check_linked_review(ctx, user, lead, worker)
     check_plan(ctx, user, lead, worker, item, first, other)
     # Last: it seeds rows that share the item's and assignment's short ids.
     check_unknown_and_ambiguous_ids(ctx, user, item, first)
 
     assert_rows(ctx, rows)
+  end
+
+  # An agent reports a build ready and a separate session, holding a review
+  # linked to that build, judges one exact commit. Every input is recorded
+  # through the commands agents already use: the linked review card, each
+  # verdict's repository and full commit, who filed it and in what order.
+  # The claimant's own approval and a verdict on another commit cannot stand in
+  # for the reviewer's approval of the reported commit, and a later request for
+  # changes on that commit withdraws the confirmation while the approval stays
+  # in the history. These are the rows the fixed-review matcher reads; the step
+  # shows Reviewed directly once plan evidence declarations and the step
+  # witness readout ship.
+  defp check_linked_review(ctx, user, lead, worker) do
+    person = ctx.sandbox.dir
+    claimant = session_dir(ctx, lead)
+    reviewer = spawn!(ctx, "reviewer", user)
+    reviewer_dir = session_dir(ctx, reviewer)
+    exact = [%{"repo" => "fixture:/widget", "commit" => String.duplicate("c", 40)}]
+    other_commit = [%{"repo" => "fixture:/widget", "commit" => String.duplicate("d", 40)}]
+
+    item = cli!(ctx, person, ["work-item-create", "--title", "Reviewed build"] ++ user)["id"]
+    open = ["assign", "--work-item", item] ++ user
+
+    producer = cli!(ctx, person, open ++ ["--subject", "Build", "--session", worker])["id"]
+    card = fn holder -> ["--subject", "Review", "--session", holder, "--reviews", producer] end
+    review = cli!(ctx, person, open ++ card.(reviewer))
+    claimant_review = cli!(ctx, person, open ++ card.(lead))["id"]
+    assert review["reviewsAssignmentId"] == producer
+    assert review["workItemId"] == item
+    assert review["holderKey"] == reviewer
+    review = review["id"]
+
+    read = fn ->
+      assert {200, %{"item" => value}} = SimClient.get(ctx.client, "/api/work-items/#{item}")
+      hd(value["plan"]["steps"])
+    end
+
+    plan = %{"steps" => [%{"id" => "ready", "title" => "Build ready", "status" => "pending"}]}
+    cli!(ctx, claimant, ["work-item-plan", item, "--plan", JSON.encode!(plan)])
+    cli!(ctx, claimant, ["work-item-plan", item, "--step", "ready", "--assignment", producer])
+
+    note = "Ready at #{hd(exact)["commit"]}"
+    report = ["attest", producer, "--kind", "progress", "--note", note]
+    cli!(ctx, session_dir(ctx, worker), report)
+    cli!(ctx, claimant, ["work-item-plan", item, "--step", "ready", "--status", "done"])
+
+    verdict = fn dir, assignment, kind, refs ->
+      args = ["attest", assignment, "--kind", "verdict", "--verdict", kind, "--note", kind]
+      out = cli!(ctx, dir, args ++ ["--commit-refs", JSON.encode!(refs)])
+      id = out["id"] || get_in(out, ["attest", "id"])
+      assert is_binary(id), inspect(out)
+      id
+    end
+
+    confirm = fn source ->
+      ["work-item-plan", item, "--step", "ready", "--confirm"] ++
+        [JSON.encode!([%{"sourceType" => "attest", "sourceId" => source}])]
+    end
+
+    # Only the holder of the linked review can file its verdict. The claimant
+    # holds a linked review of its own, but its approval cannot confirm the
+    # step it marked done.
+    refused!(ctx, session_dir(ctx, worker), [
+      "attest",
+      review,
+      "--kind",
+      "verdict",
+      "--verdict",
+      "reviewed-clean",
+      "--note",
+      "Self approval",
+      "--commit-refs",
+      JSON.encode!(exact)
+    ])
+
+    self_approval = verdict.(claimant, claimant_review, "reviewed-clean", exact)
+    refused!(ctx, claimant, confirm.(self_approval))
+    assert read.()["confirmations"] == []
+
+    # A request for changes on another commit comes first; the approval of the
+    # reported commit follows it.
+    elsewhere = verdict.(reviewer_dir, review, "changes-requested", other_commit)
+    approval = verdict.(reviewer_dir, review, "reviewed-clean", exact)
+
+    verdicts =
+      cli!(ctx, claimant, ["attests", review])["attests"]
+      |> Enum.filter(&(&1["kind"] == "verdict"))
+
+    assert [
+             %{"id" => ^elsewhere, "verdictKind" => "changes-requested"} = first,
+             %{"id" => ^approval, "verdictKind" => "reviewed-clean"} = second
+           ] = verdicts
+
+    assert first["bySession"] == reviewer and second["bySession"] == reviewer
+    assert Enum.map(first["commitRefs"], &Map.take(&1, ~w(repo commit))) == other_commit
+    assert Enum.map(second["commitRefs"], &Map.take(&1, ~w(repo commit))) == exact
+
+    cli!(ctx, claimant, confirm.(approval))
+    assert [%{"sourceId" => ^approval} = seal] = read.()["confirmations"]
+    assert seal["confirmedBySession"] == reviewer
+
+    # A later request for changes on the same commit withdraws the
+    # confirmation. The agent's report stands and the approval stays readable.
+    withdrawn = verdict.(reviewer_dir, review, "changes-requested", exact)
+    step = read.()
+    assert step["confirmations"] == []
+    assert step["status"] == "done"
+    assert step["assignmentIds"] == [producer]
+
+    timeline = cli!(ctx, person, ["work-item-trace", item] ++ user)["timeline"]
+    judged = for %{"type" => "attest", "assignmentId" => ^review} = e <- timeline, do: e
+
+    assert Enum.map(judged, &{&1["id"], &1["verdict"]}) == [
+             {elsewhere, "changes-requested"},
+             {approval, "reviewed-clean"},
+             {withdrawn, "changes-requested"}
+           ]
+
+    assert Enum.map(Enum.at(judged, 1)["commitRefs"], &Map.take(&1, ~w(repo commit))) == exact
+    assert Enum.any?(timeline, &(&1["type"] == "attest" and &1["assignmentId"] == producer))
   end
 
   # The recorded work becomes an editable plan, visible to the standalone

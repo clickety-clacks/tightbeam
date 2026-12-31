@@ -344,6 +344,7 @@ paths = [
   "lib/tightbeam/artifacts.ex",
   "e2e/work_item_trace_test.exs",
   "lib/tightbeam/work_item_plans.ex",
+  "lib/tightbeam/work_item_plans/**",
   "lib/tightbeam/work_items.ex",
   "lib/tightbeam/work_item_summary.ex",
 ]

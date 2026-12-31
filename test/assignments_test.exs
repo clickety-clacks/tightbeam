@@ -6349,7 +6349,8 @@ defmodule Tightbeam.AssignmentsTest do
 
     assert {:ok, [[wakes_before]]} = DB.query(ctx.db, "SELECT count(*) FROM wakes")
 
-    assert {:ok, %{id: assignment_id, workItemId: assignment_work_item_id, state: "open"} = result} =
+    assert {:ok,
+            %{id: assignment_id, workItemId: assignment_work_item_id, state: "open"} = result} =
              Dispatch.dispatch(ctx.db, ctx.handlers, call)
 
     assert assignment_work_item_id == work_item.id
@@ -7343,6 +7344,199 @@ defmodule Tightbeam.AssignmentsTest do
       |> then(&handle(ctx, "attest", &1))
 
     assert %{code: "assignment_closed"} = handle(ctx, "attest", malformed)
+  end
+
+  describe "fixed review expectations" do
+    alias Tightbeam.WorkItemPlans.FixedReview
+
+    setup ctx do
+      item = create_work_item(ctx, "Widget change")
+      owner = {:user, "carla"}
+      producer = handle(ctx, "assign", assign_call(owner, "Build widget", nil, item.id))
+
+      review = fn holder, work_id ->
+        assign_call(owner, "Review widget", nil, work_id)
+        |> Map.put(:session_key, holder)
+        |> put_in([:params, :reviews_assignment_id], producer.id)
+        |> then(&handle(ctx, "assign", &1))
+      end
+
+      post = fn card, kind, refs ->
+        %{attest: attest} =
+          attest_call({:session, card.holderKey}, card.id, "verdict")
+          |> put_in([:params, :verdict_kind], kind)
+          |> put_in([:params, :commit_refs], refs)
+          |> then(&handle(ctx, "attest", &1))
+
+        attest
+      end
+
+      a = %{"repo" => "github.com/example/widget", "commit" => String.duplicate("a", 40)}
+      b = %{"repo" => "github.com/example/lib", "commit" => String.duplicate("b", 64)}
+
+      entry = %{
+        "v" => 1,
+        "id" => "review",
+        "mode" => "current",
+        "kind" => "review.verdict",
+        "subject" => %{"producerAssignment" => producer.id, "target" => %{"commits" => [a, b]}},
+        "want" => %{"verdict" => "reviewed-clean"}
+      }
+
+      resolve = fn declaration, claimants ->
+        {:ok, result} =
+          DB.transaction(ctx.db, fn txn ->
+            FixedReview.resolve_in_txn(txn, item.id, declaration, claimants)
+          end)
+
+        result
+      end
+
+      {:ok, [normalized]} = FixedReview.normalize([entry])
+
+      %{
+        item: item,
+        producer: producer,
+        review: review,
+        post: post,
+        resolve: resolve,
+        entry: normalized,
+        a: a,
+        b: b,
+        owner: owner
+      }
+    end
+
+    test "only complete, unique, typed subjects can request a review", ctx do
+      entry = ctx.entry
+      refs = ["subject", "target", "commits"]
+      uppercase = Map.update!(ctx.a, "commit", &String.upcase/1)
+      assert {:ok, [^entry]} = FixedReview.normalize([put_in(entry, refs, [uppercase, ctx.b])])
+      assert {:ok, []} = FixedReview.normalize([])
+      assert :error = FixedReview.normalize([entry, entry])
+
+      for invalid <- [
+            Map.put(entry, "state", "satisfied"),
+            Map.put(entry, "mode", "occurrence"),
+            put_in(entry, ["want", "verdict"], "merged"),
+            put_in(entry, refs, []),
+            put_in(entry, refs, [ctx.a, uppercase]),
+            put_in(entry, refs, [%{ctx.a | "commit" => "abc"}])
+          ] do
+        assert :error = FixedReview.normalize([invalid])
+      end
+    end
+
+    test "review selection compares the complete set before choosing the latest verdict", ctx do
+      %{a: a, b: b, entry: entry, post: post, resolve: resolve} = ctx
+      review = ctx.review.("other-session", nil)
+      assert %{"state" => "awaiting"} = resolve.(entry, [])
+
+      post.(ctx.producer, "reviewed-clean", [a, b])
+      post.(ctx.review.("holder", ctx.item.id), "reviewed-clean", [a, b])
+      post.(review, "reviewed-clean", [a])
+      post.(review, "reviewed-clean", [%{a | "repo" => "github.com/example/other"}, b])
+      assert %{"state" => "awaiting"} = resolve.(entry, [])
+
+      %{id: id, ts: at} = post.(review, "reviewed-clean", [b, a])
+      assert %{"state" => "satisfied", "attestId" => ^id, "asOf" => ^at} = resolve.(entry, [])
+
+      assert %{"state" => "awaiting"} = resolve.(entry, ["session:other-session"])
+
+      post.(review, "changes-requested", [%{a | "commit" => String.duplicate("c", 40)}, b])
+      post.(review, "verification-failed", [a, b])
+      assert %{"state" => "satisfied", "attestId" => ^id} = resolve.(entry, [])
+
+      verified = put_in(entry, ["want", "verdict"], "verified")
+      assert %{"state" => "contradicted"} = resolve.(verified, [])
+      post.(review, "verified", [a, b])
+      assert %{"state" => "satisfied"} = resolve.(verified, [])
+
+      sibling = ctx.review.("other-session", ctx.item.id)
+      %{id: negative} = post.(sibling, "changes-requested", [a, b])
+      assert %{"state" => "contradicted", "attestId" => ^negative} = resolve.(entry, [])
+      assert %{"state" => "satisfied"} = resolve.(verified, [])
+    end
+
+    test "the filing session remains the reviewer when the assignment moves", ctx do
+      session(ctx.db, "reviewer", "carla")
+      session(ctx.db, "successor", "carla")
+      card = ctx.review.("reviewer", ctx.item.id)
+      %{id: id} = ctx.post.(card, "reviewed-clean", [ctx.a, ctx.b])
+
+      assert %{"eventId" => _} =
+               ctx.handlers["session-custody-transfer"].(%{
+                 principal: ctx.owner,
+                 params: %{
+                   from_session_key: "reviewer",
+                   to_session_key: "successor",
+                   idempotency_key: "review-handoff"
+                 }
+               })
+
+      assert %{"state" => "satisfied", "attestId" => ^id} =
+               ctx.resolve.(ctx.entry, ["session:successor"])
+
+      assert %{"state" => "awaiting"} = ctx.resolve.(ctx.entry, ["session:reviewer"])
+    end
+
+    test "a claimant cannot displace an independent verdict", ctx do
+      session(ctx.db, "claimant", "carla")
+      reviewer = ctx.review.("other-session", ctx.item.id)
+      claimant = ctx.review.("claimant", ctx.item.id)
+      refs = [ctx.a, ctx.b]
+      %{id: id} = ctx.post.(reviewer, "reviewed-clean", refs)
+
+      for {kind, target} <- [
+            {"reviewed-clean", refs},
+            {"changes-requested", refs},
+            {"changes-requested", nil}
+          ] do
+        ctx.post.(claimant, kind, target)
+
+        assert %{"state" => "satisfied", "attestId" => ^id} =
+                 ctx.resolve.(ctx.entry, ["session:claimant"])
+      end
+    end
+
+    test "retiring the reviewer preserves the filed judgment", ctx do
+      for {holder, actor} <- [{"first", "user:carla"}, {"second", "process:tightbeam"}] do
+        session(ctx.db, holder, "carla")
+        card = ctx.review.(holder, ctx.item.id)
+        %{id: id} = ctx.post.(card, "reviewed-clean", [ctx.a, ctx.b])
+
+        assert {:ok, [%{assignment_id: interrupted}]} =
+                 DB.transaction(ctx.db, fn txn ->
+                   Assignments.interrupt_for_retire_in_txn(txn, holder, "carla", actor)
+                 end)
+
+        assert interrupted == card.id
+        assert %{"state" => "satisfied", "attestId" => ^id} = ctx.resolve.(ctx.entry, [])
+      end
+    end
+
+    test "withdrawal and reopening cannot uncover an older approval", ctx do
+      %{entry: entry, resolve: resolve, post: post} = ctx
+      first = ctx.review.("other-session", ctx.item.id)
+      second = ctx.review.("other-session", ctx.item.id)
+      post.(first, "reviewed-clean", [ctx.a, ctx.b])
+      post.(second, "changes-requested", nil)
+      assert %{"state" => "unknown", "reason" => "incomplete"} = resolve.(entry, [])
+
+      %{id: id} = post.(second, "reviewed-clean", [ctx.a, ctx.b])
+      assert %{"state" => "satisfied", "attestId" => ^id} = resolve.(entry, [])
+
+      assert %{outcome: "revoked"} =
+               handle(ctx, "revoke-assignment", revoke_call(ctx.owner, second.id))
+
+      assert %{"state" => "unknown", "reason" => "withdrawn", "attestId" => ^id} =
+               resolve.(entry, [])
+
+      assert %{state: "open"} =
+               handle(ctx, "reopen-assignment", reopen_call(ctx.owner, second.id, "New review"))
+
+      assert %{"state" => "unknown", "reason" => "withdrawn"} = resolve.(entry, [])
+    end
   end
 
   test "qualifying review verdict follows the latest independent round across terminal state",
