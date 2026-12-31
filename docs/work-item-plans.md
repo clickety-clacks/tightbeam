@@ -110,18 +110,18 @@ bytes `abc`.
 }
 ```
 
-The entry starts in `awaiting`. After declaring it, run
+A new entry or a change to its expected digest starts in `awaiting`. Run
 `tightbeam artifact-content-fetch example-file` with the artifact ID.
 The gateway measures the pinned copy, stored capture or archived file.
-A verification that reads the copy also updates the result. The gateway
-never opens an external pointer or the producer's original path for this check.
+This check never opens an external pointer or the producer's original
+path. Verification preflight for an attest does not update the plan.
 
 A match satisfies the entry. A different digest contradicts a first check
 or makes a previous match stale. A missing copy or tombstone makes the
 result unknown. Losing a shared pin affects every reference to that pin.
 A move that preserves the same bytes keeps the result. A fresh matching
 read restores it. The time is the last observation, so an external edit
-becomes visible when the gateway next reads the file.
+becomes visible on the next authorized fetch.
 
 ## Manual confirmations
 

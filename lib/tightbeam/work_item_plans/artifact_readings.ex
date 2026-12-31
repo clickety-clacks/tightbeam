@@ -11,25 +11,22 @@ defmodule Tightbeam.WorkItemPlans.ArtifactReadings do
 
     :global.trans({{__MODULE__, db, key}, self()}, fn ->
       {result, source, observed} = read.()
+      reading = sample(source, observed, row.content_sha256)
 
-      if observed != :skip do
-        reading = sample(source, observed, row.content_sha256)
+      cond do
+        row[:custody] == "pinned" and (reading.conflict or is_nil(reading.sha256)) ->
+          {:ok, _} = transaction(db, &pin_loss(&1, row.content_sha256, reading))
 
-        cond do
-          row[:custody] == "pinned" and (reading.conflict or is_nil(reading.sha256)) ->
-            {:ok, _} = transaction(db, &pin_loss(&1, row.content_sha256, reading))
+        row.produced_by_assignment_id ->
+          {:ok, _} =
+            transaction(db, fn txn ->
+              if Artifacts.get_in_txn(txn, row.artifact_id) == row do
+                publish(txn, [row], reading)
+              end
+            end)
 
-          row.produced_by_assignment_id ->
-            {:ok, _} =
-              transaction(db, fn txn ->
-                if Artifacts.get_in_txn(txn, row.artifact_id) == row do
-                  publish(txn, [row], reading)
-                end
-              end)
-
-          true ->
-            :ok
-        end
+        true ->
+          :ok
       end
 
       result

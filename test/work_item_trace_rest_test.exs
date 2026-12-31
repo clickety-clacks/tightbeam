@@ -375,6 +375,44 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     assert report["state"] == "awaiting"
     assert [%{"observation" => nil}] = page.()["items"]
 
+    # A verification preflight sees the pin before admission checks the
+    # binding. A refused cross-owner verdict must neither seal nor unseal it.
+    outsider = ctx.other_session.session_key
+
+    unrelated =
+      insert_assignment!(ctx.db, "unrelated",
+        holder: outsider,
+        opener_user: "other",
+        work_item_id: insert_work_item!(ctx.db, "unrelated-work", "other", 103),
+        opened_at: 104
+      )
+
+    refused_verification = fn ->
+      before = read.()
+      history = page.()["items"]
+
+      assert %{code: "invalid_revision_binding"} =
+               handlers["attest"].(%{
+                 verb: "attest",
+                 principal: {:session, outsider},
+                 origin: "agent:#{outsider}",
+                 session_key: outsider,
+                 params: %{
+                   assignment_id: unrelated,
+                   kind: "verdict",
+                   verdict_kind: "verified",
+                   artifact_id: first.artifact_id,
+                   content_sha256: digest
+                 }
+               })
+
+      assert read.()["rowVersion"] == before["rowVersion"]
+      assert witness.() == hd(before["plan"]["steps"])["witness"]
+      assert page.()["items"] == history
+    end
+
+    refused_verification.()
+
     :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "owner", is_admin: false})
     assert fetch.(first).verification_status == "match"
     assert_receive {:firehose_notice, %{"class" => "work_item.updated", "payload" => payload}}
@@ -402,6 +440,7 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     assert witness.() == approved
 
     File.write!(path, "different")
+    refused_verification.()
     mismatch = fetch.(first)
     assert mismatch.code == "artifact_sha_mismatch"
     assert witness.()["state"] == "stale"
