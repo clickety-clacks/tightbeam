@@ -244,7 +244,9 @@ defmodule Tightbeam.SentinelEvidenceTest do
 
     # A later read of the same occurrence keeps the time it was first read.
     reread = %{check_obs(check, "run-1", 1, "success") | "observedAt" => 9_000}
-    assert post!(ctx, @check, second, reread, "reread-key").event.fact_id == original.event.fact_id
+
+    assert post!(ctx, @check, second, reread, "reread-key").event.fact_id ==
+             original.event.fact_id
 
     selection = %{event: @check, scope: SentinelEvidence.selection(check)}
     assert %{observed_at: 1_000} = SentinelEvidence.occurrence(ctx.db, selection, "run-1")
