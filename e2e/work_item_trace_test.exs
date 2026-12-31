@@ -1205,10 +1205,12 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   # stream's exact byte count and SHA-256. The first run belongs to the session
   # alone and only that session can read it. A later run is bound explicitly
   # to an assignment the runner holds and a step on its work item's plan, and
-  # is readable through that assignment's existing visibility. The same key with the same command returns the
-  # existing execution without launching again; a different command under the
-  # key, an unknown step and another session's assignment are refused before
-  # anything launches.
+  # is readable through that assignment's existing visibility; a run with no
+  # --assignment takes the one assignment the runner holds. The same key with
+  # the same command returns the existing execution without launching again,
+  # also after the opener finishes the assignment those runs were bound to. A
+  # different command under a key, an unknown step and another session's
+  # assignment are refused before anything launches.
   defp check_witnessed_commands(ctx, user, as_other, lead) do
     runner = spawn!(ctx, "command runner", user)
     runner_dir = session_dir(ctx, runner)
@@ -1354,6 +1356,59 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert {code, stdout} == {7, ""}, stderr
     assert stderr =~ "execution #{tied} already exists for this key"
     assert launches.() == {:ok, "launch\nlaunch\n"}
+
+    # With no --assignment, the one open assignment the runner holds supplies
+    # accounting.
+    implicit = ["run", "--witness", "--key", "e2e-implicit", "--"] ++ argv
+    {code, stdout, stderr} = witness_run(ctx, runner_dir, implicit)
+    assert {code, stdout} == {7, out}, stderr
+    [_, held] = Regex.run(~r/witnessed execution (\S+); read it with/, stderr)
+    three = "launch\nlaunch\nlaunch\n"
+    assert launches.() == {:ok, three}
+    held_receipt = finished_receipt(ctx, runner_dir, held)
+    assert %{"assignmentId" => ^assignment, "stepId" => nil} = held_receipt
+    assert held_receipt["measured"]["streams"] == expected_streams
+
+    # The accounting changes: the opener finishes the assignment the runs were
+    # bound to. Repeating each original request unchanged under its key still
+    # returns its one execution, as recorded, and runs nothing.
+    cli!(ctx, lead_dir, ["revoke-assignment", assignment, "--reason", "Measured"])
+    refute cli!(ctx, lead_dir, ["assignment-get", assignment])["state"] == "open"
+    recorded = Enum.sort([solo, tied, held])
+    assert executions(ctx, runner) == recorded
+
+    for {request, execution, before} <- [
+          {bound, tied, tied_receipt},
+          {implicit, held, held_receipt}
+        ] do
+      {code, stdout, stderr} = witness_run(ctx, runner_dir, request)
+      assert {code, stdout} == {7, ""}, stderr
+      assert stderr =~ "execution #{execution} already exists for this key"
+      assert stderr =~ "it was not run again"
+      assert receipt(ctx, runner_dir, execution) == before
+    end
+
+    assert launches.() == {:ok, three}
+    assert executions(ctx, runner) == recorded
+
+    # A changed input under either key is still a conflict and runs nothing.
+    for key <- ["e2e-bound", "e2e-implicit"] do
+      changed = ["run", "--witness", "--key", key, "--", "/bin/sh", "-c", script]
+      {code, stdout, _stderr} = witness_run(ctx, runner_dir, changed)
+      assert {code, stdout} == {125, ""}
+    end
+
+    assert launches.() == {:ok, three}
+    assert executions(ctx, runner) == recorded
+  end
+
+  # The runner's witnessed executions, one row per admitted key.
+  defp executions(ctx, runner) do
+    sql =
+      "SELECT executionId FROM command_executions " <>
+        "WHERE holderSessionKey='#{runner}' AND witnessRequest IS NOT NULL"
+
+    ctx.base_dir |> Substrate.query(sql) |> Enum.map(& &1["executionId"]) |> Enum.sort()
   end
 
   # An open assignment held by the lead, not the runner.
