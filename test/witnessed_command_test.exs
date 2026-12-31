@@ -455,6 +455,9 @@ defmodule Tightbeam.WitnessedCommandTest do
     File.chmod!(secret, 0o000)
     on_exit(fn -> File.chmod(secret, 0o600) end)
 
+    assert File.read(secret) == {:error, :eacces},
+           "this fixture needs a runner that file permissions apply to (not root)"
+
     assert {"", 0} = cli(ctx, ["run", "--witness", "--", "true"])
     tree = only_row(ctx).measurement["workingTree"]
 
