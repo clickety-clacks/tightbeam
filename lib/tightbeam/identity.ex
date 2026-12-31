@@ -36,7 +36,7 @@ defmodule Tightbeam.Identity do
   @bundle_setup_path "setup.md"
   @shared_bundle_dirs ~w(guidance skills reminders)
   @sentinel_keys ~w(name command requires events)
-  @sentinel_event_keys ~w(name description details)
+  @sentinel_event_keys ~w(name description details witness)
   @sentinel_event_detail_keys ~w(name description)
   @env_name ~r/^[A-Z_][A-Z0-9_]*$/
   @render_contract "universal-root-render-v1"
@@ -1332,7 +1332,37 @@ defmodule Tightbeam.Identity do
         raise ArgumentError, "event #{event_ref} has duplicate detail #{duplicate}: #{path}"
     end
 
-    %{name: name, qualified: event_ref, description: description, details: details}
+    event = %{name: name, qualified: event_ref, description: description, details: details}
+
+    case Map.fetch(entry, "witness") do
+      :error ->
+        event
+
+      {:ok, witness} ->
+        Map.put(event, :witness, sentinel_event_witness!(witness, event, prefix, path))
+    end
+  end
+
+  # A witness event carries one typed observation; its details are fixed so the
+  # gateway, not a payload search, decides what the observation says.
+  defp sentinel_event_witness!(witness, event, prefix, path) do
+    cond do
+      is_nil(prefix) ->
+        raise ArgumentError,
+              "event #{event.qualified} declares a witness but only a sentinel's events can: #{path}"
+
+      witness not in Tightbeam.SentinelEvidence.witness_types() ->
+        raise ArgumentError,
+              "event #{event.qualified} witness must be one of " <>
+                Enum.join(Tightbeam.SentinelEvidence.witness_types(), ", ") <> ": #{path}"
+
+      Enum.sort(Enum.map(event.details, & &1.name)) != ["scope", "witness"] ->
+        raise ArgumentError,
+              "event #{event.qualified} declares a witness, so its details must be exactly scope and witness: #{path}"
+
+      true ->
+        witness
+    end
   end
 
   defp sentinel_event!(entry, path, prefix),
