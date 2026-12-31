@@ -265,6 +265,62 @@ defmodule Tightbeam.SentinelEvidenceTest do
              post(ctx, @check, second, check_obs(check, "run-1", 1, "failure"), "other-key")
   end
 
+  test "an unreadable pull request head withholds the previous head until a fresh read", ctx do
+    {_launch, credential} = launch!(ctx, "witness/github")
+    pull = %{"repo" => @repo, "pull" => 14}
+    selection = %{event: @head, scope: SentinelEvidence.selection(pull)}
+    post!(ctx, @head, credential, head_obs(pull, "s1", 1, @a, 1_000))
+
+    down = %{"state" => "unavailable", "reason" => "read failed: ReadError"}
+    post!(ctx, @head, credential, observation("github.pull.head/v1", pull, "s2", 2, 2_000, down))
+
+    assert {:unknown, "read-unavailable", %{occurrence: "s1", result: %{"head" => @a}}} =
+             SentinelEvidence.current(ctx.db, selection)
+
+    assert %{code: "invalid"} =
+             post(
+               ctx,
+               @head,
+               credential,
+               observation("github.pull.head/v1", pull, "s3", 3, 3_000, %{
+                 "state" => "unavailable"
+               })
+             )
+
+    post!(ctx, @head, credential, head_obs(pull, "s4", 4, @b, 4_000))
+
+    assert {:ok, %{occurrence: "s4", result: %{"head" => @b}}, _} =
+             SentinelEvidence.current(ctx.db, selection)
+  end
+
+  test "a check correction withdraws only a run in its own proven suite", ctx do
+    {_launch, credential} = launch!(ctx, "witness/github")
+    check = %{"repo" => @repo, "commit" => @b, "app" => "github-actions", "job" => "linux"}
+    selection = %{event: @check, scope: SentinelEvidence.selection(check)}
+    in_suite = fn obs, suite -> put_in(obs, ["result", "suite"], suite) end
+    post!(ctx, @check, credential, check_obs(check, "a-run", 1, "failure"))
+    post!(ctx, @check, credential, in_suite.(check_obs(check, "loose", 2, "failure"), nil))
+
+    for {occurrence, suite, target} <- [
+          {"b-fix", 2, "a-run"},
+          {"nil-fix", nil, "a-run"},
+          {"to-loose", 1, "loose"}
+        ] do
+      correction = %{
+        in_suite.(check_obs(check, occurrence, 3, "success"), suite)
+        | "corrects" => target
+      }
+
+      assert %{code: "invalid"} = post(ctx, @check, credential, correction)
+    end
+
+    assert %{corrected_by: nil} = SentinelEvidence.occurrence(ctx.db, selection, "a-run")
+
+    fix = %{check_obs(check, "a-fix", 4, "success") | "corrects" => "a-run"}
+    post!(ctx, @check, credential, fix)
+    assert %{corrected_by: "a-fix"} = SentinelEvidence.occurrence(ctx.db, selection, "a-run")
+  end
+
   test "a correction withdraws the current answer it names", ctx do
     {_launch, credential} = launch!(ctx, "witness/github")
     pull = %{"repo" => @repo, "pull" => 8}
@@ -350,6 +406,7 @@ defmodule Tightbeam.SentinelEvidenceTest do
       observation("github.check.attempt/v1", check, occurrence, attempt, 1_000, %{
         "attempt" => attempt,
         "status" => "completed",
+        "suite" => 1,
         "conclusion" => conclusion
       })
       | "order" => %{"basis" => "provider", "value" => attempt}
