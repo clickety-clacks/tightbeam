@@ -303,7 +303,11 @@ class Observer:
             except (ReadError, KeyError, TypeError, ValueError, OSError, AttributeError) as error:
                 print(f"github-watch: incomplete observation for {scope}: {error}", file=sys.stderr)
                 failed = True
-        for short, scope in witness_demands(response):
+        witnessing = witness_demands(response)
+        # A selection that leaves demand gets a fresh sample when it returns.
+        for selection in set(self.last_sample) - set(witnessing):
+            del self.last_sample[selection]
+        for short, scope in witnessing:
             try:
                 self.claim()
                 self.witness(short, scope)
@@ -344,6 +348,9 @@ class Observer:
         """Post a current-state sample when it differs from this launch's last one."""
         if self.last_sample.get((short, scope)) == result:
             return
+        # The post may be filed even if its reply is lost; until a reply arrives
+        # nothing is known to be current, so the next reading is posted afresh.
+        self.last_sample.pop((short, scope), None)
         self.sample += 1
         self.witness_post(short, scope, {
             "v": 1, "type": WITNESS[short], "subject": subject_value,
@@ -414,16 +421,18 @@ class Observer:
                 if app == value["app"] and row.get("name") == value["job"] \
                         and row.get("head_sha", value["commit"]) == value["commit"]:
                     runs.append(row)
-        # GitHub gives each rerun a new, larger run ID; that is the attempt order.
-        for attempt, row in enumerate(sorted(runs, key=lambda run: run["id"]), start=1):
+        # The check-run list does not say which attempt a run is, and a later
+        # read can show more or fewer runs, so the attempt stays unknown. Each
+        # run is identified and ordered by its own GitHub ID.
+        for row in sorted(runs, key=lambda run: run["id"]):
             status = row["status"] if row["status"] in ("in_progress", "completed") else "queued"
             when = row.get("completed_at") or row.get("started_at")
             self.witness_post("check.attempt", scope, {
                 "v": 1, "type": WITNESS["check.attempt"], "subject": value,
                 "occurrence": f"{row['id']}/{status}", "observedAt": int(time.time() * 1000),
                 "providerAt": millis(when) if when else None,
-                "order": {"basis": "provider", "value": attempt * 3 + CHECK_STATUS.get(status, 0)},
-                "result": {"attempt": attempt, "status": status,
+                "order": {"basis": "provider", "value": row["id"] * 3 + CHECK_STATUS.get(status, 0)},
+                "result": {"attempt": None, "status": status,
                            "conclusion": row.get("conclusion") if status == "completed" else None},
                 "corrects": None,
             })

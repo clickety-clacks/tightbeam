@@ -100,6 +100,9 @@ class Observer:
             result = {"state": "unavailable", "reason": "read failed: " + type(error).__name__}
         if self.last_sample.get(scope) == result:
             return
+        # The post may be filed even if its reply is lost; until a reply arrives
+        # nothing is known to be current, so the next reading is posted afresh.
+        self.last_sample.pop(scope, None)
         self.sample += 1
         observation = {
             "v": 1, "type": "route.build/v1", "subject": subject,
@@ -125,6 +128,9 @@ class Observer:
                 scopes.update(entry.get("filter", {}).get("scope", []))
             elif entry["kind"] == ROUTE_EVENT:
                 routes.update(entry.get("filter", {}).get("scope", []))
+        # A route that leaves demand gets a fresh sample when it returns.
+        for route in set(self.last_sample) - routes:
+            del self.last_sample[route]
         complete = True
         for scope in sorted(scopes):
             try:

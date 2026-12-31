@@ -183,7 +183,6 @@ defmodule Tightbeam.EnzoWitnessWatchersTest do
       "repos/example/widget/commits/#{@head}/check-runs" => %{
         "check_runs" => [
           run(11, "completed", "success"),
-          run(10, "completed", "failure"),
           run(12, "queued", nil) |> Map.put("name", "macos")
         ]
       }
@@ -194,13 +193,11 @@ defmodule Tightbeam.EnzoWitnessWatchersTest do
     assert {:ok, %{result: %{"head" => @head, "state" => "open", "base" => "refs/heads/main"}}, _} =
              SentinelEvidence.current(ctx.db, head)
 
-    assert %{result: %{"attempt" => 1, "conclusion" => "failure"}} =
-             SentinelEvidence.occurrence(ctx.db, checks, "10/completed")
-
-    assert %{result: %{"attempt" => 2, "conclusion" => "success"}} =
+    # The run list does not prove which attempt a run is; each run keeps its own identity.
+    assert %{result: %{"attempt" => nil, "conclusion" => "success"}, order: %{value: 35}} =
              SentinelEvidence.occurrence(ctx.db, checks, "11/completed")
 
-    assert length(SentinelEvidence.observations(ctx.db, checks)) == 2
+    assert length(SentinelEvidence.observations(ctx.db, checks)) == 1
     assert SentinelEvidence.observations(ctx.db, merge) == []
 
     # A head that cannot be read is reported as such, in order; the previous
@@ -241,8 +238,9 @@ defmodule Tightbeam.EnzoWitnessWatchersTest do
 
     first_check = SentinelEvidence.occurrence(ctx.db, checks, "11/completed")
 
-    # A restarted watcher rereads the same merge and attempts: each stays the
-    # fact first reported, with the time it was first read.
+    # A restarted watcher rereads the same merge and run 11, now listed beside
+    # an earlier run 10: each stays the fact first reported, with the time it
+    # was first read, and run 10 is recorded under its own identity.
     github!(ctx, %{
       merged
       | "repos/example/widget/commits/#{@head}/check-runs" => %{
@@ -262,6 +260,9 @@ defmodule Tightbeam.EnzoWitnessWatchersTest do
 
     assert length(SentinelEvidence.observations(ctx.db, merge)) == 1
     assert length(SentinelEvidence.observations(ctx.db, checks)) == 2
+
+    assert %{result: %{"attempt" => nil, "conclusion" => "failure"}, order: %{value: 32}} =
+             SentinelEvidence.occurrence(ctx.db, checks, "10/completed")
   end
 
   test "build-watch reports a rollback and an unreadable route as distinct readings", ctx do
