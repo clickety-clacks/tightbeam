@@ -220,7 +220,7 @@ defmodule Tightbeam.Harness.CodexIdentity do
           const intent=agentIntent(event.cwd||process.cwd());
           let snapshot=bytes.toString("utf8");
           if(intent) {
-            snapshot=snapshot.replace("\\n</tightbeam-current-identity>","\\n\\n"+intent+"\\n</tightbeam-current-identity>");
+            snapshot=snapshot.replace("\\n</tightbeam-current-identity>",()=>"\\n\\n"+intent+"\\n</tightbeam-current-identity>");
             const content=snapshot.slice(snapshot.indexOf("<tightbeam-current-identity>\\n")+"<tightbeam-current-identity>\\n".length,snapshot.lastIndexOf("\\n</tightbeam-current-identity>"));
             snapshot=snapshot.replace(/^Tightbeam identity snapshot SHA-256: [a-f0-9]+/,"Tightbeam identity snapshot SHA-256: "+crypto.createHash("sha256").update(content).digest("hex"));
           }
