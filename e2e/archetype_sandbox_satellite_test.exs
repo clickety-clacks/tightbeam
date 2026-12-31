@@ -142,21 +142,30 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
       {ctx, rows, satellite, placed}
     end
 
-    # Fail only the workspace preparation command for this fresh agent. SSH,
-    # the gateway, recovery probes, adapter and model server otherwise stay real.
+    # Fail only the workspace preparation command for two fresh agents. A task
+    # crash opens a harness-health incident once two sessions on the same
+    # harness and host report it. SSH, the gateway, adapter and model server
+    # otherwise stay real.
     defp workspace_failure!(ctx, satellite, placed) do
-      agent = spawn!(ctx, "workspace-failure", placed.("open"))
-      workdir = Tightbeam.Placement.host_workdir_path(%{base_dir: satellite.base}, agent)
+      agents =
+        for {name, letter} <- [{"workspace-failure", "W"}, {"workspace-failure-2", "X"}],
+            do: {spawn!(ctx, name, placed.("open")), letter}
+
       ssh = Path.join(satellite.bin, "ssh")
       original = File.read!(ssh)
       armed = Path.join(satellite.dir, "fail-workspace")
       File.write!(armed, "")
 
+      cases =
+        Enum.map_join(agents, "\n", fn {agent, _letter} ->
+          workdir = Tightbeam.Placement.host_workdir_path(%{base_dir: satellite.base}, agent)
+          ~s(  *"mkdir -p #{workdir} &&"*\) if [ -f '#{armed}' ]; then exit 73; fi ;;)
+        end)
+
       File.write!(ssh, """
       #!/bin/sh
       case "$*" in
-        *"mkdir -p #{workdir} &&"*)
-          if [ -f '#{armed}' ]; then exit 73; fi ;;
+      #{cases}
       esac
       #{String.replace_prefix(original, "#!/bin/sh\n", "")}
       """)
@@ -165,20 +174,23 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
         "Tightbeam couldn't prepare the remote workspace on satellite (exit 73). The prompt wasn't sent."
 
       try do
-        wake(ctx, agent, "W")
+        for {agent, letter} <- agents do
+          wake(ctx, agent, letter)
 
-        assert await(fn ->
-                 Enum.any?(Substrate.messages(ctx.base_dir, agent), fn message ->
-                   to_string(message["content"]) =~ explanation
-                 end)
-               end), failure(ctx, "workspace failure explanation missing")
+          assert await(fn ->
+                   Enum.any?(Substrate.messages(ctx.base_dir, agent), fn message ->
+                     to_string(message["content"]) =~ explanation
+                   end)
+                 end), failure(ctx, "workspace failure explanation missing")
 
-        # Read through the public CLI, rather than relying only on live events.
-        transcript =
-          cli!(ctx, ["transcript", "--session", agent, "--no-notices", "--format", "text"])
-        assert transcript =~ explanation
-        assert answers(ctx, agent, "W") == []
-        refute Enum.any?(requests(ctx), &(&1["rule"] == "askW"))
+          # Read through the public CLI, rather than relying only on live events.
+          transcript =
+            cli!(ctx, ["transcript", "--session", agent, "--no-notices", "--format", "text"])
+
+          assert transcript =~ explanation
+          assert answers(ctx, agent, letter) == []
+          refute Enum.any?(requests(ctx), &(&1["rule"] == "ask" <> letter))
+        end
 
         assert [%{"id" => incident}] =
                  Substrate.query(ctx.base_dir, """
@@ -186,22 +198,44 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
                  WHERE host='satellite' AND failureClass='task_crash' AND state='open'
                  """)
 
+        # A normal turn on the same harness and host resolves the incident and
+        # redelivers the failed wakes.
         File.rm!(armed)
-        cli!(ctx, ["harness-health-retry", incident])
-        answered!(ctx, agent, "W")
+        restored = spawn!(ctx, "workspace-restored", placed.("open"))
+        wake(ctx, restored, "Y")
+        answered!(ctx, restored, "Y")
 
-        # Once recovery settles, the original wake has exactly one answer.
-        assert await(fn ->
-                 Substrate.query(ctx.base_dir, """
-                 SELECT seq FROM turns WHERE sessionKey='#{agent}'
-                   AND status IN ('queued','running')
-                 """) == []
-               end), failure(ctx, "workspace recovery did not settle")
-        assert [_] = answers(ctx, agent, "W")
-        assert [_] = Enum.filter(requests(ctx), &(&1["rule"] == "askW"))
+        for {agent, letter} <- agents, do: answered!(ctx, agent, letter)
 
-        assert cli!(ctx, ["transcript", "--session", agent, "--no-notices", "--format", "text"]) =~
-                 explanation
+        assert [%{"state" => "resolved"}] =
+                 Substrate.query(
+                   ctx.base_dir,
+                   "SELECT state FROM harness_health_incidents WHERE id='#{incident}'"
+                 )
+
+        # Once recovery settles, each original wake has exactly one answer.
+        for {agent, letter} <- agents do
+          assert await(fn ->
+                   Substrate.query(ctx.base_dir, """
+                   SELECT seq FROM turns WHERE sessionKey='#{agent}'
+                     AND status IN ('queued','running')
+                   """) == []
+                 end), failure(ctx, "workspace recovery did not settle")
+
+          assert [_] = answers(ctx, agent, letter)
+
+          # The turn's own request: Claude Code also sends side requests without tools.
+          assert [_] =
+                   Enum.filter(
+                     requests(ctx),
+                     &(&1["rule"] == "ask" <> letter and (&1["tools"] || []) != [])
+                   )
+
+          transcript =
+            cli!(ctx, ["transcript", "--session", agent, "--no-notices", "--format", "text"])
+
+          assert transcript =~ explanation
+        end
       after
         File.rm(armed)
         File.write!(ssh, original)
