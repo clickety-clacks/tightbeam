@@ -1,0 +1,309 @@
+defmodule Tightbeam.WitnessedCommandTest do
+  # The real CLI asks a real router to admit the run, the gateway opens the
+  # real supervisor on its launch channel, and the supervisor reports what it
+  # measured. Only harmless synthetic commands run.
+  use Tightbeam.TestCase, async: false
+
+  alias Tightbeam.{Archetypes, DB, Gateway, Model, Org, Roles, Rules}
+  alias Tightbeam.CommandExecutions.{Witness, WitnessLaunch}
+  alias Tightbeam.Wire.Router
+
+  @binary Path.expand("../cli/target/release/tightbeam", __DIR__)
+
+  setup do
+    assert File.exists?(@binary),
+           "build the CLI first: cargo build --release --manifest-path cli/Cargo.toml"
+
+    db = :"witnessed_command_db_#{System.unique_integer([:positive])}"
+    start_supervised!({DB, path: ":memory:", name: db})
+    tasks = start_supervised!({Task.Supervisor, []})
+
+    base_dir =
+      Path.join(System.tmp_dir!(), "tightbeam-witness-#{System.unique_integer([:positive])}")
+
+    workdir = Path.join(base_dir, "work/session/repo")
+    File.mkdir_p!(workdir)
+    on_exit(fn -> File.rm_rf!(base_dir) end)
+
+    :ok = Tightbeam.Schema.ensure_all(db)
+    host = Tightbeam.Placement.local_host_name()
+    register_hosts(db, %{host => %{ssh: nil, base_dir: base_dir, cli_bin: nil}})
+
+    {:ok, _} =
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
+
+    session =
+      Org.create(db, %{
+        session_key: "witness-holder",
+        display_name: "Witness Holder",
+        owner_user_id: "carla",
+        origin: "user:carla",
+        archetype: "default",
+        host: host,
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    Roles.create!(db, "witness-holder", "carla", session.session_key)
+
+    config = %{
+      db: db,
+      base_dir: base_dir,
+      cwd: base_dir,
+      cli_bin: Path.dirname(@binary),
+      default_harness: :claude,
+      default_model: Model.new("fable"),
+      wake_tick_ms: 1_000,
+      witness_launcher: &WitnessLaunch.start(&1, &2, task_supervisor: tasks)
+    }
+
+    Archetypes.load!(base_dir)
+    handlers = Gateway.handlers(config)
+    Rules.load!(base_dir, Map.keys(handlers))
+
+    router =
+      Router.init(
+        db: db,
+        base_dir: base_dir,
+        handlers: handlers,
+        cli_token: "tbc_witness",
+        session_status: fn _ -> nil end
+      )
+
+    bandit =
+      start_supervised!(
+        {Bandit, plug: {Router, router}, port: 0, ip: {127, 0, 0, 1}, startup_log: false}
+      )
+
+    {:ok, {_address, port}} = ThousandIsland.listener_info(bandit)
+
+    File.write!(
+      Path.join(base_dir, "work/session/.tightbeam-session"),
+      JSON.encode!(%{
+        url: "http://127.0.0.1:#{port}",
+        token: session.cli_token,
+        sessionKey: session.session_key
+      })
+    )
+
+    ctx = %{db: db, workdir: workdir}
+    {created, 0} = cli(ctx, ["work-item-create", "--title", "witnessed run"])
+    item = JSON.decode!(created)["id"]
+
+    {assigned, 0} =
+      cli(ctx, [
+        "assign",
+        "--session",
+        "witness-holder",
+        "--subject",
+        "run the checks",
+        "--effect-kind",
+        "evidence",
+        "--work-item",
+        item
+      ])
+
+    Map.put(ctx, :assignment, JSON.decode!(assigned)["id"])
+  end
+
+  test "a supervised run measures argv, directory, exit and both streams", ctx do
+    script =
+      ~s(printf out; printf err >&2; printf x >> runs; [ -z "$1" ] && [ "$2" = b ] && exit 3)
+
+    argv = ["sh", "-c", script, "zero", "", "b"]
+
+    assert {"out", 3} = cli(ctx, ["run", "--witness", "--key", "k1", "--"] ++ argv)
+    row = only_row(ctx)
+
+    assert row.state == "finished"
+    assert row.exit_code == 3 and is_nil(row.signal)
+    assert row.assignment_id == ctx.assignment
+
+    # The CLI and the gateway agree on the canonical digest, and the
+    # supervisor measured the argv the gateway authorized.
+    digest = Witness.argv_sha256(argv)
+
+    assert row.request["argv"] == %{
+             "encoding" => "tightbeam-argv-v1",
+             "count" => 6,
+             "sha256" => digest
+           }
+
+    assert row.measurement["argv"]["sha256"] == digest
+    assert row.measurement["argv"]["count"] == 6
+    assert row.measurement["cwd"] == real(ctx.workdir)
+
+    assert row.measurement["streams"] == %{
+             "stdout" => %{"state" => "complete", "bytes" => 3, "sha256" => sha("out")},
+             "stderr" => %{"state" => "complete", "bytes" => 3, "sha256" => sha("err")}
+           }
+
+    # Raw arguments and output stay out of the record.
+    {:ok, [[stored]]} =
+      DB.query(
+        ctx.db,
+        "SELECT commandJson || witnessRequest || witnessMeasurement FROM command_executions"
+      )
+
+    refute stored =~ "printf"
+
+    # The same key and request returns the same execution without running it.
+    assert {"", 3} = cli(ctx, ["run", "--witness", "--key", "k1", "--"] ++ argv)
+    assert File.read!(Path.join(ctx.workdir, "runs")) == "x"
+    assert [_] = rows(ctx)
+
+    # The same key with a different command is a conflict and runs nothing.
+    assert {"", 125} = cli(ctx, ["run", "--witness", "--key", "k1", "--", "sh", "-c", "exit 0"])
+    assert File.read!(Path.join(ctx.workdir, "runs")) == "x"
+
+    {receipt, 0} = cli(ctx, ["run", "--witness", "--receipt", row.execution_id])
+    receipt = JSON.decode!(receipt)
+    assert receipt["state"] == "finished"
+    assert receipt["measured"]["exitCode"] == 3
+    refute Map.has_key?(receipt["request"], "command")
+  end
+
+  test "a signal, a missing program and a late background stream stay distinct", ctx do
+    assert {"", 143} = cli(ctx, ["run", "--witness", "--", "sh", "-c", "kill -TERM $$"])
+    signaled = only_row(ctx)
+    assert signaled.state == "finished" and signaled.signal == 15 and is_nil(signaled.exit_code)
+
+    assert {"", 125} = cli(ctx, ["run", "--witness", "--", "tightbeam-witness-no-such-program"])
+    assert %{state: "not_started", last_error: "exec failed: " <> _} = newest(ctx)
+
+    # The direct child exits while a background process still holds stdout.
+    # The exit is known at once; the stream completes later on the same row.
+    {_output, 0} =
+      cli(ctx, ["run", "--witness", "--", "sh", "-c", "(sleep 1; printf late) & printf early"])
+
+    late = newest(ctx)
+    assert late.state == "finished" and late.exit_code == 0
+
+    completed =
+      eventually(fn ->
+        row = get(ctx, late.execution_id)
+        row.measurement["streams"]["stdout"]["state"] == "complete" && row
+      end)
+
+    assert completed.measurement["streams"]["stdout"] ==
+             %{"state" => "complete", "bytes" => 9, "sha256" => sha("earlylate")}
+
+    assert completed.finished_at == late.finished_at
+  end
+
+  test "accounting is optional; a bad assignment or step refuses before launch", ctx do
+    assert {"", 125} =
+             cli(ctx, ["run", "--witness", "--assignment", "asg_missing", "--", "true"])
+
+    assert {"", 125} = cli(ctx, ["run", "--witness", "--step", "no-such-step", "--", "true"])
+    assert rows(ctx) == []
+
+    # Holding two open assignments leaves none unambiguous: the run belongs
+    # to the holder session alone, and only that session reads it back.
+    {_, 0} =
+      cli(ctx, [
+        "assign",
+        "--session",
+        "witness-holder",
+        "--subject",
+        "second",
+        "--effect-kind",
+        "evidence"
+      ])
+
+    assert {"", 0} = cli(ctx, ["run", "--witness", "--", "true"])
+    session_only = only_row(ctx)
+    assert session_only.state == "finished" and is_nil(session_only.assignment_id)
+
+    {receipt, 0} = cli(ctx, ["run", "--witness", "--receipt", session_only.execution_id])
+
+    assert %{"assignmentId" => nil, "holderSessionKey" => "witness-holder"} =
+             JSON.decode!(receipt)
+  end
+
+  test "a launch channel lost before a terminal leaves the execution unknown", ctx do
+    {_, 0} = cli(ctx, ["run", "--witness", "--", "true"])
+    row = only_row(ctx)
+
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        "UPDATE command_executions SET state='started', exitCode=NULL, finishedAt=NULL WHERE executionId=?1",
+        [row.execution_id]
+      )
+
+    :ok = Witness.reconcile(ctx.db)
+    unknown = get(ctx, row.execution_id)
+    assert unknown.state == "started_unknown"
+    assert unknown.last_error =~ "launch channel ended"
+    assert is_nil(unknown.exit_code)
+  end
+
+  defp cli(ctx, args) do
+    System.cmd(@binary, args,
+      cd: ctx.workdir,
+      env: [{"TIGHTBEAM_URL", nil}, {"TIGHTBEAM_TOKEN", nil}]
+    )
+  end
+
+  defp rows(ctx) do
+    {:ok, rows} =
+      DB.query(ctx.db, "SELECT executionId FROM command_executions ORDER BY preparedAt, rowid")
+
+    Enum.map(rows, fn [id] -> get(ctx, id) end)
+  end
+
+  defp only_row(ctx) do
+    assert [row] = rows(ctx)
+    row
+  end
+
+  defp newest(ctx), do: List.last(rows(ctx))
+
+  defp get(ctx, id) do
+    {:ok, [[state, exit_code, signal, assignment, finished, error, request, measurement]]} =
+      DB.query(
+        ctx.db,
+        """
+        SELECT state, exitCode, signal, assignmentId, finishedAt, lastError,
+               witnessRequest, witnessMeasurement
+        FROM command_executions WHERE executionId=?1
+        """,
+        [id]
+      )
+
+    %{
+      execution_id: id,
+      state: state,
+      exit_code: exit_code,
+      signal: signal,
+      assignment_id: assignment,
+      finished_at: finished,
+      last_error: error,
+      request: request && JSON.decode!(request),
+      measurement: measurement && JSON.decode!(measurement)
+    }
+  end
+
+  defp eventually(fun, attempts \\ 100) do
+    case fun.() do
+      result when result not in [nil, false] ->
+        result
+
+      _ when attempts > 0 ->
+        Process.sleep(50)
+        eventually(fun, attempts - 1)
+
+      _ ->
+        flunk("condition not reached")
+    end
+  end
+
+  defp real(path) do
+    {resolved, 0} = System.cmd("pwd", ["-P"], cd: path)
+    String.trim(resolved)
+  end
+
+  defp sha(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+end
