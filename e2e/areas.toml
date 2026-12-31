@@ -73,6 +73,7 @@ paths = [
   "lib/tightbeam/harness_health/fence_probe.ex",
   "lib/tightbeam/harness/recovery_probe.ex",
   "e2e/account_recovery_model_test.exs",
+  "e2e/support/fence_probe_fixture.exs",
 ]
 
 [area.keychain-free-recovery]
