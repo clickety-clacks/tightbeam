@@ -11,20 +11,24 @@ defmodule Tightbeam.WorkItemPlans do
   )
   """
 
-  def ensure_schema(db) do
-    case DB.transaction(db, fn txn ->
-           ensure_table(txn, "work_item_plans", @ddl)
-           ensure_table(txn, "work_item_plan_history", History.ddl())
+  def ensure_schema(db), do: install(db, &ensure_table(&1, "work_item_plans", @ddl))
 
-           Txn.q(txn, """
-           CREATE UNIQUE INDEX IF NOT EXISTS work_item_plan_current
-           ON work_item_plan_history(workItemId,stepId,expectationId)
-           WHERE supersededAtVersion IS NULL
-           """)
+  @doc false
+  def ensure_history_schema(db) do
+    install(db, fn txn ->
+      ensure_table(txn, "work_item_plan_history", History.ddl())
 
-           :ok
-         end) do
-      {:ok, :ok} -> :ok
+      Txn.q(txn, """
+      CREATE UNIQUE INDEX IF NOT EXISTS work_item_plan_current
+      ON work_item_plan_history(workItemId,stepId,expectationId)
+      WHERE supersededAtVersion IS NULL
+      """)
+    end)
+  end
+
+  defp install(db, fun) do
+    case DB.transaction(db, fun) do
+      {:ok, _} -> :ok
       {:error, error} -> raise error
     end
   end

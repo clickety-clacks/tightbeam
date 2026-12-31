@@ -88,6 +88,7 @@ defmodule Tightbeam.R1SchemaMigrationTest do
     before = snapshot(db)
     assert_raise DB.Error, fn -> Schema.ensure_all(db) end
     assert snapshot(db) == before
+    assert plan_history_objects(db) == []
     assert rows(db, "PRAGMA table_info(work_items)") == old_columns
     assert rows(db, "SELECT * FROM work_items") == old_items
 
@@ -108,6 +109,12 @@ defmodule Tightbeam.R1SchemaMigrationTest do
     refute "payload" in columns(db, "condition_facts")
     :ok = DB.execute(db, "DROP TRIGGER refuse_r1")
     assert :ok = Schema.ensure_all(db)
+
+    assert plan_history_objects(db) == [
+             ["index", "work_item_plan_current"],
+             ["table", "work_item_plan_history"]
+           ]
+
     assert_columns(db)
     assert ["closeReason"] -- columns(db, "work_items") == []
 
@@ -234,6 +241,13 @@ defmodule Tightbeam.R1SchemaMigrationTest do
   end
 
   defp successor_guard(_name, sql), do: sql
+
+  defp plan_history_objects(db) do
+    rows(db, """
+    SELECT type,name FROM sqlite_master
+    WHERE name IN ('work_item_plan_history','work_item_plan_current') ORDER BY name
+    """)
+  end
 
   defp guards(db),
     do:

@@ -89,6 +89,11 @@ defmodule Tightbeam.WorkItems do
   @doc "Create the work-item schema."
   @spec ensure_schema(DB.server()) :: :ok
   def ensure_schema(db \\ Tightbeam.DB) do
+    with :ok <- ensure_historical_schema(db), do: ensure_plan_history_schema(db)
+  end
+
+  @doc false
+  def ensure_historical_schema(db) do
     with :ok <- DB.execute(db, @ddl),
          :ok <- DB.execute(db, @priority_ddl),
          :ok <- Tightbeam.WorkItemWaits.ensure_schema(db),
@@ -96,6 +101,9 @@ defmodule Tightbeam.WorkItems do
       :ok
     end
   end
+
+  @doc false
+  def ensure_plan_history_schema(db), do: Tightbeam.WorkItemPlans.ensure_history_schema(db)
 
   @doc false
   def ensure_close_reason_schema(db) do
