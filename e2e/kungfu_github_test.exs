@@ -84,6 +84,16 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     refute File.exists?(Path.join(installed, "README.md"))
     refute File.exists?(Path.join(installed, "kungfu/ops-kit/.github"))
 
+    # Explicit reinstalls must restore unchanged files without an intervening
+    # relearn resetting the import baseline.
+    assert_complete_bundle(ctx, "ops-kit", first)
+    assert ok!(ctx, ["unlearn", "ops-kit"])["state"] == "published"
+    learned = ok!(ctx, ["learn", "acme/team-kungfu"])
+    assert learned["state"] == "published"
+    assert_complete_bundle(ctx, "ops-kit", first)
+    assert receipt(ctx, "ops-kit")["source"] == %{"repo" => @repo, "commit" => v1}
+    assert git!(installed, ["status", "--porcelain"]) == ""
+
     # Learning it again changes nothing, even after the repository moved on.
     second = Map.put(first, "guidance/ops-kit-lead.md", "Second guidance.\n")
     v2 = commit!(repo, second, "v2")
@@ -123,6 +133,15 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
              "ref" => "v1",
              "commit" => v1
            }
+
+    # Reinstall a newer ref directly: changed and unchanged imported paths
+    # must both return, including every file in the large skills tree.
+    assert ok!(ctx, ["unlearn", "ops-kit"])["state"] == "published"
+    assert ok!(ctx, ["learn", "acme/team-kungfu@v2"])["state"] == "published"
+    assert_complete_bundle(ctx, "ops-kit", second)
+    assert receipt(ctx, "ops-kit")["source"] == %{"repo" => @repo, "ref" => "v2", "commit" => v2}
+    assert git!(installed, ["status", "--porcelain"]) == ""
+    assert ok!(ctx, ["identity", "relearn", "acme/team-kungfu@v1"])["state"] == "published"
 
     # An update the validator refuses changes nothing, and the next one works.
     broken = Map.delete(bundle("ops-kit", "Broken."), "guidance/ops-kit-lead.md")
@@ -169,6 +188,65 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     assert ok!(ctx, ["identity", "relearn"])["kungfuSources"] == []
     assert ok!(ctx, ["learn", "acme/team-kungfu@v1"])["state"] == "published"
     assert served(ctx, "ops-kit.lead") =~ "First guidance."
+
+    # A genuine add/add collision still requires resolution. Deleting a
+    # different imported file while settling it must not publish an incomplete
+    # bundle or quietly shorten the receipt.
+    assert ok!(ctx, ["unlearn", "ops-kit"])["state"] == "published"
+    organization_guidance = "Organization guidance before installing.\n"
+    File.write!(guidance, organization_guidance)
+    git!(installed, ["add", "-A"])
+    git!(installed, [
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.com",
+      "commit",
+      "-qm",
+      "Organization guidance"
+    ])
+    before = live(ctx)
+    conflicted = ok!(ctx, ["learn", "acme/team-kungfu@v2"])
+    assert conflicted["state"] == "relearn-conflicted"
+    assert conflicted["conflictingPaths"] == ["guidance/ops-kit-lead.md"]
+    # Keep the organization's version when settling the real conflict.
+    File.write!(guidance, organization_guidance)
+    git!(installed, ["add", "--", "guidance/ops-kit-lead.md"])
+    missing = "skills/ops-kit-check/reference/topic-1500.md"
+    git!(installed, ["rm", "--", missing])
+    assert refused(ctx, ["identity", "relearn", "--resolve"]) =~ missing
+    assert live(ctx) == before
+    refute File.exists?(Path.join(installed, "kungfu/ops-kit/installed.toml"))
+    assert git!(installed, ["rev-parse", "--verify", "MERGE_HEAD"]) != ""
+    git!(installed, ["checkout", "MERGE_HEAD", "--", missing])
+    assert ok!(ctx, ["identity", "relearn", "--resolve"])["state"] == "published"
+    assert_complete_bundle(
+      ctx,
+      "ops-kit",
+      Map.put(second, "guidance/ops-kit-lead.md", organization_guidance),
+      ["guidance/ops-kit-lead.md"]
+    )
+
+    resolved_receipt = receipt(ctx, "ops-kit")
+    assert resolved_receipt["source"] == %{"repo" => @repo, "ref" => "v2", "commit" => v2}
+    refute "guidance/ops-kit-lead.md" in resolved_receipt["paths"]
+    assert served(ctx, "ops-kit.lead") =~ String.trim(organization_guidance)
+    assert ok!(ctx, ["unlearn", "ops-kit"])["state"] == "published"
+    assert File.read!(guidance) == organization_guidance
+    for path <- resolved_receipt["paths"], do: refute(File.exists?(Path.join(installed, path)))
+    refute File.exists?(Path.join(installed, "kungfu/ops-kit/installed.toml"))
+
+    # The shipped bundle uses the same reinstall path. Preserve its whole
+    # receipt and compare every owned file, including non-guidance files.
+    shipped = receipt(ctx, "sentinels")
+    shipped_files = Map.new(shipped["paths"], &{&1, File.read!(Path.join(installed, &1))})
+    assert map_size(shipped_files) > 0
+    assert ok!(ctx, ["unlearn", "sentinels"])["state"] == "published"
+    for path <- shipped["paths"], do: refute(File.exists?(Path.join(installed, path)))
+    assert ok!(ctx, ["learn", "sentinels"])["state"] == "published"
+    assert receipt(ctx, "sentinels") == shipped
+    for {path, bytes} <- shipped_files, do: assert(File.read!(Path.join(installed, path)) == bytes)
+    assert git!(installed, ["status", "--porcelain"]) == ""
 
     assert_rows(ctx, rows)
   end
@@ -257,6 +335,27 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
       "README.md" => "# #{name}\n",
       ".github/workflows/ci.yml" => "on: push\n"
     }
+  end
+
+  defp assert_complete_bundle(ctx, name, files, unowned \\ []) do
+    expected =
+      files
+      |> Map.drop(["installed.toml", ".github/workflows/ci.yml"])
+      |> Map.new(fn {path, bytes} ->
+        destination =
+          if path in ["manifest.toml", "README.md", "sentinels/watch"] or
+               String.starts_with?(path, "archetypes/"),
+             do: "kungfu/#{name}/#{path}",
+             else: path
+
+        {destination, bytes}
+      end)
+
+    owned_paths = expected |> Map.drop(unowned) |> Map.keys() |> Enum.sort()
+    assert Enum.sort(receipt(ctx, name)["paths"]) == owned_paths
+    for {path, bytes} <- expected do
+      assert File.read!(Path.join([ctx.base_dir, "identity", path])) == bytes
+    end
   end
 
   defp nest(folder, files),

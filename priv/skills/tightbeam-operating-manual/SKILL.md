@@ -107,6 +107,13 @@ refusals. Relearn/install is not implied by a prose edit.
 
 ## Relearn after an upgrade
 
+Learning a bundle after unlearning it restores its imported paths, from either
+the shipped bundle or its GitHub source. Existing organization files still merge
+with the import. If a `learn: <name>` merge conflicts, `identity relearn --resolve`
+requires every imported path to be present, including paths resolved as deletions.
+A refusal leaves the merge available: restore and stage the missing paths, then
+retry `--resolve`, or use `--abort`.
+
 When the user asks to refresh learned kungfu, read `tightbeam identity --help`
 and `tightbeam identity status`. Explain that one `tightbeam identity relearn`
 imports the installed version of every learned kungfu and merges it with the
