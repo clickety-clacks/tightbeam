@@ -337,12 +337,13 @@ paths = [
 # A work item's history through the packaged CLI, including the decision
 # requests filed on it and their concise asks, with the short ids, session key
 # forms, attest --assignment and artifact-get agents commonly type, and a plan
-# step's fixed review with its scoped witness history
+# step's fixed review and delivered-file digest with its scoped witness history
 # (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/job_trace.ex",
   "lib/tightbeam/escalation.ex",
   "lib/tightbeam/artifacts.ex",
+  "lib/tightbeam/artifact_content.ex",
   "e2e/work_item_trace_test.exs",
   "lib/tightbeam/work_item_plans.ex",
   "lib/tightbeam/work_item_plans/**",
