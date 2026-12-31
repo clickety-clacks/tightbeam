@@ -135,7 +135,8 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     check_artifacts(ctx, user, as_other, lead, worker_dir, item, short_item)
     check_scoped_reads(ctx, user, as_other, item)
     check_help(ctx)
-    check_linked_review(ctx, user, lead, worker)
+    check_linked_review(ctx, user, lead, worker, other)
+    check_restricted_review(ctx, other, as_other)
     check_plan(ctx, user, lead, worker, item, first, other)
     # Last: it seeds rows that share the item's and assignment's short ids.
     check_unknown_and_ambiguous_ids(ctx, user, item, first)
@@ -144,22 +145,22 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   end
 
   # An agent reports a build ready and a separate session, holding a review
-  # linked to that build, judges one exact commit. Every input is recorded
-  # through the commands agents already use: the linked review card, each
-  # verdict's repository and full commit, who filed it and in what order.
-  # The claimant's own approval and a verdict on another commit cannot stand in
-  # for the reviewer's approval of the reported commit, and a later request for
-  # changes on that commit withdraws the confirmation while the approval stays
-  # in the history. These are the rows the fixed-review matcher reads; the step
-  # shows Reviewed directly once plan evidence declarations and the step
-  # witness readout ship.
-  defp check_linked_review(ctx, user, lead, worker) do
+  # linked to that build, judges one exact commit. The step declares that
+  # review in its plan, so the step itself shows whether it is reviewed. Every
+  # input is recorded through the commands agents already use: the linked
+  # review card, each verdict's repository and full commit, who filed it and in
+  # what order. The claimant's own verdicts and a verdict on another commit
+  # cannot stand in for the reviewer's judgment of the reported commit, before
+  # or after the approval, and a later request for changes on that commit
+  # withdraws the approval while the report and the earlier review stay in the
+  # history. The plan, its change notices and the scoped history agree.
+  defp check_linked_review(ctx, user, lead, worker, other) do
     person = ctx.sandbox.dir
     claimant = session_dir(ctx, lead)
     reviewer = spawn!(ctx, "reviewer", user)
     reviewer_dir = session_dir(ctx, reviewer)
-    exact = [%{"repo" => "fixture:/widget", "commit" => String.duplicate("c", 40)}]
-    other_commit = [%{"repo" => "fixture:/widget", "commit" => String.duplicate("d", 40)}]
+    exact = [%{"repo" => "github.com/example/widget", "commit" => String.duplicate("c", 40)}]
+    other_commit = [%{hd(exact) | "commit" => String.duplicate("d", 40)}]
 
     item = cli!(ctx, person, ["work-item-create", "--title", "Reviewed build"] ++ user)["id"]
     open = ["assign", "--work-item", item] ++ user
@@ -178,7 +179,28 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
       hd(value["plan"]["steps"])
     end
 
-    plan = %{"steps" => [%{"id" => "ready", "title" => "Build ready", "status" => "pending"}]}
+    witnesses = fn query ->
+      assert {200, body} = SimClient.get(ctx.client, "/api/work-items/#{item}/witnesses", query)
+      body
+    end
+
+    {:ok, feed} =
+      SimClient.changes(ctx.client, %{"classes" => ["work_item."], "workItemId" => item})
+
+    assert {:ok, _, feed} =
+             SimClient.await(feed, 0, &(&1["type"] == "subscription_ready"), 10_000)
+
+    expects = %{
+      "id" => "review",
+      "v" => 1,
+      "kind" => "review.verdict",
+      "mode" => "current",
+      "subject" => %{"producerAssignment" => producer, "target" => %{"commits" => exact}},
+      "want" => %{"verdict" => "reviewed-clean"}
+    }
+
+    ready = %{"id" => "ready", "title" => "Build ready", "status" => "pending"}
+    plan = %{"steps" => [Map.put(ready, "expects", [expects])]}
     cli!(ctx, claimant, ["work-item-plan", item, "--plan", JSON.encode!(plan)])
     cli!(ctx, claimant, ["work-item-plan", item, "--step", "ready", "--assignment", producer])
 
@@ -186,6 +208,15 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     report = ["attest", producer, "--kind", "progress", "--note", note]
     cli!(ctx, session_dir(ctx, worker), report)
     cli!(ctx, claimant, ["work-item-plan", item, "--step", "ready", "--status", "done"])
+
+    claim = read.()["witness"]
+    assert %{"v" => 1, "state" => "awaiting", "reportedBy" => %{"kind" => "agent"}} = claim
+    assert is_integer(claim["reportedAt"])
+
+    assert [%{"id" => "review", "state" => "awaiting", "mode" => "current"} = result] =
+             claim["results"]
+
+    assert %{"authority" => "review", "access" => "check"} = result
 
     verdict = fn dir, assignment, kind, refs ->
       args = ["attest", assignment, "--kind", "verdict", "--verdict", kind, "--note", kind]
@@ -201,8 +232,8 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     end
 
     # Only the holder of the linked review can file its verdict. The claimant
-    # holds a linked review of its own, but its approval cannot confirm the
-    # step it marked done.
+    # holds a linked review of its own, but its approval cannot review or
+    # confirm the step it marked done.
     refused!(ctx, session_dir(ctx, worker), [
       "attest",
       review,
@@ -219,10 +250,13 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     self_approval = verdict.(claimant, claimant_review, "reviewed-clean", exact)
     refused!(ctx, claimant, confirm.(self_approval))
     assert read.()["confirmations"] == []
+    assert read.()["witness"]["state"] == "awaiting"
 
-    # A request for changes on another commit comes first; the approval of the
-    # reported commit follows it.
+    # A request for changes on another commit comes first and leaves the step
+    # awaiting; the approval of the reported commit follows it.
     elsewhere = verdict.(reviewer_dir, review, "changes-requested", other_commit)
+    assert read.()["witness"]["state"] == "awaiting"
+    assert [%{"state" => "awaiting", "observation" => nil} | _] = witnesses.([])["items"]
     approval = verdict.(reviewer_dir, review, "reviewed-clean", exact)
 
     verdicts =
@@ -238,29 +272,191 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert Enum.map(first["commitRefs"], &Map.take(&1, ~w(repo commit))) == other_commit
     assert Enum.map(second["commitRefs"], &Map.take(&1, ~w(repo commit))) == exact
 
-    cli!(ctx, claimant, confirm.(approval))
-    assert [%{"sourceId" => ^approval} = seal] = read.()["confirmations"]
-    assert seal["confirmedBySession"] == reviewer
+    # The step reads Reviewed on REST and in the change notice. Neither names
+    # the decisive verdict or the commit; the scoped history does.
+    approved = read.()
+    assert approved["status"] == "done"
+    assert approved["witness"]["state"] == "satisfied"
+    assert approved["witness"]["reportedAt"] == claim["reportedAt"]
+    refute JSON.encode!(approved) =~ approval
+    refute JSON.encode!(approved) =~ hd(exact)["commit"]
+    {notice, feed} = witnessed(feed, "satisfied")
+    assert notice == approved["witness"]
 
-    # A later request for changes on the same commit withdraws the
-    # confirmation. The agent's report stands and the approval stays readable.
+    # A manual reference to the approval is kept for inspection, but a declared
+    # step's confirmations read empty, so an older client cannot mistake them
+    # for the review. A full replacement from that client, which omits expects
+    # and echoes the empty list, keeps both the declaration and the reference.
+    cli!(ctx, claimant, confirm.(approval))
+    assert read.()["confirmations"] == []
+    echo = %{"status" => "done", "confirmations" => [], "assignmentIds" => [producer]}
+    legacy = JSON.encode!(%{"steps" => [Map.merge(ready, echo)]})
+    cli!(ctx, claimant, ["work-item-plan", item, "--plan", legacy])
+    assert read.()["witness"] == approved["witness"]
+    shown = cli!(ctx, claimant, ["work-item-get", item])["workItem"]["plan"]["steps"]
+    assert hd(shown) == read.()
+
+    # After the approval, the claimant's own request for changes and the
+    # reviewer's verdict on another commit leave it standing.
+    verdict.(claimant, claimant_review, "changes-requested", exact)
+    verdict.(reviewer_dir, review, "changes-requested", other_commit)
+    assert read.()["witness"] == approved["witness"]
+
+    # A later request for changes on the same commit withdraws the approval.
+    # The agent's report stands and the approval stays readable.
     withdrawn = verdict.(reviewer_dir, review, "changes-requested", exact)
     step = read.()
     assert step["confirmations"] == []
     assert step["status"] == "done"
     assert step["assignmentIds"] == [producer]
+    assert step["witness"]["state"] == "contradicted"
+    assert step["witness"]["reportedAt"] == claim["reportedAt"]
+    {notice, feed} = witnessed(feed, "contradicted")
+    assert notice == step["witness"]
+    SimClient.disconnect(feed)
+
+    # The scoped history: the current result names the withdrawal, its
+    # reviewer, commit and time, the declaration as normalized, and the manual
+    # reference. The approval remains as an earlier, closed result. The body
+    # matches the agreed version 1 shape the Chat reader reads.
+    latest = witnesses.([{"stepId", "ready"}, {"limit", "1"}])
+    assert Enum.sort(Map.keys(latest)) == ~w(items page rowVersion schemaVersion workItemId)
+    assert %{"schemaVersion" => 1, "workItemId" => ^item} = latest
+    assert latest["page"]["hasMoreBefore"] == true
+    assert [current] = latest["items"]
+
+    assert Enum.sort(Map.keys(current)) ==
+             ~w(artifacts atVersion bindingVersion current declaration expectationId) ++
+               ~w(generation incarnation manual observation reason state stepId)
+
+    assert %{"current" => true, "state" => "contradicted", "expectationId" => "review"} = current
+    assert current["atVersion"] == latest["rowVersion"]
+    assert current["declaration"] == Map.put(expects, "access", "visible")
+    manual = [%{"sourceType" => "attest", "sourceId" => approval}]
+    assert current["manual"] == %{"access" => "visible", "items" => manual}
+    assert current["artifacts"] == %{"access" => "visible", "items" => []}
+
+    assert current["observation"] == %{
+             "access" => "visible",
+             "authority" => "review",
+             "attestId" => withdrawn,
+             "assignmentId" => review,
+             "verdict" => "changes-requested",
+             "commits" => exact,
+             "at" => hd(step["witness"]["results"])["asOf"],
+             "by" => %{"kind" => "agent", "relation" => nil, "sessionKey" => reviewer}
+           }
+
+    earlier = page_all(witnesses, [{"stepId", "ready"}])
+    decided = &get_in(&1, ["observation", "attestId"])
+    assert [_ | _] = reviewed = Enum.filter(earlier, &(decided.(&1) == approval))
+
+    for entry <- reviewed do
+      assert %{"current" => false, "state" => "satisfied"} = entry
+      assert entry["observation"]["by"]["sessionKey"] == reviewer
+      assert entry["observation"]["commits"] == exact
+    end
+
+    refute Enum.any?(earlier, &(decided.(&1) in [self_approval, elsewhere]))
+
+    # Someone who cannot read the work item cannot read its history either.
+    assert {404, _} = SimClient.get(other, "/api/work-items/#{item}/witnesses")
 
     timeline = cli!(ctx, person, ["work-item-trace", item] ++ user)["timeline"]
     judged = for %{"type" => "attest", "assignmentId" => ^review} = e <- timeline, do: e
 
-    assert Enum.map(judged, &{&1["id"], &1["verdict"]}) == [
-             {elsewhere, "changes-requested"},
-             {approval, "reviewed-clean"},
-             {withdrawn, "changes-requested"}
-           ]
-
+    assert Enum.map(judged, & &1["id"]) |> Enum.take(2) == [elsewhere, approval]
+    assert List.last(judged)["id"] == withdrawn
     assert Enum.map(Enum.at(judged, 1)["commitRefs"], &Map.take(&1, ~w(repo commit))) == exact
     assert Enum.any?(timeline, &(&1["type"] == "attest" and &1["assignmentId"] == producer))
+  end
+
+  # A person reads their own reviewed step, but the review that decided it was
+  # opened by a process on no work item, so the person may not read it. The
+  # history shows the result and the declaration and withholds the verdict.
+  defp check_restricted_review(ctx, other, as_other) do
+    person = ctx.sandbox.dir
+    builder = spawn!(ctx, "their builder", as_other)
+    checker = spawn!(ctx, "their reviewer", as_other)
+    exact = [%{"repo" => "github.com/example/gadget", "commit" => String.duplicate("e", 40)}]
+    item = cli!(ctx, person, ["work-item-create", "--title", "Their review"] ++ as_other)["id"]
+    assign = ["assign", "--subject", "Build", "--session", builder, "--work-item", item]
+    producer = cli!(ctx, person, assign ++ as_other)["id"]
+    process = ["--as-process", "courier", "--owner", other.user_id]
+    card = ["assign", "--subject", "Review", "--session", checker, "--reviews", producer]
+    card = cli!(ctx, person, card ++ process)
+    assert %{"openedByUser" => nil, "openedBySession" => nil, "workItemId" => nil} = card
+
+    expects = %{
+      "id" => "review",
+      "v" => 1,
+      "kind" => "review.verdict",
+      "mode" => "current",
+      "subject" => %{"producerAssignment" => producer, "target" => %{"commits" => exact}},
+      "want" => %{"verdict" => "reviewed-clean"}
+    }
+
+    step = %{"id" => "ready", "title" => "Built", "status" => "done", "expects" => [expects]}
+    plan = JSON.encode!(%{"steps" => [step]})
+    cli!(ctx, session_dir(ctx, builder), ["work-item-plan", item, "--plan", plan])
+
+    approval =
+      cli!(ctx, session_dir(ctx, checker), [
+        "attest",
+        card["id"],
+        "--kind",
+        "verdict",
+        "--verdict",
+        "reviewed-clean",
+        "--note",
+        "Reviewed",
+        "--commit-refs",
+        JSON.encode!(exact)
+      ])
+
+    approval = approval["id"] || get_in(approval, ["attest", "id"])
+
+    assert {200, %{"item" => mine}} = SimClient.get(other, "/api/work-items/#{item}")
+    assert hd(mine["plan"]["steps"])["witness"]["state"] == "satisfied"
+    refute JSON.encode!(mine) =~ approval
+
+    assert {200, %{"items" => [entry | _]} = page} =
+             SimClient.get(other, "/api/work-items/#{item}/witnesses")
+
+    assert page["rowVersion"] == mine["rowVersion"]
+    assert %{"current" => true, "state" => "satisfied"} = entry
+    assert entry["observation"] == %{"access" => "withheld"}
+    assert entry["declaration"] == Map.put(expects, "access", "visible")
+    assert entry["manual"] == %{"access" => "visible", "items" => []}
+    refute JSON.encode!(page) =~ approval
+  end
+
+  # Waits for the change notice that carries the step's result in this state.
+  defp witnessed(feed, state) do
+    assert {:ok, frame, feed} =
+             SimClient.await(
+               feed,
+               0,
+               fn f ->
+                 steps = get_in(f, ["payload", "plan", "steps"]) || []
+
+                 f["class"] == "work_item.updated" and
+                   Enum.any?(steps, &(get_in(&1, ["witness", "state"]) == state))
+               end,
+               10_000
+             )
+
+    {hd(frame["payload"]["plan"]["steps"])["witness"], feed}
+  end
+
+  # Every history entry for the filters, following page.oldestCursor.
+  defp page_all(witnesses, filters, before \\ nil) do
+    query = if before, do: filters ++ [{"before", before}], else: filters
+    body = witnesses.(query)
+
+    if body["page"]["hasMoreBefore"],
+      do: body["items"] ++ page_all(witnesses, filters, body["page"]["oldestCursor"]),
+      else: body["items"]
   end
 
   # The recorded work becomes an editable plan, visible to the standalone

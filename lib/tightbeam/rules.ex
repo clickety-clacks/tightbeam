@@ -4338,6 +4338,10 @@ defmodule Tightbeam.Rules do
     {value, cache}
   end
 
+  defp compute_fact("work_item.witness_edge", _db, call, cache) do
+    {get_in(call, [:predicate_bindings, "witnessEdge"]), cache}
+  end
+
   defp compute_fact("decision_request.lifecycle_transition", _db, call, cache) do
     {get_in(call, [:predicate_bindings, "decisionRequestTransition"]), cache}
   end

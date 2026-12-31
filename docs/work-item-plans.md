@@ -36,6 +36,59 @@ retain confirmation references. A changed claim drops inherited references and
 cannot reuse evidence predating that change. A new ID starts a new claim. Reporting
 done is separate from independently confirming it.
 
+## Review an exact change
+
+A step can ask for an independent review of the exact change it reports.
+Use `work-item-plan --file` or `--plan` with the producer assignment on the
+same work item and every repository and full commit ID in the change.
+
+```json
+{
+  "steps": [{
+    "id": "ready", "title": "Widget ready", "status": "done",
+    "expects": [{
+      "id": "review", "v": 1, "kind": "review.verdict", "mode": "current",
+      "subject": {
+        "producerAssignment": "example-build",
+        "target": {"commits": [{
+          "repo": "github.com/example/widget",
+          "commit": "0123456789abcdef0123456789abcdef01234567"
+        }]}
+      },
+      "want": {"verdict": "reviewed-clean"}
+    }]
+  }]
+}
+```
+
+Link a separate review assignment to the producer with `--reviews example-build`.
+The reviewer files the verdict on that review assignment, shown here as
+`example-review`. Pass the complete `subject.target.commits` array to
+`--commit-refs`. The gateway compares repository strings exactly, so a local
+checkout path cannot stand in for `github.com/example/widget`.
+
+```sh
+tightbeam attest example-review --kind verdict --verdict reviewed-clean \
+  --commit-refs '[{"repo":"github.com/example/widget","commit":"0123456789abcdef0123456789abcdef01234567"}]'
+```
+
+The gateway uses the latest applicable verdict from a review assignment
+holder, excluding the producer and claim authors. A later verdict with
+`--verdict changes-requested` and the same `--commit-refs` removes approval.
+The other supported pair is `verified` and `verification-failed`. A verdict
+without commit references leaves the result `unknown`. Reviews of different
+revisions leave the result alone. Explicit revocation withdraws a judgment.
+Retiring the reviewer preserves it. None of these events edits the report.
+
+Keep expectation IDs when reordering. An omitted `expects` keeps existing
+terms for that step ID. Supply `[]` to clear them. While a step has expectations,
+read `witness` for its result. All entries must be satisfied. The projected
+`confirmations` is empty, even if the step has manual references. A replacement
+that echoes that empty list keeps those references. Use `--step <id> --confirm '[]'`
+to clear them explicitly.
+
+## Manual confirmations
+
 Attach or replace a step's evidence references with `--confirm` (use `[]` to clear):
 
 ```sh
@@ -62,7 +115,7 @@ Use the existing authenticated agent dispatch API with verb `work-item-update`:
 
 For focused edits use `planPatch` instead of `plan`. It accepts `currentStepId`
 (including null), or `stepId` and any of `title`, `status`, `failureReason`,
-`confirmations`. Replacement accepts null to remove the plan. Plan edits are
+`confirmations`, `expects`, `sessionKeys` and `assignmentIds`. Replacement accepts null to remove the plan. Plan edits are
 separate from body and metadata edits. Provenance fields are read-only. The
 transaction advances the existing work-item row version and publishes the
 existing `work_item.updated` class, including confirmation edits.
@@ -76,6 +129,34 @@ nullable `failureReason`, the same update provenance, and `confirmations`.
 Each confirmation has `sourceType`, `sourceId`, `confirmedAt`,
 `confirmedBySession`, `confirmedByUser`, `confirmedByProcess` and nullable
 `summary`. Times are Unix milliseconds.
+
+On a declared step, `witness` contains `v: 1`, `incarnation`, `state`,
+`reportedAt`, `reportedBy` and `results`. Report time and author may be null
+for earlier reports. Each result gives its ID, generation, binding version,
+mode, authority, state, reason, observation time (`asOf`) and inspection
+access (`check`). States are `awaiting`, `satisfied`, `contradicted`, `stale`
+and `unknown`. A configured `work-item-update` row-commit rule can match
+`work_item.witness_edge` on `gained` or `lost` when step satisfaction changes.
+The gateway records this derived transition as `process:tightbeam` in the
+`work_item_plan` domain. The original report and verdict keep their own authors.
+
+`GET /api/work-items/:id/witnesses` lists current and historical results
+newest first. Filter by `stepId`, `incarnation`, `expectationId`, `generation`
+and `bindingVersion`. While `page.hasMoreBefore`, pass `page.oldestCursor`
+as `before` with the same filters. Compare the response's `rowVersion` with
+the work item. Each entry has a committed `atVersion`, a `current` indicator,
+the five selector fields, state, reason and separately scoped `declaration`,
+`observation`, `manual` and `artifacts` blocks. A restricted or missing source
+gives only `access`. A visible declaration contains the normalized expectation.
+The observation is null until a verdict decides the result. A visible review
+includes `authority`, `attestId`, `assignmentId`, `at`, `by`, `verdict` and
+`commits`. The receipt's `observation.at` is the same verdict time in milliseconds
+as the corresponding summary result's `asOf`. The reviewer's `by.sessionKey`
+identifies who filed the verdict even after assignment custody changes.
+Incomplete evidence can have an empty commit list. Visible
+`manual.items` contains the stored pairs of `sourceType` and `sourceId`.
+These references can outlive a positive confirmation. A fixed review has
+empty `artifacts.items`. Refresh open history after a work-item update or reconnect.
 
 `GET /api/work-items?q=...` searches IDs, title/description words, step titles,
 and linked issue/PR references. `#1745`, `issue 1745` and `PR 1745` match

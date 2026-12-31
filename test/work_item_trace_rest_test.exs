@@ -63,6 +63,236 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     }
   end
 
+  test "an exact review and its withdrawal share a version with the plan and scoped history",
+       ctx do
+    item = insert_work_item!(ctx.db, "widget", "owner", 100)
+    author = ctx.owner_session.session_key
+    reviewer = ctx.other_session.session_key
+    builder = ensure_main_session(ctx.db, "admin")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "owner", is_admin: false})
+    observe_review_edges(ctx, author)
+
+    producer =
+      insert_assignment!(ctx.db, "build",
+        holder: builder.session_key,
+        opener_user: "owner",
+        work_item_id: item,
+        opened_at: 101
+      )
+
+    review = fn id, holder, opener, direct ->
+      insert_assignment!(ctx.db, id,
+        holder: holder,
+        opener_user: opener,
+        reviews_assignment_id: producer,
+        work_item_id: direct,
+        opened_at: 102
+      )
+    end
+
+    card = review.("review", reviewer, "owner", item)
+    hidden = review.("private-review", reviewer, "other", nil)
+    self_review = review.("self-review", author, "owner", item)
+    target = %{"repo" => "github.com/example/widget", "commit" => String.duplicate("a", 40)}
+
+    entry = %{
+      "id" => "review",
+      "v" => 1,
+      "kind" => "review.verdict",
+      "mode" => "current",
+      "subject" => %{"producerAssignment" => producer, "target" => %{"commits" => [target]}},
+      "want" => %{"verdict" => "reviewed-clean"}
+    }
+
+    edit = fn params ->
+      WorkItems.__handle__(ctx.db, "work-item-update", %{
+        verb: "work-item-update",
+        principal: {:session, author},
+        origin: "agent:#{author}",
+        session_key: nil,
+        params: Map.put(params, :work_item_id, item)
+      })
+    end
+
+    post = fn assignment, verdict, ref ->
+      holder = if assignment == self_review, do: author, else: reviewer
+
+      %{attest: attest} =
+        Tightbeam.Assignments.__handle__(ctx.db, "attest", %{
+          verb: "attest",
+          principal: {:session, holder},
+          origin: "agent:#{holder}",
+          session_key: nil,
+          firehose_in_txn: true,
+          firehose_hub: Hub,
+          params: %{
+            assignment_id: assignment,
+            kind: "verdict",
+            verdict_kind: verdict,
+            commit_refs: [ref]
+          }
+        })
+
+      assert_receive {:firehose_notice, %{"class" => "work_item.updated", "payload" => payload}}
+      snapshot = JSON.decode!(get(ctx, "/api/work-items/#{item}").resp_body)["item"]
+      assert payload["rowVersion"] == snapshot["rowVersion"]
+      assert payload["plan"] == snapshot["plan"]
+      refute JSON.encode!(payload["plan"]) =~ attest.id
+      attest.id
+    end
+
+    path = "/api/work-items/#{item}"
+    read = fn -> JSON.decode!(get(ctx, path).resp_body)["item"] end
+    page = fn query -> JSON.decode!(get(ctx, path <> "/witnesses" <> query).resp_body) end
+    step = %{"id" => "ready", "title" => "Change ready", "status" => "done"}
+    assert %{plan: _} = edit.(%{plan: %{"steps" => [step]}})
+    assert %{plan: _} = edit.(%{plan_patch: %{"stepId" => "ready", "expects" => [entry]}})
+    declared = read.()
+    claim = hd(declared["plan"]["steps"])["witness"]
+    assert claim["state"] == "awaiting"
+    assert is_integer(claim["reportedAt"])
+    assert claim["reportedBy"]["kind"] == "agent"
+    post.(self_review, "reviewed-clean", target)
+    wrong = %{target | "commit" => String.duplicate("b", 40)}
+    post.(card, "reviewed-clean", wrong)
+    assert [%{"state" => "awaiting", "observation" => nil}] = page.("")["items"]
+
+    approval = post.(card, "reviewed-clean", target)
+    approved = read.()
+    [shown] = approved["plan"]["steps"]
+    assert shown["witness"]["state"] == "satisfied"
+    refute JSON.encode!(shown) =~ approval
+    refute JSON.encode!(shown) =~ target["commit"]
+
+    manual = [%{"sourceType" => "attest", "sourceId" => approval}]
+    edit.(%{plan_patch: %{"stepId" => "ready", "confirmations" => manual}})
+    confirmed = read.()
+    edit.(%{plan: %{"steps" => [Map.put(step, "confirmations", [])]}})
+    post.(self_review, "changes-requested", target)
+    assert hd(read.()["plan"]["steps"])["witness"] == shown["witness"]
+    post.(card, "changes-requested", wrong)
+    assert hd(read.()["plan"]["steps"])["witness"] == shown["witness"]
+    negative = post.(card, "changes-requested", target)
+    after_review = read.()
+    [shown] = after_review["plan"]["steps"]
+    assert shown["status"] == "done"
+    assert shown["confirmations"] == []
+    assert shown["witness"]["reportedAt"] == claim["reportedAt"]
+    assert shown["witness"]["state"] == "contradicted"
+
+    latest = page.("?stepId=ready&limit=1")
+    assert latest["rowVersion"] == after_review["rowVersion"]
+    assert [current] = latest["items"]
+    assert current["current"] and current["atVersion"] == latest["rowVersion"]
+    assert current["observation"]["attestId"] == negative
+    assert current["observation"]["at"] == hd(shown["witness"]["results"])["asOf"]
+    assert current["observation"]["commits"] == [target]
+
+    assert current["observation"]["by"] == %{
+             "kind" => "agent",
+             "relation" => nil,
+             "sessionKey" => reviewer
+           }
+
+    assert current["manual"]["items"] == manual
+    assert current["declaration"] == Map.put(entry, "access", "visible")
+    assert latest["page"]["hasMoreBefore"]
+    cursor = latest["page"]["oldestCursor"]
+    previous = hd(page.("?stepId=ready&before=#{cursor}")["items"])
+    refute previous["current"]
+    assert previous["observation"]["attestId"] == approval
+    assert get(ctx, path <> "/witnesses?stepId=other&before=#{cursor}").status == 400
+    outside = approved_device(ctx.db, "outside", "Outside", "other")
+    assert get(ctx, path <> "/witnesses", outside.token).status == 404
+    assert get(ctx, path <> "/witnesses", ctx.other_session.cli_token).status == 200
+
+    post.(hidden, "reviewed-clean", target)
+    [restricted] = page.("?limit=1")["items"]
+    assert restricted["state"] == "satisfied"
+    assert restricted["observation"] == %{"access" => "withheld"}
+    assert restricted["atVersion"] == read.()["rowVersion"]
+
+    assert %{outcome: "revoked"} =
+             Tightbeam.Assignments.__handle__(ctx.db, "revoke-assignment", %{
+               verb: "revoke-assignment",
+               principal: {:user, "other"},
+               origin: "user:other",
+               session_key: nil,
+               params: %{assignment_id: hidden, reason: "Withdraw review"}
+             })
+
+    assert [%{"state" => "unknown", "reason" => "withdrawn"}] = page.("?limit=1")["items"]
+    withdrawn = read.()
+    edit.(%{plan_patch: %{"stepId" => "ready", "expects" => []}})
+    retired = read.()
+    [cleared] = retired["plan"]["steps"]
+    refute Map.has_key?(cleared, "witness")
+    assert cleared["confirmations"] == []
+    refute Enum.any?(page.("")["items"], & &1["current"])
+
+    # Plan edits and verdicts share the item version. Each changed result
+    # remains current until the next change, including the final removal.
+    versions = [
+      declared["rowVersion"],
+      approved["rowVersion"],
+      confirmed["rowVersion"],
+      after_review["rowVersion"],
+      restricted["atVersion"],
+      withdrawn["rowVersion"],
+      retired["rowVersion"]
+    ]
+
+    assert versions == Enum.sort(Enum.uniq(versions))
+
+    assert {:ok, intervals} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT atVersion,supersededAtVersion FROM work_item_plan_history
+               WHERE workItemId=?1 ORDER BY atVersion
+               """,
+               [item]
+             )
+
+    assert intervals == Enum.chunk_every(versions, 2, 1, :discard)
+
+    assert {:ok, [["remedy:review-gained", 2], ["remedy:review-lost", 2]]} =
+             DB.query(ctx.db, """
+             SELECT origin,count(*) FROM wakes
+             WHERE origin IN ('remedy:review-gained','remedy:review-lost')
+             GROUP BY origin ORDER BY origin
+             """)
+  end
+
+  defp observe_review_edges(ctx, target) do
+    root = Path.join(ctx.opts[:base_dir], "review-rules")
+    dir = Path.join(root, "identity/rules")
+    File.mkdir_p!(dir)
+
+    for edge <- ~w(gained lost) do
+      File.write!(Path.join(dir, "review-#{edge}.toml"), """
+      [[rule]]
+      name = "review-#{edge}"
+      archetypes = ["*"]
+      verb = "work-item-update"
+      edges = ["row-commit"]
+      effect = "notice"
+      text = "Record a review change"
+      deny_when = [
+        { fact = "work_item.witness_edge", op = "eq", value = "#{edge}" },
+        { fact = "caller.origin_class", op = "eq", value = "process" }
+      ]
+
+      [rule.notice]
+      target_session = "#{target}"
+      prompt = "Review #{edge}"
+      """)
+    end
+
+    Tightbeam.Rules.load!(root, Map.keys(Tightbeam.Gateway.handlers(%{db: ctx.db})))
+    :ok = Tightbeam.Wakes.activate_wait_recognition(ctx.db)
+  end
+
   test "returns canonical R7 rows, transitive assignment membership, direct children and T-C6 bytes",
        ctx do
     parent = insert_work_item!(ctx.db, "wi_trace_parent", "owner", 10_000)

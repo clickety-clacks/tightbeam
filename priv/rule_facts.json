@@ -419,6 +419,19 @@
       "provenance": "computed"
     },
     {
+      "path": "work_item.witness_edge",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "row_commit",
+      "domains": [
+        "work_item_plan"
+      ]
+    },
+    {
       "path": "work_item.is_bug",
       "family": "rule",
       "eventKind": "work_item",

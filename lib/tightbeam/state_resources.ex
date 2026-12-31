@@ -514,9 +514,10 @@ defmodule Tightbeam.StateResources do
     end)
   end
 
-  defp work_item_plan_source_visible?(nil, _ref, _principal), do: false
+  @doc false
+  def work_item_plan_source_visible?(nil, _ref, _principal), do: false
 
-  defp work_item_plan_source_visible?(db, ref, principal) do
+  def work_item_plan_source_visible?(db, ref, principal) do
     {resource, row} =
       case ref["sourceType"] do
         "attest" ->
@@ -529,7 +530,8 @@ defmodule Tightbeam.StateResources do
           {"decision requests", Tightbeam.Escalation.raw_by_id(db, ref["sourceId"])}
       end
 
-    Tightbeam.StateVisibility.core_detail_visible?(db, resource, row, principal)
+    not is_nil(row) and
+      Tightbeam.StateVisibility.core_detail_visible?(db, resource, row, principal)
   end
 
   def query_work_item(db, selection, call) do

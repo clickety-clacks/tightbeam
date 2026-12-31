@@ -79,6 +79,7 @@ defmodule Tightbeam.Assignments do
   @completion_blocking_verdict_kinds ~w(blocked waiting)
   @completion_state_verdict_kinds @completion_blocking_verdict_kinds ++ ["cleared"]
   @review_conclusion_verdict_kinds ~w(reviewed-clean changes-requested)
+  @plan_verdicts @review_conclusion_verdict_kinds ++ ~w(verified verification-failed)
   @release_fact_match_predicate "releaseFactKind=?1 AND releaseFactScope=?2 AND releaseFactPrincipalRef IN (?3, ?4)"
 
   defmodule TransitionRace do
@@ -2131,7 +2132,15 @@ defmodule Tightbeam.Assignments do
                   Tightbeam.Firehose.Publisher.maybe_observed_accepted_in_txn(txn, call)
 
                 not Map.has_key?(result, :code) ->
-                  WorkItemSummary.publish_assignment_change_in_txn(txn, assignment_id, call)
+                  case result do
+                    %{assignment: card, attest: %{kind: "verdict", verdictKind: verdict}}
+                    when verdict in @plan_verdicts ->
+                      WorkItemSummary.publish_review_in_txn(txn, card, call)
+
+                    _ ->
+                      WorkItemSummary.publish_assignment_change_in_txn(txn, assignment_id, call)
+                  end
+
                   Tightbeam.Firehose.Publisher.maybe_accepted_in_txn(txn, call, public_result)
 
                 true ->
@@ -2196,7 +2205,7 @@ defmodule Tightbeam.Assignments do
 
             if is_map(result) and not Map.has_key?(result, :code) and
                  not Map.get(result, :revocation_replayed, false) do
-              WorkItemSummary.publish_assignment_change_in_txn(txn, assignment_id, call)
+              WorkItemSummary.publish_review_in_txn(txn, result, call)
               Tightbeam.Firehose.Publisher.maybe_accepted_in_txn(txn, call, result)
             end
 

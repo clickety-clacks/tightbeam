@@ -1559,7 +1559,9 @@ COMMANDS:
       iceboxed items do not receive a card.
   work-item-plan <workItemId> --plan '<plan-or-null>' | --file <path>
     Replace the ordered plan. Steps have stable id, title, status (pending/done/failed),
-    optional failureReason, confirmations, sessionKeys and assignmentIds.
+    optional failureReason, confirmations, expects, sessionKeys and assignmentIds.
+    A step's expects array can request a linked review.verdict on a fixed commit set.
+    Omit expects to keep it or supply [] to clear it. Read the result in step.witness.
     currentStepIds is the ordered active list (always present on non-null readback).
     Legacy currentStepId writes remain supported; reads return the first active id or null.
     Explicit currentStepIds takes precedence over currentStepId when both are supplied.

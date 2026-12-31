@@ -3,7 +3,7 @@ defmodule Tightbeam.WorkItemSummary do
 
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.{Hub, Publisher}
-  alias Tightbeam.{ConditionFacts, DB, StateResources, WorkItems}
+  alias Tightbeam.{Assignments, ConditionFacts, DB, StateResources, WorkItemPlans, WorkItems}
 
   @doc false
   def attach(db, row), do: db |> attach_many([row]) |> hd()
@@ -173,10 +173,47 @@ defmodule Tightbeam.WorkItemSummary do
   end
 
   @doc false
+  def publish_review_in_txn(txn, %{reviewsAssignmentId: nil} = card, call),
+    do: publish_change_in_txn(txn, card.workItemId, call)
+
+  def publish_review_in_txn(txn, card, call) do
+    producer = card.reviewsAssignmentId
+    id = card.workItemId || Assignments.resolved_work_item_id_in_txn(txn, producer)
+    if card.workItemId, do: WorkItems.touch_version_in_txn(txn, id)
+    publish_review_change(txn, id, [producer], not is_nil(card.workItemId), call)
+  end
+
+  # The producer's holder is part of independence. Evaluate after the custody
+  # event has recorded the former holder, once per item even on a bulk move.
+  def publish_custody_changes_in_txn(txn, selected, call) do
+    by_item =
+      selected.holders
+      |> Enum.group_by(&Assignments.resolved_work_item_id_in_txn(txn, &1))
+      |> Map.delete(nil)
+
+    Enum.each(Enum.uniq(selected.work_items ++ Map.keys(by_item)), fn id ->
+      publish_review_change(txn, id, Map.get(by_item, id, []), id in selected.work_items, call)
+    end)
+  end
+
+  defp publish_review_change(_txn, nil, _, _, _), do: :ok
+
+  defp publish_review_change(txn, id, producers, versioned?, call) do
+    version = if versioned?, do: :reuse, else: :advance
+    changed = producers != [] && WorkItemPlans.refresh_in_txn(txn, id, producers, version)
+    if versioned? || changed, do: publish_projection(txn, id, call)
+  end
+
+  @doc false
   def publish_change_in_txn(%Txn{} = txn, work_item_id, call)
       when is_binary(work_item_id) do
     WorkItems.touch_version_in_txn(txn, work_item_id)
+    publish_projection(txn, work_item_id, call)
+  end
 
+  def publish_change_in_txn(%Txn{}, nil, _call), do: :ok
+
+  defp publish_projection(txn, work_item_id, call) do
     if publish_notice?(call) do
       case StateResources.query_work_item(txn, work_item_id, call) do
         nil ->
@@ -195,8 +232,6 @@ defmodule Tightbeam.WorkItemSummary do
       :ok
     end
   end
-
-  def publish_change_in_txn(%Txn{}, nil, _call), do: :ok
 
   defp publish_notice?(call),
     do:

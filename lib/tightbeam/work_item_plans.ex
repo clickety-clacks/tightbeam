@@ -2,7 +2,7 @@ defmodule Tightbeam.WorkItemPlans do
   @moduledoc "Optional, ordered work plans and independently resolved confirmation sources."
   alias Tightbeam.{DB, WorkItems}
   alias Tightbeam.DB.Txn
-  alias Tightbeam.WorkItemPlans.History
+  alias Tightbeam.WorkItemPlans.{FixedReview, History, Witness}
 
   @ddl """
   CREATE TABLE work_item_plans (
@@ -52,23 +52,76 @@ defmodule Tightbeam.WorkItemPlans do
 
   def update_in_txn(txn, item, params) do
     with :ok <- isolated_edit(params),
-         {:ok, document} <- edit(txn, item.id, load(txn, item.id), params) do
-      previous = load(txn, item.id)
-
+         previous = load(txn, item.id),
+         {:ok, document} <- edit(txn, item.id, previous, params) do
       if document == previous do
         {:updated, item, false}
       else
-        Txn.q(
-          txn,
-          "INSERT INTO work_item_plans(workItemId,document) VALUES (?1,?2) ON CONFLICT(workItemId) DO UPDATE SET document=excluded.document",
-          [item.id, JSON.encode!(document)]
-        )
-
         WorkItems.touch_version_in_txn(txn, item.id)
+        save_in_txn(txn, item.id, previous, document)
         {:plan_updated, true}
       end
     end
   end
+
+  defp save_in_txn(txn, id, previous, document) do
+    Txn.q(
+      txn,
+      "INSERT INTO work_item_plans(workItemId,document) VALUES (?1,?2) ON CONFLICT(workItemId) DO UPDATE SET document=excluded.document",
+      [id, JSON.encode!(document)]
+    )
+
+    History.record_in_txn(txn, id, previous, document)
+  end
+
+  # The work item is already indexed by the linked producer. Resolve only
+  # declarations naming the changed producers and preserve all edit metadata.
+  def refresh_in_txn(txn, id, producers, version) do
+    previous = load(txn, id)
+
+    if previous do
+      document =
+        Map.update!(previous, "steps", fn steps ->
+          Enum.map(steps, &refresh_step(txn, id, &1, producers))
+        end)
+
+      if document != previous do
+        if version == :advance, do: WorkItems.touch_version_in_txn(txn, id)
+        save_in_txn(txn, id, previous, document)
+        true
+      end
+    end
+  end
+
+  defp refresh_step(txn, id, %{"witness" => witness} = step, producers) do
+    results = Map.new(witness["results"], &{&1["id"], &1})
+
+    refreshed =
+      Witness.reconcile(witness, entries(witness), fn entry ->
+        if entry["subject"]["producerAssignment"] in producers do
+          resolve_review(txn, id, entry, step["claimActors"])
+        else
+          results[entry["id"]]
+        end
+      end)
+
+    Map.put(step, "witness", refreshed)
+  end
+
+  defp refresh_step(_, _, step, _), do: step
+
+  defp resolve_review(txn, id, entry, actors) do
+    case FixedReview.resolve_in_txn(txn, id, entry, actors) do
+      :unrelated_producer ->
+        %{"state" => "unknown", "reason" => "unavailable", "asOf" => nil, "attestId" => nil}
+
+      result ->
+        result
+    end
+  end
+
+  defp entries(nil), do: []
+  defp entries(witness), do: Enum.map(witness["results"], & &1["declaration"])
 
   defp isolated_edit(params) do
     if (Map.has_key?(params, :plan) and Map.has_key?(params, :plan_patch)) or
@@ -90,7 +143,7 @@ defmodule Tightbeam.WorkItemPlans do
     with :ok <-
            keys(
              patch,
-             ~w(currentStepId currentStepIds stepId title status failureReason confirmations sessionKeys assignmentIds)
+             ~w(currentStepId currentStepIds stepId title status failureReason confirmations sessionKeys assignmentIds expects)
            ),
          true <- Enum.any?(~w(currentStepId currentStepIds stepId), &Map.has_key?(patch, &1)),
          true <-
@@ -105,6 +158,11 @@ defmodule Tightbeam.WorkItemPlans do
 
           if step["id"] == patch["stepId"] do
             input = Map.merge(input, Map.drop(patch, ~w(currentStepId currentStepIds stepId)))
+
+            input =
+              if patch["confirmations"] == [],
+                do: Map.put(input, :clear_manual, true),
+                else: input
 
             if Map.has_key?(patch, "status") and patch["status"] != "failed" and
                  not Map.has_key?(patch, "failureReason"),
@@ -187,7 +245,10 @@ defmodule Tightbeam.WorkItemPlans do
     reason = input["failureReason"]
 
     with :ok <-
-           keys(input, ~w(id title status failureReason confirmations sessionKeys assignmentIds)),
+           keys(input, [
+             :clear_manual
+             | ~w(id title status failureReason confirmations sessionKeys assignmentIds expects)
+           ]),
          true <- text?(input["title"]) and status in ~w(pending done failed),
          true <- is_nil(reason) or (status == "failed" and is_binary(reason)),
          true <- Enum.all?(~w(sessionKeys assignmentIds), &valid_links?(input, &1)) do
@@ -207,18 +268,15 @@ defmodule Tightbeam.WorkItemPlans do
           do: retained["claimSince"],
           else: if(old, do: System.system_time(:millisecond), else: 0)
 
-      inherited = (retained && retained["confirmations"]) || []
+      with {:ok, declarations} <- declarations(txn, item_id, old, input),
+           {:ok, refs} <- manual_refs(txn, item_id, retained, input, actors, since, declarations) do
+        witness =
+          Witness.reconcile(
+            old["witness"],
+            declarations,
+            &resolve_review(txn, item_id, &1, actors)
+          )
 
-      inherited =
-        Enum.filter(inherited, fn ref ->
-          source = resolve(txn, item_id, ref)
-          source && source_actor(source) not in actors && source["confirmedAt"] >= since
-        end)
-
-      refs = Map.get(input, "confirmations", inherited)
-
-      with true <- is_list(refs),
-           {:ok, refs} <- references(txn, item_id, refs, actors, since) do
         candidate =
           Map.merge(Map.take(input, ~w(id title sessionKeys assignmentIds)), %{
             "status" => status,
@@ -227,6 +285,8 @@ defmodule Tightbeam.WorkItemPlans do
             "claimActors" => actors,
             "claimSince" => since
           })
+          |> report(old, report_changed, principal)
+          |> then(fn step -> if witness, do: Map.put(step, "witness", witness), else: step end)
 
         if old && Map.drop(old, ~w(updatedAt updatedBySession updatedByUser)) == candidate,
           do: {:ok, old},
@@ -241,6 +301,63 @@ defmodule Tightbeam.WorkItemPlans do
           "step requires id, title, pending/done/failed status and an optional failureReason on failed steps; sessionKeys/assignmentIds are lists of nonblank strings"
         )
     end
+  end
+
+  defp declarations(txn, id, _old, %{"expects" => values}) do
+    with {:ok, entries} <- FixedReview.normalize(values),
+         true <-
+           Enum.all?(entries, fn entry ->
+             producer = entry["subject"]["producerAssignment"]
+             Tightbeam.Assignments.resolved_work_item_id_in_txn(txn, producer) == id
+           end) do
+      {:ok, entries}
+    else
+      _ ->
+        invalid("expects requires fixed review.verdict entries for producers on this work item")
+    end
+  end
+
+  defp declarations(_, _, old, _), do: {:ok, entries(old["witness"])}
+
+  # A legacy full replacement echoes [] from a declared step. Only an
+  # explicit confirmations patch clears the hidden manual references.
+  defp manual_refs(txn, id, retained, input, actors, since, declarations) do
+    inherited = retained["confirmations"] || []
+    supplied = input["confirmations"]
+
+    cond do
+      input[:clear_manual] ->
+        {:ok, []}
+
+      retained["witness"] && (supplied == [] or not Map.has_key?(input, "confirmations")) ->
+        {:ok, inherited}
+
+      Map.has_key?(input, "confirmations") and is_list(supplied) ->
+        references(txn, id, supplied, actors, since)
+
+      Map.has_key?(input, "confirmations") ->
+        invalid(confirmation_help())
+
+      declarations != [] ->
+        {:ok, inherited}
+
+      true ->
+        refs =
+          Enum.filter(inherited, fn ref ->
+            source = resolve(txn, id, ref)
+            source && source_actor(source) not in actors && source["confirmedAt"] >= since
+          end)
+
+        {:ok, refs}
+    end
+  end
+
+  defp report(step, old, false, _principal), do: Map.merge(step, Map.take(old, ["report"]))
+
+  defp report(step, _old, true, {kind, _}) do
+    author = %{session: "agent", user: "human", process: "process"}[kind]
+    by = if author, do: %{"kind" => author, "relation" => nil}
+    Map.put(step, "report", %{"at" => System.system_time(:millisecond), "by" => by})
   end
 
   defp references(txn, item_id, refs, actors, since) do
@@ -325,22 +442,33 @@ defmodule Tightbeam.WorkItemPlans do
   defp project(db, id, plan) do
     Map.update!(normalize_active(plan), "steps", fn steps ->
       Enum.map(steps, fn step ->
-        confirmations =
-          Enum.flat_map(step["confirmations"], fn ref ->
-            case resolve(db, id, ref) do
-              nil ->
-                []
+        public = Map.drop(step, ~w(claimActors claimSince report witness))
 
-              source ->
-                if source_actor(source) in step["claimActors"] or
-                     source["confirmedAt"] < step["claimSince"],
-                   do: [],
-                   else: [Map.merge(ref, source)]
-            end
-          end)
+        if witness = step["witness"] do
+          report = step["report"]
 
-        step |> Map.drop(~w(claimActors claimSince)) |> Map.put("confirmations", confirmations)
+          public
+          |> Map.put("confirmations", [])
+          |> Map.put("witness", Witness.summary(witness, report["at"], report["by"]))
+        else
+          Map.put(public, "confirmations", project_confirmations(db, id, step))
+        end
       end)
+    end)
+  end
+
+  defp project_confirmations(db, id, step) do
+    Enum.flat_map(step["confirmations"], fn ref ->
+      case resolve(db, id, ref) do
+        nil ->
+          []
+
+        source ->
+          if source_actor(source) in step["claimActors"] or
+               source["confirmedAt"] < step["claimSince"],
+             do: [],
+             else: [Map.merge(ref, source)]
+      end
     end)
   end
 

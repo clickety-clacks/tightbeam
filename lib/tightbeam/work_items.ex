@@ -282,8 +282,13 @@ defmodule Tightbeam.WorkItems do
   defp update_result(db, call) do
     with :ok <- ensure_body_schema_for_use(db),
          :ok <- principal_allowed(call.principal) do
+      write =
+        if Tightbeam.WorkItemPlans.editing?(call.params),
+          do: &transaction_with_row_commits/2,
+          else: &transaction/2
+
       result =
-        transaction(db, fn txn ->
+        write.(db, fn txn ->
           result =
             update_in_txn(
               txn,
@@ -866,7 +871,13 @@ defmodule Tightbeam.WorkItems do
       %{state: "open", deliveryOwnerSessionKey: ^source} = item ->
         {_item, _result, changed?} = write_delivery_owner_in_txn(txn, item, target, event)
 
-        if changed?, do: observe_delivery_owner_edit_in_txn(txn, item_id, event)
+        if changed? do
+          observe_delivery_owner_edit_in_txn(txn, item_id, event)
+          # The custody event includes the resulting version. Its final
+          # projection follows the event so it can see the former holder.
+          touch_version_in_txn(txn, item_id)
+        end
+
         :ok
 
       _ ->

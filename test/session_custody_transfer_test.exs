@@ -338,6 +338,75 @@ defmodule Tightbeam.SessionCustodyTransferTest do
     assert JSON.decode!(encoded)["after"]["workItems"] == result["after"]["workItems"]
   end
 
+  test "a reviewer taking custody of the build loses independence at the transfer version", ctx do
+    {:ok, _} =
+      DB.query(ctx.db, """
+      INSERT INTO work_items
+        (id,title,ownerUserId,state,deliveryOwnerSessionKey,createdBySession,createdAt)
+      VALUES ('widget','Widget','owner','open','old','old',1)
+      """)
+
+    {:ok, _} =
+      DB.query(ctx.db, """
+      INSERT INTO assignments
+        (id,subject,holderKey,openedBySession,openedAt,state,workItemId,reviewsAssignmentId)
+      VALUES ('build','Build','old','holder',1,'open','widget',NULL),
+             ('review','Review','successor','holder',2,'open','widget','build')
+      """)
+
+    ref = %{"repo" => "github.com/example/widget", "commit" => String.duplicate("c", 40)}
+
+    assert %{attest: _} =
+             Tightbeam.Assignments.__handle__(ctx.db, "attest", %{
+               verb: "attest",
+               origin: "agent:successor",
+               principal: {:session, "successor"},
+               session_key: nil,
+               params: %{
+                 assignment_id: "review",
+                 kind: "verdict",
+                 verdict_kind: "reviewed-clean",
+                 commit_refs: [ref]
+               }
+             })
+
+    entry = %{
+      "id" => "approval",
+      "kind" => "review.verdict",
+      "mode" => "current",
+      "v" => 1,
+      "subject" => %{"producerAssignment" => "build", "target" => %{"commits" => [ref]}},
+      "want" => %{"verdict" => "reviewed-clean"}
+    }
+
+    step = %{"id" => "ready", "title" => "Ready", "status" => "done", "expects" => [entry]}
+
+    assert %{plan: %{"steps" => [%{"witness" => %{"state" => "satisfied"}}]}} =
+             Tightbeam.WorkItems.__handle__(ctx.db, "work-item-update", %{
+               verb: "work-item-update",
+               origin: "agent:holder",
+               principal: {:session, "holder"},
+               session_key: nil,
+               params: %{work_item_id: "widget", plan: %{"steps" => [step]}}
+             })
+
+    call = %{
+      principal: {:user, "owner"},
+      params: %{from_session_key: "old", to_session_key: "successor", idempotency_key: "join"}
+    }
+
+    result = transfer(ctx.db, call)
+    assert [%{"id" => "widget", "rowVersion" => version}] = result["after"]["workItems"]
+    assert transfer(ctx.db, call) == result
+
+    assert [[^version, ^version, "awaiting"]] =
+             rows(ctx.db, """
+             SELECT v.rowVersion,h.atVersion,json_extract(h.document,'$.state')
+             FROM work_item_plan_history h JOIN work_item_versions v USING (workItemId)
+             WHERE h.workItemId='widget' AND supersededAtVersion IS NULL
+             """)
+  end
+
   test "captured pending wake is delivered and its turn settles for the successor", ctx do
     {:ok, _} =
       DB.query(ctx.db, """
