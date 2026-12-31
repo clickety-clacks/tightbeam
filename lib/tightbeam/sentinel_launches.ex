@@ -135,12 +135,11 @@ defmodule Tightbeam.SentinelLaunches do
   end
 
   @doc """
-  Bind a newly filed fact to the launch its credential names. Returns the
-  launch id, or nil when the credential does not prove the launch: unknown,
-  closed, another sentinel's, or presented under another process name.
+  The open launch a post's credential proves, or nil when it proves none:
+  unknown, closed, another sentinel's, or presented under another process name.
   """
-  @spec bind_in_txn(Txn.t(), pos_integer(), term(), term(), String.t()) :: String.t() | nil
-  def bind_in_txn(%Txn{} = txn, fact_id, credential, {:process, process}, event)
+  @spec resolve_in_txn(Txn.t(), term(), term(), String.t()) :: String.t() | nil
+  def resolve_in_txn(%Txn{} = txn, credential, {:process, process}, event)
       when is_binary(credential) and credential != "" and is_binary(event) do
     case Txn.q(
            txn,
@@ -151,22 +150,27 @@ defmodule Tightbeam.SentinelLaunches do
            [digest(credential)]
          ) do
       [[launch_id, sentinel]] ->
-        if process == "sentinel:" <> sentinel and String.starts_with?(event, sentinel <> "/") do
-          Txn.q(
-            txn,
-            "INSERT INTO condition_fact_sentinel_launch (factId, launchId) VALUES (?1, ?2)",
-            [fact_id, launch_id]
-          )
-
-          launch_id
-        end
+        if process == "sentinel:" <> sentinel and String.starts_with?(event, sentinel <> "/"),
+          do: launch_id
 
       [] ->
         nil
     end
   end
 
-  def bind_in_txn(%Txn{}, _fact_id, _credential, _principal, _event), do: nil
+  def resolve_in_txn(%Txn{}, _credential, _principal, _event), do: nil
+
+  @doc "Bind a newly filed fact to the launch `resolve_in_txn/4` proved."
+  @spec bind_in_txn(Txn.t(), pos_integer(), String.t()) :: :ok
+  def bind_in_txn(%Txn{} = txn, fact_id, launch_id) when is_binary(launch_id) do
+    Txn.q(
+      txn,
+      "INSERT INTO condition_fact_sentinel_launch (factId, launchId) VALUES (?1, ?2)",
+      [fact_id, launch_id]
+    )
+
+    :ok
+  end
 
   @doc """
   The gateway-owned origin of a fact: the launch that posted it, or

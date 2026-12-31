@@ -203,12 +203,14 @@ defmodule Tightbeam.ConditionFacts do
         with :ok <- sentinel_event_admission(input),
              :ok <- consequence_admission(txn, input),
              :ok <- Updates.admission(txn, input) do
-          case consequence_replay(txn, input) do
-            :new ->
-              file_admitted_in_txn(txn, kind, origin, input)
+          with {:ok, input} <- sentinel_binding_in_txn(txn, input) do
+            case consequence_replay(txn, input) do
+              :new ->
+                file_admitted_in_txn(txn, kind, origin, input)
 
-            result ->
-              result
+              result ->
+                result
+            end
           end
         end
 
@@ -252,6 +254,29 @@ defmodule Tightbeam.ConditionFacts do
 
   defp sentinel_event_admission(_input),
     do: {:error, %{code: "invalid", message: "condition fact requires a kind"}}
+
+  # Only a credential the supervisor issued to the posting child binds a launch.
+  defp sentinel_binding_in_txn(txn, %{sentinel_event: %{} = event} = input) do
+    launch_id =
+      case Map.get(input, :sentinel_launch) do
+        credential when is_binary(credential) ->
+          Tightbeam.SentinelLaunches.resolve_in_txn(
+            txn,
+            credential,
+            event.principal,
+            event.qualified
+          )
+
+        _none ->
+          nil
+      end
+
+    if launch_id,
+      do: {:ok, Map.put(input, :sentinel_binding, {launch_id, nil})},
+      else: {:ok, input}
+  end
+
+  defp sentinel_binding_in_txn(_txn, input), do: {:ok, input}
 
   defp consequence_admission(txn, %{kind: "obligation-consequence-changed"} = input) do
     payload = input[:payload]
@@ -511,19 +536,9 @@ defmodule Tightbeam.ConditionFacts do
       )
     end
 
-    # Only a credential the supervisor issued to the posting child binds a launch.
-    case input[:sentinel_event] do
-      %{qualified: event, principal: principal} when is_binary(input[:sentinel_launch]) ->
-        Tightbeam.SentinelLaunches.bind_in_txn(
-          txn,
-          fact_id,
-          input[:sentinel_launch],
-          principal,
-          event
-        )
-
-      _ ->
-        nil
+    case input[:sentinel_binding] do
+      {launch_id, _observation} -> :ok = Tightbeam.SentinelLaunches.bind_in_txn(txn, fact_id, launch_id)
+      nil -> :ok
     end
 
     if kind == "obligation-consequence-changed" and not is_nil(input[:payload]) do
