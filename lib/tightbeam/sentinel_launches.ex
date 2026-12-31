@@ -8,9 +8,10 @@ defmodule Tightbeam.SentinelLaunches do
   SHA-256 of the exact command bytes and the start time. It also holds the
   digest of a fresh random credential, which reaches only that child through
   its environment as `TIGHTBEAM_SENTINEL_LAUNCH`. The supervisor closes the
-  row when the child exits or is stopped. A gateway start closes every row left
-  open on its host, so a credential never outlives the supervision that issued
-  it.
+  row when the child exits or is stopped. When the database is overloaded that
+  close is skipped, and the row stays open until the next launch of the same
+  sentinel supersedes it or the next supervisor start on the host closes every
+  row left open there.
 
   `tightbeam sentinel post` forwards the credential when its environment
   carries one. The post is bound to its launch only when the credential matches
@@ -58,9 +59,14 @@ defmodule Tightbeam.SentinelLaunches do
   @spec env_name() :: String.t()
   def env_name, do: @env
 
-  @doc "Create the launch and binding tables."
+  @doc "Create the launch and binding tables and their indexes in one transaction."
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
-  def ensure_schema(db), do: DB.execute(db, @ddl)
+  def ensure_schema(db) do
+    case DB.transaction(db, &Txn.exec(&1, @ddl)) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
 
   @doc """
   Open a launch for `sentinel` on `host` and return its id and credential. Any

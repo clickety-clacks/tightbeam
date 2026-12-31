@@ -3363,7 +3363,7 @@ defmodule Tightbeam.Schema do
     :ok = upgrade_stale_turn_settlement(db)
     :ok = upgrade_terminal_credential_failure(db)
     :ok = Tightbeam.ReadMarkers.ensure_schema(db)
-    :ok = Tightbeam.Sentinels.ensure_schema(db)
+    :ok = Tightbeam.Sentinels.ensure_historical_schema(db)
     :ok = Tightbeam.SentinelSubscriptions.ensure_schema(db)
     :ok = Tightbeam.SubtreeGuidance.ensure_schema(db)
     :ok = upgrade_agent_reparent(db)
@@ -3508,6 +3508,8 @@ defmodule Tightbeam.Schema do
     # Keep the historical work-item shape until predecessor migrations succeed.
     :ok = Tightbeam.WorkItems.ensure_close_reason_schema(db)
     :ok = Tightbeam.WorkItems.ensure_plan_history_schema(db)
+    # Sentinel launch records are current-build storage beside the state table.
+    :ok = Tightbeam.Sentinels.ensure_launch_schema(db)
     :ok = Tightbeam.Ledger.ensure_provider_column(db)
 
     :ok = ensure_wake_cancellation_replacement_index(db)

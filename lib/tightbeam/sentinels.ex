@@ -41,8 +41,19 @@ defmodule Tightbeam.Sentinels do
   @doc "Create the sentinel state table and the launch records."
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
   def ensure_schema(db \\ DB) do
-    with :ok <- DB.execute(db, @states_ddl), do: Tightbeam.SentinelLaunches.ensure_schema(db)
+    with :ok <- ensure_historical_schema(db), do: ensure_launch_schema(db)
   end
+
+  @doc false
+  # The state table predates launch records. Database setup creates it with the
+  # other existing tables, before the predecessor migrations.
+  def ensure_historical_schema(db), do: DB.execute(db, @states_ddl)
+
+  @doc false
+  # Launch records are current-build storage. Database setup installs them only
+  # after every predecessor migration has succeeded, so a refused migration
+  # leaves the older schema exactly as it was.
+  def ensure_launch_schema(db), do: Tightbeam.SentinelLaunches.ensure_schema(db)
 
   @doc "The overlay scope that holds one sentinel's settings."
   @spec scope(String.t()) :: String.t()
