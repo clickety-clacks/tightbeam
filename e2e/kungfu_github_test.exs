@@ -193,7 +193,8 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     # different imported file while settling it must not publish an incomplete
     # bundle or quietly shorten the receipt.
     assert ok!(ctx, ["unlearn", "ops-kit"])["state"] == "published"
-    File.write!(guidance, "Organization guidance before installing.\n")
+    organization_guidance = "Organization guidance before installing.\n"
+    File.write!(guidance, organization_guidance)
     git!(installed, ["add", "-A"])
     git!(installed, [
       "-c",
@@ -208,7 +209,9 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     conflicted = ok!(ctx, ["learn", "acme/team-kungfu@v2"])
     assert conflicted["state"] == "relearn-conflicted"
     assert conflicted["conflictingPaths"] == ["guidance/ops-kit-lead.md"]
-    git!(installed, ["checkout", "MERGE_HEAD", "--", "guidance/ops-kit-lead.md"])
+    # Keep the organization's version when settling the real conflict.
+    File.write!(guidance, organization_guidance)
+    git!(installed, ["add", "--", "guidance/ops-kit-lead.md"])
     missing = "skills/ops-kit-check/reference/topic-1500.md"
     git!(installed, ["rm", "--", missing])
     assert refused(ctx, ["identity", "relearn", "--resolve"]) =~ missing
@@ -217,8 +220,21 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     assert git!(installed, ["rev-parse", "--verify", "MERGE_HEAD"]) != ""
     git!(installed, ["checkout", "MERGE_HEAD", "--", missing])
     assert ok!(ctx, ["identity", "relearn", "--resolve"])["state"] == "published"
-    assert_complete_bundle(ctx, "ops-kit", second)
-    assert receipt(ctx, "ops-kit")["source"] == %{"repo" => @repo, "ref" => "v2", "commit" => v2}
+    assert_complete_bundle(
+      ctx,
+      "ops-kit",
+      Map.put(second, "guidance/ops-kit-lead.md", organization_guidance),
+      ["guidance/ops-kit-lead.md"]
+    )
+
+    resolved_receipt = receipt(ctx, "ops-kit")
+    assert resolved_receipt["source"] == %{"repo" => @repo, "ref" => "v2", "commit" => v2}
+    refute "guidance/ops-kit-lead.md" in resolved_receipt["paths"]
+    assert served(ctx, "ops-kit.lead") =~ String.trim(organization_guidance)
+    assert ok!(ctx, ["unlearn", "ops-kit"])["state"] == "published"
+    assert File.read!(guidance) == organization_guidance
+    for path <- resolved_receipt["paths"], do: refute(File.exists?(Path.join(installed, path)))
+    refute File.exists?(Path.join(installed, "kungfu/ops-kit/installed.toml"))
 
     # The shipped bundle uses the same reinstall path. Preserve its whole
     # receipt and compare every owned file, including non-guidance files.
@@ -321,7 +337,7 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
     }
   end
 
-  defp assert_complete_bundle(ctx, name, files) do
+  defp assert_complete_bundle(ctx, name, files, unowned \\ []) do
     expected =
       files
       |> Map.drop(["installed.toml", ".github/workflows/ci.yml"])
@@ -335,7 +351,8 @@ defmodule Tightbeam.E2E.KungfuGithubTest do
         {destination, bytes}
       end)
 
-    assert Enum.sort(receipt(ctx, name)["paths"]) == Enum.sort(Map.keys(expected))
+    owned_paths = expected |> Map.drop(unowned) |> Map.keys() |> Enum.sort()
+    assert Enum.sort(receipt(ctx, name)["paths"]) == owned_paths
     for {path, bytes} <- expected do
       assert File.read!(Path.join([ctx.base_dir, "identity", path])) == bytes
     end
