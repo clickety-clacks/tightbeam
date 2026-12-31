@@ -2,6 +2,7 @@ defmodule Tightbeam.WorkItemPlans do
   @moduledoc "Optional, ordered work plans and independently resolved confirmation sources."
   alias Tightbeam.{DB, WorkItems}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.WorkItemPlans.History
 
   @ddl """
   CREATE TABLE work_item_plans (
@@ -12,25 +13,32 @@ defmodule Tightbeam.WorkItemPlans do
 
   def ensure_schema(db) do
     case DB.transaction(db, fn txn ->
-           case Txn.q(
-                  txn,
-                  "SELECT sql FROM sqlite_master WHERE type='table' AND name='work_item_plans'"
-                ) do
-             [] ->
-               Txn.q(txn, @ddl)
+           ensure_table(txn, "work_item_plans", @ddl)
+           ensure_table(txn, "work_item_plan_history", History.ddl())
 
-             [[sql]] ->
-               if normalize(sql) != normalize(@ddl),
-                 do:
-                   raise(Tightbeam.Schema.ShapeError,
-                     message: "incompatible work_item_plans schema"
-                   )
-           end
+           Txn.q(txn, """
+           CREATE UNIQUE INDEX IF NOT EXISTS work_item_plan_current
+           ON work_item_plan_history(workItemId,stepId,expectationId)
+           WHERE supersededAtVersion IS NULL
+           """)
 
            :ok
          end) do
       {:ok, :ok} -> :ok
       {:error, error} -> raise error
+    end
+  end
+
+  defp ensure_table(txn, name, ddl) do
+    sql = "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1"
+
+    case Txn.q(txn, sql, [name]) do
+      [] ->
+        Txn.q(txn, ddl)
+
+      [[stored]] ->
+        if normalize(stored) != normalize(ddl),
+          do: raise(Tightbeam.Schema.ShapeError, message: "incompatible #{name} schema")
     end
   end
 
