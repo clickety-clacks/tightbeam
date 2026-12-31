@@ -124,7 +124,6 @@ defmodule Tightbeam.R1SchemaMigrationTest do
              [0, "turn-event-activity-v1"]
            ]
 
-
     assert rows(db, "SELECT #{old_fields},closeReason FROM work_items") ==
              Enum.map(old_items, &(&1 ++ [nil]))
 
