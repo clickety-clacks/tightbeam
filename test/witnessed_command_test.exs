@@ -408,6 +408,34 @@ defmodule Tightbeam.WitnessedCommandTest do
   defp drop_times(tree),
     do: Map.new(tree, fn {side, seen} -> {side, Map.delete(seen, "observedAt")} end)
 
+  test "the observed repository is the command's own directory, trailing space included",
+       ctx do
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+
+    [plain, spaced] =
+      for {name, file} <- [{"app", "plain.txt"}, {"app ", "spaced.txt"}] do
+        dir = Path.join(ctx.workdir, name)
+        File.mkdir_p!(dir)
+        git!(dir, ["init", "-q"])
+        File.write!(Path.join(dir, file), name)
+        git!(dir, ["add", file])
+        git!(dir, identity ++ ["commit", "-qm", name])
+        %{dir: dir, commit: String.trim(git!(dir, ["rev-parse", "HEAD"]))}
+      end
+
+    assert plain.commit != spaced.commit
+    in_spaced = %{ctx | workdir: spaced.dir}
+    assert {"", 0} = cli(in_spaced, ["run", "--witness", "--", "true"])
+
+    {receipt, 0} = cli(ctx, ["run", "--witness", "--receipt", only_row(ctx).execution_id])
+    measured = JSON.decode!(receipt)["measured"]
+
+    assert measured["cwd"] == real(spaced.dir)
+    assert measured["workingTree"]["commit"] == spaced.commit
+    assert measured["workingTree"]["before"]["root"] == real(spaced.dir)
+    assert measured["workingTree"]["after"]["commit"] == spaced.commit
+  end
+
   defp git!(dir, args) do
     {output, 0} = System.cmd("git", args, cd: dir)
     output
@@ -481,7 +509,7 @@ defmodule Tightbeam.WitnessedCommandTest do
 
   defp real(path) do
     {resolved, 0} = System.cmd("pwd", ["-P"], cd: path)
-    String.trim(resolved)
+    String.replace_suffix(resolved, "\n", "")
   end
 
   defp sha(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)

@@ -561,7 +561,7 @@ fn run_supervised(launch: Launch, rendezvous: String) -> Result<i32, String> {
     };
     // git reports its own children's exits to this process.
     crate::child_process::reset_sigchld_before_spawn();
-    let tree_before = crate::witness_tree::observe(&cwd, &attached.env);
+    let tree_before = crate::witness_tree::observe(attached.cwd.as_raw_fd(), &attached.env);
     let pipes = (pipe_cloexec(), pipe_cloexec(), pipe_cloexec());
     let ((out_read, out_write), (err_read, err_write), (exec_read, exec_write)) = match pipes {
         (Ok(out), Ok(err), Ok(exec)) => (out, err, exec),
@@ -629,7 +629,7 @@ fn run_supervised(launch: Launch, rendezvous: String) -> Result<i32, String> {
                 // pipes; read what is ready so it is not reported as partial.
                 drain_ready(&mut streams);
                 let (exit_code, signal) = decode_status(status);
-                let tree_after = crate::witness_tree::observe(&cwd, &attached.env);
+                let tree_after = crate::witness_tree::observe(attached.cwd.as_raw_fd(), &attached.env);
                 frame(
                     &launch.execution_id,
                     "exit",
