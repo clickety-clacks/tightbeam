@@ -59,10 +59,16 @@ defmodule Tightbeam.SentinelLaunches do
   @spec env_name() :: String.t()
   def env_name, do: @env
 
-  @doc "Create the launch and binding tables and their indexes in one transaction."
+  @doc """
+  Create the launch and binding tables, the typed observation index and their
+  indexes in one transaction.
+  """
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
   def ensure_schema(db) do
-    case DB.transaction(db, &Txn.exec(&1, @ddl)) do
+    case DB.transaction(db, fn txn ->
+           :ok = Txn.exec(txn, @ddl)
+           Tightbeam.SentinelEvidence.ensure_schema_in_txn(txn)
+         end) do
       {:ok, :ok} -> :ok
       {:error, error} -> {:error, error}
     end
