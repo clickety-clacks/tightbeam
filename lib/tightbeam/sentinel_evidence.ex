@@ -183,33 +183,82 @@ defmodule Tightbeam.SentinelEvidence do
   @spec current(Txn.t() | DB.server(), %{event: String.t(), scope: String.t()}) ::
           {:ok, map(), map()} | {:unknown, String.t(), map() | nil} | :awaiting
   def current(source, %{event: event, scope: scope}) do
-    samples =
-      rows(
+    params = [event, scope]
+
+    # Each question reads the whole selection, so no window of recent samples
+    # can hide a rival launch or the last sample that answered.
+    newest =
+      first(
         source,
         select() <>
           """
           WHERE o.event = ?1 AND o.selection = ?2 AND o.mode = 'current' AND o.delayed = 0
           ORDER BY o.launchSeq DESC, o.orderValue DESC, o.factId DESC
-          LIMIT 50
+          LIMIT 1
           """,
-        [event, scope]
+        params
       )
-      |> Enum.map(&observation(source, &1))
 
-    case samples do
-      [] ->
+    cond do
+      is_nil(newest) ->
         :awaiting
 
-      [newest | _] ->
-        answered = Enum.find(samples, &answers?/1)
+      # Delayed samples count: an older launch still sampling is still a rival.
+      open_launches(source, params) > 1 ->
+        {:unknown, "conflicting", nil}
 
-        cond do
-          rival_open_launch?(samples, newest) -> {:unknown, "conflicting", nil}
-          newest.corrected_by -> {:unknown, "withdrawn", answered}
-          unavailable?(newest) -> {:unknown, "route-unavailable", answered}
-          is_integer(newest.origin.ended_at) -> {:unknown, "coverage-lapsed", newest}
-          true -> {:ok, newest, %{coverage: "live", last_reading_at: newest.observed_at}}
-        end
+      newest.corrected_by ->
+        {:unknown, "withdrawn", last_answer(source, params)}
+
+      unavailable?(newest) ->
+        {:unknown, "route-unavailable", last_answer(source, params)}
+
+      is_integer(newest.origin.ended_at) ->
+        {:unknown, "coverage-lapsed", newest}
+
+      true ->
+        {:ok, newest, %{coverage: "live", last_reading_at: newest.observed_at}}
+    end
+  end
+
+  defp open_launches(source, params) do
+    [[count]] =
+      rows(
+        source,
+        """
+        SELECT COUNT(DISTINCT o.launchId)
+        FROM sentinel_observations o JOIN sentinel_launches l ON l.launchId = o.launchId
+        WHERE o.event = ?1 AND o.selection = ?2 AND o.mode = 'current' AND l.endedAt IS NULL
+        """,
+        params
+      )
+
+    count
+  end
+
+  # The newest ordered sample that answered: neither unavailable nor withdrawn.
+  defp last_answer(source, params) do
+    first(
+      source,
+      select() <>
+        """
+        WHERE o.event = ?1 AND o.selection = ?2 AND o.mode = 'current' AND o.delayed = 0
+          AND json_extract(o.observation, '$.result.state') IS NOT 'unavailable'
+          AND NOT EXISTS (
+            SELECT 1 FROM sentinel_observations c
+            WHERE c.event = o.event AND c.selection = o.selection AND c.corrects = o.occurrence
+          )
+        ORDER BY o.launchSeq DESC, o.orderValue DESC, o.factId DESC
+        LIMIT 1
+        """,
+      params
+    )
+  end
+
+  defp first(source, sql, params) do
+    case rows(source, sql, params) do
+      [row] -> observation(source, row)
+      [] -> nil
     end
   end
 
@@ -316,15 +365,6 @@ defmodule Tightbeam.SentinelEvidence do
     }
   end
 
-  # Two launches still open for one selection cannot be ordered against each other.
-  defp rival_open_launch?(samples, newest) do
-    Enum.any?(samples, fn obs ->
-      obs.origin.launch_id != newest.origin.launch_id and is_nil(obs.origin.ended_at) and
-        is_nil(newest.origin.ended_at)
-    end)
-  end
-
-  defp answers?(obs), do: is_nil(obs.corrected_by) and not unavailable?(obs)
   defp unavailable?(obs), do: obs.result["state"] == "unavailable"
 
   defp recorded(txn, event, scope, occurrence) do
