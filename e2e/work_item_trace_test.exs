@@ -1274,6 +1274,16 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert measured["streams"] == expected_streams
     assert is_integer(receipt["startedAt"]) and receipt["finishedAt"] >= receipt["startedAt"]
 
+    # The session directory is in no git working tree. git exits alike for
+    # "not a repository" and for a refusal, so each observation is either
+    # no_working_tree or unavailable with its reason, never an observed tree,
+    # and nothing is filled in for the repository.
+    outside_tree = measured["workingTree"]
+    assert Map.take(outside_tree, ~w(repo commit coverage)) ==
+             %{"repo" => nil, "commit" => nil, "coverage" => nil}
+
+    for side <- ~w(before after), do: assert_not_observed(outside_tree[side])
+
     # Neither the arguments nor the output are in the receipt.
     refute JSON.encode!(receipt) =~ "witnessed stdout"
     refute JSON.encode!(receipt) =~ "witness-probe"
@@ -1400,6 +1410,277 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     assert launches.() == {:ok, three}
     assert executions(ctx, runner) == recorded
+
+    check_witnessed_working_tree(ctx, runner, runner_dir)
+  end
+
+  # `run --witness` in a synthetic git working tree. Its origin URL carries a
+  # credential; one committed file is tracked and one file is ignored. A
+  # harmless command appends to the tracked file, creates an untracked file,
+  # writes known stdout and stderr and exits 3. The receipt returns the commit
+  # seen before the run, the credential-free remote, typed coverage, and two
+  # observations whose tracked and untracked digests change while the index,
+  # staged and ignored views do not. Each digest is recomputed here from git
+  # and the files themselves. Observing writes nothing to the index. A second
+  # command breaks the index: the observation after it is `unavailable` with
+  # a reason, never filled in from the one before.
+  defp check_witnessed_working_tree(ctx, runner, runner_dir) do
+    repo = Path.join(runner_dir, "witness-repo")
+    File.mkdir_p!(repo)
+    git!(repo, ["init", "-q"])
+    remote = "https://reader:e2e-secret@example.invalid/org/repo.git"
+    git!(repo, ["remote", "add", "origin", remote])
+    File.write!(Path.join(repo, "tracked.txt"), "one\n")
+    File.write!(Path.join(repo, ".gitignore"), "*.log\n")
+    git!(repo, ["add", "tracked.txt", ".gitignore"])
+    identity = ["-c", "user.name=E2E", "-c", "user.email=e2e@example.invalid"]
+    git!(repo, identity ++ ["-c", "commit.gpgsign=false", "commit", "-qm", "c"])
+    File.write!(Path.join(repo, "build.log"), "ignored")
+    commit = String.trim(git!(repo, ["rev-parse", "HEAD"]))
+    {real_repo, 0} = System.cmd("pwd", ["-P"], cd: repo)
+    real_repo = String.trim_trailing(real_repo, "\n")
+    index_bytes = File.read!(Path.join(repo, ".git/index"))
+
+    out = "tree stdout\n"
+    err = "tree err"
+    new_file = "e2e-untracked-bytes"
+
+    script =
+      ~s(printf two >> tracked.txt; printf '#{new_file}' > new.txt; ) <>
+        ~s(printf 'tree stdout\\n'; printf '#{err}' >&2; exit 3)
+
+    argv = ["/bin/sh", "-c", script]
+    run = ["run", "--witness", "--key", "e2e-working-tree", "--"] ++ argv
+    {code, stdout, stderr} = witness_run(ctx, repo, run)
+    assert {code, stdout} == {3, out}, stderr
+    assert String.contains?(stderr, err), stderr
+    [_, execution] = Regex.run(~r/witnessed execution (\S+); read it with/, stderr)
+    assert File.read!(Path.join(repo, "tracked.txt")) == "one\ntwo"
+
+    receipt = finished_receipt(ctx, runner_dir, execution)
+    assert %{"executionId" => ^execution, "holderSessionKey" => ^runner} = receipt
+    measured = receipt["measured"]
+
+    # The command's own evidence is unchanged by observing the tree.
+    assert measured["cwd"] == real_repo
+    assert %{"exitCode" => 3, "signal" => nil} = measured
+    assert measured["argv"]["sha256"] == argv_digest(argv)
+
+    assert measured["streams"] == %{
+             "stdout" => %{"state" => "complete", "bytes" => 12, "sha256" => sha256(out)},
+             "stderr" => %{"state" => "complete", "bytes" => 8, "sha256" => sha256(err)}
+           }
+
+    tree = measured["workingTree"]
+    assert tree["repo"] == "https://example.invalid/org/repo.git"
+    assert tree["commit"] == commit
+
+    assert tree["coverage"] == %{
+             "tracked" => "content",
+             "staged" => "content",
+             "untracked" => "content",
+             "ignored" => "count",
+             "nested" => "count"
+           }
+
+    %{"before" => before, "after" => later} = tree
+
+    for seen <- [before, later] do
+      assert %{"state" => "observed", "root" => ^real_repo, "commit" => ^commit} = seen
+      assert seen["repo"] == tree["repo"] and seen["coverage"] == tree["coverage"]
+      assert is_integer(seen["observedAt"])
+    end
+
+    assert later["observedAt"] >= before["observedAt"]
+
+    # Observing refreshed nothing: the index is byte-identical, so its digest,
+    # the staged view and the ignored count are the same on both sides.
+    assert File.read!(Path.join(repo, ".git/index")) == index_bytes
+    index = %{"entries" => 2, "sha256" => sha256(index_bytes)}
+    assert before["index"] == index and later["index"] == index
+    clean = %{"changed" => false, "sha256" => sha256("")}
+    assert before["staged"] == clean and later["staged"] == clean
+    assert before["ignored"] == %{"entries" => 1} and later["ignored"] == %{"entries" => 1}
+    assert before["nested"] == %{"submodules" => 0, "repositories" => 0}
+    assert later["nested"] == before["nested"]
+
+    # The tracked edit: clean before, git's binary diff after.
+    assert before["tracked"] == clean
+    assert later["tracked"] == %{"changed" => true, "sha256" => sha256(tracked_diff(repo))}
+
+    # The new untracked file: none before, its path, kind and bytes after.
+    none = %{"state" => "complete", "files" => 0, "sha256" => untracked_digest([])}
+    assert before["untracked"] == none
+
+    assert later["untracked"] == %{
+             "state" => "complete",
+             "files" => 1,
+             "sha256" => untracked_digest([{"new.txt", new_file}])
+           }
+
+    # No paths, contents or credential reach the receipt.
+    encoded = JSON.encode!(receipt)
+    for text <- ["e2e-secret", "reader@", "new.txt", "tracked.txt", "e2e-untracked-bytes"] do
+      refute encoded =~ text
+    end
+
+    # A command that breaks the index: the tree was observed before it and
+    # could not be after; that observation stays unavailable with its reason.
+    breaks = ["/bin/sh", "-c", "printf junk > .git/index"]
+    broken = ["run", "--witness", "--key", "e2e-broken-index", "--"] ++ breaks
+    {code, _stdout, stderr} = witness_run(ctx, repo, broken)
+    assert code == 0, stderr
+    [_, broke] = Regex.run(~r/witnessed execution (\S+); read it with/, stderr)
+    broke_tree = finished_receipt(ctx, runner_dir, broke)["measured"]["workingTree"]
+    assert %{"state" => "observed", "commit" => ^commit} = broke_tree["before"]
+    assert %{"state" => "unavailable", "reason" => reason} = broke_tree["after"]
+    at = broke_tree["after"]["observedAt"]
+    assert is_binary(reason) and reason =~ "git" and is_integer(at)
+    assert broke_tree["commit"] == commit and broke_tree["coverage"] == tree["coverage"]
+
+    check_witnessed_tree_identity(ctx, runner_dir)
+  end
+
+  # The observed tree is the one the command ran in. Two sibling repositories,
+  # `app` and `app ` (a trailing space), have different commits and remotes;
+  # the command runs in `app `. Each observation describes `app ` or is
+  # unavailable, and nothing in the receipt names `app`. A third repository
+  # whose own .git/config git rejects is recorded as unavailable, not as no
+  # working tree. Both commands' exit codes and streams are kept.
+  defp check_witnessed_tree_identity(ctx, runner_dir) do
+    siblings = Path.join(runner_dir, "witness-siblings")
+    [app, spaced, rejected] =
+      for name <- ["app", "app ", "rejected"], do: Path.join(siblings, name)
+
+    commits =
+      for {dir, label} <- [{app, "app"}, {spaced, "app-space"}, {rejected, "rejected"}] do
+        File.mkdir_p!(dir)
+        git!(dir, ["init", "-q"])
+        git!(dir, ["remote", "add", "origin", "https://example.invalid/org/#{label}.git"])
+        File.write!(Path.join(dir, "#{label}.txt"), label)
+        git!(dir, ["add", "#{label}.txt"])
+        identity = ["-c", "user.name=E2E", "-c", "user.email=e2e@example.invalid"]
+        git!(dir, identity ++ ["-c", "commit.gpgsign=false", "commit", "-qm", label])
+        String.trim(git!(dir, ["rev-parse", "HEAD"]))
+      end
+
+    [app_commit, spaced_commit, _] = commits
+    assert app_commit != spaced_commit
+    {real_siblings, 0} = System.cmd("pwd", ["-P"], cd: siblings)
+    real_siblings = String.trim_trailing(real_siblings, "\n")
+    real_app = Path.join(real_siblings, "app")
+    real_spaced = Path.join(real_siblings, "app ")
+
+    out = "identity stdout\n"
+    err = "identity err"
+    script = ~s(printf 'identity stdout\\n'; printf '#{err}' >&2; exit 5)
+    argv = ["/bin/sh", "-c", script]
+
+    streams = %{
+      "stdout" => %{"state" => "complete", "bytes" => byte_size(out), "sha256" => sha256(out)},
+      "stderr" => %{"state" => "complete", "bytes" => byte_size(err), "sha256" => sha256(err)}
+    }
+
+    run = fn dir, key ->
+      request = ["run", "--witness", "--key", key, "--"] ++ argv
+      {code, stdout, stderr} = witness_run(ctx, dir, request)
+      assert {code, stdout} == {5, out}, stderr
+      assert String.contains?(stderr, err), stderr
+      [_, execution] = Regex.run(~r/witnessed execution (\S+); read it with/, stderr)
+      receipt = finished_receipt(ctx, runner_dir, execution)
+      assert %{"exitCode" => 5, "signal" => nil} = receipt["measured"]
+      assert receipt["measured"]["streams"] == streams
+      assert receipt["measured"]["argv"]["sha256"] == argv_digest(argv)
+      receipt
+    end
+
+    # From `app `: its own tree, or explicitly unavailable; never the sibling.
+    receipt = run.(spaced, "e2e-tree-identity")
+    assert receipt["measured"]["cwd"] == real_spaced
+    tree = receipt["measured"]["workingTree"]
+    assert tree["commit"] in [spaced_commit, nil]
+    assert tree["repo"] in ["https://example.invalid/org/app-space.git", nil]
+
+    for side <- ~w(before after) do
+      case tree[side] do
+        %{"state" => "observed"} = seen ->
+          assert seen["root"] == real_spaced
+          assert seen["commit"] == spaced_commit
+          assert seen["repo"] == "https://example.invalid/org/app-space.git"
+          assert seen["index"]["entries"] == 1
+
+        seen ->
+          assert %{"state" => "unavailable", "reason" => reason} = seen
+          assert is_binary(reason) and reason != ""
+      end
+    end
+
+    encoded = JSON.encode!(receipt)
+    refute encoded =~ app_commit
+    refute encoded =~ "org/app.git"
+    refute encoded =~ ~s("#{real_app}")
+
+    # A repository whose own configuration git rejects: git exits as it does
+    # outside any repository, but this is a refusal, so both observations are
+    # unavailable with a reason, and the command's evidence is unchanged.
+    File.write!(Path.join(rejected, ".git/config"), "[core\nbroken\n", [:append])
+    receipt = run.(rejected, "e2e-tree-rejected")
+    tree = receipt["measured"]["workingTree"]
+    assert %{"repo" => nil, "commit" => nil} = tree
+
+    for side <- ~w(before after) do
+      assert %{"state" => "unavailable", "reason" => reason} = tree[side]
+      assert is_binary(reason) and reason != ""
+      assert is_integer(tree[side]["observedAt"])
+    end
+  end
+
+  # Not an observed tree: no_working_tree alone, or unavailable with a reason.
+  defp assert_not_observed(%{"state" => "no_working_tree"} = seen) do
+    assert Map.keys(seen) |> Enum.sort() == ["observedAt", "state"]
+    assert is_integer(seen["observedAt"])
+  end
+
+  defp assert_not_observed(seen) do
+    assert %{"state" => "unavailable", "reason" => reason, "observedAt" => at} = seen
+    assert is_binary(reason) and reason != "" and is_integer(at)
+    refute seen["commit"]
+  end
+
+  defp git!(dir, args) do
+    {output, 0} =
+      System.cmd("git", args, cd: dir, env: [{"GIT_CEILING_DIRECTORIES", Path.dirname(dir)}])
+
+    output
+  end
+
+  # git's diff of the working tree against the index, with the options the
+  # supervisor uses and without refreshing the index.
+  defp tracked_diff(repo) do
+    {diff, 0} =
+      System.cmd(
+        "git",
+        ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "diff", "--binary"] ++
+          ["--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"] ++
+          ["--ignore-submodules=none"],
+        cd: repo,
+        env: [{"GIT_OPTIONAL_LOCKS", "0"}, {"GIT_CEILING_DIRECTORIES", Path.dirname(repo)}]
+      )
+
+    diff
+  end
+
+  # tightbeam-untracked-v1 over regular files: the encoding name and a NUL,
+  # the file count, then each path's length and bytes, `f`, the content length
+  # and the content's raw SHA-256, counts as unsigned big-endian 64-bit.
+  defp untracked_digest(files) do
+    framed =
+      for {path, bytes} <- files, into: <<>> do
+        <<byte_size(path)::unsigned-big-64, path::binary, "f", byte_size(bytes)::unsigned-big-64,
+          :crypto.hash(:sha256, bytes)::binary>>
+      end
+
+    sha256(<<"tightbeam-untracked-v1", 0, length(files)::unsigned-big-64, framed::binary>>)
   end
 
   # The runner's witnessed executions, one row per admitted key.
@@ -1455,7 +1736,10 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
           {"HOME", ctx.sandbox.home},
           {"TMPDIR", ctx.sandbox.tmp},
           {"TIGHTBEAM_BASE_DIR", ctx.base_dir},
-          {"TB_E2E_STDERR", err_path}
+          {"TB_E2E_STDERR", err_path},
+          # git never searches above the directory's parent, so an enclosing
+          # checkout on the runner cannot stand in for the tree observed here.
+          {"GIT_CEILING_DIRECTORIES", Path.dirname(dir)}
         ]
       )
 
