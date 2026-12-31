@@ -320,7 +320,12 @@ defmodule Tightbeam.Harness.Claude do
 
     case Map.fetch(session, :cwd) do
       {:ok, cwd} ->
-        options = %{settings: %{claudeMdExcludes: ancestor_instruction_paths(cwd)}}
+        options = %{
+          settings: %{
+            claudeMdExcludes: ancestor_instruction_paths(cwd),
+            hooks: Tightbeam.Harness.Intent.claude_hooks(cwd)
+          }
+        }
 
         options =
           case Map.get(session, :compactor_model) do

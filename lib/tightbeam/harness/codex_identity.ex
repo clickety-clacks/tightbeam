@@ -28,7 +28,16 @@ defmodule Tightbeam.Harness.CodexIdentity do
       "additionalContextLimit" => 0
     }
 
-    JSON.encode!(%{"hooks" => Map.put(hooks, "SessionStart", [%{"hooks" => [hook]}])})
+    intent_hook =
+      Tightbeam.Harness.Intent.prompt_hook()
+      |> Map.put(:additionalContextLimit, 0)
+
+    hooks =
+      hooks
+      |> Map.put("SessionStart", [%{"hooks" => [hook]}])
+      |> Map.put("UserPromptSubmit", [%{"hooks" => [intent_hook]}])
+
+    JSON.encode!(%{"hooks" => hooks})
   end
 
   @doc "Project the complete composed guidance before a Codex thread can run a turn."
@@ -173,6 +182,8 @@ defmodule Tightbeam.Harness.CodexIdentity do
   defp hook_script do
     """
     const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto"),readline=require("node:readline");
+    const {readFileSync}=fs,{join}=path;
+    #{Tightbeam.Harness.Intent.javascript()}
     const fail=(why)=>process.stdout.write(JSON.stringify({continue:false,stopReason:"Tightbeam Codex developer instructions unavailable: "+why}));
     const previouslyDelivered=async(transcript,snapshot)=>{
       if(typeof transcript!=="string"||!transcript) return false;
@@ -206,7 +217,13 @@ defmodule Tightbeam.Harness.CodexIdentity do
         if(bytes.length>#{@max_bytes}) fail("snapshot exceeds #{@max_bytes} bytes");
         else {
           fs.writeFileSync(path.join(base,sid+".seen"),crypto.createHash("sha256").update(bytes).digest("hex"),{mode:0o600});
-          const snapshot=bytes.toString("utf8");
+          const intent=agentIntent(event.cwd||process.cwd());
+          let snapshot=bytes.toString("utf8");
+          if(intent) {
+            snapshot=snapshot.replace("\\n</tightbeam-current-identity>",()=>"\\n\\n"+intent+"\\n</tightbeam-current-identity>");
+            const content=snapshot.slice(snapshot.indexOf("<tightbeam-current-identity>\\n")+"<tightbeam-current-identity>\\n".length,snapshot.lastIndexOf("\\n</tightbeam-current-identity>"));
+            snapshot=snapshot.replace(/^Tightbeam identity snapshot SHA-256: [a-f0-9]+/,"Tightbeam identity snapshot SHA-256: "+crypto.createHash("sha256").update(content).digest("hex"));
+          }
           if(await previouslyDelivered(event.transcript_path,snapshot)) process.stdout.write("{}");
           else process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:snapshot}}));
         }
