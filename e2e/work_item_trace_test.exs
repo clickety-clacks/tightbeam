@@ -1274,16 +1274,15 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert measured["streams"] == expected_streams
     assert is_integer(receipt["startedAt"]) and receipt["finishedAt"] >= receipt["startedAt"]
 
-    # The session directory is in no git working tree: both observations say
-    # so and nothing else, and nothing is filled in for the repository.
+    # The session directory is in no git working tree. git exits alike for
+    # "not a repository" and for a refusal, so each observation is either
+    # no_working_tree or unavailable with its reason, never an observed tree,
+    # and nothing is filled in for the repository.
     outside_tree = measured["workingTree"]
     assert Map.take(outside_tree, ~w(repo commit coverage)) ==
              %{"repo" => nil, "commit" => nil, "coverage" => nil}
 
-    for side <- ~w(before after) do
-      assert %{"state" => "no_working_tree", "observedAt" => at} = seen = outside_tree[side]
-      assert map_size(seen) == 2 and is_integer(at)
-    end
+    for side <- ~w(before after), do: assert_not_observed(outside_tree[side])
 
     # Neither the arguments nor the output are in the receipt.
     refute JSON.encode!(receipt) =~ "witnessed stdout"
@@ -1538,6 +1537,114 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     at = broke_tree["after"]["observedAt"]
     assert is_binary(reason) and reason =~ "git" and is_integer(at)
     assert broke_tree["commit"] == commit and broke_tree["coverage"] == tree["coverage"]
+
+    check_witnessed_tree_identity(ctx, runner_dir)
+  end
+
+  # The observed tree is the one the command ran in. Two sibling repositories,
+  # `app` and `app ` (a trailing space), have different commits and remotes;
+  # the command runs in `app `. Each observation describes `app ` or is
+  # unavailable, and nothing in the receipt names `app`. A third repository
+  # whose own .git/config git rejects is recorded as unavailable, not as no
+  # working tree. Both commands' exit codes and streams are kept.
+  defp check_witnessed_tree_identity(ctx, runner_dir) do
+    siblings = Path.join(runner_dir, "witness-siblings")
+    [app, spaced, rejected] =
+      for name <- ["app", "app ", "rejected"], do: Path.join(siblings, name)
+
+    commits =
+      for {dir, label} <- [{app, "app"}, {spaced, "app-space"}, {rejected, "rejected"}] do
+        File.mkdir_p!(dir)
+        git!(dir, ["init", "-q"])
+        git!(dir, ["remote", "add", "origin", "https://example.invalid/org/#{label}.git"])
+        File.write!(Path.join(dir, "#{label}.txt"), label)
+        git!(dir, ["add", "#{label}.txt"])
+        identity = ["-c", "user.name=E2E", "-c", "user.email=e2e@example.invalid"]
+        git!(dir, identity ++ ["-c", "commit.gpgsign=false", "commit", "-qm", label])
+        String.trim(git!(dir, ["rev-parse", "HEAD"]))
+      end
+
+    [app_commit, spaced_commit, _] = commits
+    assert app_commit != spaced_commit
+    {real_siblings, 0} = System.cmd("pwd", ["-P"], cd: siblings)
+    real_siblings = String.trim_trailing(real_siblings, "\n")
+    real_app = Path.join(real_siblings, "app")
+    real_spaced = Path.join(real_siblings, "app ")
+
+    out = "identity stdout\n"
+    err = "identity err"
+    script = ~s(printf 'identity stdout\\n'; printf '#{err}' >&2; exit 5)
+    argv = ["/bin/sh", "-c", script]
+
+    streams = %{
+      "stdout" => %{"state" => "complete", "bytes" => byte_size(out), "sha256" => sha256(out)},
+      "stderr" => %{"state" => "complete", "bytes" => byte_size(err), "sha256" => sha256(err)}
+    }
+
+    run = fn dir, key ->
+      request = ["run", "--witness", "--key", key, "--"] ++ argv
+      {code, stdout, stderr} = witness_run(ctx, dir, request)
+      assert {code, stdout} == {5, out}, stderr
+      assert String.contains?(stderr, err), stderr
+      [_, execution] = Regex.run(~r/witnessed execution (\S+); read it with/, stderr)
+      receipt = finished_receipt(ctx, runner_dir, execution)
+      assert %{"exitCode" => 5, "signal" => nil} = receipt["measured"]
+      assert receipt["measured"]["streams"] == streams
+      assert receipt["measured"]["argv"]["sha256"] == argv_digest(argv)
+      receipt
+    end
+
+    # From `app `: its own tree, or explicitly unavailable; never the sibling.
+    receipt = run.(spaced, "e2e-tree-identity")
+    assert receipt["measured"]["cwd"] == real_spaced
+    tree = receipt["measured"]["workingTree"]
+    assert tree["commit"] in [spaced_commit, nil]
+    assert tree["repo"] in ["https://example.invalid/org/app-space.git", nil]
+
+    for side <- ~w(before after) do
+      case tree[side] do
+        %{"state" => "observed"} = seen ->
+          assert seen["root"] == real_spaced
+          assert seen["commit"] == spaced_commit
+          assert seen["repo"] == "https://example.invalid/org/app-space.git"
+          assert seen["index"]["entries"] == 1
+
+        seen ->
+          assert %{"state" => "unavailable", "reason" => reason} = seen
+          assert is_binary(reason) and reason != ""
+      end
+    end
+
+    encoded = JSON.encode!(receipt)
+    refute encoded =~ app_commit
+    refute encoded =~ "org/app.git"
+    refute encoded =~ ~s("#{real_app}")
+
+    # A repository whose own configuration git rejects: git exits as it does
+    # outside any repository, but this is a refusal, so both observations are
+    # unavailable with a reason, and the command's evidence is unchanged.
+    File.write!(Path.join(rejected, ".git/config"), "[core\nbroken\n", [:append])
+    receipt = run.(rejected, "e2e-tree-rejected")
+    tree = receipt["measured"]["workingTree"]
+    assert %{"repo" => nil, "commit" => nil} = tree
+
+    for side <- ~w(before after) do
+      assert %{"state" => "unavailable", "reason" => reason} = tree[side]
+      assert is_binary(reason) and reason != ""
+      assert is_integer(tree[side]["observedAt"])
+    end
+  end
+
+  # Not an observed tree: no_working_tree alone, or unavailable with a reason.
+  defp assert_not_observed(%{"state" => "no_working_tree"} = seen) do
+    assert Map.keys(seen) |> Enum.sort() == ["observedAt", "state"]
+    assert is_integer(seen["observedAt"])
+  end
+
+  defp assert_not_observed(seen) do
+    assert %{"state" => "unavailable", "reason" => reason, "observedAt" => at} = seen
+    assert is_binary(reason) and reason != "" and is_integer(at)
+    refute seen["commit"]
   end
 
   defp git!(dir, args) do
