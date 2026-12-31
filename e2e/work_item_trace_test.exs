@@ -184,6 +184,10 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert get_in(frame, ["refs", "workItemId"]) == item
     initial = read.()["plan"]
     assert initial["updatedBySession"] == lead
+    assert initial["currentStepIds"] == ["draft"]
+    assert get_in(frame, ["payload", "plan", "currentStepIds"]) == ["draft"]
+    assert Enum.all?(initial["steps"], &is_nil(&1["sessionKeys"]))
+    assert Enum.all?(initial["steps"], &is_nil(&1["assignmentIds"]))
     assert Enum.map(initial["steps"], & &1["id"]) == ["draft", "ship"]
 
     cli!(ctx, dir, [
@@ -296,12 +300,70 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     # use the same CLI surface as an agent updating its ticket.
     reordered = %{plan | "steps" => Enum.reverse(plan["steps"])}
     reordered = put_in(reordered, ["steps", Access.at(1), "status"], "done")
+
+    reordered =
+      Map.merge(reordered, %{"currentStepIds" => ["draft", "ship"], "currentStepId" => "ship"})
     cli!(ctx, dir, ["work-item-plan", item, "--plan", JSON.encode!(reordered)])
     assert Enum.map(read.()["plan"]["steps"], & &1["id"]) == ["ship", "draft"]
     assert List.last(read.()["plan"]["steps"])["confirmations"] == [seal]
+    assert read.()["plan"]["currentStepIds"] == ["draft", "ship"]
+    assert read.()["plan"]["currentStepId"] == "draft"
     cli!(ctx, dir, ["work-item-plan", item, "--current", "ship"])
 
+    # Active order and primary links are explicit, independent of step order
+    # and of the session editing the plan.
+    cli!(ctx, dir, ["work-item-plan", item, "--current", "draft", "--current", "ship"])
+
+    cli!(ctx, dir, [
+      "work-item-plan",
+      item,
+      "--step",
+      "ship",
+      "--session",
+      worker,
+      "--session",
+      lead,
+      "--assignment",
+      assignment,
+      "--assignment",
+      own
+    ])
+
+    parallel = read.()["plan"]
+    assert parallel["currentStepIds"] == ["draft", "ship"]
+    assert parallel["currentStepId"] == "draft"
+    assert hd(parallel["steps"])["sessionKeys"] == [worker, lead]
+    assert hd(parallel["steps"])["assignmentIds"] == [assignment, own]
+    assert hd(parallel["steps"])["updatedBySession"] == lead
+
+    assert {:ok, linked_event, feed} =
+             SimClient.await(
+               feed,
+               0,
+               fn frame ->
+                 frame["class"] == "work_item.updated" and
+                   get_in(frame, ["payload", "plan", "currentStepIds"]) == ["draft", "ship"] and
+                   Enum.any?(get_in(frame, ["payload", "plan", "steps"]) || [], fn step ->
+                     step["sessionKeys"] == [worker, lead] and
+                       step["assignmentIds"] == [assignment, own]
+                   end)
+               end,
+               10_000
+             )
+
+    assert linked_event["payload"]["plan"]["currentStepId"] == "draft"
+    cli_plan = cli!(ctx, dir, ["work-item-get", item])["workItem"]["plan"]
+    assert cli_plan == parallel
+
     cli!(ctx, dir, ["work-item-plan", item, "--step", "ship", "--title", "Deliver orchard result"])
+
+    edited = read.()["plan"]
+    assert edited["currentStepIds"] == ["draft", "ship"]
+    assert hd(edited["steps"])["sessionKeys"] == [worker, lead]
+    assert hd(edited["steps"])["assignmentIds"] == [assignment, own]
+
+    cli!(ctx, dir, ["work-item-plan", item, "--current", "ship", "--current", "draft"])
+    assert read.()["plan"]["currentStepIds"] == ["ship", "draft"]
 
     assert read.()["plan"]["currentStepId"] == "ship"
 
@@ -393,6 +455,47 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert read.()["plan"] == before
     cli!(ctx, dir, ["work-item-plan", item, "--clear-current"])
     assert read.()["plan"]["currentStepId"] == nil
+    assert read.()["plan"]["currentStepIds"] == []
+    cli!(ctx, dir, ["work-item-plan", item, "--step", "ship", "--clear-sessions"])
+    assert hd(read.()["plan"]["steps"])["sessionKeys"] == []
+    assert hd(read.()["plan"]["steps"])["assignmentIds"] == [assignment, own]
+    cli!(ctx, dir, ["work-item-plan", item, "--step", "ship", "--clear-assignments"])
+    assert hd(read.()["plan"]["steps"])["assignmentIds"] == []
+    assert read.()["plan"]["currentStepIds"] == []
+    # Older stored documents have only the singular active field. Read them
+    # through REST and the CLI, then edit without losing their active state.
+    for {legacy_current, expected} <- [{"ship", ["ship"]}, {nil, []}] do
+      legacy_document =
+        read.()["plan"]
+        |> Map.delete("currentStepIds")
+        |> Map.put("currentStepId", legacy_current)
+        |> JSON.encode!()
+        |> String.replace("'", "''")
+
+      sql =
+        "UPDATE work_item_plans SET document='#{legacy_document}' " <>
+          "WHERE workItemId='#{item}'"
+
+      assert {:ok, _} =
+               Tightbeam.E2E.Sandbox.restart(ctx.sandbox, fn ->
+                 assert {_, 0} =
+                          System.cmd(
+                            "sqlite3",
+                            ["-cmd", ".timeout 10000", Path.join(ctx.base_dir, "state.db"), sql],
+                            stderr_to_stdout: true
+                          )
+
+                 :ok
+               end)
+
+      assert read.()["plan"]["currentStepIds"] == expected
+      assert read.()["plan"]["currentStepId"] == legacy_current
+      assert cli!(ctx, dir, ["work-item-get", item])["workItem"]["plan"] == read.()["plan"]
+      cli!(ctx, dir, ["work-item-plan", item, "--step", "ship", "--status", "done"])
+      assert read.()["plan"]["currentStepIds"] == expected
+      assert read.()["plan"]["currentStepId"] == legacy_current
+    end
+
     cli!(ctx, dir, ["work-item-plan", item, "--plan", "null"])
     assert read.()["plan"] == nil
 
