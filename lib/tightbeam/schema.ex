@@ -2641,6 +2641,7 @@ defmodule Tightbeam.Schema do
             else: :predecessor
         end),
       work_item_close_reason: column_shape(table_columns.("work_items"), ["closeReason"]),
+      command_execution_storage: Tightbeam.Schema.CommandExecutionStorage.upgrade_shape(txn),
       turn_provider: column_shape(turn_columns, ["provider"])
     }
   end
