@@ -482,15 +482,19 @@ defmodule Tightbeam.WorkItemPlans do
              AND (v.bySession IS NOT NULL OR v.byUser IS NOT NULL)
              AND v.verdictKind IN ('reviewed-clean','verified','merged','release-approved')
              AND NOT EXISTS (
-               SELECT 1 FROM attests newer JOIN assignments newer_assignment ON newer_assignment.id=newer.assignmentId
-               WHERE newer.kind='verdict' AND
-                 (newer.assignmentId=v.assignmentId OR
-                  (v.verdictKind='reviewed-clean' AND a.reviewsAssignmentId IS NOT NULL
-                   AND newer_assignment.reviewsAssignmentId=a.reviewsAssignmentId))
+               SELECT 1 FROM attests newer
+               WHERE newer.assignmentId=v.assignmentId AND newer.kind='verdict'
                  AND (newer.ts>v.ts OR (newer.ts=v.ts AND newer.rowid>v.rowid))
                  AND ((v.verdictKind='reviewed-clean' AND newer.verdictKind IN ('reviewed-clean','changes-requested'))
                    OR (v.verdictKind='verified' AND newer.verdictKind IN ('verified','verification-failed'))
                    OR (v.verdictKind IN ('merged','release-approved')))
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM assignments newer_assignment JOIN attests newer ON newer.assignmentId=newer_assignment.id
+               WHERE v.verdictKind='reviewed-clean' AND a.reviewsAssignmentId IS NOT NULL
+                 AND newer_assignment.reviewsAssignmentId=a.reviewsAssignmentId
+                 AND newer.kind='verdict' AND newer.verdictKind IN ('reviewed-clean','changes-requested')
+                 AND (newer.ts>v.ts OR (newer.ts=v.ts AND newer.rowid>v.rowid))
              )
            """,
            [source_id, id]
