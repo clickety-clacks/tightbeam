@@ -525,6 +525,10 @@ defmodule Tightbeam.Dispatch do
     end
   end
 
+  # A fetch can write a plan witness. Completing that audit must still leave
+  # the returned bytes with the caller alone.
+  defp audit_payload("artifact-content-fetch", _call, {:returned, _result}), do: nil
+
   defp audit_payload(verb, call, outcome) do
     if is_integer(Process.get(:tightbeam_dispatch_audited)) or verb in ~w(onboard settle-turn) or
          Publisher.transactional_verb?(verb),

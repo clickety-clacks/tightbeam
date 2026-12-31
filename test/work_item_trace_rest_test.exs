@@ -319,11 +319,14 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     assert first.custody == "pinned" and first.content_sha256 == digest
 
     fetch = fn artifact ->
-      handlers["artifact-content-fetch"].(%{
-        principal: call.principal,
-        rest_principal: %{kind: "session", id: author, is_admin: false},
-        params: %{artifact_id: artifact.artifact_id}
-      })
+      request =
+        Map.merge(call, %{
+          verb: "artifact-content-fetch",
+          rest_principal: %{kind: "session", id: author, is_admin: false},
+          params: %{artifact_id: artifact.artifact_id}
+        })
+
+      Tightbeam.Dispatch.dispatch(ctx.db, handlers, request)
     end
 
     entry = %{
@@ -414,15 +417,20 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     refused_verification.()
 
     :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "owner", is_admin: false})
-    assert fetch.(first).verification_status == "match"
+    assert {:ok, %{verification_status: "match", content_base64: encoded}} = fetch.(first)
+    assert Base.decode64!(encoded) == bytes
+
+    audit = "SELECT kind, payload FROM events WHERE verb='artifact-content-fetch'"
+    assert {:ok, [["verb", "null"]]} = DB.query(ctx.db, audit)
+
     assert_receive {:firehose_notice, %{"class" => "work_item.updated", "payload" => payload}}
     assert payload["rowVersion"] == read.()["rowVersion"]
     refute JSON.encode!(payload) =~ first.artifact_id
     refute JSON.encode!(payload) =~ digest
     assert witness.()["state"] == "awaiting"
-    assert fetch.(second).verification_status == "match"
+    assert {:ok, %{verification_status: "match"}} = fetch.(second)
     assert witness.()["state"] == "satisfied"
-    assert fetch.(first).verification_status == "match"
+    assert {:ok, %{verification_status: "match"}} = fetch.(first)
     approved = witness.()
     assert %{plan: _} = edit.([entry, sibling])
     assert witness.() == approved
@@ -441,8 +449,7 @@ defmodule Tightbeam.WorkItemTraceRestTest do
 
     File.write!(path, "different")
     refused_verification.()
-    mismatch = fetch.(first)
-    assert mismatch.code == "artifact_sha_mismatch"
+    assert {:error, %{code: "artifact_sha_mismatch"} = mismatch} = fetch.(first)
     assert witness.()["state"] == "stale"
     [changed, original | _] = page.()["items"]
     assert changed["current"] and changed["bindingVersion"] == 2
@@ -455,11 +462,11 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     assert original["artifacts"]["items"] == [reference]
 
     File.rm!(path)
-    assert fetch.(first).code == "artifact_pin_unavailable"
+    assert {:error, %{code: "artifact_pin_unavailable"}} = fetch.(first)
     assert witness.()["state"] == "unknown"
     File.write!(path, bytes)
-    fetch.(first)
-    fetch.(second)
+    assert {:ok, %{verification_status: "match"}} = fetch.(first)
+    assert {:ok, %{verification_status: "match"}} = fetch.(second)
     assert witness.()["state"] == "satisfied"
 
     assert %{tombstone: _} =
@@ -477,7 +484,7 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     current = Enum.filter(history["items"], & &1["current"])
     assert length(current) == 2
     assert Enum.all?(current, &(&1["atVersion"] == lost["rowVersion"]))
-    assert fetch.(first).code == "artifact_tombstoned"
+    assert {:error, %{code: "artifact_tombstoned"}} = fetch.(first)
     assert read.()["rowVersion"] == lost["rowVersion"]
 
     assert {:ok, [["remedy:review-gained", 2], ["remedy:review-lost", 2]]} =
