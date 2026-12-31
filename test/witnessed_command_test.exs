@@ -139,6 +139,12 @@ defmodule Tightbeam.WitnessedCommandTest do
              "stderr" => %{"state" => "complete", "bytes" => 3, "sha256" => sha("err")}
            }
 
+    # Outside a repository both observations say so and nothing else.
+    outside = %{"state" => "no_working_tree"}
+
+    assert %{"before" => ^outside, "after" => ^outside} =
+             drop_times(row.measurement["workingTree"])
+
     # Raw arguments and output stay out of the record.
     {:ok, [[stored]]} =
       DB.query(
@@ -340,10 +346,83 @@ defmodule Tightbeam.WitnessedCommandTest do
     %{ctx | workdir: dir}
   end
 
+  test "a run in a repository records a before and after working-tree observation", ctx do
+    repo = ctx.workdir
+    git!(repo, ["init", "-q"])
+    git!(repo, ["remote", "add", "origin", "https://reader:hunter2@example.invalid/org/repo.git"])
+    File.write!(Path.join(repo, "tracked.txt"), "one\n")
+    File.write!(Path.join(repo, ".gitignore"), "*.log\n")
+    git!(repo, ["add", "tracked.txt", ".gitignore"])
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+    git!(repo, identity ++ ["commit", "-qm", "c"])
+    commit = String.trim(git!(repo, ["rev-parse", "HEAD"]))
+    File.write!(Path.join(repo, "build.log"), "ignored")
+    nested = Path.join(repo, "vendor/inner")
+    File.mkdir_p!(nested)
+    git!(nested, ["init", "-q"])
+    index = File.read!(Path.join(repo, ".git/index"))
+
+    script = "printf two >> tracked.txt; printf new > new.txt"
+    assert {"", 0} = cli(ctx, ["run", "--witness", "--", "sh", "-c", script])
+
+    {receipt, 0} = cli(ctx, ["run", "--witness", "--receipt", only_row(ctx).execution_id])
+    tree = JSON.decode!(receipt)["measured"]["workingTree"]
+
+    # The remote label keeps no user information, and the commit is the one
+    # seen before the command ran.
+    assert tree["repo"] == "https://example.invalid/org/repo.git"
+    assert tree["commit"] == commit
+
+    assert tree["coverage"] == %{
+             "tracked" => "content",
+             "staged" => "content",
+             "untracked" => "content",
+             "ignored" => "count",
+             "nested" => "count"
+           }
+
+    %{"before" => earlier, "after" => later} = tree
+    assert earlier["state"] == "observed" and later["state"] == "observed"
+    assert earlier["root"] == real(repo) and later["commit"] == commit
+    assert is_integer(earlier["observedAt"]) and later["observedAt"] >= earlier["observedAt"]
+
+    # The edit to a tracked file and the new untracked file are seen; the
+    # index, the ignored file and the nested repository are unchanged.
+    assert earlier["tracked"]["changed"] == false and later["tracked"]["changed"] == true
+    assert earlier["tracked"]["sha256"] != later["tracked"]["sha256"]
+    assert %{"state" => "complete", "files" => 0} = earlier["untracked"]
+    assert %{"state" => "complete", "files" => 1} = later["untracked"]
+    assert earlier["untracked"]["sha256"] != later["untracked"]["sha256"]
+    assert earlier["index"] == later["index"] and earlier["index"]["entries"] == 2
+    assert earlier["staged"] == later["staged"] and earlier["staged"]["changed"] == false
+    assert earlier["ignored"] == %{"entries" => 1} and later["ignored"] == %{"entries" => 1}
+    assert earlier["nested"] == %{"submodules" => 0, "repositories" => 1}
+
+    # Observing wrote nothing to the repository, and no credential reached
+    # the record.
+    assert File.read!(Path.join(repo, ".git/index")) == index
+    {:ok, [[stored]]} = DB.query(ctx.db, "SELECT witnessMeasurement FROM command_executions")
+    refute stored =~ "hunter2"
+  end
+
+  defp drop_times(tree),
+    do: Map.new(tree, fn {side, seen} -> {side, Map.delete(seen, "observedAt")} end)
+
+  defp git!(dir, args) do
+    {output, 0} = System.cmd("git", args, cd: dir)
+    output
+  end
+
+  # git stops searching at the test's own directory, so a temporary root
+  # inside some enclosing repository never stands in for the test's own.
   defp cli(ctx, args) do
     System.cmd(@binary, args,
       cd: ctx.workdir,
-      env: [{"TIGHTBEAM_URL", nil}, {"TIGHTBEAM_TOKEN", nil}]
+      env: [
+        {"TIGHTBEAM_URL", nil},
+        {"TIGHTBEAM_TOKEN", nil},
+        {"GIT_CEILING_DIRECTORIES", Path.dirname(ctx.workdir)}
+      ]
     )
   end
 

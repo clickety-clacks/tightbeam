@@ -305,7 +305,8 @@ defmodule Tightbeam.CommandExecutions.Witness do
       "argv" => measured_argv(frame["argv"]),
       "cwd" => text(frame["cwd"]),
       "environment" => "caller",
-      "streams" => nil
+      "streams" => nil,
+      "workingTree" => %{"before" => observation(frame["workingTree"]), "after" => nil}
     }
 
     Txn.q(
@@ -326,7 +327,14 @@ defmodule Tightbeam.CommandExecutions.Witness do
     if is_nil(exit_code) and is_nil(signal) do
       unknown_in_txn(txn, row, "supervisor reported an undecodable wait result")
     else
-      measurement = Map.put(row.measurement || %{"v" => 1}, "streams", streams)
+      measurement =
+        (row.measurement || %{"v" => 1})
+        |> Map.put("streams", streams)
+        |> Map.update(
+          "workingTree",
+          %{"before" => nil, "after" => observation(frame["workingTree"])},
+          &Map.put(&1, "after", observation(frame["workingTree"]))
+        )
 
       Txn.q(
         txn,
@@ -569,7 +577,8 @@ defmodule Tightbeam.CommandExecutions.Witness do
         "processGroupId" => row.process_group_id,
         "exitCode" => row.exit_code,
         "signal" => row.signal,
-        "streams" => measurement["streams"]
+        "streams" => measurement["streams"],
+        "workingTree" => working_tree(measurement["workingTree"])
       },
       "preparedAt" => row.prepared_at,
       "startedAt" => row.started_at,
@@ -672,6 +681,27 @@ defmodule Tightbeam.CommandExecutions.Witness do
        do: %{"encoding" => @argv_encoding, "count" => count, "sha256" => sha}
 
   defp measured_argv(_), do: nil
+
+  # The supervisor's own report of one working-tree observation. An absent or
+  # malformed report stays absent rather than being filled in.
+  defp observation(%{"state" => state} = observation) when is_binary(state), do: observation
+  defp observation(_), do: nil
+
+  # Two observations around the run, never a snapshot of what it read. The
+  # repository and commit are those seen before the command started.
+  defp working_tree(%{"before" => earlier, "after" => later}) do
+    seen = earlier || %{}
+
+    %{
+      "repo" => seen["repo"],
+      "commit" => seen["commit"],
+      "before" => earlier,
+      "after" => later,
+      "coverage" => seen["coverage"]
+    }
+  end
+
+  defp working_tree(_), do: nil
 
   defp wait_result(%{"exitCode" => code, "signal" => nil}) when is_integer(code), do: {code, nil}
   defp wait_result(%{"exitCode" => nil, "signal" => sig}) when is_integer(sig), do: {nil, sig}

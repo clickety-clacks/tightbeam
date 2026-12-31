@@ -506,6 +506,14 @@ count, the directory it ran in, its exit code or signal, and each output
 stream's byte count and SHA-256. It does not record the arguments or output
 themselves. Your echoed command line or a log you write is not a receipt.
 
+When the directory is in a git working tree, the receipt also holds two
+observations of it, taken just before the command starts and just after it
+exits. Each one has the commit, a digest of the index, digests of tracked and
+untracked content, and counts of ignored paths and nested repositories. The
+receipt's `coverage` says what each category covers. The supervisor does not
+control the files between the two observations, so an unchanged pair does not
+prove exactly what the command read.
+
 ```sh
 tightbeam run --witness --key tests-1 -- mix test test/widget_test.exs
 tightbeam run --witness --receipt <executionId>

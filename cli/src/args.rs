@@ -1250,6 +1250,10 @@ COMMANDS:
       session's host and record what it measured: the argv digest, the directory,
       the exit code or signal, and each output stream's byte count and SHA-256.
       Output still goes to this terminal; arguments and output are not recorded.
+      In a git working tree it also records git's view before and after the run:
+      the commit, index, tracked and untracked content digests, and counts of
+      ignored paths and nested repositories. The pair is two observations, not
+      a snapshot of what the command read.
       With no --assignment, a single open assignment you hold supplies accounting;
       otherwise the run belongs to your session alone. --step needs that
       assignment's work-item plan to have the step.
