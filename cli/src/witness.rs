@@ -629,7 +629,8 @@ fn run_supervised(launch: Launch, rendezvous: String) -> Result<i32, String> {
                 // pipes; read what is ready so it is not reported as partial.
                 drain_ready(&mut streams);
                 let (exit_code, signal) = decode_status(status);
-                let tree_after = crate::witness_tree::observe(attached.cwd.as_raw_fd(), &attached.env);
+                let tree_after =
+                    crate::witness_tree::observe(attached.cwd.as_raw_fd(), &attached.env);
                 frame(
                     &launch.execution_id,
                     "exit",

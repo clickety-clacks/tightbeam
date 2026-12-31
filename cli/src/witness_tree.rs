@@ -137,10 +137,9 @@ fn observe_repository(cwd: RawFd, env: &[Vec<u8>]) -> Result<Value, Absent> {
             ));
         }
     }
-    let root_name = String::from_utf8(
-        line(&git.require(&["rev-parse", "--show-toplevel"])?).to_vec(),
-    )
-    .map_err(|_| Absent::Unavailable("the repository root is not UTF-8".into()))?;
+    let root_name =
+        String::from_utf8(line(&git.require(&["rev-parse", "--show-toplevel"])?).to_vec())
+            .map_err(|_| Absent::Unavailable("the repository root is not UTF-8".into()))?;
     // The root is reached from the command's own directory, not by its name.
     let up = line(&git.require(&["rev-parse", "--show-cdup"])?).to_vec();
     let root = open_directory_at(cwd, if up.is_empty() { b"." } else { &up })?;
@@ -319,12 +318,7 @@ fn read_link_at(dir: RawFd, name: &CString) -> Result<Vec<u8>, &'static str> {
     let mut buffer = vec![0_u8; 4096];
     loop {
         let length = unsafe {
-            libc::readlinkat(
-                dir,
-                name.as_ptr(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-            )
+            libc::readlinkat(dir, name.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len())
         };
         if length < 0 {
             return Err(failure(std::io::Error::last_os_error()));

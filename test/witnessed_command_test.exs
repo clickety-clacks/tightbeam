@@ -141,7 +141,10 @@ defmodule Tightbeam.WitnessedCommandTest do
 
     # Outside any repository git refuses to answer; that is a git failure
     # with a fixed reason, not an observation that there is no working tree.
-    outside = %{"state" => "unavailable", "reason" => "git rev-parse --is-inside-work-tree failed"}
+    outside = %{
+      "state" => "unavailable",
+      "reason" => "git rev-parse --is-inside-work-tree failed"
+    }
 
     assert %{"before" => ^outside, "after" => ^outside} =
              drop_times(row.measurement["workingTree"])
@@ -444,7 +447,9 @@ defmodule Tightbeam.WitnessedCommandTest do
     assert {"", 0} = cli(inside_git, ["run", "--witness", "--", "true"])
 
     none = %{"state" => "no_working_tree"}
-    assert %{"before" => ^none, "after" => ^none} = drop_times(only_row(ctx).measurement["workingTree"])
+
+    assert %{"before" => ^none, "after" => ^none} =
+             drop_times(only_row(ctx).measurement["workingTree"])
   end
 
   test "an untracked file that cannot be read leaves no untracked digest", ctx do
