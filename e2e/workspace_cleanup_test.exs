@@ -72,6 +72,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     File.mkdir_p!(held_workspace)
     repo_with_moved_worktree!(ctx, held_workspace, push_to: nil, edit_worktree: true)
     orphan_worktree!(ctx, held_workspace)
+    leading_dash_cache!(held_workspace)
     report = Path.join(held_workspace, "report.md")
     File.write!(report, "evidence\n")
 
@@ -98,6 +99,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     partial_workspace = workdir(ctx, partial)
     File.mkdir_p!(partial_workspace)
     unpushed_repo!(partial_workspace, "main")
+    leading_dash_cache!(partial_workspace)
     File.write!(Path.join(partial_workspace, "leftover.txt"), "left behind\n")
     partial_archive = archive_path(archive_root, partial)
 
@@ -191,6 +193,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     assert File.read!(Path.join([legacy_archive, "notes", "draft.md"])) == "draft\n"
     legacy_status = status!(ctx, legacy_held)
     assert legacy_status["cleanup"] == "held", inspect(legacy_status)
+    assert_expected_hold(legacy_status)
     assert Enum.map(legacy_status["losses"], & &1["path"]) == ["main"]
 
     # 4: a held move cut short stays held. The one that finished unrecorded
@@ -205,10 +208,21 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
       assert File.read!(Path.join([archive, "main", "work.txt"])) == "unpushed\n"
       cut_short = status!(ctx, key)
       assert cut_short["cleanup"] == "held", inspect(cut_short)
+      assert_expected_hold(cut_short)
       assert Enum.map(cut_short["losses"], & &1["path"]) == ["main"]
     end
 
     assert File.read!(Path.join(partial_archive, "leftover.txt")) == "left behind\n"
+    # The copied cache stays with held work until acknowledgement. Then the
+    # archive cleanup must treat -s as a path rather than a stat option.
+    assert File.read!(Path.join([partial_archive, ".cache", "js", "-s", "cache.txt"])) ==
+             "disposable cache\n"
+
+    {:ok, _} =
+      cli(ctx, ["retire", "--session", partial, "--acknowledge-loss", "--as-user", user])
+
+    await_cleanup(ctx, partial, &(&1["completed"] == 1))
+    refute File.exists?(Path.join([partial_archive, ".cache", "js", "-s"]))
 
     # 5, upgrade: history of a session finished before history moved follows
     # it into its archive.
@@ -224,6 +238,9 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     assert count(log, "archive relocation skipped") == 0
     # Held rows are not due again yet; the drain waits for them quietly.
     assert count(log, "workspace cleanup drain deferred") == 0
+    # These are confirmed loss holds, including rescans in an archive, not
+    # failed cleanup commands. No real blocker has been introduced yet.
+    assert count(log, "workspace cleanup incomplete") == 0
 
     # A service still running out of a held workspace: its working directory
     # is inside it.
@@ -266,6 +283,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     assert busy_status["cleanup"] == "held", inspect(busy_status)
     assert %{"reason" => "workspace_in_use", "path" => "."} in busy_status["blockers"]
     assert Enum.any?(busy_status["operatorActions"], &(&1 =~ "running process"))
+    assert File.read!(ctx.sandbox.gateway.log_path) =~ "workspace cleanup incomplete"
     {_, 0} = System.cmd("kill", [to_string(service_pid)])
     Process.sleep(500)
     {:ok, _} = cli(ctx, ["workspace-cleanup", "retry", "--session", busy, "--as-user", user])
@@ -360,6 +378,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     assert String.starts_with?(hd(cleanup_row(ctx, held))["reason"], "stuck:")
     status = status!(ctx, held)
     assert status["cleanup"] == "held", inspect(status)
+    assert_expected_hold(status)
     archive = status["archivePath"]
     assert archive == archive_path(archive_root, held)
     refute File.exists?(held_workspace)
@@ -389,6 +408,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     await_cleanup(ctx, held, &(&1["completed"] == 1))
     refute File.exists?(Path.join(archive, "main"))
     refute File.exists?(Path.join(archive, "moved-worktree"))
+    refute File.exists?(Path.join([archive, ".cache", "js", "-s"]))
     assert File.read!(Path.join([archive, "orphan-worktree", "a.txt"])) == "orphan edit\n"
     assert File.read!(Path.join(archive, "report.md")) == "evidence\n"
     assert artifact_home(ctx, artifact_id) == {"archived", Path.join(archive, "report.md")}
@@ -457,6 +477,18 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     git!(gone, ["worktree", "add", "-q", "--detach", Path.join(workspace, "orphan-worktree")])
     File.write!(Path.join([workspace, "orphan-worktree", "a.txt"]), "orphan edit\n")
     File.rm_rf!(gone)
+  end
+
+  defp leading_dash_cache!(workspace) do
+    cache = Path.join([workspace, ".cache", "js", "-s"])
+    File.mkdir_p!(cache)
+    File.write!(Path.join(cache, "cache.txt"), "disposable cache\n")
+  end
+
+  defp assert_expected_hold(status) do
+    assert status["blockers"] != [], inspect(status)
+    assert Enum.all?(status["blockers"], &(&1["reason"] == "uncaptured_work")),
+           inspect(status)
   end
 
   defp unpushed_repo!(parent, name) do
