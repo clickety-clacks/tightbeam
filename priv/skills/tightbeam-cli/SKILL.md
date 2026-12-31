@@ -455,8 +455,18 @@ producer assignment and every repository and full commit ID being reviewed.
 {"expects":[{"id":"review","v":1,"kind":"review.verdict","mode":"current","subject":{"producerAssignment":"example-build","target":{"commits":[{"repo":"github.com/example/widget","commit":"0123456789abcdef0123456789abcdef01234567"}]}},"want":{"verdict":"reviewed-clean"}}]}
 ```
 
-Use a separate linked reviewer. Read `step.witness` alongside `step.status`.
-You can also request `verified`. Omit `expects` to keep it or set it to `[]` to
+The reviewer files the verdict on the separate review assignment linked with
+`--reviews example-build`. Replace `example-review` with that assignment's ID.
+Pass the complete set of repositories and full commit IDs from
+`subject.target.commits` to `--commit-refs`. Repository strings are compared exactly.
+
+```sh
+tightbeam attest example-review --kind verdict --verdict reviewed-clean \
+  --commit-refs '[{"repo":"github.com/example/widget","commit":"0123456789abcdef0123456789abcdef01234567"}]'
+```
+
+Read `step.witness` alongside `step.status`. You can also request `verified`.
+Omit `expects` to keep it or set it to `[]` to
 retire it. Manual references stay in inspection while `confirmations` reads
 as empty on a declared step.
 

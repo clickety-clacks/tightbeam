@@ -81,8 +81,10 @@ is your expectation and progress report; evidence and assignment completion keep
 their own meanings.
 
 A step's optional `expects` list can name a producer assignment and an exact
-set of repositories and commits. The CLI skill shows a `review.verdict`
-example. A separate review linked with `--reviews` can satisfy that expectation.
+set of repositories and commits. The reviewer files the verdict on the separate
+assignment linked with `--reviews`, passing the same repository strings and
+full commit set in `--commit-refs`. Repository strings are compared exactly.
+The CLI skill shows a `review.verdict` example.
 `step.witness` shows current approval alongside the report in `step.status`.
 An applicable request for changes removes approval while retaining history.
 

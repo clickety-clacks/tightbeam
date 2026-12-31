@@ -61,13 +61,24 @@ same work item and every repository and full commit ID in the change.
 }
 ```
 
-Use a separate review assignment linked with `--reviews`. The gateway uses
-the latest applicable holder verdict on the complete set, excluding the
-producer and claim authors. A later `changes-requested` on that set removes
-the approval. The other supported pair is `verified` and `verification-failed`.
-Reviews of different revisions leave this result alone. An incomplete verdict
-leaves uncertainty. Explicit revocation withdraws a judgment. Retiring the
-reviewer preserves it. None of these events edits the report.
+Link a separate review assignment to the producer with `--reviews example-build`.
+The reviewer files the verdict on that review assignment, shown here as
+`example-review`. Pass the complete `subject.target.commits` array to
+`--commit-refs`. The gateway compares repository strings exactly, so a local
+checkout path cannot stand in for `github.com/example/widget`.
+
+```sh
+tightbeam attest example-review --kind verdict --verdict reviewed-clean \
+  --commit-refs '[{"repo":"github.com/example/widget","commit":"0123456789abcdef0123456789abcdef01234567"}]'
+```
+
+The gateway uses the latest applicable verdict from a review assignment
+holder, excluding the producer and claim authors. A later verdict with
+`--verdict changes-requested` and the same `--commit-refs` removes approval.
+The other supported pair is `verified` and `verification-failed`. A verdict
+without commit references leaves the result `unknown`. Reviews of different
+revisions leave the result alone. Explicit revocation withdraws a judgment.
+Retiring the reviewer preserves it. None of these events edits the report.
 
 Keep expectation IDs when reordering. An omitted `expects` keeps existing
 terms for that step ID. Supply `[]` to clear them. While a step has expectations,

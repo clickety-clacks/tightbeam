@@ -179,9 +179,13 @@ editor. `--step <id> --status done` reports completion, and
 a failure. `--plan null` removes a plan. Steps and plans are freely editable.
 
 To track independent approval, add a `review.verdict` entry to the step's
-`expects` list in the plan file. The CLI skill shows the JSON. A separate
-reviewer linked to the producer must cover the exact repositories and full
-commit set. Read `step.witness` alongside the report. A later request for
+`expects` list in the plan file. The reviewer files `tightbeam attest` on the
+review assignment linked to the producer with `--reviews`. For the verdict to
+match, pass the complete `subject.target.commits` array to `--commit-refs`,
+including every repository and full commit ID. Repository strings are compared
+exactly. The CLI skill shows the declaration and matching verdict command.
+
+Read `step.witness` alongside the report. A later request for
 changes on that set removes approval and keeps the report. Use
 `GET /api/work-items/:id/witnesses` for scoped history and manual references.
 Omit `expects` to preserve it or use `[]` to clear it. Declared steps return
