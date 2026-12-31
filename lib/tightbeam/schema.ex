@@ -2727,6 +2727,12 @@ defmodule Tightbeam.Schema do
     Map.get(@upgrade_registry.phases, @recognition_upgrade_phase, [])
   end
 
+  # The schema passes before the stamped migrations install only the first
+  # registered step. Later steps run with the other registered storage phases,
+  # after those migrations, so a refused migration leaves this table as it was.
+  defp ensure_historical_command_execution_storage(db),
+    do: Tightbeam.Schema.CommandExecutionStorage.install_v1(db)
+
   @doc false
   def ensure_command_execution_storage(db) do
     run_storage_steps(
@@ -3345,6 +3351,7 @@ defmodule Tightbeam.Schema do
       Tightbeam.WorkItems -> :ok = Tightbeam.WorkItems.ensure_historical_schema(db)
       Tightbeam.NoticeBatcher -> :ok
       Tightbeam.HarnessProcess -> :ok = Tightbeam.HarnessProcess.ensure_historical_schema(db)
+      Tightbeam.CommandExecutions -> :ok = ensure_historical_command_execution_storage(db)
       module -> :ok = module.ensure_schema(db)
     end)
 
@@ -3358,6 +3365,7 @@ defmodule Tightbeam.Schema do
       Tightbeam.WorkItems -> :ok = Tightbeam.WorkItems.ensure_historical_schema(db)
       Tightbeam.NoticeBatcher -> :ok
       Tightbeam.HarnessProcess -> :ok
+      Tightbeam.CommandExecutions -> :ok = ensure_historical_command_execution_storage(db)
       module -> :ok = module.ensure_schema(db)
     end)
 
@@ -8305,6 +8313,9 @@ defmodule Tightbeam.Schema do
 
   defp bootstrap_module(db, Tightbeam.HarnessProcess, _current?),
     do: Tightbeam.HarnessProcess.ensure_historical_schema(db)
+
+  defp bootstrap_module(db, Tightbeam.CommandExecutions, _current?),
+    do: ensure_historical_command_execution_storage(db)
 
   defp bootstrap_module(db, module, _current?), do: module.ensure_schema(db)
 
