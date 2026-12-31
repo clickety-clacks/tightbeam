@@ -20,6 +20,10 @@ defmodule Tightbeam.SentinelLaunches do
   every post without a credential, files exactly as before and reads back from
   `origin/2` as `:name_only`. A process name the caller selected is never
   evidence of origin.
+
+  `seq` orders launches as the gateway opened them. Opening a launch closes the
+  previous open launch of the same sentinel in the same transaction, so a
+  higher `seq` is always the later supervision, whatever the clocks said.
   """
 
   alias Tightbeam.DB
@@ -30,6 +34,7 @@ defmodule Tightbeam.SentinelLaunches do
   @ddl """
   CREATE TABLE IF NOT EXISTS sentinel_launches (
     launchId         TEXT PRIMARY KEY,
+    seq              INTEGER NOT NULL UNIQUE,
     host             TEXT NOT NULL,
     sentinel         TEXT NOT NULL,
     revision         TEXT,
@@ -77,8 +82,8 @@ defmodule Tightbeam.SentinelLaunches do
           txn,
           """
           INSERT INTO sentinel_launches
-            (launchId, host, sentinel, revision, commandSha256, credentialSha256, startedAt)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            (launchId, seq, host, sentinel, revision, commandSha256, credentialSha256, startedAt)
+          SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7 FROM sentinel_launches
           """,
           [launch_id, host, sentinel, launch[:revision], sha256, digest(credential), started_at]
         )
@@ -170,7 +175,7 @@ defmodule Tightbeam.SentinelLaunches do
   @spec origin(Txn.t() | DB.server(), pos_integer()) :: map() | :name_only
   def origin(source, fact_id) when is_integer(fact_id) do
     sql = """
-    SELECT l.launchId, l.host, l.sentinel, l.revision, l.commandSha256, l.startedAt,
+    SELECT l.launchId, l.seq, l.host, l.sentinel, l.revision, l.commandSha256, l.startedAt,
            l.endedAt, l.endReason
     FROM condition_fact_sentinel_launch b
     JOIN sentinel_launches l ON l.launchId = b.launchId
@@ -187,7 +192,7 @@ defmodule Tightbeam.SentinelLaunches do
   @spec get(Txn.t() | DB.server(), String.t()) :: map() | nil
   def get(source, launch_id) when is_binary(launch_id) do
     sql = """
-    SELECT launchId, host, sentinel, revision, commandSha256, startedAt, endedAt, endReason
+    SELECT launchId, seq, host, sentinel, revision, commandSha256, startedAt, endedAt, endReason
     FROM sentinel_launches WHERE launchId = ?1
     """
 
@@ -197,9 +202,10 @@ defmodule Tightbeam.SentinelLaunches do
     end
   end
 
-  defp launch([launch_id, host, sentinel, revision, sha256, started_at, ended_at, end_reason]) do
+  defp launch([launch_id, seq, host, sentinel, revision, sha256, started_at, ended_at, end_reason]) do
     %{
       launch_id: launch_id,
+      seq: seq,
       host: host,
       sentinel: sentinel,
       revision: revision,

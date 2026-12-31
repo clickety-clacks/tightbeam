@@ -138,6 +138,7 @@ defmodule Tightbeam.SentinelLaunchBindingTest do
 
     assert [%{ended_at: nil} = second_launch] = Enum.filter(launches(ctx), &is_nil(&1.ended_at))
     refute second_launch.launch_id == first_launch.launch_id
+    assert second_launch.seq > first_launch.seq
     assert post!(ctx, "second", second).post_origin.launch_id == second_launch.launch_id
   end
 
