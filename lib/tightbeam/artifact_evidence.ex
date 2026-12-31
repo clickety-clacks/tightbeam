@@ -3,6 +3,7 @@ defmodule Tightbeam.ArtifactEvidence do
   require Logger
 
   alias Tightbeam.{ArtifactArchive, ArtifactBlobStore, ArtifactContent, Artifacts}
+  alias Tightbeam.WorkItemPlans.ArtifactReadings
 
   def prepare(db, call) do
     case {call.params[:verdict_kind], call.params[:artifact_id]} do
@@ -48,7 +49,27 @@ defmodule Tightbeam.ArtifactEvidence do
   end
 
   defp snapshot(db, id, config, limit) do
-    case Artifacts.get(db, id) do
+    if row = Artifacts.get(db, id) do
+      ArtifactReadings.read(db, row, fn ->
+        result = inspect_copy(db, id, row, config, limit)
+        pinned = row[:custody] == "pinned"
+
+        observed =
+          case result do
+            %{actual: sha} -> sha
+            %{tombstone: _} -> :withdrawn
+            nil when pinned -> :unavailable
+            # The verifier never attempts an archive-home read.
+            nil -> :skip
+          end
+
+        {result, if(pinned, do: "pinned_copy", else: "stored_content"), observed}
+      end)
+    end
+  end
+
+  defp inspect_copy(db, id, row, config, limit) do
+    case row do
       %{custody: "pinned", content_sha256: digest} = row ->
         base =
           Tightbeam.BaseDir.configured()
@@ -85,9 +106,6 @@ defmodule Tightbeam.ArtifactEvidence do
 
             nil
         end
-
-      nil ->
-        nil
 
       row ->
         case ArtifactContent.fetch(db, id) do

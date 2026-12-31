@@ -1,7 +1,7 @@
 defmodule Tightbeam.StateResources.Witnesses do
   @moduledoc false
 
-  alias Tightbeam.{Assignments, DB, StateResources, StateVisibility}
+  alias Tightbeam.{Artifacts, Assignments, DB, StateResources, StateVisibility}
   alias Tightbeam.DB.Txn
   alias Tightbeam.WorkItemPlans.History
 
@@ -22,6 +22,8 @@ defmodule Tightbeam.StateResources.Witnesses do
   defp scope(txn, row, principal) do
     [version, step, id, incarnation, generation, binding, ended, document] = row
     result = JSON.decode!(document)
+    entry = result["declaration"]
+    {observation, artifacts} = evidence(txn, result, principal)
 
     %{
       "stepId" => step,
@@ -33,14 +35,47 @@ defmodule Tightbeam.StateResources.Witnesses do
       "current" => is_nil(ended),
       "state" => result["state"],
       "reason" => result["reason"],
-      "declaration" => declaration(txn, result["declaration"], principal),
-      "observation" => observation(txn, result["attestId"], principal),
+      "declaration" => declaration(txn, entry, artifacts["access"], principal),
+      "observation" => observation,
       "manual" => manual(txn, result["manual"], principal),
-      "artifacts" => %{"access" => "visible", "items" => []}
+      "artifacts" => artifacts
     }
   end
 
-  defp declaration(txn, entry, principal) do
+  defp evidence(txn, %{"declaration" => %{"kind" => "artifact.digest"}} = result, principal) do
+    id = result["declaration"]["subject"]["artifactId"]
+
+    # Project the historical measurement, never today's digest or path.
+    with row when is_map(row) <- Artifacts.get_in_txn(txn, id),
+         true <- StateVisibility.core_detail_visible?(txn, "artifacts", row, principal) do
+      reference = %{"artifactId" => id, "sha256" => result["sha256"]}
+
+      observation =
+        if result["asOf"] do
+          Map.merge(reference, %{
+            "access" => "visible",
+            "authority" => "artifact",
+            "at" => result["asOf"],
+            "source" => result["source"]
+          })
+        end
+
+      items = if result["sha256"], do: [reference], else: []
+      {observation, %{"access" => "visible", "items" => items}}
+    else
+      missing ->
+        block = %{"access" => if(is_nil(missing), do: "unavailable", else: "withheld")}
+        {if(result["asOf"], do: block), block}
+    end
+  end
+
+  defp evidence(txn, result, principal) do
+    {observation(txn, result["attestId"], principal), %{"access" => "visible", "items" => []}}
+  end
+
+  defp declaration(_, _, access, _) when access != "visible", do: %{"access" => access}
+
+  defp declaration(txn, entry, "visible", principal) do
     producer = entry["subject"]["producerAssignment"]
 
     if StateResources.query_assignment(txn, producer, %{rest_principal: principal}),

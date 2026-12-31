@@ -1210,7 +1210,8 @@ defmodule Tightbeam.Gateway do
                 nil -> "organization:#{call.origin}"
               end
 
-            case Tightbeam.ArtifactBlobStore.tombstone(
+            case ArtifactContent.tombstone(
+                   db,
                    store,
                    call.params[:sha256],
                    who,

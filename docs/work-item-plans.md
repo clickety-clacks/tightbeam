@@ -87,6 +87,42 @@ read `witness` for its result. All entries must be satisfied. The projected
 that echoes that empty list keeps those references. Use `--step <id> --confirm '[]'`
 to clear them explicitly.
 
+## Check a delivered file
+
+For a file recorded with `--produced-by-assignment` on this work item, add
+an entry like this to the step's `expects`. Substitute the artifact ID,
+its producer and the expected SHA-256. The example digest is for the three
+bytes `abc`.
+
+```json
+{
+  "id": "file",
+  "v": 1,
+  "kind": "artifact.digest",
+  "mode": "current",
+  "subject": {
+    "producerAssignment": "example-build",
+    "artifactId": "example-file"
+  },
+  "want": {
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  }
+}
+```
+
+The entry starts in `awaiting`. After declaring it, run
+`tightbeam artifact-content-fetch example-file` with the artifact ID.
+The gateway measures the pinned copy, stored capture or archived file.
+A verification that reads the copy also updates the result. The gateway
+never opens an external pointer or the producer's original path for this check.
+
+A match satisfies the entry. A different digest contradicts a first check
+or makes a previous match stale. A missing copy or tombstone makes the
+result unknown. Losing a shared pin affects every reference to that pin.
+A move that preserves the same bytes keeps the result. A fresh matching
+read restores it. The time is the last observation, so an external edit
+becomes visible when the gateway next reads the file.
+
 ## Manual confirmations
 
 Attach or replace a step's evidence references with `--confirm` (use `[]` to clear):
@@ -148,7 +184,7 @@ the work item. Each entry has a committed `atVersion`, a `current` indicator,
 the five selector fields, state, reason and separately scoped `declaration`,
 `observation`, `manual` and `artifacts` blocks. A restricted or missing source
 gives only `access`. A visible declaration contains the normalized expectation.
-The observation is null until a verdict decides the result. A visible review
+The observation is null until a reading or verdict arrives. A visible review
 includes `authority`, `attestId`, `assignmentId`, `at`, `by`, `verdict` and
 `commits`. The receipt's `observation.at` is the same verdict time in milliseconds
 as the corresponding summary result's `asOf`. The reviewer's `by.sessionKey`
@@ -156,7 +192,11 @@ identifies who filed the verdict even after assignment custody changes.
 Incomplete evidence can have an empty commit list. Visible
 `manual.items` contains the stored pairs of `sourceType` and `sourceId`.
 These references can outlive a positive confirmation. A fixed review has
-empty `artifacts.items`. Refresh open history after a work-item update or reconnect.
+empty `artifacts.items`. A visible file observation gives `authority` (`artifact`),
+`artifactId`, `at`, the source of the read (`source`) and measured `sha256`.
+A missing source or digest is null. For measured bytes, `artifacts.items`
+contains the artifact ID and observed digest from that reading. Refresh
+open history after a work-item update or reconnect.
 
 `GET /api/work-items?q=...` searches IDs, title/description words, step titles,
 and linked issue/PR references. `#1745`, `issue 1745` and `PR 1745` match

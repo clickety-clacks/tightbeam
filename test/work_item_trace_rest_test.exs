@@ -264,6 +264,191 @@ defmodule Tightbeam.WorkItemTraceRestTest do
              """)
   end
 
+  test "an artifact requires measured bytes, loses its seal on change and keeps both readings",
+       ctx do
+    item = insert_work_item!(ctx.db, "widget", "owner", 100)
+    author = ctx.owner_session.session_key
+    observe_review_edges(ctx, author)
+
+    producer =
+      insert_assignment!(ctx.db, "build",
+        holder: author,
+        opener_user: "owner",
+        work_item_id: item,
+        opened_at: 101
+      )
+
+    root = ctx.opts[:base_dir]
+
+    store =
+      start_supervised!(
+        {Tightbeam.ArtifactBlobStore,
+         root: root,
+         floor_bytes: 0,
+         floor_percent: 0,
+         disk_space: fn _ -> {:ok, 100_000, 90_000} end}
+      )
+
+    handlers =
+      Tightbeam.Gateway.handlers(%{
+        db: ctx.db,
+        artifact_blob_root: root,
+        artifact_blob_store: store
+      })
+
+    bytes = <<0, 1, 255>>
+    digest = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+    path = Path.join([root, "blobs", binary_part(digest, 0, 2), digest])
+    call = %{principal: {:session, author}, session_key: author, origin: "agent:#{author}"}
+
+    record = fn ->
+      handlers["artifact-record"].(
+        Map.put(call, :params, %{
+          kind: "data",
+          title: "Widget",
+          work_item_id: item,
+          produced_by_assignment_id: producer,
+          origin_path: "https://example.test/widget",
+          content_base64: Base.encode64(bytes)
+        })
+      )
+    end
+
+    first = record.()
+    second = record.()
+    assert first.custody == "pinned" and first.content_sha256 == digest
+
+    fetch = fn artifact ->
+      handlers["artifact-content-fetch"].(%{
+        principal: call.principal,
+        rest_principal: %{kind: "session", id: author, is_admin: false},
+        params: %{artifact_id: artifact.artifact_id}
+      })
+    end
+
+    entry = %{
+      "id" => "file",
+      "v" => 1,
+      "kind" => "artifact.digest",
+      "mode" => "current",
+      "subject" => %{"producerAssignment" => producer, "artifactId" => first.artifact_id},
+      "want" => %{"sha256" => digest}
+    }
+
+    sibling =
+      entry
+      |> Map.put("id", "second")
+      |> put_in(["subject", "artifactId"], second.artifact_id)
+
+    edit = fn entries ->
+      step = %{
+        "id" => "deliver",
+        "title" => "Delivered",
+        "status" => "done",
+        "expects" => entries
+      }
+
+      params = %{work_item_id: item, plan: %{"steps" => [step]}}
+      WorkItems.__handle__(ctx.db, "work-item-update", Map.put(call, :params, params))
+    end
+
+    other =
+      insert_assignment!(ctx.db, "other-build",
+        holder: author,
+        opener_user: "owner",
+        work_item_id: item,
+        opened_at: 102
+      )
+
+    wrong = put_in(entry, ["subject", "producerAssignment"], other)
+    assert %{code: "invalid_plan"} = edit.([wrong])
+    assert %{code: "invalid_plan"} = edit.([entry, entry])
+    assert %{code: "invalid_plan"} = edit.([put_in(entry, ["want", "sha256"], "abc")])
+    assert %{code: "invalid_plan"} = edit.([put_in(entry, ["subject", "artifactId"], "missing")])
+    assert %{plan: _} = edit.([entry, sibling])
+
+    url = "/api/work-items/#{item}"
+    read = fn -> JSON.decode!(get(ctx, url).resp_body)["item"] end
+    witness = fn -> hd(read.()["plan"]["steps"])["witness"] end
+    page = fn -> JSON.decode!(get(ctx, url <> "/witnesses?expectationId=file").resp_body) end
+    report = witness.()
+    assert report["state"] == "awaiting"
+    assert [%{"observation" => nil}] = page.()["items"]
+
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "owner", is_admin: false})
+    assert fetch.(first).verification_status == "match"
+    assert_receive {:firehose_notice, %{"class" => "work_item.updated", "payload" => payload}}
+    assert payload["rowVersion"] == read.()["rowVersion"]
+    refute JSON.encode!(payload) =~ first.artifact_id
+    refute JSON.encode!(payload) =~ digest
+    assert witness.()["state"] == "awaiting"
+    assert fetch.(second).verification_status == "match"
+    assert witness.()["state"] == "satisfied"
+    assert fetch.(first).verification_status == "match"
+    approved = witness.()
+    assert %{plan: _} = edit.([entry, sibling])
+    assert witness.() == approved
+    [result, _] = approved["results"]
+    assert result["authority"] == "artifact"
+    assert result["bindingVersion"] == 1
+
+    # Custody updates keep the same proved pin and its original reading.
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Tightbeam.Artifacts.archive_cleaned_in_txn(txn, first.artifact_id, path)
+             end)
+
+    assert Tightbeam.Artifacts.release(ctx.db, first.artifact_id).state == "released"
+    assert witness.() == approved
+
+    File.write!(path, "different")
+    mismatch = fetch.(first)
+    assert mismatch.code == "artifact_sha_mismatch"
+    assert witness.()["state"] == "stale"
+    [changed, original | _] = page.()["items"]
+    assert changed["current"] and changed["bindingVersion"] == 2
+    assert changed["observation"]["sha256"] == mismatch.observed_sha256
+    refute original["current"]
+    assert original["observation"]["sha256"] == digest
+    assert original["observation"]["at"] == result["asOf"]
+    assert original["declaration"] == Map.put(entry, "access", "visible")
+    reference = %{"artifactId" => first.artifact_id, "sha256" => digest}
+    assert original["artifacts"]["items"] == [reference]
+
+    File.rm!(path)
+    assert fetch.(first).code == "artifact_pin_unavailable"
+    assert witness.()["state"] == "unknown"
+    File.write!(path, bytes)
+    fetch.(first)
+    fetch.(second)
+    assert witness.()["state"] == "satisfied"
+
+    assert %{tombstone: _} =
+             handlers["artifact-content-tombstone"].(
+               Map.put(call, :params, %{sha256: digest, reason: "retired"})
+             )
+
+    lost = read.()
+    [step] = lost["plan"]["steps"]
+    assert step["status"] == "done"
+    assert step["witness"]["reportedAt"] == report["reportedAt"]
+    assert step["witness"]["state"] == "unknown"
+    assert Enum.all?(step["witness"]["results"], &(&1["reason"] == "withdrawn"))
+    history = JSON.decode!(get(ctx, url <> "/witnesses").resp_body)
+    current = Enum.filter(history["items"], & &1["current"])
+    assert length(current) == 2
+    assert Enum.all?(current, &(&1["atVersion"] == lost["rowVersion"]))
+    assert fetch.(first).code == "artifact_tombstoned"
+    assert read.()["rowVersion"] == lost["rowVersion"]
+
+    assert {:ok, [["remedy:review-gained", 2], ["remedy:review-lost", 2]]} =
+             DB.query(ctx.db, """
+             SELECT origin,count(*) FROM wakes
+             WHERE origin IN ('remedy:review-gained','remedy:review-lost')
+             GROUP BY origin ORDER BY origin
+             """)
+  end
+
   defp observe_review_edges(ctx, target) do
     root = Path.join(ctx.opts[:base_dir], "review-rules")
     dir = Path.join(root, "identity/rules")
