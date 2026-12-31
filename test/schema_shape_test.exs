@@ -384,7 +384,7 @@ defmodule Tightbeam.SchemaShapeTest do
              DB.query(db, "SELECT eventId FROM work_item_delivery_scope_events")
   end
 
-  test "a refused agent-reparent predecessor gains no sentinel launch records until retry succeeds",
+  test "a predecessor refused at the owner-link migration gains no sentinel launch records until retry succeeds",
        %{db: db} do
     assert :ok = Schema.ensure_all(db)
 
@@ -403,8 +403,16 @@ defmodule Tightbeam.SchemaShapeTest do
 
     error = assert_raise Schema.ShapeError, fn -> Schema.ensure_all(db) end
     assert error.message =~ "expected both legacy delivery-scope history tables or neither"
+    # The owner-link migration refuses after the artifact-origin and
+    # denial-diagnostic migrations have committed their own steps. Those are
+    # the only changes; nothing else, and no sentinel launch record, appears.
     after_refusal = schema_objects(db)
-    assert {after_refusal -- before, before -- after_refusal} == {[], []}
+    changed = fn rows -> rows |> Enum.map(&Enum.at(&1, 1)) |> Enum.sort() end
+
+    assert changed.(after_refusal -- before) ==
+             ["artifacts", "artifacts_origin_immutable", "identity_publication_markers"]
+
+    assert changed.(before -- after_refusal) == ["artifacts", "identity_publication_markers"]
     assert sentinel_launch_objects(db) == []
 
     assert :ok = DB.execute(db, "DROP TABLE work_item_delivery_scope_events")
