@@ -293,6 +293,26 @@ defmodule Tightbeam.SentinelEvidenceTest do
              SentinelEvidence.current(ctx.db, selection)
   end
 
+  test "a check correction withdraws only a run in its own proven suite", ctx do
+    {_launch, credential} = launch!(ctx, "witness/github")
+    check = %{"repo" => @repo, "commit" => @b, "app" => "github-actions", "job" => "linux"}
+    selection = %{event: @check, scope: SentinelEvidence.selection(check)}
+    in_suite = fn obs, suite -> put_in(obs, ["result", "suite"], suite) end
+    post!(ctx, @check, credential, check_obs(check, "a-run", 1, "failure"))
+    post!(ctx, @check, credential, in_suite.(check_obs(check, "loose", 2, "failure"), nil))
+
+    for {occurrence, suite, target} <- [{"b-fix", 2, "a-run"}, {"nil-fix", nil, "a-run"}, {"to-loose", 1, "loose"}] do
+      correction = %{in_suite.(check_obs(check, occurrence, 3, "success"), suite) | "corrects" => target}
+      assert %{code: "invalid"} = post(ctx, @check, credential, correction)
+    end
+
+    assert %{corrected_by: nil} = SentinelEvidence.occurrence(ctx.db, selection, "a-run")
+
+    fix = %{check_obs(check, "a-fix", 4, "success") | "corrects" => "a-run"}
+    post!(ctx, @check, credential, fix)
+    assert %{corrected_by: "a-fix"} = SentinelEvidence.occurrence(ctx.db, selection, "a-run")
+  end
+
   test "a correction withdraws the current answer it names", ctx do
     {_launch, credential} = launch!(ctx, "witness/github")
     pull = %{"repo" => @repo, "pull" => 8}

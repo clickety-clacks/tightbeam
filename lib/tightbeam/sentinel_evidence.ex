@@ -38,7 +38,8 @@ defmodule Tightbeam.SentinelEvidence do
   ID. `suite` is the GitHub check suite that ran it, or null when GitHub did
   not say. Runs in different suites are not reruns of one another, so order
   runs only within one suite; when the suite is null, which run is a rerun of
-  which is unknown.
+  which is unknown. A check correction may name only a run in its own proven
+  suite.
 
   A current sample is ordered by the gateway's launch sequence, never by a
   clock, then by its serialized value within that launch.
@@ -393,11 +394,29 @@ defmodule Tightbeam.SentinelEvidence do
 
   defp correction_target(_txn, _event, _scope, %{"corrects" => nil}), do: :ok
 
-  defp correction_target(txn, event, scope, %{"corrects" => target}) do
-    if recorded(txn, event, scope, target),
-      do: :ok,
-      else: denial("invalid", "correction must name a recorded occurrence of the same selection")
+  defp correction_target(txn, event, scope, %{"corrects" => target} = observation) do
+    case recorded(txn, event, scope, target) do
+      nil ->
+        denial("invalid", "correction must name a recorded occurrence of the same selection")
+
+      {_fact_id, stored} ->
+        if same_suite?(observation, JSON.decode!(stored)),
+          do: :ok,
+          else: denial("invalid", "a check correction must name a run in the same proven suite")
+    end
   end
+
+  # Runs in different suites, or with no suite GitHub named, are unrelated: a
+  # check correction may withdraw only a run in its own proven suite.
+  defp same_suite?(
+         %{"type" => "github.check.attempt/v1", "result" => %{"suite" => suite}},
+         %{"result" => %{"suite" => suite}}
+       )
+       when is_integer(suite),
+       do: true
+
+  defp same_suite?(%{"type" => "github.check.attempt/v1"}, _stored), do: false
+  defp same_suite?(_observation, _stored), do: true
 
   defp decode(text) when is_binary(text) do
     case JSON.decode(text) do
