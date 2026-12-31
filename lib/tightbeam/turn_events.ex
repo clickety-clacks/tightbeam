@@ -272,14 +272,13 @@ defmodule Tightbeam.TurnEvents do
 
   defp first_statement(sql), do: sql |> String.split(";", parts: 2) |> hd()
 
-  # SQLite's ADD COLUMN inserts ", <definition>" before the table's closing
-  # parenthesis in the stored statement.
-  defp with_activity_column(table_sql) do
-    trimmed = String.trim_trailing(table_sql)
-    true = String.ends_with?(trimmed, ")")
+  # SQLite's ADD COLUMN stores ", <definition>" right after the last column
+  # definition, before the table constraints.
+  @last_column "rowVersion    INTEGER NOT NULL CHECK (rowVersion = 1)"
 
-    String.slice(trimmed, 0, String.length(trimmed) - 1) <>
-      ", " <> String.trim(@activity_column) <> ")"
+  defp with_activity_column(table_sql) do
+    [before, after_column] = String.split(table_sql, @last_column)
+    before <> @last_column <> ", " <> String.trim(@activity_column) <> after_column
   end
 
   @doc "Commit one received assistant content chunk as an immutable turn event."
