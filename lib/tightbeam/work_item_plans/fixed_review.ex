@@ -55,7 +55,8 @@ defmodule Tightbeam.WorkItemPlans.FixedReview do
   defp normalize_entry(_), do: :error
 
   # Called with a normalized entry and the step's server-owned claimActors.
-  # The answer is internal. Only the scoped reader may disclose the attest.
+  # Return :unrelated_producer when the declaration has no producer on this
+  # item. Only the scoped reader may disclose the decisive attest.
   def resolve_in_txn(%Txn{} = txn, work_id, entry, claim_actors) when is_binary(work_id) do
     producer = entry["subject"]["producerAssignment"]
     commits = entry["subject"]["target"]["commits"]
@@ -64,8 +65,8 @@ defmodule Tightbeam.WorkItemPlans.FixedReview do
     if Assignments.resolved_work_item_id_in_txn(txn, producer) == work_id do
       txn
       |> conclusions(work_id, producer, wanted)
-      |> Enum.find_value(result("awaiting", "no_observation"), fn row ->
-        resolve_candidate(row, commits, wanted, claim_actors)
+      |> Enum.find_value(result("awaiting", "no_observation"), fn [actor | row] ->
+        unless "session:#{actor}" in claim_actors, do: resolve_candidate(row, commits, wanted)
       end)
     else
       :unrelated_producer
@@ -77,13 +78,20 @@ defmodule Tightbeam.WorkItemPlans.FixedReview do
   # reviewer without a direct work link inherits the producer's item. An
   # explicitly conflicting work link does not. Use the append order of the
   # original attest rows, not a correction's time or the current role binding.
+  # Retirement records a structured interruption with the same close time,
+  # even when initiated by a person. It does not withdraw the judgment.
   defp conclusions(txn, work_id, producer, wanted) do
     Txn.q(
       txn,
       """
-      SELECT v.id, v.ts, v.bySession, v.verdictKind, v.commitRefs,
+      SELECT v.bySession, v.id, v.ts, v.verdictKind, v.commitRefs,
              EXISTS (SELECT 1 FROM assignment_revocations x
-                     WHERE x.assignmentId=r.id AND x.revokedAt>=v.ts)
+                     WHERE x.assignmentId=r.id AND x.revokedAt>=v.ts
+                       AND x.revokedByProcess IS NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM assignment_interruptions i
+                         WHERE i.assignmentId=x.assignmentId AND i.ts=x.revokedAt
+                           AND i.reason='interrupted-by-retire'))
       FROM assignments r
       JOIN attests v ON v.assignmentId=r.id
       WHERE r.reviewsAssignmentId=?1 AND (r.workItemId IS NULL OR r.workItemId=?2)
@@ -103,12 +111,11 @@ defmodule Tightbeam.WorkItemPlans.FixedReview do
     )
   end
 
-  defp resolve_candidate([id, at, actor, verdict, encoded, revoked], commits, wanted, actors) do
+  defp resolve_candidate([id, at, verdict, encoded, revoked], commits, wanted) do
     case target(encoded) do
       ^commits ->
         cond do
           revoked == 1 -> result("unknown", "withdrawn", id, at)
-          "session:#{actor}" in actors -> result("unknown", "not_independent", id, at)
           verdict == wanted -> result("satisfied", nil, id, at)
           true -> result("contradicted", "different_outcome", id, at)
         end

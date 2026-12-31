@@ -7441,8 +7441,7 @@ defmodule Tightbeam.AssignmentsTest do
       %{id: id, ts: at} = post.(review, "reviewed-clean", [b, a])
       assert %{"state" => "satisfied", "attestId" => ^id, "asOf" => ^at} = resolve.(entry, [])
 
-      assert %{"state" => "unknown", "reason" => "not_independent"} =
-               resolve.(entry, ["session:other-session"])
+      assert %{"state" => "awaiting"} = resolve.(entry, ["session:other-session"])
 
       post.(review, "changes-requested", [%{a | "commit" => String.duplicate("c", 40)}, b])
       post.(review, "verification-failed", [a, b])
@@ -7478,8 +7477,42 @@ defmodule Tightbeam.AssignmentsTest do
       assert %{"state" => "satisfied", "attestId" => ^id} =
                ctx.resolve.(ctx.entry, ["session:successor"])
 
-      assert %{"state" => "unknown", "reason" => "not_independent"} =
-               ctx.resolve.(ctx.entry, ["session:reviewer"])
+      assert %{"state" => "awaiting"} = ctx.resolve.(ctx.entry, ["session:reviewer"])
+    end
+
+    test "a claimant cannot displace an independent verdict", ctx do
+      session(ctx.db, "claimant", "carla")
+      reviewer = ctx.review.("other-session", ctx.item.id)
+      claimant = ctx.review.("claimant", ctx.item.id)
+      refs = [ctx.a, ctx.b]
+      %{id: id} = ctx.post.(reviewer, "reviewed-clean", refs)
+
+      for {kind, target} <- [
+            {"reviewed-clean", refs},
+            {"changes-requested", refs},
+            {"changes-requested", nil}
+          ] do
+        ctx.post.(claimant, kind, target)
+
+        assert %{"state" => "satisfied", "attestId" => ^id} =
+                 ctx.resolve.(ctx.entry, ["session:claimant"])
+      end
+    end
+
+    test "retiring the reviewer preserves the filed judgment", ctx do
+      for {holder, actor} <- [{"first", "user:carla"}, {"second", "process:tightbeam"}] do
+        session(ctx.db, holder, "carla")
+        card = ctx.review.(holder, ctx.item.id)
+        %{id: id} = ctx.post.(card, "reviewed-clean", [ctx.a, ctx.b])
+
+        assert {:ok, [%{assignment_id: interrupted}]} =
+                 DB.transaction(ctx.db, fn txn ->
+                   Assignments.interrupt_for_retire_in_txn(txn, holder, "carla", actor)
+                 end)
+
+        assert interrupted == card.id
+        assert %{"state" => "satisfied", "attestId" => ^id} = ctx.resolve.(ctx.entry, [])
+      end
     end
 
     test "withdrawal and reopening cannot uncover an older approval", ctx do
