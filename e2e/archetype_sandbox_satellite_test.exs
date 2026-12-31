@@ -223,7 +223,13 @@ defmodule Tightbeam.E2E.ArchetypeSandboxSatelliteTest do
                  end), failure(ctx, "workspace recovery did not settle")
 
           assert [_] = answers(ctx, agent, letter)
-          assert [_] = Enum.filter(requests(ctx), &(&1["rule"] == "ask" <> letter))
+
+          # The turn's own request: Claude Code also sends side requests without tools.
+          assert [_] =
+                   Enum.filter(
+                     requests(ctx),
+                     &(&1["rule"] == "ask" <> letter and (&1["tools"] || []) != [])
+                   )
 
           transcript =
             cli!(ctx, ["transcript", "--session", agent, "--no-notices", "--format", "text"])
