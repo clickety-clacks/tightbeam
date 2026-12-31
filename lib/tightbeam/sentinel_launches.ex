@@ -60,7 +60,9 @@ defmodule Tightbeam.SentinelLaunches do
 
   @doc "Create the launch and binding tables."
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
-  def ensure_schema(db), do: DB.execute(db, @ddl)
+  def ensure_schema(db) do
+    with :ok <- DB.execute(db, @ddl), do: Tightbeam.SentinelEvidence.ensure_schema(db)
+  end
 
   @doc """
   Open a launch for `sentinel` on `host` and return its id and credential. Any
