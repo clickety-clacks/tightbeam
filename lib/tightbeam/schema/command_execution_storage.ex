@@ -122,7 +122,9 @@ defmodule Tightbeam.Schema.CommandExecutionStorage do
   # makes. Boot installs v1 storage on a database without the table first.
   def upgrade_shape(txn) do
     case columns(txn) do
-      columns when columns == %{} -> :absent
+      columns when columns == %{} ->
+        :absent
+
       columns ->
         if v2?(columns),
           do: :command_execution_storage_v2,
