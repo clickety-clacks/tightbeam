@@ -17,6 +17,7 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
             AND session.state='active' AND session.model IS NOT NULL AND session.model!=''
           ORDER BY NOT EXISTS (
             SELECT 1 FROM turns queued WHERE queued.sessionKey=session.sessionKey AND queued.status='queued'
+              AND queued.status IN ('queued','running')
           ), session.sessionKey LIMIT 1) AS model
   FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
   JOIN harness_park_fences fence ON fence.adapterKey=account.harness || ':shared@' || account.host
