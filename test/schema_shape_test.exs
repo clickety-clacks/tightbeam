@@ -384,6 +384,48 @@ defmodule Tightbeam.SchemaShapeTest do
              DB.query(db, "SELECT eventId FROM work_item_delivery_scope_events")
   end
 
+  test "a predecessor refused at the owner-link migration gains no sentinel launch records until retry succeeds",
+       %{db: db} do
+    assert :ok = Schema.ensure_all(db)
+
+    assert :ok =
+             DB.execute(db, """
+             DROP TABLE condition_fact_sentinel_launch;
+             DROP TABLE sentinel_launches;
+             """)
+
+    assert :ok = DB.execute(db, @owner_link_history_ddl)
+    seed_owner_link_history!(db, "partial", "active", true)
+    assert :ok = DB.execute(db, "DROP TABLE delivery_scope_owner_events")
+    rewind_to_agent_reparent!(db)
+    before = schema_objects(db)
+    assert sentinel_launch_objects(db) == []
+
+    error = assert_raise Schema.ShapeError, fn -> Schema.ensure_all(db) end
+    assert error.message =~ "expected both legacy delivery-scope history tables or neither"
+    # The owner-link migration refuses after the artifact-origin and
+    # denial-diagnostic migrations have committed their own steps. Those are
+    # the only changes; nothing else, and no sentinel launch record, appears.
+    after_refusal = schema_objects(db)
+    changed = fn rows -> rows |> Enum.map(&Enum.at(&1, 1)) |> Enum.sort() end
+
+    assert changed.(after_refusal -- before) ==
+             ["artifacts", "artifacts_origin_immutable", "identity_publication_markers"]
+
+    assert changed.(before -- after_refusal) == ["artifacts", "identity_publication_markers"]
+    assert sentinel_launch_objects(db) == []
+
+    assert :ok = DB.execute(db, "DROP TABLE work_item_delivery_scope_events")
+    assert :ok = Schema.ensure_all(db)
+
+    assert sentinel_launch_objects(db) == [
+             ["table", "condition_fact_sentinel_launch"],
+             ["index", "condition_fact_sentinel_launch_by_launch"],
+             ["table", "sentinel_launches"],
+             ["index", "sentinel_launches_open"]
+           ]
+  end
+
   test "the exact agent-reparent migration preserves a stale owner while migrating a healthy relation",
        %{
          db: db
@@ -1276,6 +1318,25 @@ defmodule Tightbeam.SchemaShapeTest do
                  :ok = Tightbeam.DB.Txn.exec(txn, "PRAGMA writable_schema=RESET")
                end
              )
+  end
+
+  defp schema_objects(db) do
+    {:ok, rows} =
+      DB.query(db, "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+
+    rows
+  end
+
+  defp sentinel_launch_objects(db) do
+    {:ok, rows} =
+      DB.query(db, """
+      SELECT type, name FROM sqlite_master
+      WHERE name IN ('sentinel_launches', 'sentinel_launches_open',
+                     'condition_fact_sentinel_launch', 'condition_fact_sentinel_launch_by_launch')
+      ORDER BY name
+      """)
+
+    rows
   end
 
   defp rewind_to_agent_reparent!(db) do
