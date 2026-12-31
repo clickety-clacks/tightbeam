@@ -255,7 +255,9 @@ defmodule Tightbeam.ConditionFacts do
   defp sentinel_event_admission(_input),
     do: {:error, %{code: "invalid", message: "condition fact requires a kind"}}
 
-  # Only a credential the supervisor issued to the posting child binds a launch.
+  # Only a credential the supervisor issued to the posting child binds a launch,
+  # and only a bound post of a witness event is typed evidence. An identical
+  # retry of a recorded occurrence returns its original fact.
   defp sentinel_binding_in_txn(txn, %{sentinel_event: %{} = event} = input) do
     launch_id =
       case Map.get(input, :sentinel_launch) do
@@ -271,12 +273,35 @@ defmodule Tightbeam.ConditionFacts do
           nil
       end
 
-    if launch_id,
-      do: {:ok, Map.put(input, :sentinel_binding, {launch_id, nil})},
-      else: {:ok, input}
+    case {launch_id, event.declaration} do
+      {nil, _declaration} ->
+        {:ok, input}
+
+      {launch_id, %{witness: _type} = declaration} ->
+        case Tightbeam.SentinelEvidence.prepare_in_txn(txn, declaration, event.details) do
+          {:ok, observation} ->
+            {:ok, Map.put(input, :sentinel_binding, {launch_id, observation})}
+
+          {:replay, fact_id} ->
+            fact_in_txn(txn, fact_id)
+
+          {:error, _denial} = error ->
+            error
+        end
+
+      {launch_id, _declaration} ->
+        {:ok, Map.put(input, :sentinel_binding, {launch_id, nil})}
+    end
   end
 
   defp sentinel_binding_in_txn(_txn, input), do: {:ok, input}
+
+  # A launch-bound reread of a recorded typed occurrence under its original key
+  # differs from the stored payload only in its read time; it is the same fact.
+  defp typed_key_replay?(txn, %{sentinel_event: %{}} = input, %{fact_id: fact_id}),
+    do: match?(%{fact_id: ^fact_id}, sentinel_binding_in_txn(txn, input))
+
+  defp typed_key_replay?(_txn, _input, _fact), do: false
 
   defp consequence_admission(txn, %{kind: "obligation-consequence-changed"} = input) do
     payload = input[:payload]
@@ -537,8 +562,11 @@ defmodule Tightbeam.ConditionFacts do
     end
 
     case input[:sentinel_binding] do
-      {launch_id, _observation} ->
+      {launch_id, observation} ->
         :ok = Tightbeam.SentinelLaunches.bind_in_txn(txn, fact_id, launch_id)
+
+        if observation,
+          do: Tightbeam.SentinelEvidence.record_in_txn(txn, fact_id, launch_id, observation)
 
       nil ->
         :ok
@@ -611,7 +639,8 @@ defmodule Tightbeam.ConditionFacts do
 
                      if input[:payload] &&
                           (is_nil(fact) || fact.kind != input.kind || fact.scope != input[:scope] ||
-                             fact.payload != input[:payload]) do
+                             (fact.payload != input[:payload] and
+                                not typed_key_replay?(txn, input, fact))) do
                        {:error,
                         %{
                           code: "conflict",
