@@ -29,6 +29,10 @@ The folder has the layout of a [shipped bundle](../priv/kungfu/uncle-enzo): `man
 
 Learning a bundle again changes nothing. To update, run `tightbeam identity relearn`, which fetches each GitHub bundle again at its recorded ref: a branch, or no ref, brings its newest commit, while a tag or commit stays put. To move a bundle to another ref, name it: `tightbeam identity relearn owner/repo@v1.3`. If a recorded repository cannot be fetched, relearn keeps that bundle as it was and says why in `kungfuSources`. `tightbeam unlearn <name>` removes the bundle. To learn any bundle again after unlearning it, run `tightbeam identity relearn` first.
 
+### Where a sentinel's events come from
+
+The gateway starts each enabled sentinel itself and records that launch: the sentinel, the identity revision, the SHA-256 of the exact command it ran and when it started and stopped. The started program gets a launch credential in `TIGHTBEAM_SENTINEL_LAUNCH`, and `tightbeam sentinel post` sends it along. When it matches the running launch of the sentinel that declares the event, under that sentinel's own process name, the event is recorded as coming from that launch. The reply's `postOrigin` is `{"kind": "launch", "launchId": ...}`. Any other post is recorded exactly as before, with `postOrigin` `{"kind": "name-only"}`, because a process name alone does not show which program sent it. The gateway closes the launch, and its credential stops working, when the program exits or is stopped. If the database is too busy to record that close, the launch stays open until the sentinel next starts or the gateway restarts.
+
 ### New Tightbeam releases
 
 Every installation runs one built-in sentinel, `tightbeam/updates`. Once an hour it compares the latest published release with the running version. When there is a newer one, it wakes the Main of each administrator, once per release, with both versions, the release's link and how to upgrade. Release candidates and withdrawn releases do not count. It never installs or restarts anything, and a check that fails, for example offline, waits for the next hour.
