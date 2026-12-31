@@ -259,13 +259,6 @@ on 2026-07-25:
    it says").
    PASS: a tool call shows during the turn (`tool_call.started` on the change
    stream); assistant bubble reports the output; indicator clears.
-4c. [auto: J1] Read step 4's tool turn events (`GET /api/sessions/:key/turn-events?turnSeq=`,
-   each event's detail, and `tool_call.event_recorded` on the change stream).
-   PASS: every tool event carries a v1 `activity` block mapped for the leg's
-   pinned adapter (docs/tool-activity.md), bound to Main, that turn and its own
-   call; the ended block reports `completed`; on codex the execute call reports
-   exit code 0, on claude `termination` is null; the notice equals the stored
-   item; assistant segments carry no `activity`.
 4b. [auto: J1] Attach a PNG and a text file to one message and ask for the text
    file's contents. Then download both files from the conversation.
    PASS: the bubble shows both files; the reply holds the text file's
@@ -273,6 +266,17 @@ on 2026-07-25:
    both files `delivered`; each downloaded file has the bytes and type that were
    sent. DB: the message row's `attachments` holds both references; each file's
    latest `message_attachment_delivery_results` row is `delivered`.
+4c. [auto: J1] Read step 4's tool turn events (`GET /api/sessions/:key/turn-events?turnSeq=`,
+   each event's detail, and `tool_call.event_recorded` on the change stream).
+   PASS on the codex and claude legs, whose pinned adapters are mapped
+   (docs/tool-activity.md): every tool event carries a v1 `activity` block
+   bound to Main, that turn and its own call; the ended block reports
+   `completed`; on codex the execute call reports exit code 0, on claude
+   `termination` is null. PASS on any other harness: its tool events carry no
+   `activity` on the collection, detail or notice; a leg that recorded no tool
+   event for the turn reports this step as manual (not applicable). On every
+   leg the notice matches the stored event and assistant segments carry no
+   `activity`.
 
 ## 2. Session lifecycle
 

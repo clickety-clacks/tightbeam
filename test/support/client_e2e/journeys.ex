@@ -100,17 +100,6 @@ defmodule Tightbeam.ClientE2E.Journeys do
     },
     %{
       journey: "J1",
-      step: "4c",
-      label: "tool activity",
-      action:
-        "read step 4's tool turn events from GET /api/sessions/:key/turn-events?turnSeq=, each event's detail route, and the tool_call.event_recorded notices on the change stream",
-      client:
-        "each tool event carries a v1 `activity` block with exactly the v1 keys, mapped for the leg's pinned adapter (codex-acp@2.18.0 or claude-agent-acp@0.120.1); phase matches the event kind; the ended block reports `completed`; on codex an execute call's ended block reports exit code 0 under `termination`, on claude `termination` is null and not covered; observedAt is the tool call's own startedAt/endedAt; the notice payload equals the stored item; the turn's assistant segments carry no `activity`",
-      substrate:
-        "the events' sessionKey, turnSeq and toolCallId are the gateway's own: Main, step 4's turn seq and the tool call's id"
-    },
-    %{
-      journey: "J1",
       step: "4b",
       label: "image and file",
       action:
@@ -119,6 +108,17 @@ defmodule Tightbeam.ClientE2E.Journeys do
         "the echo names both files; the assistant reports the text file's one-time contents; GET history marks both files delivered; GET /download returns each file's exact bytes and type",
       substrate:
         "the message row holds both attachment references; each file's latest delivery result is `delivered`; turn row `delivered`"
+    },
+    %{
+      journey: "J1",
+      step: "4c",
+      label: "tool activity",
+      action:
+        "read step 4's tool turn events from GET /api/sessions/:key/turn-events?turnSeq=, each event's detail route, and the tool_call.event_recorded notices on the change stream",
+      client:
+        "on the codex and claude legs every tool event carries a v1 `activity` block with exactly the v1 keys, mapped for the pinned adapter (codex-acp@2.18.0 or claude-agent-acp@0.120.1); phase matches the event kind; omitted names exactly the covered fields the adapter did not send; an ended block reports `completed`; on codex an execute call's ended block reports exit code 0 under `termination`, on claude `termination` is null and not covered; observedAt is the tool call's own startedAt/endedAt. On any other harness no tool event carries `activity` on the collection, detail or notice; a leg with no tool event there records this step as manual (not applicable). On every leg the notice matches the stored event, detail equals the collection item, and assistant segments carry no `activity`",
+      substrate:
+        "the events' sessionKey, turnSeq and toolCallId are the gateway's own: Main, step 4's turn seq and the tool call's id"
     },
     %{
       journey: "J2",
@@ -572,9 +572,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
           Scorecard.pass("4", "tool use", journey: "J1")
       end
 
-    {ctx, activity} = j1_tool_activity(ctx, result)
     {ctx, files} = j1_files(ctx)
-    {ctx, [converse, tool, activity, files]}
+    {ctx, activity} = j1_tool_activity(ctx, result)
+    {ctx, [converse, tool, files, activity]}
   end
 
   # --- J2: lifecycle -----------------------------------------------------------
@@ -3144,16 +3144,26 @@ defmodule Tightbeam.ClientE2E.Journeys do
         not is_integer(seq) ->
           "step 4's turn row has no seq: #{inspect(turn)}"
 
-        not Map.has_key?(@activity_mappings, harness) ->
-          "step 4 ran on #{inspect(harness)}, which has no mapped adapter for this check"
+        not is_binary(harness) ->
+          "step 4's turn row names no harness: #{inspect(turn)}"
 
         true ->
           tool_activity_error(ctx, result, harness, seq)
       end
 
-    if error,
-      do: {ctx, Scorecard.fail("4c", "tool activity", error, journey: "J1")},
-      else: {ctx, Scorecard.pass("4c", "tool activity", journey: "J1")}
+    row =
+      case error do
+        nil ->
+          Scorecard.pass("4c", "tool activity", journey: "J1")
+
+        {:not_applicable, reason} ->
+          Scorecard.manual("4c", "tool activity", reason, journey: "J1")
+
+        error ->
+          Scorecard.fail("4c", "tool activity", error, journey: "J1")
+      end
+
+    {ctx, row}
   end
 
   defp tool_activity_error(ctx, result, harness, seq) do
@@ -3170,16 +3180,28 @@ defmodule Tightbeam.ClientE2E.Journeys do
           |> Enum.filter(&(is_map(&1) and &1["sessionKey"] == ctx.main_key))
           |> Map.new(&{&1["id"], &1})
 
-        cond do
-          tools == [] ->
-            "no tool turn events for turn #{seq}: #{inspect(items)}"
+        mapped? = Map.has_key?(@activity_mappings, harness)
 
+        cond do
           bad = Enum.find(others, &Map.has_key?(&1, "activity")) ->
             "a non-tool turn event carries activity: #{inspect(bad)}"
 
-          true ->
+          tools == [] and mapped? ->
+            "no tool turn events for turn #{seq}: #{inspect(items)}"
+
+          # Only the codex and claude adapters have a mapping; a leg on any
+          # other harness that recorded no tool event has nothing to check.
+          tools == [] ->
+            {:not_applicable,
+             "not applicable: #{harness} has no activity mapping and recorded no tool event " <>
+               "for turn #{seq}"}
+
+          mapped? ->
             Enum.find_value(tools, &tool_event_error(ctx, path, &1, seq, harness, notices)) ||
               ended_error(tools, harness)
+
+          true ->
+            Enum.find_value(tools, &unmapped_event_error(ctx, path, &1, seq, harness, notices))
         end
 
       other ->
@@ -3197,8 +3219,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
     observed = if phase == "started", do: tool_call["startedAt"], else: tool_call["endedAt"]
 
     cond do
-      event["sessionKey"] != ctx.main_key or event["turnSeq"] != seq or
-          not is_binary(event["toolCallId"]) or event["toolCallId"] != tool_call["id"] ->
+      not bound?(ctx, event, seq) ->
         "tool event is not bound to Main, turn #{seq} and its own call: #{inspect(event)}"
 
       not is_map(activity) ->
@@ -3234,6 +3255,31 @@ defmodule Tightbeam.ClientE2E.Journeys do
       true ->
         detail_error(ctx, path, event)
     end
+  end
+
+  # An unmapped adapter's tool events carry no block anywhere they are read.
+  defp unmapped_event_error(ctx, path, event, seq, harness, notices) do
+    notice = Map.get(notices, event["id"])
+
+    cond do
+      not bound?(ctx, event, seq) ->
+        "tool event is not bound to Main, turn #{seq} and its own call: #{inspect(event)}"
+
+      Map.has_key?(event, "activity") ->
+        "#{harness} has no activity mapping but its #{event["kind"]} carries one: " <>
+          inspect(event)
+
+      notice_error(notice, event) or Map.has_key?(notice, "activity") ->
+        "the tool_call.event_recorded notice differs from the stored event: #{inspect(notice)}"
+
+      true ->
+        detail_error(ctx, path, event)
+    end
+  end
+
+  defp bound?(ctx, event, seq) do
+    event["sessionKey"] == ctx.main_key and event["turnSeq"] == seq and
+      is_binary(event["toolCallId"]) and event["toolCallId"] == (event["toolCall"] || %{})["id"]
   end
 
   defp detail_error(ctx, path, event) do
