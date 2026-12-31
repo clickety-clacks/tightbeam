@@ -4,6 +4,7 @@
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-31
 # 2026-12-31: Documented tightbeam run --witness supervised command receipts in the CLI skill and CLI help.
+# 2026-12-31: Documented sentinel launch records and the postOrigin of sentinel post; checked shipped skills, which do not describe sentinel post replies.
 # 2026-12-31: Document fixed review expectations, step results and scoped history.
 # 2026-12-31: Checked cleanup guidance for intentional loss holds and leading-dash filesystem paths; command semantics are unchanged.
 # 2026-12-31: Documented automatic per-agent intent.md loading and archetype precedence.

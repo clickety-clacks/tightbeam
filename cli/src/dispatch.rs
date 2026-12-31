@@ -2413,16 +2413,20 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             event,
             key,
             details,
-        } => Ok(request(
-            identity,
-            "sentinel-post",
-            vec![],
-            vec![
+        } => {
+            let mut fields = vec![
                 string_field("event", event),
                 string_field("key", key),
                 string_list_field("detail", details),
-            ],
-        )),
+            ];
+            // Only the gateway's supervisor sets this, for the child it launched.
+            if let Some(launch) =
+                env_setting("TIGHTBEAM_SENTINEL_LAUNCH").filter(|value| !value.is_empty())
+            {
+                fields.push(string_field("launch", &launch));
+            }
+            Ok(request(identity, "sentinel-post", vec![], fields))
+        }
         Command::SentinelDemand { identity, prefixes } => Ok(request(
             identity,
             "sentinel-demand",

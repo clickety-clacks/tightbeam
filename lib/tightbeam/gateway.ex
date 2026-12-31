@@ -1646,14 +1646,22 @@ defmodule Tightbeam.Gateway do
                   details: details,
                   principal: call[:principal]
                 },
+                sentinel_launch: p[:launch],
                 idempotency_key: p[:key]
               },
               call
             )
 
           case result do
-            {:error, error} -> error
-            fact -> %{event: fact, qualified_event: event.qualified}
+            {:error, error} ->
+              error
+
+            fact ->
+              %{
+                event: fact,
+                qualified_event: event.qualified,
+                post_origin: sentinel_post_origin(db, fact)
+              }
           end
         else
           {:error, denial} -> denial
@@ -9581,6 +9589,17 @@ defmodule Tightbeam.Gateway do
 
   defp sentinel_post_details(event, _values),
     do: {:error, %{code: "invalid", message: "event #{event.qualified} requires --detail values"}}
+
+  # Whether the gateway proved the post came from a child it launched. A replay
+  # reports the binding its original filing received.
+  defp sentinel_post_origin(db, %{fact_id: fact_id}) when is_integer(fact_id) do
+    case Tightbeam.SentinelLaunches.origin(db, fact_id) do
+      :name_only -> %{kind: "name-only"}
+      launch -> %{kind: "launch", launch_id: launch.launch_id}
+    end
+  end
+
+  defp sentinel_post_origin(_db, _fact), do: %{kind: "name-only"}
 
   defp sentinel_post_key(key) when is_binary(key) and key != "", do: :ok
 
