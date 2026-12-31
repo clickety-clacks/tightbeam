@@ -350,6 +350,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
       restart_watcher(ctx, @github_watch, fn ->
         github!(github, Map.delete(open, "#{@widget}/pulls/7"))
       end)
+
     [unreadable] = await_observations(ctx, @pr_head, pull, third, 1)
 
     assert unreadable["witness"]["result"] == %{
@@ -423,6 +424,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
 
     fifth = restart_watcher(ctx, @github_watch, fn -> github!(github, merged) end)
     await_observations(ctx, @pr_head, pull, fifth, 1)
+
     await("the restarted watcher to read past pull 7", ctx, fn ->
       read?(github, "#{@widget}/pulls/9")
     end)
@@ -441,6 +443,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
       restart_watcher(ctx, @build_watch, fn ->
         File.write!(route, JSON.encode!(build("v1", @c)))
       end)
+
     [rollback] = await_observations(ctx, @route_build, staging, rolled, 1)
 
     assert rollback["witness"]["result"]["build"] == %{
@@ -655,6 +658,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
     await("#{sentinel} to start", ctx, fn ->
       open_launch(ctx, sentinel) not in [nil, previous]
     end)
+
     open_launch(ctx, sentinel)
   end
 
@@ -679,6 +683,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
       fn -> length(from.()) >= count end,
       tries
     )
+
     from.()
   end
 
@@ -838,6 +843,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
     args =
       ["--event", event, "--key", key] ++
         ["--detail", "scope=#{scope}", "--detail", "witness=#{witness}"]
+
     tmp = Path.join(requests, name <> ".part")
     File.write!(tmp, Enum.map_join(args, "", &(&1 <> "\n")))
     File.rename!(tmp, Path.join(requests, name <> ".args"))
@@ -899,6 +905,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
 
   defp canonical(list) when is_list(list),
     do: "[" <> Enum.map_join(list, ",", &canonical/1) <> "]"
+
   defp canonical(value), do: JSON.encode!(value)
 
   defp live(ctx), do: ok!(ctx, ["identity", "status"])["liveRevision"]
