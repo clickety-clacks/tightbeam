@@ -38,9 +38,11 @@ defmodule Tightbeam.Sentinels do
   )
   """
 
-  @doc "Create the sentinel state table."
+  @doc "Create the sentinel state table and the launch records."
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
-  def ensure_schema(db \\ DB), do: DB.execute(db, @states_ddl)
+  def ensure_schema(db \\ DB) do
+    with :ok <- DB.execute(db, @states_ddl), do: Tightbeam.SentinelLaunches.ensure_schema(db)
+  end
 
   @doc "The overlay scope that holds one sentinel's settings."
   @spec scope(String.t()) :: String.t()

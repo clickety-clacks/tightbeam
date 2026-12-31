@@ -9,6 +9,12 @@ defmodule Tightbeam.SentinelSupervisor do
   settings and nothing else of Tightbeam's environment. Its output is appended to `sentinel.log` there, and the command's
   SHA-256 is recorded on its state row and in the log.
 
+  Each start also opens a launch record (`Tightbeam.SentinelLaunches`) and gives
+  that child alone a fresh launch credential, so the gateway can tell a post
+  made by the child it started from one that only names the sentinel. The
+  record closes when the child exits or is stopped; a supervisor that starts
+  closes any its predecessor left open.
+
   An exit restarts the child with capped backoff. After five consecutive exits
   within a minute of starting, the principal who last enabled it gets one wake;
   the sentinel keeps restarting. The wake is about supervision only;
@@ -22,6 +28,7 @@ defmodule Tightbeam.SentinelSupervisor do
   alias Tightbeam.Identity
   alias Tightbeam.Org
   alias Tightbeam.Placement
+  alias Tightbeam.SentinelLaunches
   alias Tightbeam.Sentinels
   alias Tightbeam.Updates
   alias Tightbeam.Wakes
@@ -67,7 +74,12 @@ defmodule Tightbeam.SentinelSupervisor do
 
   @impl true
   def handle_continue(:reconcile, state) do
-    DB.background_pass(fn -> Sentinels.enable_shipped(state.db, state.host) end)
+    DB.background_pass(fn ->
+      # Children of a previous supervisor are not ours; their credentials end here.
+      :ok = SentinelLaunches.close_host(state.db, state.host, "supervisor-restart")
+      Sentinels.enable_shipped(state.db, state.host)
+    end)
+
     {:noreply, do_reconcile(state, [])}
   end
 
@@ -223,19 +235,35 @@ defmodule Tightbeam.SentinelSupervisor do
     log = File.open!(Path.join(run_dir, "sentinel.log"), [:append, :binary])
     started_at = System.system_time(:millisecond)
 
+    {launch_id, credential} =
+      SentinelLaunches.open(state.db, %{
+        host: state.host,
+        sentinel: qualified,
+        revision: revision,
+        command_sha256: sha256,
+        started_at: started_at
+      })
+
     IO.binwrite(
       log,
-      "[tightbeam] #{iso(started_at)} start #{qualified} revision=#{revision} sha256=#{sha256}\n"
+      "[tightbeam] #{iso(started_at)} start #{qualified} revision=#{revision} " <>
+        "sha256=#{sha256} launch=#{launch_id}\n"
     )
 
     port =
-      Port.open({:spawn_executable, program}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        {:cd, run_dir},
-        {:env, child_env(state, sentinel)}
-      ])
+      try do
+        Port.open({:spawn_executable, program}, [
+          :binary,
+          :exit_status,
+          :stderr_to_stdout,
+          {:cd, run_dir},
+          {:env, child_env(state, sentinel, credential)}
+        ])
+      rescue
+        error ->
+          close_launch(state, launch_id, "spawn-failed")
+          reraise error, __STACKTRACE__
+      end
 
     # A child that exits at once has already closed its port; its exit status
     # still arrives as a message, so it is handled like any other exit.
@@ -247,14 +275,15 @@ defmodule Tightbeam.SentinelSupervisor do
 
     :ok = Sentinels.mark_started(state.db, state.host, qualified, sha256, started_at)
 
-    child = %{port: port, os_pid: os_pid, started_at: started_at, log: log}
+    child = %{port: port, os_pid: os_pid, started_at: started_at, log: log, launch_id: launch_id}
     put_in(state.children[qualified], child)
   end
 
   # The child's environment is the gateway's minus everything Tightbeam or the
   # release owns and minus the names it declares, plus the CLI on PATH, its own
-  # attribution and exactly its own settings.
-  defp child_env(state, sentinel) do
+  # attribution, exactly its own settings and, last so nothing can replace it,
+  # its launch credential.
+  defp child_env(state, sentinel, credential) do
     scrubbed =
       for {name, _value} <- System.get_env(),
           String.starts_with?(name, "TIGHTBEAM_") or
@@ -273,6 +302,7 @@ defmodule Tightbeam.SentinelSupervisor do
     })
     |> Map.merge(Map.get(sentinel, :env, %{}))
     |> Map.merge(Map.new(Sentinels.settings(state.db, state.host, sentinel.qualified)))
+    |> Map.put(SentinelLaunches.env_name(), credential)
     |> Enum.map(fn
       {name, false} -> {String.to_charlist(name), false}
       {name, value} -> {String.to_charlist(name), String.to_charlist(value)}
@@ -283,6 +313,7 @@ defmodule Tightbeam.SentinelSupervisor do
     ended_at = System.system_time(:millisecond)
     IO.binwrite(child.log, "[tightbeam] #{iso(ended_at)} exit #{qualified} status=#{status}\n")
     close_log(child.log)
+    close_launch(state, child.launch_id, "exit status=#{status}")
     state = %{state | children: Map.delete(state.children, qualified)}
 
     fast? = ended_at - child.started_at < state.fast_exit_ms
@@ -370,8 +401,17 @@ defmodule Tightbeam.SentinelSupervisor do
         )
 
         close_log(child.log)
+        close_launch(state, child.launch_id, "stopped")
         %{state | children: children}
     end
+  end
+
+  # An overloaded or already stopped database defers the close; the next launch
+  # of the same sentinel or the next supervisor start closes it instead.
+  defp close_launch(state, launch_id, reason) do
+    DB.background_pass(fn -> SentinelLaunches.close(state.db, launch_id, reason) end)
+  catch
+    :exit, _reason -> :ok
   end
 
   defp close_log(log) do

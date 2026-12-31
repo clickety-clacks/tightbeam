@@ -511,6 +511,21 @@ defmodule Tightbeam.ConditionFacts do
       )
     end
 
+    # Only a credential the supervisor issued to the posting child binds a launch.
+    case input[:sentinel_event] do
+      %{qualified: event, principal: principal} when is_binary(input[:sentinel_launch]) ->
+        Tightbeam.SentinelLaunches.bind_in_txn(
+          txn,
+          fact_id,
+          input[:sentinel_launch],
+          principal,
+          event
+        )
+
+      _ ->
+        nil
+    end
+
     if kind == "obligation-consequence-changed" and not is_nil(input[:payload]) do
       payload = input[:payload]
       [[encoded]] = Txn.q(txn, "SELECT reminderState FROM assignments WHERE id=?1", [scope])
