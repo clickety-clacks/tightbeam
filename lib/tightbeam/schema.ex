@@ -3341,6 +3341,7 @@ defmodule Tightbeam.Schema do
     Enum.each(@schema_modules, fn
       Tightbeam.Ledger -> :ok
       Tightbeam.Toplines -> :ok = Tightbeam.Toplines.ensure_historical_schema(db)
+      Tightbeam.WorkItems -> :ok = Tightbeam.WorkItems.ensure_historical_schema(db)
       Tightbeam.NoticeBatcher -> :ok
       Tightbeam.HarnessProcess -> :ok = Tightbeam.HarnessProcess.ensure_historical_schema(db)
       module -> :ok = module.ensure_schema(db)
@@ -3353,6 +3354,7 @@ defmodule Tightbeam.Schema do
     Enum.each(@schema_modules, fn
       Tightbeam.Ledger -> :ok
       Tightbeam.Toplines -> :ok = Tightbeam.Toplines.ensure_historical_schema(db)
+      Tightbeam.WorkItems -> :ok = Tightbeam.WorkItems.ensure_historical_schema(db)
       Tightbeam.NoticeBatcher -> :ok
       Tightbeam.HarnessProcess -> :ok
       module -> :ok = module.ensure_schema(db)
@@ -3505,6 +3507,7 @@ defmodule Tightbeam.Schema do
 
     # Keep the historical work-item shape until predecessor migrations succeed.
     :ok = Tightbeam.WorkItems.ensure_close_reason_schema(db)
+    :ok = Tightbeam.WorkItems.ensure_plan_history_schema(db)
     :ok = Tightbeam.Ledger.ensure_provider_column(db)
 
     :ok = ensure_wake_cancellation_replacement_index(db)
@@ -3528,7 +3531,8 @@ defmodule Tightbeam.Schema do
 
       {:error, error} ->
         raise ShapeError,
-          message: "wake cancellation replacement index migration failed: #{Exception.message(error)}"
+          message:
+            "wake cancellation replacement index migration failed: #{Exception.message(error)}"
     end
   end
 
@@ -8223,6 +8227,10 @@ defmodule Tightbeam.Schema do
   # succeed. Existing wake storage still bootstraps before those migrations.
   defp bootstrap_module(db, Tightbeam.Wakes, _current?),
     do: Tightbeam.Wakes.ensure_historical_schema(db)
+
+  # Plan documents predate the history table and its current-entry index.
+  defp bootstrap_module(db, Tightbeam.WorkItems, _current?),
+    do: Tightbeam.WorkItems.ensure_historical_schema(db)
 
   # Harklight storage is additive and has no historical predecessor. A refused
   # migration must leave the predecessor schema untouched.
