@@ -206,7 +206,17 @@ defmodule Tightbeam.SentinelLaunches do
     end
   end
 
-  defp launch([launch_id, seq, host, sentinel, revision, sha256, started_at, ended_at, end_reason]) do
+  defp launch([
+         launch_id,
+         seq,
+         host,
+         sentinel,
+         revision,
+         sha256,
+         started_at,
+         ended_at,
+         end_reason
+       ]) do
     %{
       launch_id: launch_id,
       seq: seq,

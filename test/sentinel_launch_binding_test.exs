@@ -23,6 +23,7 @@ defmodule Tightbeam.SentinelLaunchBindingTest do
 
     root =
       Path.join(System.tmp_dir!(), "tb-sentinel-launch-#{System.unique_integer([:positive])}")
+
     bundles = Path.join(root, "kungfu")
     base = Path.join(root, "runtime")
     Enum.each(~w(alpha beta), &write_bundle!(bundles, &1))
@@ -80,6 +81,7 @@ defmodule Tightbeam.SentinelLaunchBindingTest do
 
     bound = post!(ctx, "first", credential)
     assert bound.post_origin == %{kind: "launch", launch_id: launch.launch_id}
+
     assert %{launch_id: launch_id, sentinel: @watch, revision: revision} =
              SentinelLaunches.origin(ctx.db, bound.event.fact_id)
 
@@ -183,6 +185,7 @@ defmodule Tightbeam.SentinelLaunchBindingTest do
   defp launches(ctx) do
     {:ok, ids} =
       DB.query(ctx.db, "SELECT launchId FROM sentinel_launches ORDER BY startedAt, rowid")
+
     Enum.map(ids, fn [id] -> SentinelLaunches.get(ctx.db, id) end)
   end
 

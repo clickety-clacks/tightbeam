@@ -537,8 +537,11 @@ defmodule Tightbeam.ConditionFacts do
     end
 
     case input[:sentinel_binding] do
-      {launch_id, _observation} -> :ok = Tightbeam.SentinelLaunches.bind_in_txn(txn, fact_id, launch_id)
-      nil -> :ok
+      {launch_id, _observation} ->
+        :ok = Tightbeam.SentinelLaunches.bind_in_txn(txn, fact_id, launch_id)
+
+      nil ->
+        :ok
     end
 
     if kind == "obligation-consequence-changed" and not is_nil(input[:payload]) do
