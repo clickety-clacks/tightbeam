@@ -83,11 +83,15 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
     assert JSON.decode!(posted["event"]["payload"]["witness"]) == JSON.decode!(first)
 
     # The same occurrence again returns the stored fact: under the same key,
-    # under a new key, and from the watcher's next launch.
+    # under a new key, read again later, and from the watcher's next launch.
     assert fact_id(watcher_post!(ctx, "same-key", @head, "k-first", scope, first)) == fact
     again = watcher_post!(ctx, "new-key", @head, "k-again", scope, first)
     assert fact_id(again) == fact
     assert again["postOrigin"] == %{"kind" => "launch", "launchId" => launch}
+
+    # A later reading of the same occurrence keeps the first read time.
+    reread = first |> JSON.decode!() |> Map.put("observedAt", 9_999) |> canonical()
+    assert fact_id(watcher_post!(ctx, "reread", @head, "k-reread", scope, reread)) == fact
 
     ok!(ctx, ["sentinel", "disable", @sentinel])
     ok!(ctx, ["sentinel", "enable", @sentinel])
