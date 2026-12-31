@@ -39,6 +39,8 @@ paths = [
   "lib/tightbeam/spinup.ex",
   "lib/tightbeam/spinup/**",
   "lib/tightbeam/turn_*.ex",
+  "lib/tightbeam/tool_activity.ex",
+  "lib/tightbeam/tool_calls.ex",
   "lib/tightbeam/session_lane.ex",
   "lib/tightbeam/credentials.ex",
   "lib/tightbeam/homes.ex",
@@ -287,6 +289,7 @@ paths = [
 paths = [
   "lib/tightbeam/harness/opencode.ex",
   "lib/tightbeam/harness/opencode/**",
+  "lib/tightbeam/tool_activity.ex",
   "lib/tightbeam/harness/recovery_probe.ex",
   "lib/tightbeam/harness_process.ex",
   "lib/tightbeam/model_catalog.ex",
