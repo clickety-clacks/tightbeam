@@ -478,8 +478,10 @@ the map.
   provider evidence from Tightbeam's own sign-in. A second account whose usage
   reads the same must stay a separate group. A default login found on disk, and
   logins whose credential names no account, must stay unresolved with
-  membership incomplete. The operator may confirm the found login by its null
-  `signedInAt`; signing it in through Tightbeam must end that confirmation. The operator's `POST /api/accounts/verification` must
+  membership incomplete. The operator may confirm the found login by its
+  explicit null `signedInAt` (leaving the field out must be refused), and
+  withdrawing that returns it to unresolved; confirmed again, signing it in
+  through Tightbeam must end that confirmation. The operator's `POST /api/accounts/verification` must
   refuse another user's and an agent session's credential, a stale login, a
   merge of accounts the provider shows are different, and a standalone claim
   for a login that shares provider evidence with another; a confirmation must group

@@ -49,19 +49,32 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert snapshot["membershipComplete"] == false
 
     # With no sign-in observed for it, the operator vouches for the login that
-    # is registered now by echoing its null signedInAt. Signing it in through
-    # Tightbeam later replaces that login and ends the confirmation.
+    # is registered now by echoing its explicit null signedInAt. Leaving the
+    # field out is not the same claim and is refused.
     assert %{"signedInAt" => nil} = account!(ctx, here_default)
+    found = fn -> [%{"registrationId" => here_default, "signedInAt" => nil}] end
 
-    _found =
-      confirm!(ctx, %{
-        "action" => "confirm",
-        "confirmation" => "standalone",
-        "members" => [%{"registrationId" => here_default, "signedInAt" => nil}]
-      })
+    assert {400, _} =
+             post(ctx, %{
+               "action" => "confirm",
+               "confirmation" => "standalone",
+               "members" => [%{"registrationId" => here_default}]
+             })
+
+    null_baseline = confirm!(ctx, standalone_members(found.()))
 
     assert %{"evidence" => ["operator_verified"], "registrationIds" => [^here_default]} =
              group_of!(groups!(ctx), here_default)
+
+    # Withdrawn, it is unresolved again.
+    assert {200, _} = post(ctx, withdrawal(null_baseline))
+    assert groups!(ctx) == snapshot
+
+    # Confirmed again, then signed in through Tightbeam: the managed
+    # replacement ends the null-baseline confirmation, and only provider
+    # evidence remains for this login (asserted below).
+    _replaced_baseline = confirm!(ctx, standalone_members(found.()))
+    assert group_of!(groups!(ctx), here_default)["evidence"] == ["operator_verified"]
 
     # e2e-account: the default login here, signed in again, and a named login on
     # the satellite. e2e-second: a named login here and the satellite's default.
@@ -552,6 +565,9 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
   rescue
     ArgumentError -> :ok
   end
+
+  defp standalone_members(members),
+    do: %{"action" => "confirm", "confirmation" => "standalone", "members" => members}
 
   defp withdrawal(id), do: %{"action" => "withdraw", "attestationId" => id}
 
