@@ -19,24 +19,48 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     a = registration(c.db, "machine-a")
     b = registration(c.db, "machine-b")
     other = registration(c.db, "machine-c")
-    DB.query(c.db, "UPDATE provider_accounts SET identityKey='synthetic-a', identityReason=NULL WHERE id=?1", [a])
-    assert {200, %{"groups" => [], "membershipComplete" => false, "unverifiedRegistrationIds" => unresolved}} = read(c)
+
+    DB.query(
+      c.db,
+      "UPDATE provider_accounts SET identityKey='synthetic-a', identityReason=NULL WHERE id=?1",
+      [a]
+    )
+
+    assert {200,
+            %{
+              "groups" => [],
+              "membershipComplete" => false,
+              "unverifiedRegistrationIds" => unresolved
+            }} = read(c)
+
     assert Enum.sort(unresolved) == Enum.sort([a, b, other])
     sign_in(c.db, a, "synthetic-a")
     sign_in(c.db, b, "synthetic-a")
     sign_in(c.db, other, "synthetic-distinct")
-    assert {200, %{"groups" => groups, "membershipComplete" => true, "unverifiedRegistrationIds" => []}} = read(c)
+
+    assert {200,
+            %{"groups" => groups, "membershipComplete" => true, "unverifiedRegistrationIds" => []}} =
+             read(c)
+
     assert length(groups) == 2
     assert Enum.any?(groups, &(&1["registrationIds"] == Enum.sort([a, b])))
     assert Enum.all?(groups, &(&1["evidence"] == ["provider_verified"]))
     refute JSON.encode!(groups) =~ "synthetic"
     # Missing fresh evidence may retain a legacy key, but cannot retain provenance.
     row = ProviderAccounts.get(c.db, a)
-    {:ok, identity} = ProviderAccounts.check_sign_in_identity(c.db, row, %{"identityKey" => nil, "identityReason" => "not_exposed_by_provider"})
+
+    {:ok, identity} =
+      ProviderAccounts.check_sign_in_identity(c.db, row, %{
+        "identityKey" => nil,
+        "identityReason" => "not_exposed_by_provider"
+      })
+
     assert {:ok, :ok} = ProviderAccounts.mark_signed_in(c.db, a, identity)
     assert {200, %{"unverifiedRegistrationIds" => [^a], "membershipComplete" => false}} = read(c)
     assert {401, _} = read(c, "wrong")
-    assert {503, _} = read(%{c | options: Keyword.put(c.options, :provider_accounts_enabled, false)})
+
+    assert {503, _} =
+             read(%{c | options: Keyword.put(c.options, :provider_accounts_enabled, false)})
   end
 
   test "operator confirmations are explicit, correctable, withdrawable and login-bound", c do
@@ -45,10 +69,17 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     body = confirmation(c.db, [a, b], "same_account")
     assert {403, _} = write(c, body, "?asUser=reader")
     assert {200, %{"attestationId" => first}} = write(c, body)
-    assert {200, %{"groups" => [%{"evidence" => ["operator_verified"]}], "membershipComplete" => true}} = read(c)
+
+    assert {200,
+            %{"groups" => [%{"evidence" => ["operator_verified"]}], "membershipComplete" => true}} =
+             read(c)
+
     assert {200, _} = write(c, confirmation(c.db, [a], "standalone"))
     assert {200, %{"unverifiedRegistrationIds" => [^b]}} = read(c)
-    assert {200, %{"attestationId" => next}} = write(c, confirmation(c.db, [a, b], "same_account"))
+
+    assert {200, %{"attestationId" => next}} =
+             write(c, confirmation(c.db, [a, b], "same_account"))
+
     assert {409, _} = write(c, %{"action" => "withdraw", "attestationId" => first})
     assert {200, _} = write(c, %{"action" => "withdraw", "attestationId" => next})
     assert {200, %{"groups" => []}} = read(c)
@@ -77,37 +108,66 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     # Evidence arrives for these exact logins, as if it were committed by sign-in.
     Enum.each([{a, "group_synthetic_a"}, {b, "group_synthetic_b"}], fn {id, group} ->
       login = ProviderAccounts.get(c.db, id)["signedInAt"]
+
       DB.query(c.db, "INSERT INTO verified_login_evidence VALUES (?1, ?2, ?3)", [id, login, group])
     end)
+
     assert {200, %{"groups" => groups}} = read(c)
     assert length(groups) == 2
     assert Enum.all?(groups, &(&1["evidence"] == ["provider_verified"]))
   end
 
   defp registration(db, host, provider \\ "openai", harness \\ "codex") do
-    assert {:ok, :ok} = ProviderAccounts.record_existing_shared(db, host, provider, harness,
-      "subscription", "signed_in", "ok", 42)
+    assert {:ok, :ok} =
+             ProviderAccounts.record_existing_shared(
+               db,
+               host,
+               provider,
+               harness,
+               "subscription",
+               "signed_in",
+               "ok",
+               42
+             )
+
     ProviderAccounts.shared_id(db, harness, host)
   end
 
   defp sign_in(db, id, key) do
-    {:ok, identity} = ProviderAccounts.check_sign_in_identity(db, ProviderAccounts.get(db, id),
-      %{"identityKey" => key, "identityReason" => nil})
+    {:ok, identity} =
+      ProviderAccounts.check_sign_in_identity(db, ProviderAccounts.get(db, id), %{
+        "identityKey" => key,
+        "identityReason" => nil
+      })
+
     assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, identity)
   end
 
   defp confirmation(db, ids, mode) do
-    %{"action" => "confirm", "confirmation" => mode,
-      "members" => Enum.map(ids, &%{"registrationId" => &1, "signedInAt" => ProviderAccounts.get(db, &1)["signedInAt"]})}
+    %{
+      "action" => "confirm",
+      "confirmation" => mode,
+      "members" =>
+        Enum.map(
+          ids,
+          &%{"registrationId" => &1, "signedInAt" => ProviderAccounts.get(db, &1)["signedInAt"]}
+        )
+    }
   end
 
-  defp read(c, token \\ "synthetic-auth"), do: request(c, :get, "/api/accounts/verified-groups", nil, token)
-  defp write(c, body, query \\ ""), do: request(c, :post, "/api/accounts/verification" <> query, body, "synthetic-auth")
+  defp read(c, token \\ "synthetic-auth"),
+    do: request(c, :get, "/api/accounts/verified-groups", nil, token)
+
+  defp write(c, body, query \\ ""),
+    do: request(c, :post, "/api/accounts/verification" <> query, body, "synthetic-auth")
+
   defp request(c, method, path, body, token) do
-    response = conn(method, path, if(body, do: JSON.encode!(body), else: nil))
+    response =
+      conn(method, path, if(body, do: JSON.encode!(body), else: nil))
       |> put_req_header("authorization", "Bearer " <> token)
       |> put_req_header("content-type", "application/json")
       |> Router.call(Router.init(c.options))
+
     {response.status, JSON.decode!(response.resp_body)}
   end
 end

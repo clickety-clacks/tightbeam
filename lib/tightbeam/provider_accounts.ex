@@ -299,7 +299,6 @@ defmodule Tightbeam.ProviderAccounts do
     one(rows, &Map.new(Enum.zip(@serving_fields, &1)))
   end
 
-
   @doc false
   def ensure_pointer_schema(db) do
     {:ok, :ok} =
@@ -313,7 +312,10 @@ defmodule Tightbeam.ProviderAccounts do
           )
           """)
 
-        if Txn.q(txn, "SELECT 1 FROM pragma_table_info('account_pointer_residency') WHERE name='reportAfter'") == [] do
+        if Txn.q(
+             txn,
+             "SELECT 1 FROM pragma_table_info('account_pointer_residency') WHERE name='reportAfter'"
+           ) == [] do
           Txn.exec(txn, "ALTER TABLE account_pointer_residency ADD COLUMN reportAfter INTEGER")
         else
           :ok
@@ -346,7 +348,11 @@ defmodule Tightbeam.ProviderAccounts do
     case DB.transaction(db, fn txn ->
            case Tightbeam.Org.current_pointer_snapshot_in_txn(txn, session_key) do
              %{id: pointer_id, harness_session_id: ^harness_session_id} ->
-               Tightbeam.AccountPointerResidency.bind_pointer_in_txn(txn, pointer_id, {account_id, nil})
+               Tightbeam.AccountPointerResidency.bind_pointer_in_txn(
+                 txn,
+                 pointer_id,
+                 {account_id, nil}
+               )
 
              _ ->
                {:error, :account_pointer_changed}
@@ -623,12 +629,18 @@ defmodule Tightbeam.ProviderAccounts do
 
       if Txn.changes(txn) == 1 do
         Txn.q(txn, "DELETE FROM verified_login_evidence WHERE accountId=?1", [account_id])
-        Txn.q(txn, """
-        UPDATE account_membership_attestations SET withdrawnAt=?2
-        WHERE withdrawnAt IS NULL AND id IN (
-          SELECT attestationId FROM account_membership_members WHERE accountId=?1
+
+        Txn.q(
+          txn,
+          """
+          UPDATE account_membership_attestations SET withdrawnAt=?2
+          WHERE withdrawnAt IS NULL AND id IN (
+            SELECT attestationId FROM account_membership_members WHERE accountId=?1
+          )
+          """,
+          [account_id, now]
         )
-        """, [account_id, now])
+
         :ok
       else
         {:error, :account_not_available_for_sign_in}
@@ -642,7 +654,8 @@ defmodule Tightbeam.ProviderAccounts do
     now = System.system_time(:millisecond)
 
     DB.transaction(db, fn txn ->
-      episode = Tightbeam.RowReactions.CapacityEvents.login_recovery_episode_in_txn(txn, account_id)
+      episode =
+        Tightbeam.RowReactions.CapacityEvents.login_recovery_episode_in_txn(txn, account_id)
 
       Txn.q(
         txn,

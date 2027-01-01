@@ -28,21 +28,39 @@ defmodule Tightbeam.VerifiedAccountGroups do
   # Only a fresh observation from the established successful sign-in path may
   # mint provenance. A legacy retained identityKey is deliberately insufficient.
   def signed_in_in_txn(txn, id, %{"providerIdentityObserved" => true}) do
-    [[provider, key, login]] = Txn.q(txn,
-      "SELECT provider, identityKey, signedInAt FROM provider_accounts WHERE id=?1", [id])
-    Txn.q(txn, """
-    INSERT INTO verified_provider_identities (provider, identityKey, groupId)
-    VALUES (?1, ?2, ?3) ON CONFLICT(provider, identityKey) DO NOTHING
-    """, [provider, key, "group_" <> Id.uuid4()])
-    [[group]] = Txn.q(txn,
-      "SELECT groupId FROM verified_provider_identities WHERE provider=?1 AND identityKey=?2",
-      [provider, key])
-    Txn.q(txn, """
-    INSERT INTO verified_login_evidence VALUES (?1, ?2, ?3)
-    ON CONFLICT(accountId) DO UPDATE SET signedInAt=excluded.signedInAt, groupId=excluded.groupId
-    """, [id, login, group])
+    [[provider, key, login]] =
+      Txn.q(txn, "SELECT provider, identityKey, signedInAt FROM provider_accounts WHERE id=?1", [
+        id
+      ])
+
+    Txn.q(
+      txn,
+      """
+      INSERT INTO verified_provider_identities (provider, identityKey, groupId)
+      VALUES (?1, ?2, ?3) ON CONFLICT(provider, identityKey) DO NOTHING
+      """,
+      [provider, key, "group_" <> Id.uuid4()]
+    )
+
+    [[group]] =
+      Txn.q(
+        txn,
+        "SELECT groupId FROM verified_provider_identities WHERE provider=?1 AND identityKey=?2",
+        [provider, key]
+      )
+
+    Txn.q(
+      txn,
+      """
+      INSERT INTO verified_login_evidence VALUES (?1, ?2, ?3)
+      ON CONFLICT(accountId) DO UPDATE SET signedInAt=excluded.signedInAt, groupId=excluded.groupId
+      """,
+      [id, login, group]
+    )
+
     :ok
   end
+
   def signed_in_in_txn(_txn, _id, _identity), do: :ok
 
   def snapshot(db) do
@@ -51,8 +69,10 @@ defmodule Tightbeam.VerifiedAccountGroups do
   end
 
   def confirm(db, actor, confirmation, members) when is_list(members) do
-    valid = (confirmation == "standalone" and length(members) == 1) or
-      (confirmation == "same_account" and length(members) > 1)
+    valid =
+      (confirmation == "standalone" and length(members) == 1) or
+        (confirmation == "same_account" and length(members) > 1)
+
     if valid and Enum.all?(members, &valid_member?/1) and
          length(Enum.uniq_by(members, & &1["registrationId"])) == length(members) do
       DB.transaction(db, fn txn -> confirm_in_txn(txn, actor, members) end)
@@ -60,52 +80,79 @@ defmodule Tightbeam.VerifiedAccountGroups do
       {:error, :invalid_confirmation}
     end
   end
+
   def confirm(_db, _actor, _confirmation, _members), do: {:error, :invalid_confirmation}
 
   def withdraw(db, id) when is_binary(id) do
     DB.transaction(db, fn txn ->
-      Txn.q(txn, "UPDATE account_membership_attestations SET withdrawnAt=?2 WHERE id=?1 AND withdrawnAt IS NULL",
-        [id, System.system_time(:millisecond)])
-      if Txn.changes(txn) == 1, do: %{"withdrawn" => true}, else: {:error, :attestation_not_active}
+      Txn.q(
+        txn,
+        "UPDATE account_membership_attestations SET withdrawnAt=?2 WHERE id=?1 AND withdrawnAt IS NULL",
+        [id, System.system_time(:millisecond)]
+      )
+
+      if Txn.changes(txn) == 1,
+        do: %{"withdrawn" => true},
+        else: {:error, :attestation_not_active}
     end)
   end
+
   def withdraw(_db, _id), do: {:error, :invalid_confirmation}
 
   defp valid_member?(%{"registrationId" => id, "signedInAt" => login}),
     do: is_binary(id) and is_integer(login)
+
   defp valid_member?(_), do: false
 
   defp confirm_in_txn(txn, actor, members) do
     current = accounts(txn)
+
     if Enum.all?(members, fn m ->
-      Enum.any?(current, fn [id, _, login, state, _] ->
-        id == m["registrationId"] and login == m["signedInAt"] and state == "signed_in"
-      end)
-    end) do
+         Enum.any?(current, fn [id, _, login, state, _] ->
+           id == m["registrationId"] and login == m["signedInAt"] and state == "signed_in"
+         end)
+       end) do
       Txn.exec(txn, "SAVEPOINT membership_confirmation")
       now = System.system_time(:millisecond)
       id = "verification_" <> Id.uuid4()
       # A correction supersedes the entire old assertion, including standalone
       # assertions, rather than leaving a remnant with a different meaning.
       Enum.each(members, fn m ->
-        Txn.q(txn, """
-        UPDATE account_membership_attestations SET withdrawnAt=?2 WHERE id IN (
-          SELECT attestationId FROM account_membership_members WHERE accountId=?1
-        ) AND withdrawnAt IS NULL
-        """, [m["registrationId"], now])
+        Txn.q(
+          txn,
+          """
+          UPDATE account_membership_attestations SET withdrawnAt=?2 WHERE id IN (
+            SELECT attestationId FROM account_membership_members WHERE accountId=?1
+          ) AND withdrawnAt IS NULL
+          """,
+          [m["registrationId"], now]
+        )
       end)
-      Txn.q(txn, "INSERT INTO account_membership_attestations VALUES (?1, ?2, ?3, NULL)", [id, actor, now])
+
+      Txn.q(txn, "INSERT INTO account_membership_attestations VALUES (?1, ?2, ?3, NULL)", [
+        id,
+        actor,
+        now
+      ])
+
       Enum.each(members, fn m ->
-        Txn.q(txn, "INSERT INTO account_membership_members VALUES (?1, ?2, ?3)",
-          [id, m["registrationId"], m["signedInAt"]])
+        Txn.q(txn, "INSERT INTO account_membership_members VALUES (?1, ?2, ?3)", [
+          id,
+          m["registrationId"],
+          m["signedInAt"]
+        ])
       end)
+
       {_groups, conflicts} = membership(txn)
-      result = if conflicts == [] do
-        %{"attestationId" => id}
-      else
-        Txn.exec(txn, "ROLLBACK TO membership_confirmation")
-        {:error, :conflicting_membership}
-      end
+
+      result =
+        if conflicts == [] do
+          %{"attestationId" => id}
+        else
+          Txn.exec(txn, "ROLLBACK TO membership_confirmation")
+          {:error, :conflicting_membership}
+        end
+
       Txn.exec(txn, "RELEASE membership_confirmation")
       result
     else
@@ -124,6 +171,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
 
   defp assertions(txn, rows) do
     current = Map.new(rows, fn [id, _, login, state, _] -> {id, {login, state}} end)
+
     Txn.q(txn, """
     SELECT v.id, m.accountId, m.signedInAt FROM account_membership_attestations v
     JOIN account_membership_members m ON m.attestationId=v.id
@@ -142,31 +190,55 @@ defmodule Tightbeam.VerifiedAccountGroups do
   defp membership(txn) do
     rows = accounts(txn)
     assertions = assertions(txn, rows)
-    provider_sets = rows |> Enum.reject(fn [_, _, _, _, g] -> is_nil(g) end)
+
+    provider_sets =
+      rows
+      |> Enum.reject(fn [_, _, _, _, g] -> is_nil(g) end)
       |> Enum.group_by(fn [_, _, _, _, g] -> g end, fn [id | _] -> id end)
+
     edges = Map.values(provider_sets) ++ Enum.map(assertions, &elem(&1, 1))
     components = components(Enum.map(rows, &hd/1), edges)
-    conflicting = Enum.filter(components, fn ids ->
-      selected = Enum.filter(rows, &(hd(&1) in ids))
-      providers = Enum.uniq(Enum.map(selected, &Enum.at(&1, 1)))
-      identities = selected |> Enum.map(&Enum.at(&1, 4)) |> Enum.reject(&is_nil/1) |> Enum.uniq()
-      length(providers) > 1 or length(identities) > 1
-    end)
+
+    conflicting =
+      Enum.filter(components, fn ids ->
+        selected = Enum.filter(rows, &(hd(&1) in ids))
+        providers = Enum.uniq(Enum.map(selected, &Enum.at(&1, 1)))
+
+        identities =
+          selected |> Enum.map(&Enum.at(&1, 4)) |> Enum.reject(&is_nil/1) |> Enum.uniq()
+
+        length(providers) > 1 or length(identities) > 1
+      end)
+
     bad = List.flatten(conflicting)
     good_assertions = Enum.reject(assertions, fn {_, ids} -> Enum.any?(ids, &(&1 in bad)) end)
-    groups = components(Enum.map(rows, &hd/1), Map.values(provider_sets) ++ Enum.map(good_assertions, &elem(&1, 1)))
+
+    groups =
+      components(
+        Enum.map(rows, &hd/1),
+        Map.values(provider_sets) ++ Enum.map(good_assertions, &elem(&1, 1))
+      )
       |> Enum.flat_map(fn ids ->
         provider = Enum.find_value(rows, fn [id, _, _, _, g] -> if id in ids, do: g end)
-        operator = Enum.find_value(good_assertions, fn {id, members} -> if hd(members) in ids, do: id end)
+
+        operator =
+          Enum.find_value(good_assertions, fn {id, members} -> if hd(members) in ids, do: id end)
+
         if provider || operator do
-          [%{"id" => provider || "group_" <> operator,
-            "registrationIds" => Enum.sort(ids),
-            "evidence" => (if provider, do: ["provider_verified"], else: []) ++
-              (if operator, do: ["operator_verified"], else: [])}]
+          [
+            %{
+              "id" => provider || "group_" <> operator,
+              "registrationIds" => Enum.sort(ids),
+              "evidence" =>
+                if(provider, do: ["provider_verified"], else: []) ++
+                  if(operator, do: ["operator_verified"], else: [])
+            }
+          ]
         else
           []
         end
       end)
+
     {Enum.sort_by(groups, & &1["id"]), conflicting}
   end
 
@@ -181,7 +253,11 @@ defmodule Tightbeam.VerifiedAccountGroups do
     {groups, _} = membership(txn)
     verified = Enum.flat_map(groups, & &1["registrationIds"])
     unresolved = accounts(txn) |> Enum.map(&hd/1) |> Enum.reject(&(&1 in verified))
-    %{"groups" => groups, "unverifiedRegistrationIds" => unresolved,
-      "membershipComplete" => unresolved == []}
+
+    %{
+      "groups" => groups,
+      "unverifiedRegistrationIds" => unresolved,
+      "membershipComplete" => unresolved == []
+    }
   end
 end

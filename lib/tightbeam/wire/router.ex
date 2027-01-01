@@ -882,12 +882,23 @@ defmodule Tightbeam.Wire.Router do
          :ok <- provider_accounts_available(conn),
          :ok <- d1_detail_request(query) do
       with_json(conn, fn body, conn ->
-        result = case body["action"] do
-          "confirm" -> Tightbeam.VerifiedAccountGroups.confirm(db(conn), principal.id,
-            body["confirmation"], body["members"])
-          "withdraw" -> Tightbeam.VerifiedAccountGroups.withdraw(db(conn), body["attestationId"])
-          _ -> {:error, :invalid_confirmation}
-        end
+        result =
+          case body["action"] do
+            "confirm" ->
+              Tightbeam.VerifiedAccountGroups.confirm(
+                db(conn),
+                principal.id,
+                body["confirmation"],
+                body["members"]
+              )
+
+            "withdraw" ->
+              Tightbeam.VerifiedAccountGroups.withdraw(db(conn), body["attestationId"])
+
+            _ ->
+              {:error, :invalid_confirmation}
+          end
+
         case result do
           {:ok, %{} = response} -> json(conn, 200, response)
           {:ok, {:error, reason}} -> error(conn, 409, to_string(reason), nil)
