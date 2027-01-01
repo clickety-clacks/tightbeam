@@ -501,7 +501,8 @@ defmodule Tightbeam.SentinelEvidence do
       end
   end
 
-  defp pull?(subject) do
+  @doc false
+  def pull?(subject) do
     keys?(subject, ~w(pull repo)) and repo?(subject["repo"]) and is_integer(subject["pull"]) and
       subject["pull"] > 0
   end
