@@ -62,6 +62,11 @@ permission: `GET /api/sessions/{key}/turn-events` and
 `/turn-events/{id}`, and Firehose `tool_call.event_recorded`. The field is
 present only on events that carry a block.
 
+A work item plan that selects a tool call's reported outcome is re-evaluated
+in the same transaction that commits that call's `tool.ended` event, both when
+the adapter's first notification is already terminal and when a started call
+ends. Started, buffered and repeated notifications do not re-evaluate plans.
+
 A tool's report and an operating-system receipt for a command are separate
 evidence. They are joined only by an execution identifier both records bind;
 version 1 has none, so they stay separate.

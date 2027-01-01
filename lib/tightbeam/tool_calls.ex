@@ -533,13 +533,54 @@ defmodule Tightbeam.ToolCalls do
     end
   end
 
-  @doc "Observe one ACP tool notification, persisting only start and terminal commits."
-  @spec observe(DB.server(), String.t(), integer(), String.t(), map(), map(), String.t() | nil) ::
+  @doc """
+  Observe one ACP tool notification, persisting only start and terminal commits.
+
+  `on_ended`, when given, receives `(txn, event)` for the immutable `tool.ended`
+  turn event in the same transaction that commits it, on first sight of a
+  terminal notification and on the terminal update of a started call. It must
+  return `:ok`. It is never called for buffered, started or unchanged
+  notifications. With a callback the write also carries the row-commit
+  follow-up, so a rule notice the callback's writes record is delivered.
+  """
+  @spec observe(
+          DB.server(),
+          String.t(),
+          integer(),
+          String.t(),
+          map(),
+          map(),
+          String.t() | nil,
+          (Txn.t(), map() -> :ok) | nil
+        ) ::
           {:ok, :buffered | :started | :ended | :unchanged} | {:error, term()}
-  def observe(db, session_key, turn_seq, harness_tool_call_id, fields, pending, compaction_from)
+  def observe(
+        db,
+        session_key,
+        turn_seq,
+        harness_tool_call_id,
+        fields,
+        pending,
+        compaction_from,
+        on_ended \\ nil
+      )
+
+  def observe(
+        db,
+        session_key,
+        turn_seq,
+        harness_tool_call_id,
+        fields,
+        pending,
+        compaction_from,
+        on_ended
+      )
       when is_binary(session_key) and is_integer(turn_seq) and is_binary(harness_tool_call_id) and
-             is_map(fields) and is_map(pending) do
-    case DB.transaction(db, fn txn ->
+             is_map(fields) and is_map(pending) and
+             (is_nil(on_ended) or is_function(on_ended, 2)) do
+    ended = fn txn, event -> if on_ended, do: :ok = on_ended.(txn, event), else: :ok end
+
+    case observe_transaction(db, on_ended, fn txn ->
            case find_by_harness_id_in_txn(txn, session_key, harness_tool_call_id) do
              nil ->
                attributes = fields
@@ -548,14 +589,16 @@ defmodule Tightbeam.ToolCalls do
                row = fetch_by_harness_id_in_txn(txn, session_key, harness_tool_call_id)
                terminal? = terminal_status?(row.status)
 
-               Tightbeam.TurnEvents.record_tool_event_in_txn(
-                 txn,
-                 if(terminal?, do: "tool.ended", else: "tool.started"),
-                 row,
-                 activity(fields, row, terminal?)
-               )
+               event =
+                 Tightbeam.TurnEvents.record_tool_event_in_txn(
+                   txn,
+                   if(terminal?, do: "tool.ended", else: "tool.started"),
+                   row,
+                   activity(fields, row, terminal?)
+                 )
 
                publish_tool_call_in_txn(txn, row, terminal?)
+               if terminal?, do: ended.(txn, event)
 
                if terminal? and row.status == "completed" and is_binary(compaction_from) do
                  append_compaction_marker_in_txn(txn, session_key, compaction_from)
@@ -573,14 +616,16 @@ defmodule Tightbeam.ToolCalls do
                  update_terminal_in_txn(txn, row, attributes)
                  updated = fetch_by_harness_id_in_txn(txn, session_key, harness_tool_call_id)
 
-                 Tightbeam.TurnEvents.record_tool_event_in_txn(
-                   txn,
-                   "tool.ended",
-                   updated,
-                   activity(fields, updated, true)
-                 )
+                 event =
+                   Tightbeam.TurnEvents.record_tool_event_in_txn(
+                     txn,
+                     "tool.ended",
+                     updated,
+                     activity(fields, updated, true)
+                   )
 
                  publish_tool_call_in_txn(txn, updated, true)
+                 ended.(txn, event)
 
                  if updated.status == "completed" and is_binary(compaction_from) do
                    append_compaction_marker_in_txn(txn, session_key, compaction_from)
@@ -599,8 +644,24 @@ defmodule Tightbeam.ToolCalls do
     error -> {:error, error}
   end
 
-  def observe(_db, _session_key, _turn_seq, _harness_tool_call_id, _fields, _pending, _from),
+  def observe(_db, _session_key, _turn_seq, _harness_tool_call_id, _fields, _pending, _from, _),
     do: {:error, :invalid_tool_call_context}
+
+  # DB.transaction drops the row commits a hook records; transaction_then hands
+  # them to the rule notice follow-up.
+  defp observe_transaction(db, nil, write), do: DB.transaction(db, write)
+
+  defp observe_transaction(db, _on_ended, write) do
+    DB.transaction_then(
+      db,
+      write,
+      fn txn, result ->
+        Tightbeam.Wakes.row_commit_in_txn(txn, [])
+        result
+      end,
+      data_kind: "row-commit-effects"
+    )
+  end
 
   # The block describes the notification that produced this event, so only its
   # own mapped input is read, never input folded from earlier updates.
