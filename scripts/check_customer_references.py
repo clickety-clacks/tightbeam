@@ -42,6 +42,18 @@ PRIVATE_HOSTS = {
 }
 
 
+def redact(value):
+    """Replace private host tokens in report values, so no field discloses one."""
+    if isinstance(value, str):
+        return WORD.sub(lambda match: f'<private host {digest(match.group())[:12]}>'
+                        if digest(match.group()) in PRIVATE_HOSTS else match.group(), value)
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    if isinstance(value, dict):
+        return {key: redact(item) for key, item in value.items()}
+    return value
+
+
 def placeholder(value, line=''):
     # Examples can contain real leaks. Exempt only a placeholder token itself.
     return bool(re.search(r'<[^>]*>|\$\{[^}]+\}|\{[^}]+\}|\$[A-Za-z_][A-Za-z_0-9]*', value))
@@ -283,7 +295,8 @@ def main():
             check(args, root, report, env, room)
         except (OSError, ValueError) as error:
             report['errors'].append(str(error))
-    return finish(report, args.allowlist, args.output)
+    # Redact before allowlist matching, so an entry quotes the report's text.
+    return finish(redact(report), args.allowlist, args.output)
 
 
 if __name__ == '__main__':

@@ -23,7 +23,8 @@ help, installs its neutral identity and learns each shipped bundle in a blank
 organization, resolves file and identity references, checks public links without
 signing in, and reports internal record identifiers and private host names
 written as whole words in any case, matched against a hashed host inventory. A
-host-name finding quotes a digest prefix instead of the name. Each platform's proof job
+report replaces any detected host name with a digest prefix in every field,
+including quotes of other findings; allowlist entries quote the redacted text. Each platform's proof job
 requires its Check A job to pass. These are release-time checks.
 
 Check A uses `packaging/customer-boundary-allowlist.json`, initially empty.
