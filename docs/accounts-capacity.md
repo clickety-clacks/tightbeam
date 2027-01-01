@@ -220,8 +220,13 @@ upgraded into positive account membership. A future account-scoped observation
 must establish the user/account and workspace together through a supported
 provider path; this change adds no credential reader. Membership is independent of temporary availability: a rejected or expired
 login retains established membership while it is still the same committed login.
-Evidence is tied to the
-committed login, so replacing or removing a login invalidates its membership.
+Evidence is tied to the committed login: replacements and removals performed
+through Tightbeam invalidate membership. Tightbeam does not observe sign-ins or
+credential replacements performed outside its managed lifecycle. Such changes
+do not advance the stored login timestamp or automatically invalidate operator
+membership; the operator must withdraw the old confirmation or explicitly
+re-confirm the current login. This applies to both null-baseline discovered
+logins and logins previously signed in through Tightbeam.
 
 Read membership and capacity on initial connection, subscription readiness,
 reconnect, and reload-required. Re-read membership with capacity refreshes after

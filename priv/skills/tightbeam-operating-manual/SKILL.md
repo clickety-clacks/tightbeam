@@ -255,3 +255,9 @@ invalidation produces a complete cache-only capacity snapshot in the existing
 NDJSON shape. Reconnect, a sequence gap or reload-required resubscribes and emits
 a new cache snapshot. Re-read groups after every snapshot. Default watch behavior
 is unchanged; the separate operator POST is never part of this read workflow.
+
+Membership invalidation observes Tightbeam-managed login changes. Sign-ins or
+credential replacements performed outside Tightbeam do not advance its recorded
+login generation, and do not automatically invalidate operator membership. The
+operator must withdraw or re-confirm that membership explicitly after such a
+change; this includes discovered logins with a null baseline timestamp.
