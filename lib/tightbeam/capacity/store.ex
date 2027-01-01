@@ -146,7 +146,8 @@ defmodule Tightbeam.Capacity.Store do
     }
   end
 
-  defp decode_sample(raw) do
+  @doc false
+  def decode_sample(raw) do
     raw
     |> fields(@sample)
     |> Map.update!(:windows, &Enum.map(&1, fn window -> fields(window, @window) end))

@@ -306,7 +306,9 @@ addition/removal, login replacement or fresh evidence, or operator confirmation,
 correction or withdrawal. Unchanged projections produce no notice.
 
 After subscription readiness and on either class, the watcher emits a complete
-existing-shape capacity snapshot as one NDJSON line, using `refresh=cache` only.
+capacity snapshot as one NDJSON line, with additive bound-sample revision data.
+The opt-in uses `refresh=cache&verifiedAllowance=true` to suppress samples without
+matching verified allowance proof; default watch uses `refresh=cache`.
 The integration re-reads verified groups after each line, including lines whose
 usage values are unchanged. Reconnect, a sequence gap, or `reload_required`
 resubscribes first and then emits a fresh cache snapshot. Membership-enabled
@@ -329,7 +331,10 @@ plan and are not group IDs. Keep both fields on the integration server.
 The opt-in membership watcher reads the native cache projection using
 `refresh=cache&verifiedAllowance=true`. This returns null samples and no retained
 summary values when the sample lacks the current verified binding revision.
-Ordinary read/watch behavior remains available without that selector. Binding
+Ordinary read/watch projection remains available without that selector and
+preserves ordinary observations at an unchanged binding. Observed binding changes
+invalidate the shared per-registration observations, history and selection
+windows regardless of which projection reads them. Binding
 changes rotate the revision and clear retained observations/history and selection
 windows in the same transaction, before publishing the membership event.
 Collection captures the binding before reading and rejects obsolete in-flight
@@ -341,3 +346,12 @@ provider claims, operator enrollment or automatic allowance coverage is added.
 Legacy/unbound samples are not promoted into native eligible samples. The app
 must apply revision equality on readiness, membership-only updates, reconnect,
 sequence gaps and reload readback before its existing newest-valid selection.
+
+Native eligibility additionally requires explicit internal allowance-scoped
+observation evidence matching the captured binding. Membership or a successful
+context-only capacity read alone does not provide this evidence. Current provider
+adapters supply no such allowance proof. The binding row retains its last proven
+native sample separately: unverified successful ordinary reads remain available
+on the ordinary projection but cannot overwrite this retained native sample.
+Failures also retain it while the binding is unchanged. No operator action or
+legacy sample silently becomes allowance-scoped reading evidence.

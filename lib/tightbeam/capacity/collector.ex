@@ -29,20 +29,19 @@ defmodule Tightbeam.Capacity.Collector do
            revision = Tightbeam.AllowanceBindings.revision(txn, account_id)
 
            if same_login?(account, current) and account["allowanceRevision"] == revision do
-             outcome =
-               case outcome do
-                 {:ok, sample} when is_binary(revision) ->
-                   {:ok, Map.put(sample, :allowance_revision, revision)}
-
-                 {:ok, sample} ->
-                   {:ok, Map.delete(sample, :allowance_revision)}
-
-                 error ->
-                   error
-               end
+             {outcome, qualified?} = case outcome do
+               {:ok, sample} ->
+                 {evidence, sample} = Map.pop(sample, :allowance_evidence)
+                 qualified? = Tightbeam.AllowanceBindings.qualifies?(txn, account_id, revision, evidence)
+                 sample = Map.delete(sample, :allowance_revision)
+                 sample = if qualified?, do: Map.put(sample, :allowance_revision, revision), else: sample
+                 {{:ok, sample}, qualified?}
+               error -> {error, false}
+             end
 
              case Store.record_in_txn(txn, account_id, outcome, attempted_at, received_at) do
                {:ok, previous, next} ->
+                 if qualified?, do: Tightbeam.AllowanceBindings.retain_sample_in_txn(txn, account_id, revision)
                  :ok = Selection.put_in_txn(txn, account_id, next)
                  :ok = recognize_shared_login(txn, current, outcome, opts)
                  :ok = CapacityEvents.quota_in_txn(txn, current, previous, next)

@@ -1511,7 +1511,8 @@ COMMANDS:
       capacity watch [--account <accountId>] [--json] [--include-membership-changes]
       Watch prints an initial snapshot and live updates, then rebuilds after reconnect.
       --include-membership-changes also refreshes after verified membership invalidations.
-      It preserves the capacity snapshot shape and uses cache-only reads.
+      The opt-in suppresses samples without a matching verified allowance binding.
+      It uses cache-only reads and adds allowanceRevision to eligible samples.
       With --json, watch prints one JSON value per line.
 
   session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]

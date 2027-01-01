@@ -107,11 +107,7 @@ defmodule Tightbeam.Capacity.Service do
 
     entry =
       if mode == :verified_snapshot_in_txn do
-        revision = Tightbeam.AllowanceBindings.revision(db, id)
-
-        if (is_binary(revision) and entry.sample) && entry.sample[:allowance_revision] == revision,
-          do: entry,
-          else: %{entry | sample: nil, history: []}
+        %{entry | sample: Tightbeam.AllowanceBindings.sample(db, id), history: []}
       else
         entry
       end

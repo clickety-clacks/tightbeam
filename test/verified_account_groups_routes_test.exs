@@ -225,7 +225,9 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     id = registration(c.db, "allowance-machine")
     sign_in(c.db, id, "synthetic-allowance-a")
     account = fn -> Map.put(ProviderAccounts.get(c.db, id), "allowanceRevision", AllowanceBindings.revision(c.db, id)) end
-    sample = fn used -> %{plan: "free", observed_at: 1000, diagnostics: [], subscription: %{},
+    sample = fn used ->
+      [[group]] = elem(DB.query(c.db, "SELECT groupId FROM verified_login_evidence WHERE accountId=?1", [id]), 1)
+      %{allowance_evidence: %{scope: :provider_allowance, group_id: group}, plan: "free", observed_at: 1000, diagnostics: [], subscription: %{},
       windows: [%{id: "primary", name: "Primary", scope: "account", model: nil,
         used_percent: used, resets_at: 9999999, window_seconds: 300}]} end
     old = account.()
@@ -257,6 +259,12 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     refute old_frame["allowanceRevision"] == third
     assert {:ok, _, _} = Collector.record(c.db, account.(), {:ok, sample.(40)}, 3000, 3001)
     assert {200, %{"results" => [%{"sample" => current}]}} = native.()
+    # A context-only success updates ordinary reads without displacing native proof.
+    unverified = sample.(90) |> Map.delete(:allowance_evidence)
+    assert {:ok, _, _} = Collector.record(c.db, account.(), {:ok, unverified}, 3050, 3051)
+    assert {200, %{"results" => [%{"sample" => still_valid}]}} = native.()
+    assert still_valid["windows"] == current["windows"]
+    assert still_valid["allowanceRevision"] == third
     assert current["allowanceRevision"] == third
     assert hd(current["windows"])["usedPercent"] == 40
     assert {200, %{"allowanceRevisions" => stable}} = read(c)
