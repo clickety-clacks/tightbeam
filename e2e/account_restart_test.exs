@@ -84,7 +84,7 @@ defmodule Tightbeam.E2E.AccountRestartTest do
       }
     ])
 
-    dispatch!(ctx, "e2e:first", holder, "Please answer ASK-D")
+    dispatch!(ctx, opener, holder, "Please answer ASK-D")
 
     assert [%{"id" => assignment}] =
              Substrate.query(
@@ -167,15 +167,16 @@ defmodule Tightbeam.E2E.AccountRestartTest do
              )
   end
 
-  # Dispatched as the opener agent, so it is the assignment's accountable owner.
-  defp dispatch!(ctx, role, holder, brief) do
+  # Dispatched by the opener agent with its own session credential, from a
+  # workdir like the one it is given, so it is the assignment's opener.
+  defp dispatch!(ctx, opener, holder, brief) do
     args =
       ["dispatch", "--to", holder, "--subject", "Interrupted by a restart"] ++
-        ["--brief", brief, "--effect-kind", "evidence", "--as", role]
+        ["--brief", brief, "--effect-kind", "evidence"]
 
     {out, code} =
       System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
-        cd: ctx.sandbox.dir,
+        cd: session_dir(ctx, opener),
         stderr_to_stdout: true,
         env: [
           {"HOME", ctx.sandbox.home},
@@ -185,6 +186,25 @@ defmodule Tightbeam.E2E.AccountRestartTest do
       )
 
     assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
+  end
+
+  defp session_dir(ctx, session) do
+    [%{"cliToken" => token}] =
+      Substrate.query(
+        ctx.base_dir,
+        "SELECT cliToken FROM sessions WHERE sessionKey='#{session}'"
+      )
+
+    name = :crypto.hash(:sha256, session) |> Base.encode16(case: :lower) |> binary_part(0, 12)
+    dir = Path.join([ctx.sandbox.dir, "agents", name])
+    File.mkdir_p!(dir)
+
+    File.write!(
+      Path.join(dir, ".tightbeam-session"),
+      JSON.encode!(%{url: "http://127.0.0.1:#{ctx.port}", token: token, sessionKey: session})
+    )
+
+    dir
   end
 
   # Only the holder's account answers the brief; the opener's question quotes it.
