@@ -10,6 +10,7 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     :ok = Schema.ensure_all(db)
     :ok = ProviderAccounts.ensure_schema(db)
     :ok = ProviderAccounts.ensure_home_schema(db)
+    :ok = Tightbeam.AccountWriter.ensure_schema(db)
     Devices.add_user(db, "admin", true)
     Devices.add_user(db, "reader", false)
     %{db: db, options: [db: db, cli_token: "synthetic-auth", provider_accounts_enabled: true]}
@@ -87,6 +88,10 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
 
     sign_in(c.db, a, "synthetic-a")
     assert {200, %{"membershipComplete" => true}} = read(c)
+    # Canonical staged activation retires a committed managed home before the
+    # replacement is committed. Old membership must not survive that switch.
+    assert {:ok, :ok} = ProviderAccounts.retire_shared_home(c.db, "machine-a", "codex")
+    assert {200, %{"groups" => [], "unverifiedRegistrationIds" => [^a]}} = read(c)
   end
 
   test "operator confirmations are explicit, correctable, withdrawable and login-bound", c do

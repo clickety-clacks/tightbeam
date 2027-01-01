@@ -268,8 +268,13 @@ defmodule Tightbeam.ProviderAccounts do
 
   @doc false
   def retire_shared_home(db, host, harness) do
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       with :ok <- Tightbeam.AccountWriter.idle_in_txn(txn, "#{harness}:shared@#{host}") do
+        Enum.each(Txn.q(txn,
+          "SELECT id FROM provider_accounts WHERE host=?1 AND harness=?2 AND slot='shared'",
+          [host, to_string(harness)]), fn [id] ->
+          Tightbeam.VerifiedAccountGroups.invalidate_login_in_txn(txn, id)
+        end)
         Txn.q(
           txn,
           """
