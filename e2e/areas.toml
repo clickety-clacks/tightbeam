@@ -416,10 +416,13 @@ paths = [
 [area.sentinel-evidence]
 # A supervised watcher's typed witness observation, its replay and refusals,
 # beside ordinary name-only sentinel posts, and the shipped GitHub and build
-# watchers' typed readings (e2e/sentinel_witness_test.exs).
+# watchers' typed readings, including across a gateway restart
+# (e2e/sentinel_witness_test.exs).
 paths = [
   "lib/tightbeam/sentinel_evidence.ex",
   "lib/tightbeam/sentinel_launches.ex",
+  "lib/tightbeam/condition_facts.ex",
+  "lib/tightbeam/sentinel_supervisor.ex",
   "priv/kungfu/uncle-enzo/manifest.toml",
   "priv/kungfu/uncle-enzo/sentinels/github-watch",
   "priv/kungfu/uncle-enzo/sentinels/build-watch",

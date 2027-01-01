@@ -565,8 +565,17 @@ defmodule Tightbeam.ConditionFacts do
       {launch_id, observation} ->
         :ok = Tightbeam.SentinelLaunches.bind_in_txn(txn, fact_id, launch_id)
 
-        if observation,
-          do: Tightbeam.SentinelEvidence.record_in_txn(txn, fact_id, launch_id, observation)
+        # Only a newly indexed observation reaches a plan. A replay never gets here.
+        if observation do
+          obs = Tightbeam.SentinelEvidence.record_in_txn(txn, fact_id, launch_id, observation)
+
+          :ok =
+            Tightbeam.WorkItemSummary.source_changed_in_txn(
+              txn,
+              {:sentinel, obs},
+              input[:source_call]
+            )
+        end
 
       nil ->
         :ok
@@ -622,6 +631,8 @@ defmodule Tightbeam.ConditionFacts do
 
   @doc false
   def file_idempotent_with_effect(db, scheduler, input, firehose_call \\ nil) do
+    input = Map.put(input, :source_call, firehose_call)
+
     case DB.transaction_then(
            db,
            fn txn ->

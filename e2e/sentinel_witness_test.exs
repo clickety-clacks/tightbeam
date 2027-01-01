@@ -22,10 +22,27 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
   # new launch. build-watch's own PATH setting puts a relay in front of the CLI
   # that can drop one reply after the gateway committed the post. The journey
   # reads the facts through `fact-get` and their launch binding and order from
-  # the gateway's evidence index.
+  # the gateway's evidence index. Main also asks about pull requests in
+  # repositories named as GitHub writes them, with capitals or a leading dot,
+  # and github-watch reads and reports them exactly as named. Last, the gateway
+  # restarts while both shipped watchers run: every launch it ran before is
+  # closed, and each watcher's new launch reports a fresh sample of what it
+  # watches, the current one even though nothing changed.
+  #
+  # Deferred to the slice that lets a work-item plan declare a `review.pull`
+  # expectation through `work-item-plan` (today refused: "expects requires
+  # review.verdict, artifact.digest or decision.choice entries"): a step
+  # expecting head A of pull 7 reads the new typed observation's result in its
+  # step.witness; a launch close or replacement changes that reading in the
+  # same commit; a retried or reread post and a close that ends nothing leave
+  # the plan's version alone; and a demand entry the plan marks
+  # `resample: true` makes github-watch and build-watch post an unchanged
+  # sample again on each poll. No gateway path sets `resample` yet, so the
+  # journey does not fabricate one.
   use Tightbeam.E2E.Case, area: "sentinel-evidence", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.{SimClient, Substrate}
+  alias Tightbeam.E2E.Sandbox
 
   @kit "witness-kit"
   @sentinel "witness-kit/watch"
@@ -46,6 +63,9 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
   @check_attempt "uncle-enzo/github-watch/check.attempt"
   @route_build "uncle-enzo/build-watch/route.build"
   @widget "repos/example/widget"
+  # Repository names GitHub allows that the legacy URL patterns do not.
+  @capitalized "github.com/Example/Widget"
+  @dotted "github.com/example/.github"
 
   setup context do
     parent = self()
@@ -198,13 +218,14 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
     assert ok!(ctx, ["fact-get", "--kind", @plain, "--scope", "widget-7"])["fact"]["id"] ==
              fact_id(plain)
 
-    shipped_watchers(ctx, github)
+    ctx = shipped_watchers(ctx, github)
 
     assert_rows(ctx, rows)
   end
 
   # The packaged Uncle Enzo watchers, run by the gateway, report a pull
   # request's head, merge and check attempts and the build a route returns.
+  # Returns the context with the gateway that replaced the first one.
   defp shipped_watchers(ctx, github) do
     route = Path.join(github, "staging-version.json")
     assert ok!(ctx, ["learn", "uncle-enzo"])["state"] in ["published", "already-learned"]
@@ -255,8 +276,14 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
       )["id"]
     end
 
+    # Pulls 3 and 4 live in repositories named with a capital and a leading dot.
+    capitalized = canonical(%{"repo" => @capitalized, "pull" => 3})
+    dotted = canonical(%{"repo" => @dotted, "pull" => 4})
+
     for {event, scope} <- [
           {@pr_head, pull},
+          {@pr_head, capitalized},
+          {@pr_head, dotted},
           {@pr_merge, pull},
           {@pr_merge, pull8},
           {@pr_merge, pull9},
@@ -268,7 +295,12 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
 
     # An open pull request on head A, and three check runs on A in one check
     # suite: two Linux runs and a macOS job Main did not ask about. Staging
-    # serves v2.
+    # serves v2. GitHub answers for pulls 3 and 4 only at their names as written.
+    named = %{
+      "repos/Example/Widget/pulls/3" => pull_row("open", @b),
+      "repos/example/.github/pulls/4" => pull_row("open", @c)
+    }
+
     open = %{
       "#{@widget}/pulls/7" => pull_row("open", @a),
       "#{@widget}/pulls/8" => pull_row("open", @b),
@@ -282,6 +314,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
       }
     }
 
+    open = Map.merge(open, named)
     github!(github, open)
     File.write!(route, JSON.encode!(build("v2", @a)))
     for sentinel <- [@github_watch, @build_watch], do: ok!(ctx, ["sentinel", "enable", sentinel])
@@ -298,6 +331,27 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
            }
 
     assert latest_fact(ctx, @pr_head, pull)["id"] == head_a["factId"]
+
+    # The same launch reads and reports pulls 3 and 4 under their repositories'
+    # names exactly as Main wrote them.
+    for {repo, number, scope, oid} <- [
+          {@capitalized, 3, capitalized, @b},
+          {@dotted, 4, dotted, @c}
+        ] do
+      [named_head] = await_observations(ctx, @pr_head, scope, first, 1)
+      assert named_head["witness"]["subject"] == %{"repo" => repo, "pull" => number}
+
+      assert named_head["witness"]["result"] == %{
+               "state" => "open",
+               "head" => oid,
+               "base" => "refs/heads/main"
+             }
+
+      assert latest_fact(ctx, @pr_head, scope)["id"] == named_head["factId"]
+    end
+
+    assert read?(github, "repos/Example/Widget/pulls/3")
+    assert read?(github, "repos/example/.github/pulls/4")
 
     attempts = await_observations(ctx, @check_attempt, check, first, 2)
     assert Enum.map(attempts, & &1["occurrence"]) == ["10/completed", "11/completed"]
@@ -381,6 +435,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
       }
     }
 
+    merged = Map.merge(merged, named)
     fourth = restart_watcher(ctx, @github_watch, fn -> github!(github, merged) end)
     [merge] = await_observations(ctx, @pr_merge, pull, fourth, 1)
     assert merge["occurrence"] == "99"
@@ -504,7 +559,49 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
     assert fresh["orderValue"] > again["orderValue"]
     assert latest_fact(ctx, @route_build, staging)["id"] == fresh["factId"]
 
+    # The gateway restarts while both watchers run. Each launch it ran before,
+    # the synthetic watcher's too, is closed: by its stop, or by the next
+    # supervisor start when the stop could not record it. Each watcher's new
+    # launch reports a fresh sample of its current state though nothing changed,
+    # and that sample is the current one.
+    running =
+      Substrate.query(
+        ctx.base_dir,
+        "SELECT launchId FROM sentinel_launches WHERE endedAt IS NULL"
+      )
+
+    launches = %{@github_watch => fifth, @build_watch => back}
+    assert Enum.all?(Map.values(launches), &(%{"launchId" => &1} in running))
+    assert {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+
+    restarted =
+      Map.new(launches, fn {sentinel, old} -> {sentinel, await_launch(ctx, sentinel, old)} end)
+
+    for %{"launchId" => launch} <- running do
+      assert [%{"endedAt" => ended, "endReason" => reason}] =
+               Substrate.query(
+                 ctx.base_dir,
+                 "SELECT endedAt, endReason FROM sentinel_launches WHERE launchId='#{launch}'"
+               )
+
+      assert is_integer(ended)
+      assert reason in ["stopped", "supervisor-restart"]
+    end
+
+    [head_again] = await_observations(ctx, @pr_head, pull, restarted[@github_watch], 1)
+    assert head_again["witness"]["result"] == head_merged["witness"]["result"]
+    refute head_again["factId"] == head_merged["factId"]
+    assert latest_fact(ctx, @pr_head, pull)["id"] == head_again["factId"]
+
+    [route_again] = await_observations(ctx, @route_build, staging, restarted[@build_watch], 1)
+    assert route_again["witness"]["result"] == v2["witness"]["result"]
+    assert List.last(observations(ctx, @route_build, staging))["factId"] == route_again["factId"]
+    assert latest_fact(ctx, @route_build, staging)["id"] == route_again["factId"]
+
     for sentinel <- [@github_watch, @build_watch], do: ok!(ctx, ["sentinel", "disable", sentinel])
+
+    ctx
   end
 
   # Answers `gh api <path>` from github.json, a map of path to response. A
