@@ -26,6 +26,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   test "the history stays readable when an assignment has no recorded opener", context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
+    ctx = recover_open_tool_call(ctx)
     owner = ctx.client.user_id
     user = ["--as-user", owner]
     person = ctx.sandbox.dir
@@ -1566,6 +1567,104 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     assert read.()["id"] == item
     assert read.()["plan"] == nil
+  end
+
+  # Extend the packaged history journey with a stored crash boundary. These
+  # synthetic rows stand in for committed adapter input, not adapter liveness.
+  # The package itself upgrades the store and settles the abandoned turn.
+  defp recover_open_tool_call(ctx) do
+    session = spawn!(ctx, "interrupted-tool", ["--as-user", ctx.client.user_id])
+    client = SimClient.disconnect(ctx.client)
+    db = Path.join(ctx.base_dir, "state.db")
+
+    sql! = fn sql ->
+      {out, code} =
+        System.cmd("sqlite3", ["-cmd", ".timeout 10000", db, sql], stderr_to_stdout: true)
+
+      assert code == 0, "stored crash fixture failed: #{out}"
+      :ok
+    end
+
+    assert {:ok, sandbox} =
+             Sandbox.restart(ctx.sandbox, fn ->
+               sql!.("""
+               BEGIN;
+               ALTER TABLE turns DROP COLUMN toolCoverage;
+               INSERT INTO messages (id,sessionKey,role,content,timestamp,llmVisibleMessageId)
+               VALUES ('e2e-old-tool-turn','#{session}','user','old',1,'e2e-old-tool-turn'),
+                      ('e2e-open-tool-turn','#{session}','user','interrupted',2,'e2e-open-tool-turn');
+               INSERT INTO turns
+                 (sessionKey,messageId,origin,prompt,status,createdAt,endedAt,publishedAt)
+               VALUES ('#{session}','e2e-old-tool-turn','user:#{ctx.client.user_id}','old','canceled',1,1,1);
+               INSERT INTO turns
+                 (sessionKey,messageId,origin,prompt,status,createdAt,startedAt,owner,harness)
+               VALUES ('#{session}','e2e-open-tool-turn','user:#{ctx.client.user_id}','interrupted','running',2,2,
+                       'e2e-abandoned-owner','claude');
+               INSERT INTO tool_calls
+                 (id,sessionKey,turnSeq,afterMessageSeq,harnessToolCallId,title,kind,
+                  status,truncated,startedAt,endedAt,rowVersion)
+               SELECT 'e2e-open-call',sessionKey,seq,
+                      (SELECT seq FROM messages WHERE id='e2e-open-tool-turn'),'e2e-open','Pending command','execute',
+                      'in_progress','[]',2,NULL,2
+               FROM turns WHERE messageId='e2e-open-tool-turn';
+               INSERT INTO tool_calls
+                 (id,sessionKey,turnSeq,afterMessageSeq,harnessToolCallId,title,kind,
+                  status,truncated,startedAt,endedAt,rowVersion)
+               SELECT 'e2e-ended-call',sessionKey,seq,
+                      (SELECT seq FROM messages WHERE id='e2e-open-tool-turn'),'e2e-ended','Finished command','execute',
+                      'completed','[]',2,3,3
+               FROM turns WHERE messageId='e2e-open-tool-turn';
+               COMMIT;
+               """)
+             end)
+
+    {:ok, client} =
+      SimClient.connect(ctx.host, ctx.port, client.token, device_id: client.device_id)
+
+    ctx = %{ctx | client: client, sandbox: sandbox, gateway: sandbox.gateway}
+
+    assert [%{"status" => "failed_unknown", "seq" => seq}] =
+             Substrate.query(ctx.base_dir, """
+             SELECT status,seq FROM turns WHERE messageId='e2e-open-tool-turn'
+             """)
+
+    coverage = fn ->
+      Substrate.query(ctx.base_dir, """
+      SELECT messageId,toolCoverage FROM turns
+      WHERE messageId IN ('e2e-old-tool-turn','e2e-open-tool-turn') ORDER BY messageId
+      """)
+    end
+
+    assert [
+             %{"messageId" => "e2e-old-tool-turn", "toolCoverage" => nil},
+             %{"messageId" => "e2e-open-tool-turn", "toolCoverage" => snapshot}
+           ] = coverage.()
+
+    assert JSON.decode!(snapshot) == %{"v" => 1, "openCalls" => ["e2e-open"]}
+
+    path = "/api/sessions/#{URI.encode(session, &URI.char_unreserved?/1)}"
+    assert {200, %{"item" => call}} =
+             SimClient.get(ctx.client, path <> "/tool-calls/e2e-open-call")
+    assert call["status"] == "in_progress"
+    assert call["endedAt"] == nil
+    assert call["activity"] == nil
+    refute Map.has_key?(call, "toolCoverage")
+    assert {200, events} = SimClient.get(ctx.client, path <> "/turn-events", turnSeq: seq)
+    refute Enum.any?(events["items"], &(&1["kind"] == "tool.ended"))
+
+    before = coverage.()
+    client = SimClient.disconnect(ctx.client)
+    assert {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
+    assert coverage.() == before
+
+    {:ok, client} =
+      SimClient.connect(ctx.host, ctx.port, client.token, device_id: client.device_id)
+
+    # No adapter.tool declaration is admitted here. The reader follow-up must
+    # assert a bound plan result is unwitnessed after this gap, never satisfied
+    # or contradicted merely because the turn ended. Exact later tool.ended
+    # evidence must take precedence over this immutable snapshot.
+    %{ctx | client: client, sandbox: sandbox, gateway: sandbox.gateway}
   end
 
   # Short ids resolve against what the caller can already read: a process that
