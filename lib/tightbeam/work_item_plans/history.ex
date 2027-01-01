@@ -3,7 +3,7 @@ defmodule Tightbeam.WorkItemPlans.History do
 
   alias Tightbeam.{DB, Keyset}
   alias Tightbeam.DB.Txn
-  alias Tightbeam.WorkItemPlans.Witness
+  alias Tightbeam.WorkItemPlans.{Sources, Witness}
 
   # The current projection lives on the plan. Store only changes, keeping
   # original conclusions addressable after a replacement or deletion.
@@ -57,6 +57,8 @@ defmodule Tightbeam.WorkItemPlans.History do
         end
 
         for {{incarnation, key, generation, binding}, value} <- opened do
+          document = JSON.encode!(Sources.index(value))
+
           Txn.q(
             txn,
             """
@@ -64,7 +66,7 @@ defmodule Tightbeam.WorkItemPlans.History do
               (workItemId,atVersion,stepId,expectationId,incarnation,generation,bindingVersion,document)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
             """,
-            [item_id, version, id, key, incarnation, generation, binding, JSON.encode!(value)]
+            [item_id, version, id, key, incarnation, generation, binding, document]
           )
         end
 

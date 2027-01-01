@@ -213,6 +213,23 @@ defmodule Tightbeam.WorkItemSummary do
     :ok
   end
 
+  def source_changed_in_txn(txn, change), do: source_changed_in_txn(txn, change, nil)
+
+  @doc false
+  def source_changed_in_txn(txn, change, call) do
+    {keys, items} = WorkItemPlans.Sources.affected(txn, change)
+
+    for [id] <- items, WorkItemPlans.refresh_in_txn(txn, id, {:selected, keys}, :advance) do
+      publish_projection(txn, id, %{
+        principal: {:process, "tightbeam"},
+        firehose_in_txn: true,
+        firehose_hub: Map.get(call || %{}, :firehose_hub, Hub)
+      })
+    end
+
+    :ok
+  end
+
   @doc false
   def publish_decisions_in_txn(txn, id, requests) do
     WorkItems.touch_version_in_txn(txn, id)

@@ -1,0 +1,213 @@
+defmodule Tightbeam.WorkItemPlans.Sources do
+  @moduledoc false
+
+  alias Tightbeam.{Assignments, SentinelEvidence}
+  alias Tightbeam.CommandExecutions.Witness, as: CommandWitness
+  alias Tightbeam.DB.Txn
+  alias Tightbeam.WorkItemPlans.FixedReview
+
+  # Only a lookup hint on the history interval. A callback chooses the rows
+  # to refresh, never the answer. Re-read the source in the writer's txn.
+  def index(result) do
+    case key(result["declaration"]) do
+      nil -> result
+      key -> Map.put(result, "sourceKey", key)
+    end
+  end
+
+  def key(%{"kind" => "review.pull", "subject" => %{"target" => target}}),
+    do: sentinel_key(selection(target))
+
+  def key(%{"kind" => "adapter.tool", "subject" => subject}),
+    do: tool_key(subject["sessionKey"], subject["turnSeq"], subject["harnessToolCallId"])
+
+  def key(%{"kind" => "command.receipt", "subject" => subject}),
+    do: runner_key(subject["executionId"])
+
+  def key(_), do: nil
+
+  defp selection(target) do
+    %{event: target["event"], scope: SentinelEvidence.selection(Map.take(target, ~w(repo pull)))}
+  end
+
+  defp sentinel_key(%{event: event, scope: scope}), do: JSON.encode!(["sentinel", event, scope])
+  defp tool_key(session, turn, call), do: JSON.encode!(["adapter", session, turn, call])
+  defp runner_key(id), do: JSON.encode!(["runner", id])
+
+  def affected(txn, change) do
+    keys = changed_keys(txn, change)
+
+    items =
+      Txn.q(
+        txn,
+        """
+        SELECT DISTINCT workItemId FROM work_item_plan_history
+        WHERE supersededAtVersion IS NULL AND json_extract(document,'$.sourceKey') IS NOT NULL
+          AND json_extract(document,'$.sourceKey') IN (SELECT value FROM json_each(?1))
+        """,
+        [JSON.encode!(keys)]
+      )
+
+    {MapSet.new(keys), items}
+  end
+
+  defp changed_keys(_, {:sentinel, obs}), do: [sentinel_key(obs.selection)]
+
+  # Include rival launches. Their closure can restore a different launch's
+  # coverage even when none of their samples supplied the selected head.
+  defp changed_keys(txn, {:sentinel_coverage, launches}) do
+    rows =
+      Txn.q(
+        txn,
+        """
+        SELECT DISTINCT o.event,o.selection FROM condition_fact_sentinel_launch c
+        JOIN sentinel_observations o ON o.factId=c.factId
+        WHERE c.launchId IN (SELECT value FROM json_each(?1)) AND o.mode='current'
+        """,
+        [JSON.encode!(Enum.map(launches, & &1.launch_id))]
+      )
+
+    for [event, scope] <- rows, do: sentinel_key(%{event: event, scope: scope})
+  end
+
+  defp changed_keys(_, {:adapter_activity, %{kind: "tool.ended"} = event}),
+    do: [tool_key(event.session_key, event.turn_seq, event.tool_call["harnessToolCallId"])]
+
+  defp changed_keys(txn, {:runner, execution_id}) do
+    case CommandWitness.get_in_txn(txn, execution_id) do
+      %{"assignmentId" => id} when is_binary(id) -> [runner_key(execution_id)]
+      _ -> []
+    end
+  end
+
+  def resolve(txn, item, %{"kind" => "review.pull"} = entry, previous, actors) do
+    target = entry["subject"]["target"]
+
+    case SentinelEvidence.current(txn, selection(target)) do
+      {:ok, %{witness: "github.pull.head/v1"} = obs, %{coverage: "live"}} ->
+        oid = obs.result["head"]
+        commits = [%{"repo" => target["repo"], "commit" => oid}]
+        fixed = put_in(entry, ["subject", "target"], %{"commits" => commits})
+
+        review =
+          case FixedReview.resolve_in_txn(txn, item, fixed, actors) do
+            :unrelated_producer -> unknown("unavailable")
+            result -> result
+          end
+
+        review
+        |> compare_binding(previous, oid)
+        |> Map.merge(%{"binding" => oid, "factId" => obs.fact_id, "headAt" => obs.observed_at})
+
+      {:unknown, reason, _last} ->
+        reason = if reason in ["withdrawn", "conflicting"], do: reason, else: "unavailable"
+        coverage_lost(previous, reason)
+
+      :awaiting ->
+        if previous["binding"], do: coverage_lost(previous, "unavailable"), else: awaiting()
+
+      _ ->
+        coverage_lost(previous, "unavailable")
+    end
+  end
+
+  def resolve(txn, item, %{"kind" => "adapter.tool"} = entry, _, _) do
+    subject = entry["subject"]
+
+    rows =
+      Txn.q(
+        txn,
+        """
+        SELECT e.id,t.assignmentId,e.activity FROM turn_events e
+        JOIN turns t ON t.sessionKey=e.sessionKey AND t.seq=e.turnSeq
+        WHERE e.sessionKey=?1 AND e.turnSeq=?2 AND e.kind='tool.ended'
+          AND json_extract(e.toolCall,'$.harnessToolCallId')=?3
+        """,
+        [subject["sessionKey"], subject["turnSeq"], subject["harnessToolCallId"]]
+      )
+
+    case rows do
+      [] ->
+        awaiting()
+
+      [[id, card, encoded]] ->
+        if card && Assignments.resolved_work_item_id_in_txn(txn, card) == item do
+          activity = encoded && JSON.decode!(encoded)
+
+          activity
+          |> compare_tool(entry["want"])
+          |> Map.merge(%{"eventId" => id, "asOf" => activity["observedAt"]})
+        else
+          unknown("unavailable")
+        end
+
+      _ ->
+        unknown("conflicting")
+    end
+  end
+
+  def resolve(txn, item, %{"kind" => "command.receipt"} = entry, _, _) do
+    producer = entry["subject"]["producerAssignment"]
+
+    receipt = CommandWitness.get_in_txn(txn, entry["subject"]["executionId"])
+
+    with %{"exitCode" => expected} = want when map_size(want) == 1 <- entry["want"],
+         %{"assignmentId" => ^producer} when is_binary(producer) <- receipt,
+         ^item <- Assignments.resolved_work_item_id_in_txn(txn, producer) do
+      case receipt do
+        %{"state" => "finished", "measured" => %{"exitCode" => code, "signal" => signal}}
+        when is_integer(code) != is_integer(signal) ->
+          Map.put(compare(is_integer(code) and code == expected), "asOf", receipt["finishedAt"])
+
+        %{"state" => state} when state in ["prepared", "started"] ->
+          awaiting()
+
+        _ ->
+          unknown("incomplete")
+      end
+    else
+      _ -> unknown("unavailable")
+    end
+  end
+
+  defp compare_binding(%{"state" => "awaiting"} = result, previous, oid) do
+    if previous["matched"] && previous["matched"] != oid do
+      Map.merge(result, %{
+        "state" => "stale",
+        "reason" => "revision_changed",
+        "matched" => previous["matched"]
+      })
+    else
+      result
+    end
+  end
+
+  defp compare_binding(%{"state" => "satisfied"} = result, _, oid),
+    do: Map.put(result, "matched", oid)
+
+  defp compare_binding(result, _, _), do: result
+
+  defp coverage_lost(previous, reason) do
+    retained = Map.take(previous || %{}, ~w(binding factId headAt matched))
+    Map.merge(unknown(reason), Map.put(retained, "asOf", retained["headAt"]))
+  end
+
+  defp compare_tool(%{"v" => 1, "phase" => "ended"} = activity, want) do
+    status = activity["reportedStatus"]
+    exit = activity["termination"]["exitCode"]
+
+    cond do
+      status not in ["completed", "failed"] -> unknown("incomplete")
+      not Map.has_key?(want, "exitCode") -> compare(status == want["reportedStatus"])
+      not is_integer(exit) -> unknown("incomplete")
+      true -> compare(status == want["reportedStatus"] and exit == want["exitCode"])
+    end
+  end
+
+  defp compare_tool(_, _), do: unknown("unavailable")
+
+  defp compare(true), do: %{"state" => "satisfied", "reason" => nil}
+  defp compare(false), do: %{"state" => "contradicted", "reason" => "different_outcome"}
+  defp unknown(reason), do: %{"state" => "unknown", "reason" => reason, "asOf" => nil}
+  defp awaiting, do: %{"state" => "awaiting", "reason" => "no_observation", "asOf" => nil}
+end
