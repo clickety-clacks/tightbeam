@@ -54,3 +54,19 @@ The behavior below is documented for OpenCode 1.19.6; other versions may behave 
 | Steer current turn | `DIV-STEER-OPENCODE-NO-ACCEPTANCE` | A second prompt joins the running loop but answers only at idle, so no acceptance is knowable; reported unsupported. |
 
 All Cursor support above is local-only and subject to the Cursor adapter.
+
+## Interrupted prompts during gateway shutdown
+
+A typed prompt shutdown or shutdown cancellation is recorded as `failed_unknown`.
+The pinned Claude adapter also reports an SDK stream ending before the active
+prompt has a result as an unknown outcome. A real recorded result, including one
+held for background work, stays authoritative; an ordinary `end_turn` during drain
+still completes normally. Explicit gateway cancellation keeps its canceled state.
+
+Unknown outcomes retain assignment custody and any effects already performed.
+Existing recovery routes the continuation decision to the active assignment opener
+or session parent instead of automatically replaying the prompt. For an open
+assignment without either recipient, it asks the owner's Main session. If no
+recipient is active, the interrupted assignment remains held; recovery can deliver
+the same question once a recipient becomes available. Ordinary unlinked messages
+retain their existing parentless health recovery policy.
