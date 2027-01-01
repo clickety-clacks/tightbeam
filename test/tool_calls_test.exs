@@ -525,8 +525,10 @@ defmodule Tightbeam.ToolCallsTest do
     # A call that ends after its turn still commits exact evidence; the
     # snapshot of what was open at the end stays as written.
     assert {:ok, :ended} = observe.("call-open", %{"status" => "completed"})
+
     assert :already_terminal =
              Ledger.finish(ctx.db, seq, "failed", nil, owner_lease: turn.owner_lease)
+
     assert coverage.() == %{"v" => 1, "openCalls" => ["call-b-open", "call-open"]}
   end
 
