@@ -44,8 +44,17 @@ mod transcript;
 mod transport_receipt;
 mod update_watch;
 mod users;
+mod witness;
 
 fn main() {
+    // `run --witness` passes its command's arguments through as raw bytes, so
+    // it is read before the UTF-8 argument list is built.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if !cursor_execution_identity::running_as_launcher()
+        && raw.first().is_some_and(|arg| arg == "run")
+    {
+        exit_with_result(witness::run_command(&raw[1..]));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if cursor_execution_identity::running_as_launcher()

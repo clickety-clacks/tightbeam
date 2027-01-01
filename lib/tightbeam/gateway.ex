@@ -195,6 +195,7 @@ defmodule Tightbeam.Gateway do
     handler_table =
       config
       |> Map.put(:db, db)
+      |> Map.put(:cli_bin, cli_bin)
       |> handlers()
 
     :ok = Tightbeam.FilingRemedy.install_handlers(db, handler_table)
@@ -1982,6 +1983,22 @@ defmodule Tightbeam.Gateway do
       {"attend", []} => fn call -> attend_result(db, call) end,
       {"execution-map", []} => fn call -> Tightbeam.ExecutionMap.roster(db, call) end,
       {"execution-map-select", []} => fn call -> Tightbeam.ExecutionMap.topline(db, call) end,
+      {"run-witness", []} => fn call ->
+        Tightbeam.CommandExecutions.Witness.handle(
+          db,
+          "run-witness",
+          call,
+          witness_deps(db, config)
+        )
+      end,
+      {"run-witness-receipt", []} => fn call ->
+        Tightbeam.CommandExecutions.Witness.handle(
+          db,
+          "run-witness-receipt",
+          call,
+          witness_deps(db, config)
+        )
+      end,
       {"toplines", []} => fn call -> Tightbeam.Toplines.__handle__(db, "toplines", call) end,
       {"topline", []} => fn call -> Tightbeam.Toplines.__handle__(db, "topline", call) end,
       {"topline-create", []} => fn call ->
@@ -2320,6 +2337,57 @@ defmodule Tightbeam.Gateway do
   end
 
   defp canonical_attachment?(_attachment), do: false
+
+  # `run --witness` keeps its record below these layers; the gateway supplies
+  # the session lookup, the session's placement and assignment visibility.
+  defp witness_deps(db, config) do
+    %{
+      session: &Org.get(db, &1),
+      placement: &witness_placement(db, config, &1),
+      assignment_visible?: fn txn, assignment_id, call ->
+        not is_nil(StateResources.query_assignment(txn, assignment_id, call))
+      end,
+      launcher:
+        Map.get(config, :witness_launcher, &Tightbeam.CommandExecutions.WitnessLaunch.start/2)
+    }
+  end
+
+  # The run uses the session's registered placement and its authority. What
+  # cannot be reproduced is refused before anything is launched.
+  defp witness_placement(db, config, session) do
+    {_harness, identity, host} = adapter_key(session)
+    hosts = Placement.hosts(config.base_dir, db)
+    refuse = &%{code: "placement_unsupported", message: &1 <> "; nothing was launched"}
+
+    cond do
+      Tightbeam.Sandbox.parse_identity(identity) ->
+        {:error, refuse.("run --witness cannot yet reproduce this session's sandbox containment")}
+
+      session.harness == "cursor" ->
+        {:error, refuse.("run --witness cannot yet run as this session's dedicated account")}
+
+      not Map.has_key?(hosts, host) ->
+        {:error, refuse.("session host #{host} is not registered")}
+
+      hosts[host].ssh != nil ->
+        {:error, refuse.("run --witness does not yet launch on satellite hosts")}
+
+      is_nil(Map.get(config, :cli_bin)) ->
+        {:error, refuse.("the gateway has no installed supervisor to launch")}
+
+      true ->
+        {:ok,
+         %{
+           "kind" => "local",
+           "host" => host,
+           "channel" => "gateway-launch",
+           "command" => [Path.join(config.cli_bin, "tightbeam"), "command-exec", "--witness"],
+           # The gateway launches this one itself, so the supervisor checks
+           # the manifest's pin against the gateway's own name for the host.
+           "env" => %{"TIGHTBEAM_LOCAL_HOST_NAME" => host}
+         }}
+    end
+  end
 
   @doc "The immutable verb-handler table (see moduledoc list) — built once, passed to Dispatch."
   @spec handlers(config()) :: Tightbeam.Dispatch.handlers()

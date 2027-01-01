@@ -21,6 +21,9 @@ struct Manifest {
 }
 
 pub fn run(args: &[String]) -> Result<i32, String> {
+    if args == ["--witness"] {
+        return crate::witness::supervise();
+    }
     if args.len() != 1 {
         return Err("usage: tightbeam command-exec <prepared-receipt-path>".into());
     }
@@ -402,7 +405,7 @@ fn acknowledge_best_effort(fd: &mut OwnedFd, value: &str) {
     }
 }
 
-fn current_host() -> Result<String, String> {
+pub(crate) fn current_host() -> Result<String, String> {
     if let Ok(host) = std::env::var("TIGHTBEAM_LOCAL_HOST_NAME")
         && !host.is_empty()
     {
