@@ -45,6 +45,7 @@ mod transport_receipt;
 mod update_watch;
 mod users;
 mod witness;
+mod witness_tree;
 
 fn main() {
     // `run --witness` passes its command's arguments through as raw bytes, so
