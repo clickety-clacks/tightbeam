@@ -569,3 +569,10 @@ credential replacements performed outside Tightbeam do not advance its recorded
 login generation, and do not automatically invalidate operator membership. The
 operator must withdraw or re-confirm that membership explicitly after such a
 change; this includes discovered logins with a null baseline timestamp.
+
+The existing Codex `account/read` RPC is not yet a proven account-membership
+source: in the inspected protocol, user identity is optional and workspace
+routing is optional/experimental. The normal probe does not request experimental
+capability; a complete same-current-login pair has not been established through
+that path. Do not combine partial observations or retained legacy keys to fill
+that gap. Use explicit operator verification for unresolved registrations.

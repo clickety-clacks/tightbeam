@@ -218,7 +218,18 @@ adapters therefore require explicit operator verification for this projection.
 The legacy sign-in key remains in use by existing sign-in checks, but is never
 upgraded into positive account membership. A future account-scoped observation
 must establish the user/account and workspace together through a supported
-provider path; this change adds no credential reader. Membership is independent of temporary availability: a rejected or expired
+provider path; this change adds no credential reader.
+
+The existing Codex capacity probe already calls `account/read` in its managed
+login home. In the inspected 0.179/0.180 protocol, `userId` is optional and
+`workspaceRouting` is optional and experimental. The probe's current initialize
+request does not opt into experimental capability, and the separate adapter
+renewal path discards the account response. A supported normal response carrying
+both stable identities for the same current login has not been established.
+The presence of those protocol fields is not automatic verification support;
+this implementation does not combine a partial response with a retained legacy
+key or a separate login observation. Explicit operator confirmation remains the
+available path for unresolved registrations. Membership is independent of temporary availability: a rejected or expired
 login retains established membership while it is still the same committed login.
 Evidence is tied to the committed login: replacements and removals performed
 through Tightbeam invalidate membership. Tightbeam does not observe sign-ins or
