@@ -244,7 +244,8 @@ the map.
   before the next start, so recovery at that start does not count), send the
   brief to the model no second time, and ask the agent that dispatched it once
   whether to send it again; the assignment stays open with its holder, which
-  goes on answering. Also in restart-recovery, on the Claude leg, a
+  goes on answering. The same must hold for an assignment the user dispatched
+  to an agent with no parent, with the user's Main asked instead. Also in restart-recovery, on the Claude leg, a
   stopped store is given the older unconstrained `turns.triggerSource`
   column with synthetic history: the next start must build the partial index
   of unrecognized values, read through it when it checks the stored values,

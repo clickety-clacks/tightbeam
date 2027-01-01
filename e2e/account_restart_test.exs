@@ -4,7 +4,8 @@ defmodule Tightbeam.E2E.AccountRestartTest do
   # or queued when the gateway stopped is answered once. A running assignment
   # the stop cannot drain in time ends with an unknown outcome: it is not
   # replayed, and the agent that dispatched it is asked once whether to send
-  # it again. The provider is stood in for by the scripted model server; the
+  # it again, or the user's Main when no agent dispatched it and its holder has
+  # no parent. The provider is stood in for by the scripted model server; the
   # packaged gateway, the harness and its adapter are real.
   use Tightbeam.E2E.Case, area: "restart-recovery"
 
@@ -13,7 +14,7 @@ defmodule Tightbeam.E2E.AccountRestartTest do
   alias Tightbeam.ClientE2E.Substrate
   alias Tightbeam.E2E.Sandbox
 
-  @moduletag timeout: 30 * 60_000
+  @moduletag timeout: 40 * 60_000
   @drain_ms 5_000
   @ask_again "Should the original message be redelivered?"
   @moduletag stands_in: "the provider's endpoints and the harness CLI's browser sign-in"
@@ -59,18 +60,36 @@ defmodule Tightbeam.E2E.AccountRestartTest do
     assert for({_, agent} <- agents, do: conversations(ctx, agent)) == before
     assert holds(ctx) == []
 
-    # "first" (on the shared account) dispatches to "other" (on the second).
+    # "first" (on the shared account) dispatches to "other" (on the second),
+    # so "first" is asked. Then the user dispatches to "other": no session
+    # opened it and "other" has no parent, so the user's Main is asked.
     [{_, opener}, {_, holder}] = agents
-    interrupted_assignment(ctx, opener, holder)
+    ctx = interrupted_assignment(ctx, opener, holder, "D", &dispatch!(ctx, opener, holder, &1))
+
+    [%{"sessionKey" => main}] =
+      Substrate.query(
+        ctx.base_dir,
+        "SELECT sessionKey FROM sessions " <>
+          "WHERE kind='main' AND ownerUserId='#{ctx.client.user_id}'"
+      )
+
+    interrupted_assignment(ctx, main, holder, "F", fn args ->
+      cli!(ctx, ["dispatch", "--to", holder | args])
+    end)
+
     assert_rows(ctx, rows)
   end
 
-  # The opener dispatches an assignment whose answer outlasts the stop's
-  # drain. The stopping gateway ends its turn as failed_unknown rather than
-  # delivered or failed; the brief reaches the model once; the opener, its accountable
-  # owner, gets one question whether to send it again; and the holder keeps the
-  # assignment open and goes on answering.
-  defp interrupted_assignment(ctx, opener, holder) do
+  # A dispatched assignment whose answer outlasts the stop's drain. The
+  # stopping gateway ends its turn as failed_unknown rather than delivered or
+  # failed; the brief reaches the model once; the session accountable for it
+  # (`asked`) gets one question whether to send it again; and the holder keeps
+  # the assignment open and goes on answering. `dispatch` is given the
+  # arguments after the holder. Returns the context after the restart.
+  defp interrupted_assignment(ctx, asked, holder, letter, dispatch) do
+    subject = "Interrupted by a restart #{letter}"
+    next = <<hd(String.to_charlist(letter)) + 1>>
+
     script!(ctx, [], [
       %{
         "id" => "askAgain",
@@ -78,34 +97,44 @@ defmodule Tightbeam.E2E.AccountRestartTest do
         "reply" => %{"text" => "NOTED-AGAIN"}
       },
       %{
-        "id" => "slowD",
-        "when" => %{"text" => "ASK-D"},
-        "reply" => %{"text" => String.duplicate("working\n", 59) <> "DONE-D", "slow" => 300}
+        "id" => "slow#{letter}",
+        "when" => %{"text" => "ASK-#{letter}"},
+        "reply" => %{
+          "text" => String.duplicate("working\n", 59) <> "DONE-#{letter}",
+          "slow" => 300
+        }
       }
     ])
 
-    dispatch!(ctx, opener, holder, "Please answer ASK-D")
+    dispatch.([
+      "--subject",
+      subject,
+      "--brief",
+      "Please answer ASK-#{letter}",
+      "--effect-kind",
+      "evidence"
+    ])
 
     assert [%{"id" => assignment}] =
              Substrate.query(
                ctx.base_dir,
-               "SELECT id FROM assignments WHERE holderKey='#{holder}' " <>
-                 "AND subject='Interrupted by a restart'"
+               "SELECT id FROM assignments WHERE holderKey='#{holder}' AND subject='#{subject}'"
              )
 
-    # The holder's turns for the assignment. The opener's question about it is
-    # linked to the same assignment and is checked on its own below.
+    # The holder's turns for the assignment. The question about it is linked
+    # to the same assignment and is checked on its own below.
     turn =
       "SELECT seq, status FROM turns " <>
         "WHERE assignmentId='#{assignment}' AND sessionKey='#{holder}'"
 
     assert await(fn ->
              match?([%{"status" => "running"}], Substrate.query(ctx.base_dir, turn)) and
-               slow_requests(ctx) != []
+               slow_requests(ctx, letter) != []
            end),
-           failure(ctx, "the dispatched assignment never started")
+           failure(ctx, "the dispatched assignment #{letter} never started")
 
-    sent = length(slow_requests(ctx))
+    sent = length(slow_requests(ctx, letter))
+    noted = length(noted_again(ctx, asked))
 
     # Read the stopped store before the next start. The stopping gateway itself
     # must have ended the turn as failed_unknown, from the adapter's own
@@ -139,23 +168,23 @@ defmodule Tightbeam.E2E.AccountRestartTest do
         "WHERE origin='health-redelivery-parent' AND prompt LIKE '%Source turn: #{seq};%'"
 
     assert await(fn -> Substrate.query(ctx.base_dir, asks) != [] end),
-           failure(ctx, "the opener was never asked about the interrupted assignment")
+           failure(ctx, "nobody was asked about the interrupted assignment #{letter}")
 
-    assert [%{"sessionKey" => ^opener, "assignmentId" => ^assignment, "prompt" => prompt}] =
+    assert [%{"sessionKey" => ^asked, "assignmentId" => ^assignment, "prompt" => prompt}] =
              Substrate.query(ctx.base_dir, asks)
 
     assert prompt =~ @ask_again and prompt =~ "No automatic retry was queued"
 
-    assert await(fn -> noted_again(ctx, opener) != [] end),
-           failure(ctx, "the opener never answered the question")
+    assert await(fn -> length(noted_again(ctx, asked)) > noted end),
+           failure(ctx, "#{asked} never answered the question")
 
     # The holder goes on, with nothing replayed before or after its next answer.
-    wake(ctx, holder, "E")
-    answered!(ctx, holder, "E")
-    assert [_] = noted_again(ctx, opener)
-    assert length(slow_requests(ctx)) == sent
+    wake(ctx, holder, next)
+    answered!(ctx, holder, next)
+    assert length(noted_again(ctx, asked)) == noted + 1
+    assert length(slow_requests(ctx, letter)) == sent
     assert [%{"status" => "failed_unknown"}] = Substrate.query(ctx.base_dir, turn)
-    assert answers(ctx, holder, "D") == []
+    assert answers(ctx, holder, letter) == []
 
     assert [%{"state" => "open", "holderKey" => ^holder}] =
              Substrate.query(
@@ -163,20 +192,20 @@ defmodule Tightbeam.E2E.AccountRestartTest do
                "SELECT state, holderKey FROM assignments WHERE id='#{assignment}'"
              )
 
-    assert [%{"parentSessionKey" => ^opener, "redeliveryTurnSeq" => nil}] =
+    assert [%{"parentSessionKey" => ^asked, "redeliveryTurnSeq" => nil}] =
              Substrate.query(
                ctx.base_dir,
                "SELECT parentSessionKey, redeliveryTurnSeq FROM health_redelivery_attempts " <>
                  "WHERE sourceTurnSeq=#{seq}"
              )
+
+    ctx
   end
 
   # Dispatched by the opener agent with its own session credential, from a
   # workdir like the one it is given, so it is the assignment's opener.
-  defp dispatch!(ctx, opener, holder, brief) do
-    args =
-      ["dispatch", "--to", holder, "--subject", "Interrupted by a restart"] ++
-        ["--brief", brief, "--effect-kind", "evidence"]
+  defp dispatch!(ctx, opener, holder, args) do
+    args = ["dispatch", "--to", holder | args]
 
     {out, code} =
       System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
@@ -212,15 +241,17 @@ defmodule Tightbeam.E2E.AccountRestartTest do
   end
 
   # Only the holder's account answers the brief; the opener's question quotes it.
-  defp slow_requests(ctx) do
-    for %{"rule" => "slowD", "account" => account} = request <- requests(ctx),
+  defp slow_requests(ctx, letter) do
+    rule = "slow#{letter}"
+
+    for %{"rule" => ^rule, "account" => account} = request <- requests(ctx),
         account == second(),
         do: request
   end
 
-  defp noted_again(ctx, opener) do
+  defp noted_again(ctx, session) do
     ctx.base_dir
-    |> Substrate.messages(opener)
+    |> Substrate.messages(session)
     |> Enum.filter(&(&1["role"] == "assistant" and to_string(&1["content"]) =~ "NOTED-AGAIN"))
   end
 end
