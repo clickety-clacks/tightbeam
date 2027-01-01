@@ -48,6 +48,9 @@ REPO = rf"({NAME})/({NAME})"
 PR = re.compile(rf"https://github\.com/{REPO}/pull/([1-9][0-9]*)")
 REF = re.compile(rf"https://api\.github\.com/repos/{REPO}/git/ref/(heads|tags)/([^/]+)")
 RELEASE = re.compile(rf"https://api\.github\.com/repos/{REPO}/releases/tags/([^/]+)")
+# Typed witness subjects accept what the gateway accepts (SentinelEvidence),
+# exactly as written; the legacy URL patterns above stay as they are.
+TYPED_REPO = re.compile(r"github\.com/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+")
 
 
 class ReadError(Exception):
@@ -235,7 +238,7 @@ def witness_subject(short, scope):
     if not isinstance(value, dict) or canonical(value) != scope:
         return None
     repo = value.get("repo")
-    if not isinstance(repo, str) or not re.fullmatch(rf"github\.com/{REPO}", repo):
+    if not isinstance(repo, str) or not TYPED_REPO.fullmatch(repo):
         return None
     if short in ("pr.head", "pr.merge"):
         pull = value.get("pull")

@@ -697,9 +697,19 @@ class WitnessSampleTest(unittest.TestCase):
         self.assertEqual(tags, ["v1", "v2", "v1", "v1"])
         self.assertEqual(orders, sorted(set(orders)))
 
+    def test_typed_subjects_accept_the_gateway_repository_names_exactly(self):
+        watch = load(PROGRAM)
+        for repo in ("github.com/Example/Widget", "github.com/example/.github"):
+            scope = json.dumps({"pull": 7, "repo": repo}, separators=(",", ":"), sort_keys=True)
+            self.assertEqual(watch.witness_subject("pr.head", scope), {"pull": 7, "repo": repo})
+        for repo in ("github.com/.example/widget", "github.com/example/widget/extra"):
+            scope = json.dumps({"pull": 7, "repo": repo}, separators=(",", ":"), sort_keys=True)
+            self.assertIsNone(watch.witness_subject("pr.head", scope))
+        self.assertIsNone(watch.PR.fullmatch("https://github.com/Example/Widget/pull/7"))
+
     def test_pull_head_resample_demand_posts_unchanged_result_afresh(self):
         watch = load(PROGRAM)
-        scope = '{"pull":7,"repo":"github.com/example/widget"}'
+        scope = '{"pull":7,"repo":"github.com/Example/Widget"}'
         plain = {"kind": PREFIX + "pr.head", "filter": {"scope": [scope]}}
         fresh = dict(plain, resample=True)
         merge = {"kind": PREFIX + "pr.merge", "filter": {"scope": [scope]}, "resample": True}
@@ -734,6 +744,7 @@ class WitnessSampleTest(unittest.TestCase):
             observer.poll()
         heads = [post for post in runner.posts if post["type"] == "github.pull.head/v1"]
         self.assertEqual([post["result"]["head"] for post in heads], [HEAD, HEAD, HEAD])
+        self.assertTrue(all(post["subject"]["repo"] == "github.com/Example/Widget" for post in heads))
         orders = [post["order"]["value"] for post in heads]
         self.assertEqual(orders, sorted(set(orders)))
         self.assertEqual(len({post["occurrence"] for post in heads}), 3)
