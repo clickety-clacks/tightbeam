@@ -99,6 +99,9 @@ defmodule Tightbeam.WorkItemPlans.Witness do
   defp snapshots(_), do: %{}
 
   defp authority("review.verdict"), do: "review"
+  defp authority("review.pull"), do: "review"
+  defp authority("adapter.tool"), do: "adapter"
+  defp authority("command.receipt"), do: "runner"
   defp authority("artifact.digest"), do: "artifact"
   defp authority("decision.choice"), do: "decision"
 

@@ -3,6 +3,7 @@ defmodule Tightbeam.WorkItemPlans do
   alias Tightbeam.{DB, WorkItems}
   alias Tightbeam.DB.Txn
   alias Tightbeam.WorkItemPlans.{ArtifactDigest, DecisionChoice, FixedReview, History, Witness}
+  alias Tightbeam.WorkItemPlans.Sources
 
   @ddl """
   CREATE TABLE work_item_plans (
@@ -22,6 +23,12 @@ defmodule Tightbeam.WorkItemPlans do
       CREATE UNIQUE INDEX IF NOT EXISTS work_item_plan_current
       ON work_item_plan_history(workItemId,stepId,expectationId)
       WHERE supersededAtVersion IS NULL
+      """)
+
+      Txn.q(txn, """
+      CREATE INDEX IF NOT EXISTS work_item_plan_source
+      ON work_item_plan_history(json_extract(document,'$.sourceKey'),workItemId)
+      WHERE supersededAtVersion IS NULL AND json_extract(document,'$.sourceKey') IS NOT NULL
       """)
     end)
   end
@@ -111,6 +118,16 @@ defmodule Tightbeam.WorkItemPlans do
           {"review.verdict", producers} when is_list(producers) ->
             if entry["subject"]["producerAssignment"] in producers,
               do: resolve_review(txn, id, entry, step["claimActors"]),
+              else: previous
+
+          {"review.pull", producers} when is_list(producers) ->
+            if entry["subject"]["producerAssignment"] in producers,
+              do: Sources.resolve(txn, id, entry, previous, step["claimActors"]),
+              else: previous
+
+          {_, {:selected, keys}} ->
+            if MapSet.member?(keys, Sources.key(entry)),
+              do: Sources.resolve(txn, id, entry, previous, step["claimActors"]),
               else: previous
 
           _ ->

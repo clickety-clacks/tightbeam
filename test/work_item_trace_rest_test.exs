@@ -264,6 +264,271 @@ defmodule Tightbeam.WorkItemTraceRestTest do
              """)
   end
 
+  # Install the gateway's private representation directly until the source
+  # writers are connected. No new public declaration is accepted yet.
+  defp seed_item(ctx) do
+    item = insert_work_item!(ctx.db, "widget", "owner", 100)
+
+    insert_assignment!(ctx.db, "build",
+      holder: ctx.owner_session.session_key,
+      opener_user: "owner",
+      work_item_id: item,
+      opened_at: 101
+    )
+
+    item
+  end
+
+  defp seed_sources(ctx, item, entries) do
+    witness =
+      Tightbeam.WorkItemPlans.Witness.reconcile(nil, entries, fn _ ->
+        %{"state" => "awaiting", "reason" => "no_observation", "asOf" => nil}
+      end)
+
+    step = %{
+      "id" => "ready",
+      "title" => "Ready",
+      "claimActors" => [],
+      "status" => "done",
+      "confirmations" => [],
+      "witness" => witness
+    }
+
+    plan = %{"steps" => [step]}
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               WorkItems.touch_version_in_txn(txn, item)
+
+               DB.Txn.q(
+                 txn,
+                 "INSERT INTO work_item_plans(workItemId,document) VALUES (?1,?2)",
+                 [item, JSON.encode!(plan)]
+               )
+
+               Tightbeam.WorkItemPlans.History.record_in_txn(txn, item, nil, plan)
+             end)
+
+    fn ->
+      row = JSON.decode!(get(ctx, "/api/work-items/widget").resp_body)["item"]
+      {row["rowVersion"], hd(row["plan"]["steps"])["witness"]["results"]}
+    end
+  end
+
+  test "one head refresh changes both bindings once and coverage loss withdraws the seal", ctx do
+    alias Tightbeam.{SentinelEvidence, SentinelLaunches, WorkItemSummary}
+
+    repo = "github.com/example/widget"
+    a = String.duplicate("a", 40)
+    b = String.duplicate("b", 40)
+    event = "example/watcher/head"
+    pull = %{"repo" => repo, "pull" => 7}
+    target = Map.put(pull, "event", event)
+
+    entry = %{
+      "id" => "review",
+      "v" => 1,
+      "kind" => "review.pull",
+      "mode" => "current",
+      "subject" => %{"producerAssignment" => "build", "target" => target},
+      "want" => %{"verdict" => "reviewed-clean"}
+    }
+
+    assert :error = Tightbeam.WorkItemPlans.Witness.normalize([entry])
+    read = seed_sources(ctx, seed_item(ctx), [entry, %{entry | "id" => "second"}])
+    reviewer = ctx.other_session.session_key
+
+    insert_assignment!(ctx.db, "review",
+      holder: reviewer,
+      opener_user: "owner",
+      reviews_assignment_id: "build",
+      opened_at: 102
+    )
+
+    observe_review_edges(ctx, ctx.owner_session.session_key)
+
+    verdict = fn kind, oid ->
+      assert %{attest: _} =
+               Tightbeam.Assignments.__handle__(ctx.db, "attest", %{
+                 verb: "attest",
+                 principal: {:session, reviewer},
+                 origin: "agent:#{reviewer}",
+                 session_key: nil,
+                 params: %{
+                   assignment_id: "review",
+                   kind: "verdict",
+                   verdict_kind: kind,
+                   commit_refs: [%{"repo" => repo, "commit" => oid}]
+                 }
+               })
+    end
+
+    {launch, _} =
+      SentinelLaunches.open(ctx.db, %{
+        host: "example",
+        sentinel: "example/watcher",
+        revision: nil,
+        command_sha256: String.duplicate("0", 64),
+        started_at: 1
+      })
+
+    sample = fn seq, oid ->
+      observation = %{
+        "type" => "github.pull.head/v1",
+        "event" => event,
+        "subject" => pull,
+        "order" => %{"basis" => "serialized", "value" => seq},
+        "occurrence" => "sample-#{seq}",
+        "observedAt" => seq,
+        "result" => %{"head" => oid, "state" => "open", "base" => "refs/heads/main"}
+      }
+
+      assert {:ok, :ok} =
+               DB.transaction_then(
+                 ctx.db,
+                 fn txn ->
+                   [[id]] =
+                     DB.Txn.q(
+                       txn,
+                       """
+                       INSERT INTO condition_facts(ts,kind,scope,origin)
+                       VALUES (?1,?2,?3,'process:sentinel:example/watcher') RETURNING id
+                       """,
+                       [seq, event, SentinelEvidence.selection(pull)]
+                     )
+
+                   SentinelLaunches.bind_in_txn(txn, id, launch)
+                   obs = SentinelEvidence.record_in_txn(txn, id, launch, observation)
+                   WorkItemSummary.source_changed_in_txn(txn, {:sentinel, obs}, nil)
+                 end,
+                 fn txn, result ->
+                   Tightbeam.Wakes.row_commit_in_txn(txn, [])
+                   result
+                 end,
+                 data_kind: "row-commit-effects"
+               )
+    end
+
+    verdict.("reviewed-clean", a)
+    assert {_, [%{"state" => "awaiting"}, _]} = read.()
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "owner", is_admin: false})
+    sample.(1, a)
+    assert {version, [%{"state" => "satisfied", "bindingVersion" => 1}, _]} = read.()
+    assert_receive {:firehose_notice, %{"class" => "work_item.updated", "payload" => payload}}
+    assert payload["rowVersion"] == version
+    refute JSON.encode!(payload["plan"]) =~ repo
+    refute JSON.encode!(payload["plan"]) =~ a
+
+    sample.(3, b)
+    assert {moved, results} = read.()
+    assert moved > version
+    assert Enum.all?(results, &(&1["state"] == "stale" and &1["bindingVersion"] == 2))
+    sample.(2, a)
+    assert {^moved, ^results} = read.()
+
+    assert {:ok, [["remedy:review-gained", 1], ["remedy:review-lost", 1]]} =
+             DB.query(ctx.db, """
+             SELECT origin,count(*) FROM wakes WHERE origin LIKE 'remedy:review-%'
+             GROUP BY origin ORDER BY origin
+             """)
+
+    verdict.("reviewed-clean", b)
+    assert {_, [%{"state" => "satisfied", "bindingVersion" => 2}, _]} = read.()
+    verdict.("changes-requested", b)
+    assert {_, [%{"state" => "contradicted"}, _]} = read.()
+    sample.(4, a)
+    assert {_, [%{"state" => "satisfied", "bindingVersion" => 3}, _]} = read.()
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               DB.Txn.q(txn, "UPDATE sentinel_launches SET endedAt=5 WHERE launchId=?1", [launch])
+               closed = SentinelLaunches.get(txn, launch)
+               WorkItemSummary.source_changed_in_txn(txn, {:sentinel_coverage, [closed, closed]})
+             end)
+
+    assert {_, [%{"state" => "unknown", "bindingVersion" => 3}, _]} = read.()
+    path = "/api/work-items/widget/witnesses?stepId=ready"
+    history = JSON.decode!(get(ctx, path).resp_body)["items"]
+    assert Enum.count(history, & &1["current"]) == 2
+    assert Enum.all?(history, &(&1["declaration"] == %{"access" => "withheld"}))
+  end
+
+  test "tool activity cannot supply missing exit evidence or answer for an execution", ctx do
+    alias Tightbeam.{ToolActivity, ToolCalls, TurnEvents, WorkItemSummary}
+
+    session = ctx.owner_session.session_key
+    item = seed_item(ctx)
+    turn = insert_turn!(ctx, "example-task", assignment_id: "build")
+
+    tool = %{
+      "v" => 1,
+      "id" => "tool",
+      "mode" => "occurrence",
+      "kind" => "adapter.tool",
+      "subject" => %{"sessionKey" => session, "turnSeq" => turn, "harnessToolCallId" => "check"},
+      "want" => %{"reportedStatus" => "completed"}
+    }
+
+    exit = %{tool | "id" => "exit", "want" => Map.put(tool["want"], "exitCode", 0)}
+
+    command = %{
+      "v" => 1,
+      "id" => "command",
+      "mode" => "occurrence",
+      "kind" => "command.receipt",
+      "subject" => %{"producerAssignment" => "build", "executionId" => "run"},
+      "want" => %{"exitCode" => 0}
+    }
+
+    personal = put_in(%{command | "id" => "personal"}, ["subject", "executionId"], "personal")
+    read = seed_sources(ctx, item, [tool, exit, command, personal])
+    update = %{"toolCallId" => "check", "kind" => "execute", "status" => "completed"}
+
+    fields =
+      ToolCalls.normalize_notification(update)
+      |> Map.put(:activity_input, ToolActivity.input("claude-agent-acp@0.120.1", update))
+
+    assert {:ok, :ended} = ToolCalls.observe(ctx.db, session, turn, "check", fields, %{}, nil)
+    {:ok, [[id]]} = DB.query(ctx.db, "SELECT id FROM turn_events WHERE kind='tool.ended'")
+    event = TurnEvents.query_by_id(ctx.db, id)
+
+    refresh = fn change ->
+      assert {:ok, :ok} =
+               DB.transaction(ctx.db, &WorkItemSummary.source_changed_in_txn(&1, change))
+    end
+
+    refresh.({:adapter_activity, %{event | activity: nil}})
+    {version, results} = read.()
+    assert Enum.map(results, & &1["state"]) == ~w(satisfied unknown awaiting awaiting)
+    refresh.({:adapter_activity, event})
+    refresh.({:runner, "run"})
+    assert {^version, ^results} = read.()
+
+    assert :ok =
+             DB.execute(ctx.db, """
+             INSERT INTO command_executions
+               (executionId,idempotencyKey,holderSessionKey,assignmentId,turnIntent,host,cwd,
+                commandJson,commandSha256,cause,principal,preparedPath,claimPath,launcherIdentityPath,
+                startedPath,stdoutPath,stderrPath,notStartedPath,terminalPath,state,preparedAt,
+                finishedAt,exitCode,witnessRequest)
+             VALUES ('run','once','#{session}','build','intent','example','/work','[]','digest',
+                     'fixture','holder','p','c','l','s','o','e','n','t','finished',1,2,0,'{}'),
+                    ('personal','twice','#{session}',NULL,'intent','example','/work','[]','digest',
+                     'fixture','holder','p','c','l','s','o','e','n','t','finished',1,3,0,'{}')
+             """)
+
+    refresh.({:runner, "personal"})
+    assert {^version, ^results} = read.()
+    refresh.({:runner, "run"})
+    {changed, results} = read.()
+    assert changed > version
+    assert Enum.map(results, & &1["state"]) == ~w(satisfied unknown satisfied awaiting)
+    assert Enum.map(results, & &1["authority"]) == ~w(adapter adapter runner runner)
+    assert Enum.at(results, 2)["asOf"] == 2
+    refresh.({:runner, "run"})
+    assert {^changed, ^results} = read.()
+  end
+
   test "an artifact requires measured bytes, loses its seal on change and keeps both readings",
        ctx do
     item = insert_work_item!(ctx.db, "widget", "owner", 100)

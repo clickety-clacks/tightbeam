@@ -75,6 +75,12 @@ defmodule Tightbeam.StateResources.Witnesses do
     {observation, %{"access" => "visible", "items" => []}}
   end
 
+  defp evidence(_, %{"declaration" => %{"kind" => kind}} = result, _)
+       when kind in ["review.pull", "adapter.tool", "command.receipt"] do
+    block = %{"access" => "withheld"}
+    {if(result["state"] != "awaiting", do: block), block}
+  end
+
   defp evidence(txn, result, principal) do
     {observation(txn, result["attestId"], principal), %{"access" => "visible", "items" => []}}
   end
