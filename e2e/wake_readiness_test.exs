@@ -10,7 +10,7 @@ defmodule Tightbeam.E2E.WakeReadinessTest do
   alias Tightbeam.ClientE2E.Substrate
   alias Tightbeam.E2E.Scripted
 
-  @moduletag timeout: 900_000
+  @moduletag timeout: 1_200_000
 
   test "a wake waits for a running or queued turn and goes straight to an idle agent",
        context do
@@ -46,12 +46,19 @@ defmodule Tightbeam.E2E.WakeReadinessTest do
     wake!(ctx, agent, "idle message")
     assert await_turn(ctx, agent, "idle message")["status"] == "delivered"
 
+    # Completed history must not make an idle recipient look busy.
+    assert pending(ctx, agent) == []
+    wake!(ctx, agent, "idle message after completed history")
+    assert await_turn(ctx, agent, "idle message after completed history")["status"] == "delivered"
+    assert_arrived_once(ctx, agent, "idle message after completed history")
+
     # Running: a wake sent during the turn waits for it to end.
     wake!(ctx, agent, "take a long step")
     assert await(fn -> statuses(ctx, agent, "take a long step") == ["running"] end)
     behind_running = wake!(ctx, agent, "message behind a running turn")
     assert_waiting(ctx, probe_running, agent, behind_running, "message behind a running turn")
     assert statuses(ctx, agent, "take a long step") == ["running"]
+    assert_no_busy_miss(ctx, agent, behind_running, "message behind a running turn")
 
     File.write!(gate, "")
     long = await_turn(ctx, agent, "take a long step")
@@ -74,6 +81,8 @@ defmodule Tightbeam.E2E.WakeReadinessTest do
     assert_waiting(ctx, probe_queued, agent, behind_queued, "message behind a queued turn")
     assert pending(ctx, agent) == queued
     assert holds(ctx) == ["open"]
+    assert_no_busy_miss(ctx, agent, behind_queued, "message behind a queued turn")
+    assert pending(ctx, agent) == queued
 
     # Usage returns; the recovery check lifts the hold, the queued turn runs,
     # then the message that waited for it.
@@ -93,6 +102,11 @@ defmodule Tightbeam.E2E.WakeReadinessTest do
 
     assert_arrived_once(ctx, agent, "message sent during the hold")
     assert_arrived_once(ctx, agent, "message behind a queued turn")
+    # After the pending work finishes, completed history still permits delivery.
+    assert pending(ctx, agent) == []
+    wake!(ctx, agent, "idle again after pending work")
+    assert await_turn(ctx, agent, "idle again after pending work")["status"] == "delivered"
+    assert_arrived_once(ctx, agent, "idle again after pending work")
     assert_rows(ctx, rows)
   end
 
@@ -147,6 +161,37 @@ defmodule Tightbeam.E2E.WakeReadinessTest do
              )
 
     assert turns(ctx, session, text) == [], "#{text} got a turn while #{session} was busy"
+  end
+
+  # The packaged gateway scans for scheduler misses every three minutes, with
+  # a one-minute lateness allowance. Keep the recipient busy beyond both so
+  # at least one scan sees an overdue source. A pending turn is intentional
+  # waiting, even with delivered turns in its history: it must neither gain
+  # a delivery turn nor be reported as a recovered scheduler miss.
+  defp assert_no_busy_miss(ctx, session, %{"wakeId" => id}, text) do
+    before = cli!(ctx, ["gateway-version"])["eventPaths"]["by_loop"]["wake"]
+    assert is_integer(before)
+    deadline = System.monotonic_time(:millisecond) + 245_000
+
+    Stream.repeatedly(fn ->
+      assert [%{"state" => "pending", "deliveredTurnSeq" => nil}] =
+               Substrate.query(
+                 ctx.base_dir,
+                 "SELECT state, deliveredTurnSeq FROM wakes WHERE wakeId='#{id}'"
+               )
+
+      assert turns(ctx, session, text) == []
+      assert pending(ctx, session) != []
+      assert cli!(ctx, ["gateway-version"])["eventPaths"]["by_loop"]["wake"] == before
+
+      if System.monotonic_time(:millisecond) >= deadline do
+        :done
+      else
+        Process.sleep(5_000)
+        :waiting
+      end
+    end)
+    |> Enum.find(&(&1 == :done))
   end
 
   defp holds(ctx) do
