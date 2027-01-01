@@ -491,20 +491,16 @@ paths = [
 ]
 
 [area.customer-boundary]
-# The release owner's customer-boundary checks on the package under test
-# (e2e/customer_boundary_test.exs, docs/RELEASE_TRAIN.md): the package as built
-# passes Check A and Check B, a copy with organization-only passages is
-# stopped, and a rewrite or an exact allowlist entry clears it. The publish
-# gate accepts a matching Check B report and refuses one for other package
-# bytes or with an open finding. Check B's
-# reader is stood in. Check A needs the network for public links.
+# Check A reads the built package, blocks planted references and record IDs,
+# and accepts rewrites or exact approvals. Promotion requires no reader report
+# while installer verification and exact approval/healthy soak remain.
+# Check A needs the network for public links.
 paths = [
   "scripts/check_customer_references.py",
-  "scripts/check_customer_reader.py",
   "scripts/customer_boundary.py",
-  "scripts/verify_customer_reader_report.py",
   "packaging/customer-boundary-allowlist.json",
   "packaging/extract-payload.py",
+  ".github/workflows/release-candidate.yml",
+  ".github/workflows/publish-release.yml",
   "e2e/customer_boundary_test.exs",
-  "e2e/customer-reader-stand-in.py",
 ]

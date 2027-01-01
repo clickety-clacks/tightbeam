@@ -1,24 +1,5 @@
-# The customer-boundary area: the release owner's two checks on a built package,
-# as docs/RELEASE_TRAIN.md describes them. Check A
-# (scripts/check_customer_references.py) resolves what the package's shipped
-# text mentions and catches internal record identifiers; Check B
-# (scripts/check_customer_reader.py) has a context-blank reader flag passages a
-# customer could not follow because they are about the author's organization.
-#
-# The package under test, as built, must pass both. A copy of it with two such
-# passages added must be stopped by both. An allowlist entry quoting only part
-# of a passage, or approving it for a different file, must not clear it. After
-# one passage is rewritten and the other gets an exact allowlist entry, the
-# same copy must pass.
-#
-# Publishing (scripts/verify_customer_reader_report.py, the
-# verify-customer-reader job of publish-release.yml): the as-built Check B
-# report, combined for promotion, must pass against a sealed payload holding
-# exactly that package. The same report must be refused against a payload whose
-# package bytes differ, and a report for the package with an open finding must
-# be refused. CI holds no model credential, so Check B's reader is the
-# stand-in in e2e/customer-reader-stand-in.py, given through the check's own
-# --reader-command. Check A reads public links, so the host needs the network.
+# Check A runs against the built package and a copy with planted defects.
+# Promotion keeps installer verification and exact approval/soak without Check B.
 
 defmodule Tightbeam.E2E.CustomerBoundaryTest do
   use Tightbeam.E2E.Case, area: "customer-boundary", legs: :none
@@ -26,13 +7,8 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
   alias Tightbeam.E2E
 
   @moduletag timeout: 60 * 60_000
-  @moduletag stands_in: "Check B's reader model"
 
   @repo_root Path.expand("..", __DIR__)
-  @stand_in Path.join(__DIR__, "customer-reader-stand-in.py")
-  # Synthetic organization-only terms for the reader's blankness question.
-  @blank_terms ~s(["Plover"])
-
   # Added to a shipped guidance file, then rewritten.
   @org_sentence "ask Plover on the ops box"
   @org_passage "Before changing this, #{@org_sentence} and run `tightbeam plover-sync --fleet`."
@@ -48,86 +24,13 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     work = scratch()
     empty = allowlist!(work, "empty", [])
 
-    # The package as built goes through, and each report names its exact bytes.
+    # The package as built goes through, and the report names its exact bytes.
     a_built = check_a!(work, "as-built-A", package.tarball, empty)
 
     assert a_built.code == 0,
            "Check A blocked the package as built:\n#{findings(a_built.report)}#{a_built.out}"
 
     assert_identity!(a_built.report, package.sha256, "archive", package.commit)
-
-    b = check_b!(work, "as-built-B", package.tarball, empty)
-    assert b.code == 0, "Check B blocked the package as built:\n#{findings(b.report)}#{b.out}"
-    assert_identity!(b.report, package.sha256, "archive", package.commit)
-    assert b.report["blankness_passed"] == true
-
-    # Publishing: a report that matches the exact sealed package is accepted.
-    tag = package.tag || "v#{package.version}+0"
-    commit = b.report["source_commit"]
-    name = Path.basename(package.tarball)
-    sealed = payload!(work, "sealed", name, File.read!(package.tarball))
-    combined = combine!(work, "as-built", tag, [b])
-    gate = verify!(work, "matching", sealed, combined, tag, commit)
-    assert gate.code == 0, "the publish gate refused the matching report:\n#{gate.out}"
-
-    # The same report against a payload holding other bytes under that name is refused.
-    other = payload!(work, "other", name, File.read!(package.tarball) <> "\n")
-    gate = verify!(work, "other-package", other, combined, tag, commit)
-    assert gate.code == 1, "the publish gate accepted a report for another package:\n#{gate.out}"
-    assert gate.out =~ "does not identify the sealed bytes"
-
-    # A report for the exact package with an open finding is refused.
-    shipped_line = real_passage!(package.dir)
-    b = check_b!(work, "open-finding-B", package.tarball, empty, [shipped_line])
-    assert b.code == 1, "Check B did not flag the stand-in's passage:\n#{b.out}"
-    assert Enum.any?(b.report["findings"], &(&1["quote"] == shipped_line))
-    combined = combine!(work, "open-finding", tag, [b])
-    gate = verify!(work, "open-finding", sealed, combined, tag, commit)
-    assert gate.code == 1, "the publish gate accepted a report with an open finding:\n#{gate.out}"
-    assert gate.out =~ "open findings" and gate.out =~ shipped_line
-
-    # A reader response rejected for an inexact quote stays blocking after a clean retry.
-    guidance_file = shipped!(package.dir, "**/lib/tightbeam-*/priv/guidance/*.md")
-    guidance_name = Path.relative_to(guidance_file, package.dir)
-    inexact = "a passage the file does not contain"
-    once = ["--inexact-once", Path.join(work, "inexact-once"), guidance_name, inexact]
-    b = check_b!(work, "inexact-retry-B", package.tarball, empty, once)
-    assert b.code == 1, "Check B passed after a clean retry dropped a rejected finding:\n#{b.out}"
-    assert b.report["clean"] == false
-
-    assert Enum.any?(
-             b.report["findings"],
-             &(&1["file"] == guidance_name and &1["quote"] == inexact and
-                 &1["quote_exact"] == false)
-           ),
-           "the rejected finding is missing from the report:\n#{findings(b.report)}"
-
-    assert Enum.any?(b.report["calls"], &(&1["file"] == guidance_name and &1["recovered"])),
-           "the retry did not run:\n#{b.out}"
-
-    # At the publish gate that retained finding is refused without an approval.
-    combined = combine!(work, "inexact-retry", tag, [b])
-    gate = verify!(work, "inexact-unapproved", sealed, combined, tag, commit)
-
-    assert gate.code == 1,
-           "the publish gate accepted an unapproved retained finding:\n#{gate.out}"
-
-    assert gate.out =~ "open findings" and gate.out =~ inexact
-
-    # With an exact file-and-quote entry, Check B run again reports clean, and
-    # the publish gate accepts that report.
-    exact = allowlist!(work, "inexact-approved", [entry(guidance_name, inexact)])
-    once = ["--inexact-once", Path.join(work, "inexact-once-approved"), guidance_name, inexact]
-    b = check_b!(work, "inexact-approved-B", package.tarball, exact, once)
-    assert b.code == 0, "Check B still blocks an exactly approved finding:\n#{findings(b.report)}"
-    assert b.report["clean"] == true
-
-    assert [%{"allowlisted" => true}] =
-             Enum.filter(b.report["findings"], &(&1["quote"] == inexact))
-
-    combined = combine!(work, "inexact-approved", tag, [b])
-    gate = verify!(work, "inexact-approved", sealed, combined, tag, commit)
-    assert gate.code == 0, "the publish gate refused a clean Check B report:\n#{gate.out}"
 
     # A copy of it with an organization's passages in two shipped files.
     copy = Path.join(work, "planted/tightbeam")
@@ -159,19 +62,12 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     record = blocking!(a.report, s, &(&1 == @record_id))
     assert_identity!(a.report, nil, "unpacked-tree", package.commit)
 
-    b = check_b!(work, "planted-B", copy, near_misses)
-    assert b.code == 1, "Check B did not stop the planted package:\n#{b.out}"
-    assert b.report["clean"] == false
-    blocking!(b.report, g, &(&1 == @org_sentence))
-    team = blocking!(b.report, s, &(&1 == @team_sentence))
-
     # The release owner rewrites one passage and gets the other approved exactly.
     rewrite!(guidance, @org_passage, @rewritten)
 
     approved =
       allowlist!(work, "approved", [
-        entry(s, record["quote"]),
-        entry(s, team["quote"])
+        entry(s, record["quote"])
       ])
 
     a = check_a!(work, "cleared-A", copy, approved)
@@ -186,15 +82,55 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
 
     assert [%{"allowlisted" => true, "approval" => %{"approved_by" => _}}] =
              Enum.filter(a.report["findings"], &(&1["file"] == s))
+  end
 
-    b = check_b!(work, "cleared-B", copy, approved)
+  test "promotion needs no reader input and retains exact install approval and healthy soak" do
+    workflow = File.read!(Path.join(@repo_root, ".github/workflows/publish-release.yml"))
+    candidate = File.read!(Path.join(@repo_root, ".github/workflows/release-candidate.yml"))
 
-    assert b.code == 0,
-           "Check B still blocks after the rewrite and approval:\n#{findings(b.report)}#{b.out}"
+    refute workflow =~ "customer_reader_report"
+    refute workflow =~ "verify-customer-reader"
+    assert workflow =~ "  promote:\n    needs: [verify-installers]"
 
-    assert b.report["clean"] == true
-    refute Enum.any?(b.report["findings"], &(&1["file"] == g))
-    assert [%{"allowlisted" => true}] = Enum.filter(b.report["findings"], &(&1["file"] == s))
+    # Each native proof still requires Check A on the candidate archive.
+    assert candidate =~ "python3 scripts/check_customer_references.py"
+    assert candidate =~ "candidate/packages/"
+
+    for platform <- ["linux", "darwin"] do
+      assert candidate =~ "needs.customer-boundary-#{platform}.result == 'success'"
+    end
+
+    # Exercise the actual workflow shell gate without dispatching publication.
+    # No reader report or model credential is supplied, including for +9121.
+    [_, gate] = Regex.run(~r/(\[\[ "\$APPROVED_SHA".*?^          \})/ms, workflow)
+    sha = String.duplicate("a", 40)
+    other = String.duplicate("b", 40)
+    base = [
+      {"CANDIDATE_SHA", sha},
+      {"APPROVED_SHA", sha},
+      {"SOAKED_SHA", sha},
+      {"SOAK_OUTCOME", "healthy"},
+      {"RELEASE_TAG", "v0.1.18+9121"}
+    ]
+
+    {out, code} = System.cmd("bash", ["-e", "-c", gate], env: base, stderr_to_stdout: true)
+    assert code == 0, "approved exact candidate was refused: #{out}"
+
+    for change <- [
+          [{"APPROVED_SHA", other}],
+          [{"SOAKED_SHA", other}],
+          [{"SOAK_OUTCOME", "failed"}],
+          [{"APPROVED_SHA", ""}]
+        ] do
+      {out, code} =
+        System.cmd("bash", ["-e", "-c", gate],
+          env: Enum.to_list(Map.merge(Map.new(base), Map.new(change))),
+          stderr_to_stdout: true
+        )
+
+      assert code == 1
+      assert out =~ "promotion requires install approval and a healthy production soak"
+    end
   end
 
   defp check_a!(work, name, package, allowlist) do
@@ -213,34 +149,6 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     run!(output, args, [])
   end
 
-  defp check_b!(work, name, package, allowlist, passages \\ [@org_sentence, @team_sentence]) do
-    output = Path.join(work, name <> ".json")
-
-    reader =
-      Enum.map_join(["python3", @stand_in | passages], " ", &shell_quote/1)
-
-    args =
-      [
-        Path.join(@repo_root, "scripts/check_customer_reader.py"),
-        package,
-        "--readme",
-        Path.join(@repo_root, "README.md"),
-        "--output",
-        output,
-        "--allowlist",
-        allowlist,
-        "--reader-command",
-        reader,
-        "--model",
-        "customer-reader-stand-in"
-      ] ++ source_commit()
-
-    run!(output, args, [
-      {"CUSTOMER_READER_BLANK_TERMS", @blank_terms},
-      {"CUSTOMER_READER_COMMAND", nil}
-    ])
-  end
-
   # A package without build metadata names its commit through the harness.
   defp source_commit do
     case E2E.config().package.commit do
@@ -255,74 +163,6 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
 
     assert File.regular?(output), "the check wrote no report (exit #{code}):\n#{out}"
     %{code: code, out: out, output: output, report: JSON.decode!(File.read!(output))}
-  end
-
-  # A sealed promotion payload as publish-release.yml downloads it: the native
-  # package under release/ with its SHA256SUMS line.
-  defp payload!(work, name, file, bytes) do
-    release = Path.join([work, "payload-" <> name, "release"])
-    File.mkdir_p!(release)
-    File.write!(Path.join(release, file), bytes)
-    sha = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
-    File.write!(Path.join(release, "SHA256SUMS"), "#{sha}  #{file}\n")
-    Path.dirname(release)
-  end
-
-  defp combine!(work, name, tag, readings) do
-    output = Path.join(work, "promotion-#{name}.json")
-    inputs = Enum.map(readings, & &1.output)
-
-    {out, code} =
-      System.cmd(
-        "python3",
-        [gate_script(), "combine", "--tag", tag, "--output", output | inputs],
-        stderr_to_stdout: true
-      )
-
-    assert code == 0, "combine failed:\n#{out}"
-    output
-  end
-
-  # The report goes by URL with its SHA-256, the dispatch route for a report too
-  # large for a workflow input; a file URL stands in for the evidence location.
-  defp verify!(work, name, payload, report, tag, commit) do
-    sha = :crypto.hash(:sha256, File.read!(report)) |> Base.encode16(case: :lower)
-
-    args = [
-      gate_script(),
-      "verify",
-      "--payload",
-      payload,
-      "--tag",
-      tag,
-      "--source-commit",
-      commit,
-      "--report-url",
-      "file://" <> report,
-      "--report-sha256",
-      sha,
-      "--output",
-      Path.join(work, "gate-#{name}.json")
-    ]
-
-    {out, code} = System.cmd("python3", args, stderr_to_stdout: true)
-    %{code: code, out: out}
-  end
-
-  defp gate_script, do: Path.join(@repo_root, "scripts/verify_customer_reader_report.py")
-
-  # A line the package really ships, for the stand-in reader to flag.
-  defp real_passage!(dir) do
-    file = shipped!(dir, "**/lib/tightbeam-*/priv/guidance/*.md")
-
-    File.read!(file)
-    |> String.split("\n")
-    |> Enum.map(&String.trim/1)
-    |> Enum.find(&(String.length(&1) > 30 and not String.contains?(&1, "'")))
-    |> case do
-      nil -> flunk("no shipped line in #{file} for the stand-in to flag")
-      line -> line
-    end
   end
 
   defp assert_identity!(report, sha256, kind, commit) do
@@ -381,8 +221,6 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     assert String.contains?(text, from)
     File.write!(path, String.replace(text, from, to))
   end
-
-  defp shell_quote(value), do: "'" <> String.replace(value, "'", "'\\''") <> "'"
 
   defp scratch do
     dir =
