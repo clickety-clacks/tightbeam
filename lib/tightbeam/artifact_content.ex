@@ -14,6 +14,7 @@ defmodule Tightbeam.ArtifactContent do
 
   alias Tightbeam.{ArtifactArchive, ArtifactBlobStore, ArtifactCapture, Artifacts, DB}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.WorkItemPlans.ArtifactReadings
 
   @table_ddl """
   CREATE TABLE IF NOT EXISTS artifact_contents (
@@ -126,7 +127,23 @@ defmodule Tightbeam.ArtifactContent do
            end
          end) do
       {:ok, {:visible, row}} ->
-        result = fetch_visible(db, row, config)
+        result =
+          ArtifactReadings.read(db, row, fn ->
+            result = fetch_visible(db, row, config)
+            {measured, result} = Map.pop(result, :measured)
+            source = result[:source] || if(row[:custody] == "pinned", do: "pinned_copy")
+
+            actual =
+              case result do
+                %{code: "artifact_tombstoned"} -> :withdrawn
+                %{observed_sha256: sha} -> sha
+                %{content_sha256: sha} -> sha
+                _ -> :unavailable
+              end
+
+            if measured, do: {result, "stored_content", measured}, else: {result, source, actual}
+          end)
+
         if row[:custody], do: Map.put(result, :custody, row.custody), else: result
 
       {:ok, result} ->
@@ -220,10 +237,21 @@ defmodule Tightbeam.ArtifactContent do
         %{code: "content_not_captured", message: message}
 
       captured ->
+        # The legacy response includes a stored digest, so measure the bytes
+        # separately before treating it as a reading.
+        actual = Base.encode16(:crypto.hash(:sha256, captured.content), case: :lower)
+
         captured
         |> Map.delete(:content)
+        |> Map.put(:measured, actual)
         |> Map.put(:content_base64, Base.encode64(captured.content))
     end
+  end
+
+  def tombstone(db, store, digest, who, reason) do
+    ArtifactReadings.tombstone(db, digest, fn ->
+      ArtifactBlobStore.tombstone(store, digest, who, reason)
+    end)
   end
 
   def capacity(%{artifact_blob_store: store}) do

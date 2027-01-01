@@ -2,6 +2,30 @@ defmodule Tightbeam.WorkItemPlans.Witness do
   @moduledoc false
 
   alias Tightbeam.Id
+  alias Tightbeam.WorkItemPlans.{ArtifactDigest, FixedReview}
+
+  # Normalize once, before comparing the declaration with a previous version.
+  def normalize(entries) when is_list(entries) do
+    Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, acc} ->
+      with {:ok, normalized} <- normalize_entry(entry),
+           false <- Enum.any?(acc, &(&1["id"] == normalized["id"])) do
+        {:cont, {:ok, [normalized | acc]}}
+      else
+        _ -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, reversed} -> {:ok, Enum.reverse(reversed)}
+      :error -> :error
+    end
+  end
+
+  def normalize(_), do: :error
+
+  defp normalize_entry(%{"kind" => "artifact.digest"} = entry),
+    do: ArtifactDigest.normalize_entry(entry)
+
+  defp normalize_entry(entry), do: FixedReview.normalize_entry(entry)
 
   # An unchanged sibling keeps its own generation. Retain the step counter
   # across partial deletion so reinserting an old id cannot reuse a selector.
@@ -16,19 +40,16 @@ defmodule Tightbeam.WorkItemPlans.Witness do
       Enum.map(entries, fn entry ->
         prior = by_id[entry["id"]]
         same = prior && prior["declaration"] == entry
-        subject = entry["subject"]
+        result = resolve.(entry)
 
-        binding =
-          cond do
-            is_nil(prior) -> 1
-            prior["declaration"]["subject"] == subject -> prior["bindingVersion"]
-            true -> prior["bindingVersion"] + 1
-          end
+        rebound =
+          prior["declaration"]["subject"] != entry["subject"] or
+            (prior["binding"] != nil and prior["binding"] != result["binding"])
 
-        Map.merge(resolve.(entry), %{
+        Map.merge(result, %{
           "id" => entry["id"],
           "generation" => if(same, do: prior["generation"], else: generation),
-          "bindingVersion" => binding,
+          "bindingVersion" => (prior["bindingVersion"] || 0) + if(rebound, do: 1, else: 0),
           "declaration" => entry
         })
       end)
@@ -74,6 +95,9 @@ defmodule Tightbeam.WorkItemPlans.Witness do
 
   defp snapshots(_), do: %{}
 
+  defp authority("review.verdict"), do: "review"
+  defp authority("artifact.digest"), do: "artifact"
+
   # This is the only shape exposed on an item or change notice. Receipt
   # references, declarations and actual principals stay on the gateway.
   def summary(witness, reported_at, reported_by) do
@@ -85,9 +109,15 @@ defmodule Tightbeam.WorkItemPlans.Witness do
       "state" => witness["state"],
       "results" =>
         Enum.map(witness["results"], fn result ->
+          declaration = result["declaration"]
+
           result
           |> Map.take(~w(id generation bindingVersion state reason asOf))
-          |> Map.merge(%{"mode" => "current", "authority" => "review", "access" => "check"})
+          |> Map.merge(%{
+            "mode" => declaration["mode"],
+            "authority" => authority(declaration["kind"]),
+            "access" => "check"
+          })
         end)
     }
   end

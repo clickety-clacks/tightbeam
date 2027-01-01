@@ -87,6 +87,8 @@ full commit set in `--commit-refs`. Repository strings are compared exactly.
 The CLI skill shows a `review.verdict` example.
 `step.witness` shows current approval alongside the report in `step.status`.
 An applicable request for changes removes approval while retaining history.
+For a file, `artifact.digest` compares the requested SHA-256 with a gateway
+read of the artifact. Changed or unavailable bytes remove the mark.
 
 Positive confirmation sources use these recorded signals: an independent `attest`
 verdict of `reviewed-clean`, `verified`, `merged` or `release-approved`; a process
