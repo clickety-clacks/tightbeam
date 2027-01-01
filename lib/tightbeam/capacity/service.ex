@@ -117,7 +117,7 @@ defmodule Tightbeam.Capacity.Service do
       end
 
     result =
-      if mode == :snapshot do
+      if mode in [:snapshot, :verified_snapshot_in_txn] do
         source = if ReadPolicy.cache_fresh?(entry.sample, now()), do: :snapshot, else: :retained
         ReadPolicy.result(id, entry.sample, entry.error, source)
       else
