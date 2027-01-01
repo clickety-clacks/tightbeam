@@ -478,17 +478,23 @@ the map.
   provider evidence from Tightbeam's own sign-in. A second account whose usage
   reads the same must stay a separate group. A default login found on disk, and
   logins whose credential names no account, must stay unresolved with
-  membership incomplete. The operator's `POST /api/accounts/verification` must
-  refuse another user's and an agent session's credential, a stale login and a
-  merge of accounts the provider shows are different; a confirmation must group
+  membership incomplete; confirming the found login before it is signed in
+  through Tightbeam must be refused. The operator's `POST /api/accounts/verification` must
+  refuse another user's and an agent session's credential, a stale login, a
+  merge of accounts the provider shows are different, and a standalone claim
+  for a login that shares provider evidence with another; a confirmation must group
   the unresolved logins, a standalone confirmation must replace it, withdrawal
   must return them to unresolved, and operator evidence must join provider
-  evidence for the same account. Signing a confirmed login in again must end
-  its confirmation. As an integration server runs it, from an empty working
+  evidence for the same account. Signing a confirmed login in again, or
+  removing one, must end its confirmation for every member, and a removed
+  registration must leave the snapshot. A metered API-key registration, stored
+  while the gateway is stopped as an earlier sign-in left one, must neither
+  appear nor make membership incomplete. As an integration server runs it, from an empty working
   directory with `--as-process`, `tightbeam accounts verified-groups --json`
   must print the same snapshot, and `tightbeam capacity watch --json
   --include-membership-changes` must print a capacity snapshot line once
-  subscribed and after each operator change, though usage did not change. The
+  subscribed and after each operator change, login replacement and removal,
+  though usage did not change. The
   snapshot must read back the same after a gateway restart and a new client
   connection, the watch must print a fresh line after reconnecting by itself,
   and no account name or identity may appear in the snapshot.
