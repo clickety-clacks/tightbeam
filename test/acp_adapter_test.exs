@@ -2466,6 +2466,26 @@ defmodule Tightbeam.Acp.AdapterTest do
     end
   end
 
+  @tag :shutdown_close
+  test "planned adapter close during drain preserves the in-flight outcome uncertainty" do
+    :persistent_term.put({Tightbeam.Application, :draining}, true)
+    on_exit(fn -> :persistent_term.erase({Tightbeam.Application, :draining}) end)
+    {adapter, _} = start_adapter(gate_mode: "stall-turn", probe: false)
+    caller = Task.async(fn -> Adapter.prompt(adapter, "closing", "stall") end)
+    assert pending_count?(Adapter.conn(adapter), 1)
+    assert :ok = Adapter.request_close(adapter)
+    assert {:error, {:interrupted_outcome_unknown, :gateway_shutdown}} = Task.await(caller)
+  end
+
+  test "planned adapter close outside drain keeps ordinary adapter recovery" do
+    refute Tightbeam.Application.draining?()
+    {adapter, _} = start_adapter(gate_mode: "stall-turn", probe: false)
+    caller = Task.async(fn -> Adapter.prompt(adapter, "closing", "stall") end)
+    assert pending_count?(Adapter.conn(adapter), 1)
+    assert :ok = Adapter.request_close(adapter)
+    assert {:error, {:adapter_unavailable, ":normal"}} = Task.await(caller)
+  end
+
   test "typed OTP shutdown during a dispatched prompt preserves uncertainty" do
     :persistent_term.put({Tightbeam.Application, :draining}, true)
     on_exit(fn -> :persistent_term.erase({Tightbeam.Application, :draining}) end)

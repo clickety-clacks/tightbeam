@@ -1657,7 +1657,8 @@ defmodule Tightbeam.Acp.Adapter do
   @impl true
   def handle_cast(:close, state) do
     if state.conn, do: Conn.close(state.conn)
-    {:stop, :normal, state}
+    reason = if Tightbeam.Application.draining?(), do: :shutdown, else: :normal
+    {:stop, reason, state}
   end
 
   def handle_cast(:resend_running_models, state) do
