@@ -2,7 +2,6 @@
 
 import http.client
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess

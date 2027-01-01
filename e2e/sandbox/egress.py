@@ -17,7 +17,6 @@ import argparse
 import glob
 import json
 import os
-import socket
 import socketserver
 import struct
 import sys
