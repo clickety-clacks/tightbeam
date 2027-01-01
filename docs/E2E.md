@@ -471,6 +471,29 @@ the map.
   reads its own user's list without naming the user, each change shows on the
   next lookup, and the lists survive a packaged restart. It runs on the Codex
   leg only.
+- **verified-account-groups**: one actual provider account, signed in on the
+  gateway's machine and on a satellite (a second base directory behind its own
+  `sshd`), under a default login on one and a named login on the other, must
+  read as one verified group over `GET /api/accounts/verified-groups`, with
+  provider evidence from Tightbeam's own sign-in. A second account whose usage
+  reads the same must stay a separate group. A default login found on disk, and
+  logins whose credential names no account, must stay unresolved with
+  membership incomplete. The operator's `POST /api/accounts/verification` must
+  refuse another user's and an agent session's credential, a stale login and a
+  merge of accounts the provider shows are different; a confirmation must group
+  the unresolved logins, a standalone confirmation must replace it, withdrawal
+  must return them to unresolved, and operator evidence must join provider
+  evidence for the same account. Signing a confirmed login in again must end
+  its confirmation. As an integration server runs it, from an empty working
+  directory with `--as-process`, `tightbeam accounts verified-groups --json`
+  must print the same snapshot, and `tightbeam capacity watch --json
+  --include-membership-changes` must print a capacity snapshot line once
+  subscribed and after each operator change, though usage did not change. The
+  snapshot must read back the same after a gateway restart and a new client
+  connection, the watch must print a fresh line after reconnecting by itself,
+  and no account name or identity may appear in the snapshot.
+  Every login is signed in through the packaged `tightbeam onboard`, with the
+  Codex browser sign-in stood in for. It runs on the Codex leg only.
 - **work-item-trace**: `tightbeam work-item-trace` reads back a work item whose
   assignments were opened by a person, an agent and a process, which records no
   opener. Every assignment and its progress must be in the result. It runs on
