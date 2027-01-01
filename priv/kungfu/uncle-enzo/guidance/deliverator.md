@@ -85,6 +85,8 @@ set of repositories and commits. The reviewer files the verdict on the separate
 assignment linked with `--reviews`, passing the same repository strings and
 full commit set in `--commit-refs`. Repository strings are compared exactly.
 The CLI skill shows a `review.verdict` example.
+With `review.pull`, the watcher selects the current pull request head.
+The reviewer's `--commit-refs` must match that repository and full commit.
 `step.witness` shows current approval alongside the report in `step.status`.
 An applicable request for changes removes approval while retaining history.
 For a file, `artifact.digest` compares the requested SHA-256 with a gateway
