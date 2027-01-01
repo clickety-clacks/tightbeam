@@ -205,12 +205,23 @@ defmodule Tightbeam.WorkItemSummary do
   end
 
   @doc false
-  def source_changed_in_txn(txn, {:artifacts, id, readings}) do
-    if WorkItemPlans.refresh_in_txn(txn, id, {:artifacts, readings}, :advance) do
+  def source_changed_in_txn(txn, {kind, id, selection}) when kind in [:artifacts, :decisions] do
+    if WorkItemPlans.refresh_in_txn(txn, id, {kind, selection}, :advance) do
       publish_projection(txn, id, %{principal: {:process, "tightbeam"}, firehose_in_txn: true})
     end
 
     :ok
+  end
+
+  @doc false
+  def publish_decisions_in_txn(txn, id, requests) do
+    WorkItems.touch_version_in_txn(txn, id)
+    WorkItemPlans.refresh_in_txn(txn, id, {:decisions, requests}, :reuse)
+
+    publish_projection(txn, id, %{
+      principal: {:process, "tightbeam"},
+      firehose_work_item_summary: true
+    })
   end
 
   @doc false

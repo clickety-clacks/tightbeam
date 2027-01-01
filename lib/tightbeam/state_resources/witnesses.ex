@@ -69,11 +69,28 @@ defmodule Tightbeam.StateResources.Witnesses do
     end
   end
 
+  # The operator ruling does not grant the reader access to a relay conversation.
+  defp evidence(_, %{"declaration" => %{"kind" => "decision.choice"}} = result, _) do
+    observation = if result["eventId"], do: %{"access" => "withheld"}
+    {observation, %{"access" => "visible", "items" => []}}
+  end
+
   defp evidence(txn, result, principal) do
     {observation(txn, result["attestId"], principal), %{"access" => "visible", "items" => []}}
   end
 
   defp declaration(_, _, access, _) when access != "visible", do: %{"access" => access}
+
+  defp declaration(txn, %{"kind" => "decision.choice"} = entry, "visible", principal) do
+    ref = %{
+      "sourceType" => "decisionRequest",
+      "sourceId" => entry["subject"]["decisionRequestId"]
+    }
+
+    if StateResources.work_item_plan_source_visible?(txn, ref, principal),
+      do: Map.put(entry, "access", "visible"),
+      else: %{"access" => "withheld"}
+  end
 
   defp declaration(txn, entry, "visible", principal) do
     producer = entry["subject"]["producerAssignment"]

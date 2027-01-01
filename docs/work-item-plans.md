@@ -123,6 +123,43 @@ A move that preserves the same bytes keeps the result. A fresh matching
 read restores it. The time is the last observation, so an external edit
 becomes visible on the next authorized fetch.
 
+## Record an exact human choice
+
+Where the optional people messaging relay is already configured, a step
+can ask whether the named person chose a specific option on a published
+operator request. This example asks whether they chose to hold the change.
+
+```json
+{
+  "id": "answer",
+  "v": 1,
+  "kind": "decision.choice",
+  "mode": "occurrence",
+  "subject": {
+    "decisionRequestId": "example-request",
+    "conversationId": "example-question",
+    "revision": 2
+  },
+  "want": {"choiceId": "hold"}
+}
+```
+
+Use the conversation's local revision from the delivered send or update
+on this work item. The relay maps its remote revision to that publication.
+The selected ID must belong to the choices on that revision. A draft or
+an undelivered update cannot supply the subject.
+
+A matching answer satisfies the step even when the choice means “dismiss”.
+A different offered choice contradicts it. Only the named person's answer
+that settled the request counts. Matching prose, a caller's attribution
+and a reply to another revision cannot supply that evidence. Withdrawing
+the question before an answer makes the result unknown. Closing the
+conversation after an answer preserves the choice and its time.
+
+The plan shows the result and time with `authority: "decision"`.
+The scoped collection withholds protected declaration and answer details.
+This feature leaves the optional relay disabled by default.
+
 ## Manual confirmations
 
 Attach or replace a step's evidence references with `--confirm` (use `[]` to clear):

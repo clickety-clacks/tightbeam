@@ -2,7 +2,7 @@ defmodule Tightbeam.WorkItemPlans.Witness do
   @moduledoc false
 
   alias Tightbeam.Id
-  alias Tightbeam.WorkItemPlans.{ArtifactDigest, FixedReview}
+  alias Tightbeam.WorkItemPlans.{ArtifactDigest, DecisionChoice, FixedReview}
 
   # Normalize once, before comparing the declaration with a previous version.
   def normalize(entries) when is_list(entries) do
@@ -21,6 +21,9 @@ defmodule Tightbeam.WorkItemPlans.Witness do
   end
 
   def normalize(_), do: :error
+
+  defp normalize_entry(%{"kind" => "decision.choice"} = entry),
+    do: DecisionChoice.normalize_entry(entry)
 
   defp normalize_entry(%{"kind" => "artifact.digest"} = entry),
     do: ArtifactDigest.normalize_entry(entry)
@@ -97,6 +100,7 @@ defmodule Tightbeam.WorkItemPlans.Witness do
 
   defp authority("review.verdict"), do: "review"
   defp authority("artifact.digest"), do: "artifact"
+  defp authority("decision.choice"), do: "decision"
 
   # This is the only shape exposed on an item or change notice. Receipt
   # references, declarations and actual principals stay on the gateway.

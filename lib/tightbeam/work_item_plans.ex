@@ -2,7 +2,7 @@ defmodule Tightbeam.WorkItemPlans do
   @moduledoc "Optional, ordered work plans and independently resolved confirmation sources."
   alias Tightbeam.{DB, WorkItems}
   alias Tightbeam.DB.Txn
-  alias Tightbeam.WorkItemPlans.{ArtifactDigest, FixedReview, History, Witness}
+  alias Tightbeam.WorkItemPlans.{ArtifactDigest, DecisionChoice, FixedReview, History, Witness}
 
   @ddl """
   CREATE TABLE work_item_plans (
@@ -100,6 +100,11 @@ defmodule Tightbeam.WorkItemPlans do
         previous = results[entry["id"]]
 
         case {entry["kind"], source} do
+          {"decision.choice", {:decisions, requests}} ->
+            if entry["subject"]["decisionRequestId"] in requests,
+              do: DecisionChoice.resolve_in_txn(txn, id, entry),
+              else: previous
+
           {"artifact.digest", {:artifacts, readings}} ->
             ArtifactDigest.resolve(entry, previous, readings[entry["subject"]["artifactId"]])
 
@@ -282,6 +287,9 @@ defmodule Tightbeam.WorkItemPlans do
 
         witness =
           Witness.reconcile(old["witness"], declarations, fn
+            %{"kind" => "decision.choice"} = entry ->
+              DecisionChoice.resolve_in_txn(txn, item_id, entry)
+
             %{"kind" => "artifact.digest"} = entry ->
               ArtifactDigest.resolve(entry, prior[entry["id"]], nil)
 
@@ -317,21 +325,27 @@ defmodule Tightbeam.WorkItemPlans do
 
   defp declarations(txn, id, _old, %{"expects" => values}) do
     with {:ok, entries} <- Witness.normalize(values),
-         true <-
-           Enum.all?(entries, fn entry ->
-             producer = entry["subject"]["producerAssignment"]
-
-             Tightbeam.Assignments.resolved_work_item_id_in_txn(txn, producer) == id and
-               (entry["kind"] != "artifact.digest" or ArtifactDigest.linked?(txn, id, entry))
-           end) do
+         true <- Enum.all?(entries, &linked_entry?(txn, id, &1)) do
       {:ok, entries}
     else
       _ ->
-        invalid("expects requires review.verdict or artifact.digest entries on this work item")
+        invalid(
+          "expects requires review.verdict, artifact.digest or decision.choice entries on this work item"
+        )
     end
   end
 
   defp declarations(_, _, old, _), do: {:ok, entries(old["witness"])}
+
+  defp linked_entry?(txn, id, %{"kind" => "decision.choice"} = entry),
+    do: DecisionChoice.linked?(txn, id, entry)
+
+  defp linked_entry?(txn, id, entry) do
+    producer = entry["subject"]["producerAssignment"]
+
+    Tightbeam.Assignments.resolved_work_item_id_in_txn(txn, producer) == id and
+      (entry["kind"] != "artifact.digest" or ArtifactDigest.linked?(txn, id, entry))
+  end
 
   # A legacy full replacement echoes [] from a declared step. Only an
   # explicit confirmations patch clears the hidden manual references.

@@ -89,6 +89,9 @@ The CLI skill shows a `review.verdict` example.
 An applicable request for changes removes approval while retaining history.
 For a file, `artifact.digest` compares the requested SHA-256 with a gateway
 read of the artifact. Changed or unavailable bytes remove the mark.
+With a configured people relay, `decision.choice` records whether the named
+person chose the requested option on the exact published question. A match
+can record a refusal.
 
 Positive confirmation sources use these recorded signals: an independent `attest`
 verdict of `reviewed-clean`, `verified`, `merged` or `release-approved`; a process

@@ -479,6 +479,17 @@ checks the stored bytes. A recorded digest alone leaves the entry waiting.
 A later read of changed bytes makes a match stale. An unavailable copy
 or a tombstone makes the result unknown.
 
+With an existing named people relay, `decision.choice` records the selected
+option on the published local revision of an operator request. For example,
+this entry matches a choice to hold a change.
+
+```json
+{"id":"answer","v":1,"kind":"decision.choice","mode":"occurrence","subject":{"decisionRequestId":"example-request","conversationId":"example-question","revision":2},"want":{"choiceId":"hold"}}
+```
+
+Only the named person's structured ruling on that question counts. Protected
+declarations and answers appear as withheld in scoped history.
+
 Read `step.witness` alongside `step.status`.
 Omit `expects` to keep it or set it to `[]` to
 retire it. Manual references stay in inspection while `confirmations` reads

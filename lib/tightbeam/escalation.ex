@@ -1187,7 +1187,8 @@ defmodule Tightbeam.Escalation do
       }
 
       with {:ok, answer} <- normalize_operator_answer(call),
-           {result, fact_id} <- operator_rule_in_txn(txn, call, request_id, answer, []),
+           {result, fact_id} <-
+             operator_rule_in_txn(txn, call, request_id, answer, defer_people_answer: true),
            false <- Map.has_key?(result, :code) do
         transition =
           unless coordinator_request?(request) do
@@ -2889,6 +2890,12 @@ defmodule Tightbeam.Escalation do
   # A failed rail source lookup must remain reportable without repeating it.
   def publish_wait_source_in_txn(_txn, %{context: %{"sourceUnavailable" => true}}), do: :ok
 
+  def publish_wait_source_in_txn(txn, %{kind: "operator", status: status} = request)
+      when status in ["ruled", "withdrawn"] do
+    Publisher.decision_participants_in_txn(txn, request)
+    Tightbeam.WaitLinks.publish_decisions_in_txn(txn, [request])
+  end
+
   def publish_wait_source_in_txn(txn, request) do
     Publisher.decision_participants_in_txn(txn, request)
 
@@ -3285,8 +3292,16 @@ defmodule Tightbeam.Escalation do
     request = request_in_txn(txn, request_id)
 
     publish_lifecycle_transition_in_txn(txn, nil, request)
-    publish_wait_source_in_txn(txn, request)
-    if ask.supersedes, do: publish_wait_source_in_txn(txn, request_in_txn(txn, ask.supersedes))
+
+    if ask.supersedes do
+      Tightbeam.WaitLinks.publish_decisions_in_txn(txn, [
+        request,
+        request_in_txn(txn, ask.supersedes)
+      ])
+    else
+      publish_wait_source_in_txn(txn, request)
+    end
+
     cause = if coordinator_request?(request), do: "coordinator-hold", else: "operator-ask"
     file_filing_fact_in_txn(txn, request, raiser_id, cause)
 
@@ -3635,7 +3650,9 @@ defmodule Tightbeam.Escalation do
               observe_terminal_step(opts, :after_validate)
               publish_lifecycle_transition_in_txn(txn, request, ruled, Hub, call)
               Wakes.clear_decision_request_notice_in_txn(txn, request.id)
-              publish_wait_source_in_txn(txn, ruled)
+
+              # The relay still has to insert the event that identifies the choice.
+              unless opts[:defer_people_answer], do: publish_wait_source_in_txn(txn, ruled)
 
               {terminal_projection(ruled),
                if(coordinator_request?(ruled), do: nil, else: fact_id)}
