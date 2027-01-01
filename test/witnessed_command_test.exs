@@ -27,7 +27,17 @@ defmodule Tightbeam.WitnessedCommandTest do
 
     :ok = Tightbeam.Schema.ensure_all(db)
     host = Tightbeam.Placement.local_host_name()
-    register_hosts(db, %{host => %{ssh: nil, base_dir: base_dir, cli_bin: nil}})
+    ssh = fake_ssh!(base_dir)
+
+    register_hosts(db, %{
+      host => %{ssh: nil, base_dir: base_dir, cli_bin: nil},
+      "witness-satellite" => %{
+        ssh: "satellite.invalid",
+        base_dir: base_dir,
+        cli_bin: Path.dirname(@binary)
+      },
+      "witness-bare-satellite" => %{ssh: "bare.invalid", base_dir: base_dir, cli_bin: nil}
+    })
 
     {:ok, _} =
       DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
@@ -55,7 +65,8 @@ defmodule Tightbeam.WitnessedCommandTest do
       default_harness: :claude,
       default_model: Model.new("fable"),
       wake_tick_ms: 1_000,
-      witness_launcher: &WitnessLaunch.start(&1, &2, task_supervisor: tasks)
+      witness_launcher: &WitnessLaunch.start(&1, &2, task_supervisor: tasks),
+      witness_ssh: ssh.path
     }
 
     Archetypes.load!(base_dir)
@@ -87,7 +98,14 @@ defmodule Tightbeam.WitnessedCommandTest do
       })
     )
 
-    ctx = %{db: db, workdir: workdir, base_dir: base_dir, url: "http://127.0.0.1:#{port}"}
+    ctx = %{
+      db: db,
+      workdir: workdir,
+      base_dir: base_dir,
+      url: "http://127.0.0.1:#{port}",
+      ssh: ssh
+    }
+
     {created, 0} = cli(ctx, ["work-item-create", "--title", "witnessed run"])
     item = JSON.decode!(created)["id"]
 
@@ -313,6 +331,131 @@ defmodule Tightbeam.WitnessedCommandTest do
              get(ctx, second.execution_id)
   end
 
+  test "a satellite run launches its own supervisor over the host's ssh destination", ctx do
+    satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
+
+    script = "printf out; printf err >&2; printf x >> runs; exit 3"
+    run = ["run", "--witness", "--key", "s1", "--", "sh", "-c", script]
+    assert {"out", 3} = cli(satellite, run)
+
+    assert File.read!(ctx.ssh.destinations) == "satellite.invalid\n"
+    %{execution_id: id} = row = only_row(ctx)
+    assert row.state == "finished" and row.exit_code == 3
+
+    assert row.request["placement"] == %{"kind" => "satellite", "host" => "witness-satellite"}
+    assert row.request["channel"] == "gateway-ssh"
+
+    # The satellite's supervisor measured the caller's directory and both
+    # streams, as a local run does.
+    assert row.measurement["cwd"] == real(satellite.workdir)
+
+    assert row.measurement["streams"] == %{
+             "stdout" => %{"state" => "complete", "bytes" => 3, "sha256" => sha("out")},
+             "stderr" => %{"state" => "complete", "bytes" => 3, "sha256" => sha("err")}
+           }
+
+    {receipt, 0} = cli(satellite, ["run", "--witness", "--receipt", id])
+
+    assert %{
+             "state" => "finished",
+             "holderSessionKey" => "witness-satellite-holder",
+             "measured" => %{"exitCode" => 3}
+           } = JSON.decode!(receipt)
+
+    # The same key and request is the same execution: it returns the
+    # recorded exit and opens no second ssh connection.
+    assert {"", 3} = cli(satellite, run)
+    assert File.read!(Path.join(satellite.workdir, "runs")) == "x"
+    assert File.read!(ctx.ssh.destinations) == "satellite.invalid\n"
+    assert [_] = rows(ctx)
+  end
+
+  test "a satellite whose acknowledgement is lost still has its committed exit", ctx do
+    satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
+    File.write!(ctx.ssh.mode, "drop-ack")
+
+    script = "printf x >> runs; printf ok; exit 4"
+    run = ["run", "--witness", "--key", "ack", "--", "sh", "-c", script]
+
+    {output, 4} = cli(satellite, run, stderr_to_stdout: true)
+
+    assert output =~ "ok"
+    assert output =~ "has not confirmed it recorded this result"
+    assert %{state: "finished", exit_code: 4, execution_id: id} = only_row(ctx)
+
+    # Retrying after the caller saw no confirmation returns the committed
+    # exit; the command is not run a second time.
+    File.write!(ctx.ssh.mode, "normal")
+    assert {"", 4} = cli(satellite, run)
+    assert File.read!(Path.join(satellite.workdir, "runs")) == "x"
+    assert [%{execution_id: ^id}] = rows(ctx)
+
+    {receipt, 0} = cli(satellite, ["run", "--witness", "--receipt", id])
+    assert %{"state" => "finished", "measured" => %{"exitCode" => 4}} = JSON.decode!(receipt)
+  end
+
+  test "a satellite that could not start the command differs from one never reached", ctx do
+    satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
+
+    # The satellite's supervisor ran and reported that the program could not
+    # be executed: the run provably did not start.
+    assert {"", 125} =
+             cli(satellite, ["run", "--witness", "--", "tightbeam-witness-no-such-program"])
+
+    assert %{state: "not_started", last_error: "exec failed: " <> _} = only_row(ctx)
+
+    # An ssh connection that fails before the supervisor reports anything
+    # cannot show that nothing ran, so the receipt is unknown, never
+    # not_started. The caller waits for an attach that never comes, so it
+    # is stopped once the gateway's record is read.
+    File.write!(ctx.ssh.mode, "unreachable")
+
+    caller =
+      Task.async(fn ->
+        cli(satellite, ["run", "--witness", "--", "sh", "-c", "printf x >> runs"])
+      end)
+
+    unreached =
+      eventually(fn ->
+        row = newest(ctx)
+        row.state == "started_unknown" && row
+      end)
+
+    Task.shutdown(caller, :brutal_kill)
+    assert unreached.last_error =~ "launch channel"
+    assert is_nil(unreached.exit_code) and is_nil(unreached.finished_at)
+    refute File.exists?(Path.join(satellite.workdir, "runs"))
+    assert File.read!(ctx.ssh.destinations) == "satellite.invalid\nsatellite.invalid\n"
+
+    # A satellite with no registered CLI is refused before any connection.
+    bare = session_on(ctx, "witness-bare-holder", "witness-bare-satellite")
+    assert {"", 125} = cli(bare, ["run", "--witness", "--", "true"])
+    assert length(rows(ctx)) == 2
+    refute File.read!(ctx.ssh.destinations) =~ "bare.invalid"
+  end
+
+  test "a satellite transport lost mid-run is unknown and is never run again", ctx do
+    satellite = session_on(ctx, "witness-satellite-holder", "witness-satellite")
+    File.write!(ctx.ssh.mode, "lose")
+    script = "sleep 1; printf done >> runs; printf done"
+    run = ["run", "--witness", "--key", "lost", "--", "sh", "-c", script]
+
+    # The command itself still runs to its end in the caller's terminal.
+    {output, 0} = cli(satellite, run, stderr_to_stdout: true)
+    assert output =~ "done"
+    assert output =~ "has not confirmed it recorded this result"
+
+    %{execution_id: id} = only_row(ctx)
+    unknown = eventually(fn -> (row = get(ctx, id)).state == "started_unknown" && row end)
+    assert is_nil(unknown.exit_code) and is_nil(unknown.finished_at)
+
+    # The same request under the same key is the same execution, still unknown.
+    File.write!(ctx.ssh.mode, "normal")
+    assert {"", 124} = cli(satellite, run)
+    assert File.read!(Path.join(satellite.workdir, "runs")) == "done"
+    assert [_] = rows(ctx)
+  end
+
   defp rewind(ctx, id, state) do
     {:ok, _} =
       DB.query(
@@ -325,30 +468,88 @@ defmodule Tightbeam.WitnessedCommandTest do
       )
   end
 
-  defp other_session(ctx) do
+  defp other_session(ctx),
+    do: session_on(ctx, "witness-other", Tightbeam.Placement.local_host_name())
+
+  defp session_on(ctx, key, host) do
     session =
       Org.create(ctx.db, %{
-        session_key: "witness-other",
-        display_name: "Witness Other",
+        session_key: key,
+        display_name: key,
         owner_user_id: "carla",
         origin: "user:carla",
         archetype: "default",
-        host: Tightbeam.Placement.local_host_name(),
+        host: host,
         harness: "claude",
         provider: "anthropic",
         model: Model.new("fable")
       })
 
-    dir = Path.join(ctx.base_dir, "work/other")
-    File.mkdir_p!(dir)
+    dir = Path.join([ctx.base_dir, "work", key])
+    File.mkdir_p!(Path.join(dir, "repo"))
 
     File.write!(
       Path.join(dir, ".tightbeam-session"),
       JSON.encode!(%{url: ctx.url, token: session.cli_token, sessionKey: session.session_key})
     )
 
-    %{ctx | workdir: dir}
+    %{ctx | workdir: Path.join(dir, "repo")}
   end
+
+  # Stands in for ssh on this machine. Like ssh, it drops its options and the
+  # destination and hands the remote command line to a shell. "drop-ack"
+  # passes only the manifest to the remote side, so the gateway's
+  # acknowledgement never arrives; "lose" relays the first two frames and
+  # then ends, as a dropped connection does while the command still runs;
+  # "unreachable" exits 255 at once, as ssh does when it cannot connect.
+  defp fake_ssh!(base_dir) do
+    dir = Path.join(base_dir, "fake-ssh")
+    File.mkdir_p!(dir)
+    path = Path.join(dir, "ssh")
+    mode = Path.join(dir, "mode")
+    destinations = Path.join(dir, "destinations")
+    File.write!(mode, "normal")
+
+    File.write!(path, """
+    #!/bin/sh
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -o) shift 2 ;;
+        -*) shift ;;
+        *) break ;;
+      esac
+    done
+    printf '%s\\n' "$1" >> '#{destinations}'
+    shift
+    case "$(cat '#{mode}')" in
+      drop-ack)
+        IFS= read -r manifest
+        printf '%s\\n' "$manifest" | sh -c "$*" &
+        remote=$!
+        cat > /dev/null &
+        wait "$remote"
+        ;;
+      lose)
+        ( sh -c "$*" <&3 & ) 3<&0 | {
+          IFS= read -r first; printf '%s\\n' "$first"
+          IFS= read -r second; printf '%s\\n' "$second"
+        }
+        ;;
+      unreachable)
+        exit 255
+        ;;
+      *)
+        exec sh -c "$*"
+        ;;
+    esac
+    """)
+
+    File.chmod!(path, 0o755)
+    %{path: path, mode: mode, destinations: destinations}
+  end
+
+  defp drop_times(tree),
+    do: Map.new(tree, fn {side, seen} -> {side, Map.delete(seen, "observedAt")} end)
 
   test "a run in a repository records a before and after working-tree observation", ctx do
     repo = ctx.workdir
@@ -408,9 +609,6 @@ defmodule Tightbeam.WitnessedCommandTest do
     {:ok, [[stored]]} = DB.query(ctx.db, "SELECT witnessMeasurement FROM command_executions")
     refute stored =~ "hunter2"
   end
-
-  defp drop_times(tree),
-    do: Map.new(tree, fn {side, seen} -> {side, Map.delete(seen, "observedAt")} end)
 
   test "the observed repository is the command's own directory, trailing space included",
        ctx do
@@ -479,14 +677,18 @@ defmodule Tightbeam.WitnessedCommandTest do
 
   # git stops searching at the test's own directory, so a temporary root
   # inside some enclosing repository never stands in for the test's own.
-  defp cli(ctx, args) do
-    System.cmd(@binary, args,
-      cd: ctx.workdir,
-      env: [
-        {"TIGHTBEAM_URL", nil},
-        {"TIGHTBEAM_TOKEN", nil},
-        {"GIT_CEILING_DIRECTORIES", Path.dirname(ctx.workdir)}
-      ]
+  defp cli(ctx, args, opts \\ []) do
+    System.cmd(
+      @binary,
+      args,
+      [
+        cd: ctx.workdir,
+        env: [
+          {"TIGHTBEAM_URL", nil},
+          {"TIGHTBEAM_TOKEN", nil},
+          {"GIT_CEILING_DIRECTORIES", Path.dirname(ctx.workdir)}
+        ]
+      ] ++ opts
     )
   end
 

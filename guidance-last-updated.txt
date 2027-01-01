@@ -4,6 +4,7 @@
 # as a guidance change. Bump it when you have checked the guidance.
 2027-01-01
 # 2027-01-01: Bundled Harklight Agent 0.2.61 ships its inline HTML skill guidance.
+# 2026-12-31: Documented satellite placement for tightbeam run --witness.
 # 2026-12-31: Documented working-tree observations in tightbeam run --witness receipts.
 # 2026-12-31: Documented tightbeam run --witness supervised command receipts in the CLI skill and CLI help.
 # 2026-12-31: Document measured artifact digests and loss of file evidence.
