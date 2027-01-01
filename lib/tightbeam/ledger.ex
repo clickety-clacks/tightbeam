@@ -180,6 +180,13 @@ defmodule Tightbeam.Ledger do
     unless Enum.any?(columns, &(Enum.at(&1, 1) == "toolCoverage")),
       do: :ok = DB.execute(db, "ALTER TABLE turns ADD COLUMN toolCoverage TEXT")
 
+    # Only open calls are read at turn end, so the index stays small.
+    :ok =
+      DB.execute(db, """
+      CREATE INDEX IF NOT EXISTS tool_calls_open_turn ON tool_calls(turnSeq)
+      WHERE status IN ('pending','in_progress')
+      """)
+
     :ok
   end
 
@@ -2119,9 +2126,7 @@ defmodule Tightbeam.Ledger do
   def end_turns_in_txn(_txn, [], _terminal, _kind, _opts), do: []
 
   def end_turns_in_txn(%Txn{} = txn, seqs, terminal, kind, opts) do
-    Txn.side_record(txn, "turn end tool coverage", fn ->
-      Enum.each(seqs, &record_tool_coverage_in_txn(txn, &1))
-    end)
+    Enum.each(seqs, &record_tool_coverage_in_txn(txn, &1))
 
     run = fn
       :history ->
@@ -2197,20 +2202,37 @@ defmodule Tightbeam.Ledger do
 
   # The tool calls this turn started and had not ended when it ended, read from
   # committed rows. Written once; a later tool.ended is still exact evidence.
+  # A failed snapshot never stops the turn from ending: its own savepoint is
+  # rolled back and the column stays null, which reads as no record.
   defp record_tool_coverage_in_txn(txn, seq) do
-    Txn.q(
-      txn,
-      """
-      UPDATE turns SET toolCoverage = json_object('v', 1, 'openCalls', json(COALESCE((
-        SELECT json_group_array(harnessToolCallId) FROM (
-          SELECT c.harnessToolCallId FROM tool_calls c
-          WHERE c.sessionKey = turns.sessionKey AND c.turnSeq = turns.seq
-            AND c.status NOT IN ('completed', 'failed')
-          ORDER BY c.harnessToolCallId)), '[]')))
-      WHERE seq = ?1 AND toolCoverage IS NULL
-      """,
-      [seq]
-    )
+    :ok = Txn.exec(txn, "SAVEPOINT tool_coverage")
+
+    try do
+      Txn.q(
+        txn,
+        """
+        UPDATE turns SET toolCoverage = json_object('v', 1, 'openCalls', json(COALESCE((
+          SELECT json_group_array(harnessToolCallId) FROM (
+            SELECT c.harnessToolCallId FROM tool_calls c
+            WHERE c.turnSeq = turns.seq AND c.sessionKey = turns.sessionKey
+              AND c.status IN ('pending', 'in_progress')
+            ORDER BY c.harnessToolCallId)), '[]')))
+        WHERE seq = ?1 AND toolCoverage IS NULL
+        """,
+        [seq]
+      )
+
+      :ok = Txn.exec(txn, "RELEASE tool_coverage")
+    rescue
+      error ->
+        :ok = Txn.exec(txn, "ROLLBACK TO tool_coverage")
+        :ok = Txn.exec(txn, "RELEASE tool_coverage")
+
+        Logger.error(
+          "turn #{seq} tool coverage was not recorded: " <>
+            Tightbeam.ErrorDiagnostic.safe_log_summary(error)
+        )
+    end
   end
 
   # These sequences preserve the established ordering of row reactions and

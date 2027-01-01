@@ -524,6 +524,33 @@ defmodule Tightbeam.ToolCallsTest do
     assert coverage.() == %{"v" => 1, "openCalls" => ["call-b-open", "call-open"]}
   end
 
+  test "a turn still ends when its tool coverage cannot be written", ctx do
+    assert {:ok, %{seq: seq}} = Ledger.claim_next(ctx.db, ctx.session_key, "tool-coverage-owner")
+
+    assert {:ok, :started} =
+             ToolCalls.observe(
+               ctx.db,
+               ctx.session_key,
+               seq,
+               "call-open",
+               ToolCalls.normalize_notification(%{"kind" => "execute", "status" => "pending"}),
+               %{},
+               nil
+             )
+
+    :ok =
+      DB.execute(ctx.db, """
+      CREATE TEMP TRIGGER refuse_tool_coverage BEFORE UPDATE OF toolCoverage ON turns
+      BEGIN SELECT RAISE(ABORT, 'coverage refused'); END
+      """)
+
+    assert :ok = Ledger.finish(ctx.db, seq, "delivered")
+    :ok = DB.execute(ctx.db, "DROP TRIGGER temp.refuse_tool_coverage")
+
+    assert {:ok, [["delivered", nil]]} =
+             DB.query(ctx.db, "SELECT status, toolCoverage FROM turns WHERE seq=?1", [seq])
+  end
+
   test "the ended callback sees each committed tool.ended event inside its transaction", ctx do
     test_pid = self()
 
