@@ -440,16 +440,17 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   test "a pull review follows fresh supervised heads and loses unavailable coverage", context do
     parent = self()
 
-    ctx = journey_ctx(context, fn %{sandbox: sandbox} ->
-      github = Path.join(sandbox.dir, "review-github")
-      bin = Path.join(github, "bin")
-      File.mkdir_p!(bin)
-      File.write!(Path.join(bin, "gh"), Tightbeam.E2E.GithubSimulator.script(github))
-      File.chmod!(Path.join(bin, "gh"), 0o755)
-      File.write!(Path.join(github, "github.json"), "{}")
-      send(parent, {:review_github, github})
-      [{"PATH", bin <> ":" <> System.get_env("PATH", "")}]
-    end)
+    ctx =
+      journey_ctx(context, fn %{sandbox: sandbox} ->
+        github = Path.join(sandbox.dir, "review-github")
+        bin = Path.join(github, "bin")
+        File.mkdir_p!(bin)
+        File.write!(Path.join(bin, "gh"), Tightbeam.E2E.GithubSimulator.script(github))
+        File.chmod!(Path.join(bin, "gh"), 0o755)
+        File.write!(Path.join(github, "github.json"), "{}")
+        send(parent, {:review_github, github})
+        [{"PATH", bin <> ":" <> System.get_env("PATH", "")}]
+      end)
 
     assert_received {:review_github, github}
     {ctx, rows} = walk(ctx, ["J0"])
@@ -466,43 +467,91 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     a = String.duplicate("a", 40)
     b = String.duplicate("b", 40)
     cli!(ctx, person, ["learn", "uncle-enzo"] ++ user)
-    cli!(ctx, person, ["host-env-set", "--sentinel", sentinel,
-      "GH_CONFIG_DIR=" <> Path.join(github, "gh-config")] ++ user)
+
+    cli!(
+      ctx,
+      person,
+      ["host-env-set", "--sentinel", sentinel, "GH_CONFIG_DIR=" <> Path.join(github, "gh-config")] ++
+        user
+    )
 
     item = cli!(ctx, person, ["work-item-create", "--title", "Moving review"] ++ user)["id"]
     open = ["assign", "--work-item", item] ++ user
     producer = cli!(ctx, person, open ++ ["--subject", "Build", "--session", worker])["id"]
-    review = cli!(ctx, person, open ++ ["--subject", "Review", "--session", reviewer,
-      "--reviews", producer])["id"]
-    self_review = cli!(ctx, person, open ++ ["--subject", "Claimant review", "--session", lead,
-      "--reviews", producer])["id"]
 
-    entry = %{"v" => 1, "id" => "review", "kind" => "review.pull", "mode" => "current",
-      "subject" => %{"producerAssignment" => producer,
-        "target" => %{"repo" => repo, "pull" => 7, "event" => event}},
-      "want" => %{"verdict" => "reviewed-clean"}}
+    review =
+      cli!(
+        ctx,
+        person,
+        open ++ ["--subject", "Review", "--session", reviewer, "--reviews", producer]
+      )["id"]
+
+    self_review =
+      cli!(
+        ctx,
+        person,
+        open ++ ["--subject", "Claimant review", "--session", lead, "--reviews", producer]
+      )["id"]
+
+    entry = %{
+      "v" => 1,
+      "id" => "review",
+      "kind" => "review.pull",
+      "mode" => "current",
+      "subject" => %{
+        "producerAssignment" => producer,
+        "target" => %{"repo" => repo, "pull" => 7, "event" => event}
+      },
+      "want" => %{"verdict" => "reviewed-clean"}
+    }
+
     step = %{"id" => "ready", "title" => "Ready", "status" => "done", "expects" => [entry]}
-    declare = fn -> cli!(ctx, claimant, ["work-item-plan", item, "--plan",
-      JSON.encode!(%{"steps" => [step]})]) end
+
+    declare = fn ->
+      cli!(ctx, claimant, ["work-item-plan", item, "--plan", JSON.encode!(%{"steps" => [step]})])
+    end
+
     read = fn ->
       assert {200, %{"item" => value}} = SimClient.get(ctx.client, "/api/work-items/#{item}")
       {value["rowVersion"], hd(value["plan"]["steps"])}
     end
+
     state = fn -> elem(read.(), 1)["witness"]["state"] end
+
     history = fn ->
       assert {200, value} = SimClient.get(ctx.client, "/api/work-items/#{item}/witnesses")
       value
     end
+
     verdict = fn dir, card, revision_repo, oid ->
-      cli!(ctx, dir, ["attest", card, "--kind", "verdict", "--verdict", "reviewed-clean",
-        "--note", "Exact revision reviewed", "--commit-refs",
-        JSON.encode!([%{"repo" => revision_repo, "commit" => oid}])])
+      cli!(ctx, dir, [
+        "attest",
+        card,
+        "--kind",
+        "verdict",
+        "--verdict",
+        "reviewed-clean",
+        "--note",
+        "Exact revision reviewed",
+        "--commit-refs",
+        JSON.encode!([%{"repo" => revision_repo, "commit" => oid}])
+      ])
     end
+
     answer = fn oid ->
-      File.write!(Path.join(github, "github.json"), JSON.encode!(%{
-        "repos/Example/Widget/pulls/7" => %{"state" => "open", "head" => %{"sha" => oid},
-          "base" => %{"ref" => "main"}, "merged_at" => nil}}))
+      File.write!(
+        Path.join(github, "github.json"),
+        JSON.encode!(%{
+          "repos/Example/Widget/pulls/7" => %{
+            "state" => "open",
+            "head" => %{"sha" => oid},
+            "base" => %{"ref" => "main"},
+            "merged_at" => nil
+          }
+        })
+      )
     end
+
     enable = fn -> cli!(ctx, person, ["sentinel", "enable", sentinel] ++ user) end
     disable = fn -> cli!(ctx, person, ["sentinel", "disable", sentinel] ++ user) end
 
@@ -513,8 +562,12 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     verdict.(reviewer_dir, review, repo, b)
     answer.(a)
     enable.()
-    await_pull("first head", fn -> state.() == "awaiting" and
-      is_integer(hd(elem(read.(), 1)["witness"]["results"])["asOf"]) end)
+
+    await_pull("first head", fn ->
+      state.() == "awaiting" and
+        is_integer(hd(elem(read.(), 1)["witness"]["results"])["asOf"])
+    end)
+
     assert state.() == "awaiting"
     verdict.(reviewer_dir, review, String.downcase(repo), a)
     assert state.() == "awaiting"
@@ -526,13 +579,21 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     # Retiring and restoring the declaration demands a fresh unchanged sample
     # from the same launch.
     # It cannot satisfy itself from the previously stored head and approval.
-    cli!(ctx, claimant, ["work-item-plan", item, "--plan",
-      JSON.encode!(%{"steps" => [Map.put(step, "expects", [])]})])
+    cli!(ctx, claimant, [
+      "work-item-plan",
+      item,
+      "--plan",
+      JSON.encode!(%{"steps" => [Map.put(step, "expects", [])]})
+    ])
+
     {before_fresh, _} = read.()
     declare.()
     await_pull("fresh unchanged head", fn -> state.() == "satisfied" end)
-    assert Enum.any?(history.()["items"],
-      &(&1["state"] == "awaiting" and &1["atVersion"] > before_fresh))
+
+    assert Enum.any?(
+             history.()["items"],
+             &(&1["state"] == "awaiting" and &1["atVersion"] > before_fresh)
+           )
 
     # The new head has no approval. Stopping closes coverage; replacement
     # starts a new authenticated launch and reports B through the same API.
@@ -561,9 +622,15 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     File.write!(Path.join(github, "github.json"), "{}")
     {before_unavailable, _} = read.()
     enable.()
-    await_pull("unavailable API", fn -> Enum.any?(history.()["items"],
-      &(&1["current"] and &1["reason"] == "unavailable" and
-        &1["atVersion"] > before_unavailable)) end)
+
+    await_pull("unavailable API", fn ->
+      Enum.any?(
+        history.()["items"],
+        &(&1["current"] and &1["reason"] == "unavailable" and
+            &1["atVersion"] > before_unavailable)
+      )
+    end)
+
     assert state.() == "unknown"
     disable.()
     answer.(c)
@@ -587,8 +654,12 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
   defp await_pull(what, done?, tries \\ 240) do
     cond do
-      done?.() -> :ok
-      tries == 0 -> flunk("#{what} did not happen")
+      done?.() ->
+        :ok
+
+      tries == 0 ->
+        flunk("#{what} did not happen")
+
       true ->
         Process.sleep(250)
         await_pull(what, done?, tries - 1)

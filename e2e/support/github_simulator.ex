@@ -34,5 +34,4 @@ defmodule Tightbeam.E2E.GithubSimulator do
     print(json.dumps(answer))
     """
   end
-
 end
