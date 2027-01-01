@@ -1278,7 +1278,7 @@ defmodule Tightbeam.AdapterCoordinator do
       Enum.each(targets, fn {_key, pid} ->
         if is_pid(pid) do
           Tightbeam.Acp.Adapter.request_close(pid)
-          if Process.alive?(pid), do: Process.exit(pid, :kill)
+          if Process.alive?(pid), do: Process.exit(pid, :shutdown)
         end
       end)
 
@@ -1495,14 +1495,16 @@ defmodule Tightbeam.AdapterCoordinator do
         :ok
     end
 
-    retire_adapter(key, state)
+    # Either the queued close or this forced retirement can win. Both must
+    # carry shutdown to the blocked prompt caller, never normal or killed.
+    retire_adapter(key, state, :shutdown)
   end
 
-  defp retire_adapter(key, state) do
+  defp retire_adapter(key, state, reason \\ :kill) do
     case state.adapters[key] do
       %{pid: pid, monitor: monitor} = entry ->
         if is_reference(monitor), do: Process.demonitor(monitor, [:flush])
-        if is_pid(pid) and Process.alive?(pid), do: Process.exit(pid, :kill)
+        if is_pid(pid) and Process.alive?(pid), do: Process.exit(pid, reason)
 
         entry = %{entry | pid: nil, monitor: nil, ready: false, context: nil, timer: nil}
 

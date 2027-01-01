@@ -3249,6 +3249,103 @@ defmodule Tightbeam.HarnessHealthTest do
              )
   end
 
+  @tag :linked_unknown
+  test "interrupted assignment without an active opener asks its owner Main", ctx do
+    [failed, _, healthy | _] = ctx.sessions
+
+    source =
+      fail_health_turn!(
+        ctx.db,
+        failed.session,
+        "linked-unknown",
+        "assignment with unknown effects",
+        :interrupted_outcome_unknown,
+        terminal: "failed_unknown",
+        assignment_id: failed.assignment
+      )
+
+    _restoration = restore_health_turn!(ctx.db, healthy.session, "linked-restoration")
+    main = ctx.main_session
+
+    assert {:ok, [[^main, nil]]} =
+             DB.query(
+               ctx.db,
+               "SELECT parentSessionKey,redeliveryTurnSeq FROM health_redelivery_attempts WHERE sourceTurnSeq=?1",
+               [source.seq]
+             )
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM wakes WHERE wakeId=?1 AND sessionKey=?2", [
+               "w_health_redelivery_parent_#{source.seq}",
+               main
+             ])
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM turns WHERE messageId='linked-unknown' AND status='queued'"
+             )
+  end
+
+  @tag :linked_unknown
+  test "interrupted assignment waits for an owner recipient without replaying", ctx do
+    [failed, _, healthy | _] = ctx.sessions
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               ctx.main_session
+             ])
+
+    source =
+      fail_health_turn!(
+        ctx.db,
+        failed.session,
+        "linked-owner-away",
+        "unknown completed effects",
+        :interrupted_outcome_unknown,
+        terminal: "failed_unknown",
+        assignment_id: failed.assignment
+      )
+
+    _restoration = restore_health_turn!(ctx.db, healthy.session, "owner-away-restoration")
+
+    assert {:ok, [[nil, nil]]} =
+             DB.query(
+               ctx.db,
+               "SELECT parentSessionKey,redeliveryTurnSeq FROM health_redelivery_attempts WHERE sourceTurnSeq=?1",
+               [source.seq]
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM turns WHERE messageId='linked-owner-away' AND status='queued'"
+             )
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET state='active' WHERE sessionKey=?1", [
+               ctx.main_session
+             ])
+
+    _later = restore_health_turn!(ctx.db, healthy.session, "owner-back-restoration")
+    main = ctx.main_session
+
+    assert {:ok, [[^main, nil]]} =
+             DB.query(
+               ctx.db,
+               "SELECT parentSessionKey,redeliveryTurnSeq FROM health_redelivery_attempts WHERE sourceTurnSeq=?1",
+               [source.seq]
+             )
+
+    _again = restore_health_turn!(ctx.db, healthy.session, "owner-back-again")
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM wakes WHERE wakeId=?1 AND sessionKey=?2", [
+               "w_health_redelivery_parent_#{source.seq}",
+               main
+             ])
+  end
+
   test "interrupted outcome asks its active dispatcher or session parent", ctx do
     [dispatched, parented, healthy | _] = ctx.sessions
 

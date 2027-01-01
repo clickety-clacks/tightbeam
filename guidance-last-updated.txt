@@ -81,3 +81,5 @@
 # 2026-12-28: Documented exact-release cross-platform update-clients in the CLI skill.
 
 # 2026-12-29: Documented the optional artifact blob budget and unchanged disk free-space floor.
+
+# 2027-01-01: Documented typed shutdown and Claude SDK EOF unknown outcomes in harness support.

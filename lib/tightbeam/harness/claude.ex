@@ -1457,6 +1457,15 @@ defmodule Tightbeam.Harness.Claude do
   def conversation_missing?(_reason), do: false
 
   @impl true
+  def failed_prompt_reason(
+        %{"data" => %{"errorKind" => "tightbeam_interrupted_outcome_unknown"}},
+        _messages
+      ),
+      do: {:interrupted_outcome_unknown, :claude_sdk_eof}
+
+  def failed_prompt_reason(reason, _messages), do: reason
+
+  @impl true
   def failure_evidence(%{"data" => %{"errorKind" => "rate_limit"}} = reason, context) do
     account_quota? = reason |> without_acp_prefix() |> claude_account_quota?()
 
