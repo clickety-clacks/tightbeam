@@ -28,6 +28,8 @@ def source_files():
         "cli/Cargo.toml", "cli/Cargo.lock", "native/topline_unicode/Cargo.toml",
         "native/topline_unicode/Cargo.lock", "guidance-last-updated.txt",
         "test/known_models_site_pull_test.py",
+        ".github/workflows/publish-release.yml",
+        ".github/workflows/release-candidate.yml",
     )]
     for name in ("config", "lib", "native/topline_unicode/src", "priv", "e2e",
                  "scripts", "packaging", "compat/harklight", "test/support", "test/fixtures", "docs", "identity"):

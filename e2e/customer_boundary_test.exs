@@ -110,7 +110,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
       {"APPROVED_SHA", sha},
       {"SOAKED_SHA", sha},
       {"SOAK_OUTCOME", "healthy"},
-      {"RELEASE_TAG", "v0.1.17+9121"}
+      {"RELEASE_TAG", "v0.1.18+9121"}
     ]
 
     {out, code} = System.cmd("bash", ["-e", "-c", gate], env: base, stderr_to_stdout: true)
