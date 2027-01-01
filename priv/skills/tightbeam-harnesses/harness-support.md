@@ -65,5 +65,8 @@ still completes normally. Explicit gateway cancellation keeps its canceled state
 
 Unknown outcomes retain assignment custody and any effects already performed.
 Existing recovery routes the continuation decision to the active assignment opener
-or session parent instead of automatically replaying the prompt. Where neither
-exists, the existing owner-stream and health recovery policy still applies.
+or session parent instead of automatically replaying the prompt. For an open
+assignment without either recipient, it asks the owner's Main session. If no
+recipient is active, the interrupted assignment remains held; recovery can deliver
+the same question once a recipient becomes available. Ordinary unlinked messages
+retain their existing parentless health recovery policy.
