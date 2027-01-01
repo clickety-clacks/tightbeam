@@ -106,6 +106,11 @@ defmodule Tightbeam.Capacity.View do
       windows: sample.windows,
       diagnostics: sample.diagnostics
     }
+    |> then(fn value ->
+      if is_binary(sample[:allowance_revision]),
+        do: Map.put(value, :allowance_revision, sample.allowance_revision),
+        else: value
+    end)
   end
 
   defp account_state(account, sample, error) do

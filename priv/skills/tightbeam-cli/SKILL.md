@@ -582,3 +582,73 @@ an untagged cross-target source build fails explicitly. Current or newer builds
 of the same version are kept. Check every host outcome; a gateway upgrade alone
 does not prove satellites were upgraded. See [docs/UPGRADE.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/UPGRADE.md) for target naming
 and published-asset availability.
+
+## Verified provider account groups
+
+The authenticated `GET /api/accounts/verified-groups` integration read, when
+provider accounts are enabled, returns opaque groups with registration IDs and
+provider/operator evidence, plus separately unresolved registrations and
+`membershipComplete`. Keep registration IDs on the integration server. Do not
+assert a total account count while membership is incomplete. Retained legacy
+identity keys are not verification. Current Codex sign-in evidence is workspace-scoped and cannot distinguish
+users in a workspace; current adapters therefore need explicit operator
+confirmation for membership. Account-scoped provider proof, when available
+through an established path, must distinguish both the account/user and workspace.
+
+Read back membership and capacity on connection, subscription readiness,
+reconnect and reload-required, and on capacity refresh. `capacity.changed` does
+not announce every membership change, so provide an independent refresh/readback.
+Use the newest valid sample per group with its own windows and resets.
+
+Human verification uses the separate admin-authorized
+`POST /api/accounts/verification` surface: explicit `same_account` or `standalone`
+confirmation bound to the expected current login timestamps, or withdrawal by
+attestation ID. A correction supersedes the whole previous assertion touching a
+member. Session credentials cannot make human verification claims. See the
+[operator confirmation API documentation](https://github.com/clickety-clacks/tightbeam/blob/main/docs/accounts-capacity.md#operator-confirmation)
+for request fields. Never infer
+membership from account labels, plans, readings or reset times.
+
+For a server integration with an existing gateway credential, read
+`tightbeam accounts verified-groups --json --as-process capacity-integration`.
+The process name here is synthetic: keep the integration's existing process name.
+It uses existing credential discovery and the default read principal without a
+new grant. The watcher requires the integration's existing administrator
+credential; `--as-process` does not grant that authority. Opt into membership-only
+updates with
+`tightbeam capacity watch --json --include-membership-changes --as-process capacity-integration`.
+After subscription readiness, either a capacity or verified-membership
+invalidation produces a complete cache-only capacity snapshot in the existing
+NDJSON shape. Reconnect, a sequence gap or reload-required resubscribes and emits
+a new cache snapshot. Re-read groups after every snapshot. Default watch behavior
+is unchanged; the separate operator POST is never part of this read workflow.
+
+Membership invalidation observes Tightbeam-managed login changes. Sign-ins or
+credential replacements performed outside Tightbeam do not advance its recorded
+login generation, and do not automatically invalidate operator membership. The
+operator must withdraw or re-confirm that membership explicitly after such a
+change; this includes discovered logins with a null baseline timestamp.
+
+The existing Codex `account/read` RPC is not yet a proven account-membership
+source: in the inspected protocol, user identity is optional and workspace
+routing is optional/experimental. The normal probe does not request experimental
+capability; a complete same-current-login pair has not been established through
+that path. Do not combine partial observations or retained legacy keys to fill
+that gap. Use explicit operator verification for unresolved registrations.
+
+Verified membership also returns server-only `allowanceRevisions` by registration.
+The native capacity sample's `allowanceRevision` must match the current map entry
+before joining, even for already-emitted frames. Missing/mismatched revisions
+mean no native reading. The opt-in membership watcher uses the corresponding
+verified-allowance cache projection: changed bindings clear prior native samples
+and native derived values transactionally, and late old observations are rejected. Ordinary watch
+behavior is unchanged; no new provider allowance evidence is claimed.
+
+A successful ordinary read or membership confirmation does not itself prove its
+reported allowance. Native eligibility requires explicit allowance-scoped reading
+evidence bound to the current revision; current provider adapters do not supply
+that proof. The binding retains its last proven native sample separately, so
+unverified successes and failures within the same binding do not replace it.
+Observed binding changes clear that retained native sample before notification.
+Membership changes alone preserve ordinary observations, history and routing
+selection windows; existing separate login lifecycle and capacity behavior apply.

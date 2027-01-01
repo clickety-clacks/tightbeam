@@ -59,6 +59,16 @@ defmodule Tightbeam.Capacity.Service do
   def account_changed(account_id, reason),
     do: Refresh.account_changed(__MODULE__, account_id, reason)
 
+  def usage(db, server, :verified_snapshot) do
+    {:ok, result} =
+      Tightbeam.DB.transaction(db, fn txn ->
+        results = Enum.map(accounts(txn), &usage(txn, server, &1, :verified_snapshot_in_txn))
+        {:ok, View.aggregate_usage(results, now())}
+      end)
+
+    result
+  end
+
   def usage(db, server, mode) do
     case accounts(db) do
       [] when mode != :snapshot ->
@@ -66,7 +76,7 @@ defmodule Tightbeam.Capacity.Service do
 
       accounts ->
         results =
-          if mode == :snapshot do
+          if mode in [:snapshot, :verified_snapshot_in_txn] do
             Enum.map(accounts, &usage(db, server, &1, mode))
           else
             accounts
@@ -82,12 +92,28 @@ defmodule Tightbeam.Capacity.Service do
     end
   end
 
+  def usage(db, server, account, :verified_snapshot) do
+    {:ok, result} =
+      Tightbeam.DB.transaction(db, fn txn ->
+        usage(txn, server, account, :verified_snapshot_in_txn)
+      end)
+
+    result
+  end
+
   def usage(db, server, account, mode) do
     id = account["id"]
     entry = Store.entry(db, id)
 
+    entry =
+      if mode == :verified_snapshot_in_txn do
+        %{entry | sample: Tightbeam.AllowanceBindings.sample(db, id), history: []}
+      else
+        entry
+      end
+
     result =
-      if mode == :snapshot do
+      if mode in [:snapshot, :verified_snapshot_in_txn] do
         source = if ReadPolicy.cache_fresh?(entry.sample, now()), do: :snapshot, else: :retained
         ReadPolicy.result(id, entry.sample, entry.error, source)
       else
@@ -148,6 +174,13 @@ defmodule Tightbeam.Capacity.Service do
   defp collect(config, id, _requested_at) do
     case ProviderAccounts.get(config.db, id) do
       %{"loginState" => state} = account when state != "removed" ->
+        account =
+          Map.put(
+            account,
+            "allowanceRevision",
+            Tightbeam.AllowanceBindings.revision(config.db, id)
+          )
+
         attempted_at = now()
         outcome = read_only(config, account)
 

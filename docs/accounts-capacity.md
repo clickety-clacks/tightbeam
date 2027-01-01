@@ -194,3 +194,164 @@ Lachesis keep separate login homes and usage history. Forecasts start building
 from Tightbeam's own samples. The Tightbeam serving account reflects gateway
 routing for its host and harness. A desktop app can have a different selected
 login.
+
+## Verified account membership
+
+Authenticated `GET /api/accounts/verified-groups` uses the existing account-read
+credentials and `provider_accounts_enabled` capability. It covers the same non-removed subscription registrations as the capacity join;
+API-key registrations are outside that set. It is a read-only
+snapshot with `groups`, `unverifiedRegistrationIds`, and `membershipComplete`.
+Each group contains an opaque `id`, `registrationIds`, and an `evidence` list
+containing `provider_verified`, `operator_verified`, or both. Registration IDs
+join the capacity cache's `accountId`; keep this join on the integration server.
+Do not forward these IDs or internal provider identities to a browser.
+
+Unresolved registrations receive no group ID. Do not display a total account
+count while `membershipComplete` is false. Labels, quota values, plans, and reset
+times do not establish identity. Existing retained identity keys are not migrated
+into verified evidence. A successful fresh provider identity observation is
+required and it must distinguish a provider account across users and workspaces.
+The established Codex helper currently supplies only a workspace-scoped key;
+that does not identify a user within the workspace, so it remains unresolved.
+Claude and Antigravity likewise do not supply account-scoped evidence. Current
+adapters therefore require explicit operator verification for this projection.
+The legacy sign-in key remains in use by existing sign-in checks, but is never
+upgraded into positive account membership. A future account-scoped observation
+must establish the user/account and workspace together through a supported
+provider path; this change adds no credential reader.
+
+The existing Codex capacity probe already calls `account/read` in its managed
+login home. In the inspected 0.179/0.180 protocol, `userId` is optional and
+`workspaceRouting` is optional and experimental. The probe's current initialize
+request does not opt into experimental capability, and the separate adapter
+renewal path discards the account response. A supported normal response carrying
+both stable identities for the same current login has not been established.
+The presence of those protocol fields is not automatic verification support;
+this implementation does not combine a partial response with a retained legacy
+key or a separate login observation. Explicit operator confirmation remains the
+available path for unresolved registrations. Membership is independent of temporary availability: a rejected or expired
+login retains established membership while it is still the same committed login.
+Evidence is tied to the committed login: replacements and removals performed
+through Tightbeam invalidate membership. Tightbeam does not observe sign-ins or
+credential replacements performed outside its managed lifecycle. Such changes
+do not advance the stored login timestamp or automatically invalidate operator
+membership; the operator must withdraw the old confirmation or explicitly
+re-confirm the current login. This applies to both null-baseline discovered
+logins and logins previously signed in through Tightbeam.
+
+Read membership and capacity on initial connection, subscription readiness,
+reconnect, and reload-required. Re-read membership with capacity refreshes after
+`capacity.changed`. That event does not cover every membership change: integrations
+must also offer an independent membership readback, for example a refresh action
+that fetches both snapshots, including after an operator confirmation or withdrawal.
+Select the newest valid capacity sample in each verified group and keep that
+sample's windows and resets together. A later rejected sample does not replace it.
+
+### Operator confirmation
+
+`POST /api/accounts/verification` is separate from the consumer read. It accepts
+existing admin device authentication or organization CLI authentication (optionally
+with the existing `asUser` query). Session credentials and non-admin users cannot
+make human verification claims. This route does not inspect credentials.
+
+To confirm membership send `action: "confirm"`, `confirmation: "same_account"`,
+and `members`, a list of objects containing `registrationId` and the expected
+`signedInAt` from the authorized accounts read. A discovered working default
+login can have a null `signedInAt`: echo that explicit null to bind the operator
+assertion to that registered login until a managed replacement/publication.
+Replacement pending withdraws its assertions even if replacement later fails. Confirm a separate account using
+`confirmation: "standalone"` and exactly one member. The operator must verify
+these are the current logins before sending the request. A changed or unavailable
+login returns HTTP 409. Success returns an opaque `attestationId`.
+
+A new confirmation supersedes every prior assertion touching any supplied member,
+including all members of those older assertions. Correct a mistaken group by
+confirming the intended membership again; explicitly confirm any resulting
+standalone account separately. Withdraw a confirmation with `action: "withdraw"`
+and its `attestationId`. Assertions durably record the resolved admin principal and time. With an
+organization credential and no `asUser`, that is the gateway's default read
+principal (its first admin, or `org`), which does not identify the human who
+verified the membership. An admin device or an explicit admin `asUser` selects
+the attributed user under the existing authority.
+Conflicting provider identities or different providers cannot be merged.
+A standalone assertion is an explicit separation claim: it cannot be confirmed
+for a registration with a known provider alias, and it stops contributing
+operator evidence if a later provider observation establishes an alias. Later
+conflicting provider evidence invalidates the whole affected operator assertion.
+Read back the snapshot after every change. No real operator membership is enrolled
+automatically, and source support does not establish installed readiness.
+
+### CLI integration and membership invalidations
+
+The supported integration commands use the same credential discovery and default
+read principal as existing account/capacity reads. From the integration server's
+clean working directory, using its existing gateway credential:
+
+```sh
+tightbeam accounts verified-groups --json --as-process capacity-integration
+tightbeam capacity watch --json --include-membership-changes --as-process capacity-integration
+```
+
+The process name is synthetic; use the integration's existing process name.
+`--as-process` does not select another user or grant new authority. The first
+command emits exactly the verified-groups snapshot described above. The operator
+POST is a separate human verification workflow and is not used by these reads.
+
+The optional watch flag subscribes to both `capacity.changed` and
+`accounts.verified_groups.changed` using the existing administrator-authenticated
+Firehose connection. The membership notice is a source invalidation with empty
+refs and no identity payload. It is queued on the committing transaction and
+published only after commit when the membership projection changes: registration
+addition/removal, login replacement or fresh evidence, or operator confirmation,
+correction or withdrawal. Unchanged projections produce no notice.
+
+After subscription readiness and on either class, the watcher emits a complete
+capacity snapshot as one NDJSON line, with additive bound-sample revision data.
+The opt-in uses `refresh=cache&verifiedAllowance=true` to suppress samples without
+matching verified allowance proof; default watch uses `refresh=cache`.
+The integration re-reads verified groups after each line, including lines whose
+usage values are unchanged. Reconnect, a sequence gap, or `reload_required`
+resubscribes first and then emits a fresh cache snapshot. Membership-enabled
+subscriptions are global, including when an account read filter is specified;
+any invalidation refreshes that requested cache. The unfiltered bulk command
+above is the integration's normal path. Without the flag, watch keeps its
+existing capacity-only subscription, filtering, output and behavior.
+
+### Allowance revisions and native cache selection
+
+The verified-groups response adds `allowanceRevisions`, an object keyed by
+verified registration ID with an opaque binding revision. A verified capacity
+sample adds `allowanceRevision`. Compare these for equality before joining a
+sample to current membership, including a frame emitted before a subsequent
+membership read. Missing or unequal revisions make that sample unavailable.
+Revisions stay stable for an unchanged binding, rotate on a binding switch,
+and rotate again when switching back. They identify neither a provider nor a
+plan and are not group IDs. Keep both fields on the integration server.
+
+The opt-in membership watcher reads the native cache projection using
+`refresh=cache&verifiedAllowance=true`. This returns null samples and no retained
+summary values when the sample lacks the current verified binding revision.
+Ordinary read/watch projection remains available without that selector.
+Adding, changing or removing verified membership alone preserves ordinary
+observations, history and routing selection windows. Binding changes rotate
+the revision and clear only the retained native sample and native derived
+values in the same transaction, before publishing the membership event.
+Existing separate ordinary login lifecycle and capacity behavior still apply.
+Collection captures the binding before reading and rejects obsolete in-flight
+results. A failed current reading cannot revive a previous allowance's sample;
+a failure within an unchanged allowance retains its last valid sample.
+
+This is correlation infrastructure, not proof of a provider allowance. No new
+provider claims, operator enrollment or automatic allowance coverage is added.
+Legacy/unbound samples are not promoted into native eligible samples. The app
+must apply revision equality on readiness, membership-only updates, reconnect,
+sequence gaps and reload readback before its existing newest-valid selection.
+
+Native eligibility additionally requires explicit internal allowance-scoped
+observation evidence matching the captured binding. Membership or a successful
+context-only capacity read alone does not provide this evidence. Current provider
+adapters supply no such allowance proof. The binding row retains its last proven
+native sample separately: unverified successful ordinary reads remain available
+on the ordinary projection but cannot overwrite this retained native sample.
+Failures also retain it while the binding is unchanged. No operator action or
+legacy sample silently becomes allowance-scoped reading evidence.
