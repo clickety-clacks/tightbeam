@@ -126,6 +126,31 @@
       },
       "exactlyOne": [["all", "messageId", "handle"]]
     },
+    "run-witness": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "argv": {"type": "array", "flag": "argv", "required": true},
+        "cwd": {"type": "string", "flag": "cwd", "required": true},
+        "rendezvous": {"type": "string", "flag": "rendezvous", "required": true},
+        "idempotencyKey": {"type": "string", "flag": "key", "required": true},
+        "assignmentId": {"type": "string", "flag": "assignment"},
+        "stepId": {"type": "string", "flag": "step"}
+      }
+    },
+    "run-witness-receipt": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "executionId": {"type": "string", "flag": "execution", "required": true}
+      }
+    },
     "steer": {
       "surface": "cli",
       "callers": ["session", "organization"],

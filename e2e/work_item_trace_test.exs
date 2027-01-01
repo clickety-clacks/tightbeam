@@ -10,6 +10,11 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   # key, `attest --assignment`, `artifact-get`, an unknown artifact kind, and
   # the effect kinds listed in assign/dispatch help, each read as the owner,
   # an agent, a process and a second person who cannot see the owner's work.
+  #
+  # An agent records what a command did with `run --witness`: the receipt's
+  # argv digest, directory, exit code and per-stream byte counts and SHA-256,
+  # session-only or bound to an assignment and plan step, read back within its
+  # scope, and a retried key that returns the execution without running again.
   use Tightbeam.E2E.Case, area: "work-item-trace", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.{SimClient, Substrate}
@@ -140,6 +145,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     check_restricted_review(ctx, other, as_other)
     check_artifact_digest(ctx, user, lead, worker, other, as_other)
     check_plan(ctx, user, lead, worker, item, first, other)
+    check_witnessed_commands(ctx, user, as_other, lead)
     # Last: it seeds rows that share the item's and assignment's short ids.
     check_unknown_and_ambiguous_ids(ctx, user, item, first)
 
@@ -1582,6 +1588,281 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   end
 
   defp by_id(%{"decisionRequests" => requests}), do: Map.new(requests, &{&1["id"], &1})
+
+  # `run --witness` through the packaged CLI and the installed supervisor. A
+  # synthetic command writes known, different bytes to stdout and stderr,
+  # appends one line per launch to a file in its directory, and exits 7. Its
+  # argv carries an empty argument. Every evidence check reads the structured
+  # receipt (`run --witness --receipt`), computed independently here: the
+  # tightbeam-argv-v1 digest, the kernel's directory, the exit code and each
+  # stream's exact byte count and SHA-256. The first run belongs to the session
+  # alone and only that session can read it. A later run is bound explicitly
+  # to an assignment the runner holds and a step on its work item's plan, and
+  # is readable through that assignment's existing visibility; a run with no
+  # --assignment takes the one assignment the runner holds. The same key with
+  # the same command returns the existing execution without launching again,
+  # also after the opener finishes the assignment those runs were bound to. A
+  # different command under a key, an unknown step and another session's
+  # assignment are refused before anything launches.
+  defp check_witnessed_commands(ctx, user, as_other, lead) do
+    runner = spawn!(ctx, "command runner", user)
+    runner_dir = session_dir(ctx, runner)
+    lead_dir = session_dir(ctx, lead)
+    stranger_dir = session_dir(ctx, spawn!(ctx, "their reader", as_other))
+
+    out = "witnessed stdout\n"
+    err = "witness err"
+
+    script =
+      ~s(printf 'launch\\n' >> launches; printf '#{String.trim_trailing(out)}\\n'; ) <>
+        ~s(printf '#{err}' >&2; exit 7)
+
+    argv = ["/bin/sh", "-c", script, "witness-probe", ""]
+    launches = fn -> File.read(Path.join(runner_dir, "launches")) end
+    {real_dir, 0} = System.cmd("pwd", ["-P"], cd: runner_dir)
+    real_dir = String.trim_trailing(real_dir, "\n")
+
+    expected_argv = %{
+      "encoding" => "tightbeam-argv-v1",
+      "count" => length(argv),
+      "sha256" => argv_digest(argv)
+    }
+
+    expected_streams = %{
+      "stdout" => %{"state" => "complete", "bytes" => byte_size(out), "sha256" => sha256(out)},
+      "stderr" => %{"state" => "complete", "bytes" => byte_size(err), "sha256" => sha256(err)}
+    }
+
+    # Session-only: the runner holds no assignment, so nothing supplies one.
+    run = ["run", "--witness", "--key", "e2e-session-only", "--"] ++ argv
+    {code, stdout, stderr} = witness_run(ctx, runner_dir, run)
+    assert code == 7, "run --witness exited #{code}: #{stderr}"
+    assert stdout == out
+    assert String.contains?(stderr, err), stderr
+    [_, solo] = Regex.run(~r/witnessed execution (\S+); read it with/, stderr)
+    assert launches.() == {:ok, "launch\n"}
+
+    receipt = finished_receipt(ctx, runner_dir, solo)
+
+    assert %{
+             "schemaVersion" => 1,
+             "executionId" => ^solo,
+             "holderSessionKey" => ^runner,
+             "assignmentId" => nil,
+             "stepId" => nil,
+             "state" => "finished",
+             "reason" => nil
+           } = receipt
+
+    measured = receipt["measured"]
+    assert receipt["request"]["argv"] == expected_argv
+    assert measured["argv"] == expected_argv
+    assert receipt["request"]["cwd"] == real_dir
+    assert measured["cwd"] == real_dir
+    assert %{"kind" => "local", "host" => host} = receipt["request"]["placement"]
+    assert is_binary(host) and host != ""
+    assert receipt["request"]["channel"] == "gateway-launch"
+    assert %{"exitCode" => 7, "signal" => nil, "environment" => "caller"} = measured
+    assert is_integer(measured["osPid"]) and measured["osPid"] > 0
+    assert measured["streams"] == expected_streams
+    assert is_integer(receipt["startedAt"]) and receipt["finishedAt"] >= receipt["startedAt"]
+
+    # Neither the arguments nor the output are in the receipt.
+    refute JSON.encode!(receipt) =~ "witnessed stdout"
+    refute JSON.encode!(receipt) =~ "witness-probe"
+
+    # Scoped lookup: a session-only receipt is the runner's alone.
+    for dir <- [lead_dir, stranger_dir] do
+      assert refused!(ctx, dir, ["run", "--witness", "--receipt", solo]) =~
+               "no visible witnessed execution"
+    end
+
+    # Same key, same command: the existing execution and its status come back
+    # and nothing launches again.
+    {code, stdout, stderr} = witness_run(ctx, runner_dir, run)
+    assert {code, stdout} == {7, ""}, stderr
+    assert stderr =~ "execution #{solo} already exists for this key"
+    assert stderr =~ "it was not run again"
+    assert launches.() == {:ok, "launch\n"}
+    assert receipt(ctx, runner_dir, solo) == receipt
+
+    # Same key, different command: refused, nothing launches.
+    conflict = ["run", "--witness", "--key", "e2e-session-only", "--", "/bin/sh", "-c", script]
+    {code, stdout, _stderr} = witness_run(ctx, runner_dir, conflict)
+    assert {code, stdout} == {125, ""}
+    assert launches.() == {:ok, "launch\n"}
+
+    # Explicit assignment and step binding.
+    item = cli!(ctx, ctx.sandbox.dir, ["work-item-create", "--title", "Witnessed run"] ++ user)
+    item = id_of(item)
+    assign = ["assign", "--subject", "Measure", "--session", runner, "--work-item", item]
+    assignment = cli!(ctx, lead_dir, assign)["id"]
+    steps = [%{"id" => "measure", "title" => "Measure the probe", "status" => "pending"}]
+    cli!(ctx, runner_dir, ["work-item-plan", item, "--plan", JSON.encode!(%{"steps" => steps})])
+
+    # A step that is not on the plan, and an assignment the runner does not
+    # hold, refuse before launch.
+    for {binding, key} <- [
+          {["--assignment", assignment, "--step", "absent"], "e2e-absent-step"},
+          {["--assignment", other_assignment(ctx, lead, user)], "e2e-not-holder"}
+        ] do
+      bad = ["run", "--witness", "--key", key] ++ binding ++ ["--"] ++ argv
+      {code, stdout, _stderr} = witness_run(ctx, runner_dir, bad)
+      assert {code, stdout} == {125, ""}
+      assert launches.() == {:ok, "launch\n"}
+    end
+
+    bound =
+      ["run", "--witness", "--key", "e2e-bound", "--assignment", assignment] ++
+        ["--step", "measure", "--"] ++ argv
+
+    {code, stdout, stderr} = witness_run(ctx, runner_dir, bound)
+    assert {code, stdout} == {7, out}, stderr
+    [_, tied] = Regex.run(~r/witnessed execution (\S+); read it with/, stderr)
+    assert tied != solo
+    assert launches.() == {:ok, "launch\nlaunch\n"}
+
+    tied_receipt = finished_receipt(ctx, runner_dir, tied)
+
+    assert %{
+             "executionId" => ^tied,
+             "holderSessionKey" => ^runner,
+             "assignmentId" => ^assignment,
+             "stepId" => "measure",
+             "state" => "finished"
+           } = tied_receipt
+
+    assert tied_receipt["request"]["argv"] == expected_argv
+    assert tied_receipt["measured"]["argv"] == expected_argv
+    assert tied_receipt["measured"]["exitCode"] == 7
+    assert tied_receipt["measured"]["streams"] == expected_streams
+    assert tied_receipt["request"]["requestSha256"] != receipt["request"]["requestSha256"]
+
+    # Assigned: the receipt follows the assignment's existing visibility, which
+    # lets sessions read assignments, so the two sessions refused the
+    # session-only receipt above both read this one, exactly as recorded.
+    assert receipt(ctx, lead_dir, tied) == tied_receipt
+    assert receipt(ctx, stranger_dir, tied) == tied_receipt
+
+    # Reusing the bound key returns that execution, still without a launch.
+    {code, stdout, stderr} = witness_run(ctx, runner_dir, bound)
+    assert {code, stdout} == {7, ""}, stderr
+    assert stderr =~ "execution #{tied} already exists for this key"
+    assert launches.() == {:ok, "launch\nlaunch\n"}
+
+    # With no --assignment, the one open assignment the runner holds supplies
+    # accounting.
+    implicit = ["run", "--witness", "--key", "e2e-implicit", "--"] ++ argv
+    {code, stdout, stderr} = witness_run(ctx, runner_dir, implicit)
+    assert {code, stdout} == {7, out}, stderr
+    [_, held] = Regex.run(~r/witnessed execution (\S+); read it with/, stderr)
+    three = "launch\nlaunch\nlaunch\n"
+    assert launches.() == {:ok, three}
+    held_receipt = finished_receipt(ctx, runner_dir, held)
+    assert %{"assignmentId" => ^assignment, "stepId" => nil} = held_receipt
+    assert held_receipt["measured"]["streams"] == expected_streams
+
+    # The accounting changes: the opener finishes the assignment the runs were
+    # bound to. Repeating each original request unchanged under its key still
+    # returns its one execution, as recorded, and runs nothing.
+    cli!(ctx, lead_dir, ["revoke-assignment", assignment, "--reason", "Measured"])
+    refute cli!(ctx, lead_dir, ["assignment-get", assignment])["state"] == "open"
+    recorded = Enum.sort([solo, tied, held])
+    assert executions(ctx, runner) == recorded
+
+    for {request, execution, before} <- [
+          {bound, tied, tied_receipt},
+          {implicit, held, held_receipt}
+        ] do
+      {code, stdout, stderr} = witness_run(ctx, runner_dir, request)
+      assert {code, stdout} == {7, ""}, stderr
+      assert stderr =~ "execution #{execution} already exists for this key"
+      assert stderr =~ "it was not run again"
+      assert receipt(ctx, runner_dir, execution) == before
+    end
+
+    assert launches.() == {:ok, three}
+    assert executions(ctx, runner) == recorded
+
+    # A changed input under either key is still a conflict and runs nothing.
+    for key <- ["e2e-bound", "e2e-implicit"] do
+      changed = ["run", "--witness", "--key", key, "--", "/bin/sh", "-c", script]
+      {code, stdout, _stderr} = witness_run(ctx, runner_dir, changed)
+      assert {code, stdout} == {125, ""}
+    end
+
+    assert launches.() == {:ok, three}
+    assert executions(ctx, runner) == recorded
+  end
+
+  # The runner's witnessed executions, one row per admitted key.
+  defp executions(ctx, runner) do
+    sql =
+      "SELECT executionId FROM command_executions " <>
+        "WHERE holderSessionKey='#{runner}' AND witnessRequest IS NOT NULL"
+
+    ctx.base_dir |> Substrate.query(sql) |> Enum.map(& &1["executionId"]) |> Enum.sort()
+  end
+
+  # An open assignment held by the lead, not the runner.
+  defp other_assignment(ctx, lead, user) do
+    assign = ["assign", "--subject", "Not the runner's", "--session", lead]
+    cli!(ctx, ctx.sandbox.dir, assign ++ user)["id"]
+  end
+
+  defp receipt(ctx, dir, execution),
+    do: cli!(ctx, dir, ["run", "--witness", "--receipt", execution])
+
+  # A stream still open at exit completes later on the same row; wait for both.
+  defp finished_receipt(ctx, dir, execution, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 10_000
+    receipt = receipt(ctx, dir, execution)
+    streams = get_in(receipt, ["measured", "streams"]) || %{}
+    done? = Enum.all?(~w(stdout stderr), &(get_in(streams, [&1, "state"]) == "complete"))
+
+    cond do
+      receipt["state"] == "finished" and done? ->
+        receipt
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("execution #{execution} never finished with complete streams: #{inspect(receipt)}")
+
+      true ->
+        Process.sleep(100)
+        finished_receipt(ctx, dir, execution, deadline)
+    end
+  end
+
+  # The packaged CLI with stdout and stderr kept apart: the command's stdout
+  # passes through on stdout; its stderr and the CLI's notes share stderr.
+  defp witness_run(ctx, dir, args) do
+    err_path = Path.join(ctx.sandbox.tmp, "witness-#{System.unique_integer([:positive])}.err")
+
+    {stdout, code} =
+      System.cmd(
+        "/bin/sh",
+        ["-c", ~s(exec "$@" 2>"$TB_E2E_STDERR"), "sh", Path.join(ctx.base_dir, "bin/tightbeam")] ++
+          args,
+        cd: dir,
+        env: [
+          {"HOME", ctx.sandbox.home},
+          {"TMPDIR", ctx.sandbox.tmp},
+          {"TIGHTBEAM_BASE_DIR", ctx.base_dir},
+          {"TB_E2E_STDERR", err_path}
+        ]
+      )
+
+    {code, stdout, File.read!(err_path)}
+  end
+
+  # tightbeam-argv-v1: the encoding name, a NUL, the argument count, then each
+  # argument's length and bytes, counts as unsigned big-endian 64-bit.
+  defp argv_digest(argv) do
+    framed = for arg <- argv, into: <<>>, do: <<byte_size(arg)::unsigned-big-64, arg::binary>>
+    sha256(<<"tightbeam-argv-v1", 0, length(argv)::unsigned-big-64, framed::binary>>)
+  end
+
+  defp sha256(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
 
   defp spawn!(ctx, name, caller) do
     spawned =

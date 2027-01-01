@@ -115,6 +115,8 @@
   "session-reparent": ["session-reparent", "--session", "agent:fixture", "--parent", "agent:parent", "--key", "fixture"],
   "settle-turn": ["settle-turn", "--session", "agent:fixture", "--seq", "1", "--outcome", "cancel", "--reason", "fixture", "--key", "fixture"],
   "spawn": ["spawn", "--display", "fixture"],
+  "run-witness": ["run-witness", "--argv", "[\"dHJ1ZQ==\"]", "--cwd", "/fixture", "--rendezvous", "/fixture/s", "--key", "fixture"],
+  "run-witness-receipt": ["run-witness-receipt", "--execution", "fixture"],
   "steer": ["steer", "--session", "agent:fixture", "--turn", "1", "--text", "fixture"],
   "subtree-guidance-set": ["subtree-guidance", "set", "fixture", "--archetype", "fixture", "--file", "Cargo.toml"],
   "subtree-guidance-show": ["subtree-guidance", "show"],
