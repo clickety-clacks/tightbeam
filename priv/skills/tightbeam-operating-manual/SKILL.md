@@ -248,7 +248,9 @@ For a server integration with an existing gateway credential, read
 `tightbeam accounts verified-groups --json --as-process capacity-integration`.
 The process name here is synthetic: keep the integration's existing process name.
 It uses existing credential discovery and the default read principal without a
-new grant. Opt into membership-only updates with
+new grant. The watcher requires the integration's existing administrator
+credential; `--as-process` does not grant that authority. Opt into membership-only
+updates with
 `tightbeam capacity watch --json --include-membership-changes --as-process capacity-integration`.
 After subscription readiness, either a capacity or verified-membership
 invalidation produces a complete cache-only capacity snapshot in the existing
