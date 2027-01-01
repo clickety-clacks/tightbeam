@@ -118,6 +118,19 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
          "The previous release recognizes the same tables and indexes and its idempotent creates leave them intact."}
     },
     %{
+      id: :command_execution_storage_v2,
+      domain: :command_execution_storage,
+      domain_reason:
+        "A rebuild of the independently registered command execution table that relaxes assignmentId to nullable and adds two nullable JSON columns.",
+      predecessor: :command_execution_storage_v1,
+      target: :command_execution_storage_v2,
+      phase: :command_execution_storage,
+      transformation: :install_v2,
+      previous_release:
+        {:starts,
+         "The previous release finds the same table and both indexes, selects named columns only and ignores the two new columns. It never writes a null assignmentId. Its file-receipt reconciler finds no receipt files at the absolute placeholder paths of a witnessed row, so it can report an unresolved witnessed row as prepared but never records a terminal result for it."}
+    },
+    %{
       id: :harness_process_storage_v1,
       domain: :harness_process_storage,
       domain_reason: "Process storage already exists independently of the global stamp.",

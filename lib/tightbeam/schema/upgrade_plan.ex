@@ -246,6 +246,13 @@ defmodule Tightbeam.Schema.UpgradePlan do
             [:compactor_model_rate_limit_source, :coordinator_operator],
             fn name -> List.wrap(stored_shape_step(snapshot, name, :current)) end
           ) ++
+          List.wrap(
+            stored_shape_step(
+              snapshot,
+              :command_execution_storage,
+              :command_execution_storage_v2
+            )
+          ) ++
           List.wrap(marker_step(snapshot, current, :wake_holder_activity_retired)) ++
           provider_accounts_step(snapshot.provider_accounts) ++
           List.wrap(stored_shape_step(snapshot, :work_item_close_reason, :current)) ++
@@ -315,6 +322,14 @@ defmodule Tightbeam.Schema.UpgradePlan do
   defp stored_shape_step(snapshot, :toplines_bootstrap, target) do
     if snapshot.stored_shapes.toplines_titles == :uninstalled do
       step(:toplines_bootstrap, {:stored_shape, :toplines_bootstrap}, :uninstalled, target)
+    end
+  end
+
+  defp stored_shape_step(snapshot, :command_execution_storage = name, target) do
+    # A database without the table gets v1 storage first, in the same phase,
+    # so the rebuild always starts from v1.
+    unless snapshot.stored_shapes.command_execution_storage == target do
+      step(name, {:stored_shape, name}, :command_execution_storage_v1, target)
     end
   end
 
