@@ -339,11 +339,17 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     refute third in [first, second]
     refute old_frame["allowanceRevision"] == third
     assert {:ok, _, _} = Collector.record(c.db, account.(), {:ok, sample.(40)}, 3000, 3001)
-    assert {200, %{"results" => [%{"sample" => current}]}} = native.()
+    assert {200, %{"results" => [%{"sample" => current, "summary" => native_summary}]}} = native.()
     # A context-only success updates ordinary reads without displacing native proof.
-    unverified = sample.(90) |> Map.delete(:allowance_evidence)
+    unverified = sample.(90)
+      |> Map.delete(:allowance_evidence)
+      |> Map.put(:plan, "synthetic-context-plan")
+      |> Map.put(:subscription, %{status: "lapsed", observed_at: 3051, period_end_at: 3051})
     assert {:ok, _, _} = Collector.record(c.db, account.(), {:ok, unverified}, 3050, 3051)
-    assert {200, %{"results" => [%{"sample" => still_valid}]}} = native.()
+    assert {200, %{"results" => [%{"sample" => still_valid, "summary" => still_summary, "error" => nil}]}} = native.()
+    assert still_summary["plan"] == native_summary["plan"]
+    assert still_summary["subscriptionStatus"] == "free"
+    assert still_summary["usageObservedAt"] == native_summary["usageObservedAt"]
     assert still_valid["windows"] == current["windows"]
     assert still_valid["allowanceRevision"] == third
     assert current["allowanceRevision"] == third
@@ -353,13 +359,24 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
              request(c, :get, "/api/capacity?refresh=cache", nil, "synthetic-auth")
 
     assert hd(ordinary["windows"])["usedPercent"] == 90
+    assert ordinary["plan"] == "synthetic-context-plan"
+    # Re-observing the same verified binding must not rotate or clear it.
+    change.(group_a)
+    assert AllowanceBindings.revision(c.db, id) == third
     assert {200, %{"allowanceRevisions" => stable}} = read(c)
     assert stable[id] == third
 
     assert {:ok, _, _} =
              Collector.record(c.db, account.(), {:error, %{code: "UPSTREAM_TIMEOUT"}}, 3100, 3101)
 
-    assert {200, %{"results" => [%{"sample" => retained}]}} = native.()
+    assert {200, %{"results" => [%{"sample" => retained, "summary" => retained_summary,
+      "status" => "stale", "error" => %{"code" => "UPSTREAM_TIMEOUT"}}]}} = native.()
+    # Latest registration read status is retained, but its unrelated ordinary
+    # plan, entitlement dates and usage cannot enter the proven native summary.
+    assert retained_summary["plan"] == "free"
+    assert retained_summary["subscriptionStatus"] == "free"
+    assert retained_summary["subscriptionPeriodEndAt"] == nil
+    assert retained_summary["usageObservedAt"] == native_summary["usageObservedAt"]
     assert retained["allowanceRevision"] == third
     assert retained["windows"] == current["windows"]
   end
@@ -406,8 +423,9 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     sign_in(c.db, id, "synthetic-first-binding")
     assert ordinary_state.() == before_binding
 
-    assert {200, %{"results" => [%{"sample" => ^ordinary}]}} =
+    assert {200, %{"results" => [%{"sample" => after_binding}]}} =
              request(c, :get, "/api/capacity?refresh=cache", nil, "synthetic-auth")
+    assert Map.delete(after_binding, "ageSeconds") == Map.delete(ordinary, "ageSeconds")
 
     assert {200, %{"results" => [%{"sample" => nil}]}} =
              request(
