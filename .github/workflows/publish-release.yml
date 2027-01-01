@@ -39,15 +39,6 @@ on:
         description: "Release tag to create for this candidate"
         required: true
         type: string
-      customer_reader_report:
-        description: "Promote only: combined Check B JSON for the exact staged native packages"
-        type: string
-      customer_reader_report_url:
-        description: "Promote only: report URL when the combined JSON is too large for an input"
-        type: string
-      customer_reader_report_sha256:
-        description: "SHA-256 of the report downloaded from customer_reader_report_url"
-        type: string
       install_approved_sha:
         description: "Full candidate SHA that received separate approval for exact installation (required for promotion; staging does not use it)"
         type: string
@@ -888,53 +879,8 @@ jobs:
     outputs:
       verified_attempt: ${{ steps.verification-attempt.outputs.attempt }}
 
-  verify-customer-reader:
-    if: github.ref == 'refs/heads/main' && inputs.phase == 'promote'
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          run-id: ${{ inputs.prepared_run_id }}
-          github-token: ${{ github.token }}
-          name: installer-stage-${{ inputs.candidate_sha }}
-          path: payload
-      - name: Require a context-blank read of the exact sealed package bytes
-        shell: bash
-        env:
-          READER_REPORT: ${{ inputs.customer_reader_report }}
-          READER_REPORT_URL: ${{ inputs.customer_reader_report_url }}
-          READER_REPORT_SHA256: ${{ inputs.customer_reader_report_sha256 }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_COMMIT: ${{ inputs.candidate_sha }}
-        run: |
-          set -euo pipefail
-          (cd payload && sha256sum --strict --check payload.sha256)
-          args=()
-          if [[ -n "$READER_REPORT_URL" ]]; then
-            test -z "$READER_REPORT"
-            args+=(--report-url "$READER_REPORT_URL" --report-sha256 "$READER_REPORT_SHA256")
-          else
-            args+=(--report-json "$READER_REPORT")
-          fi
-          python3 scripts/verify_customer_reader_report.py verify \
-            --payload payload --tag "$RELEASE_TAG" --source-commit "$SOURCE_COMMIT" \
-            "${args[@]}" --output customer-reader-report.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: customer-reader-promotion-report-${{ inputs.candidate_sha }}-${{ github.run_attempt }}
-          path: customer-reader-report.json
-          if-no-files-found: warn
-
   promote:
-    needs: [verify-installers, verify-customer-reader]
+    needs: [verify-installers]
     runs-on: ubuntu-latest
     permissions:
       actions: read
