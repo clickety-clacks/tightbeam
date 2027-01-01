@@ -230,6 +230,12 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
       %{allowance_evidence: %{scope: :provider_allowance, group_id: group}, plan: "free", observed_at: 1000, diagnostics: [], subscription: %{},
       windows: [%{id: "primary", name: "Primary", scope: "account", model: nil,
         used_percent: used, resets_at: 9999999, window_seconds: 300}]} end
+    # Even a current binding cannot turn a context-only success into native proof.
+    assert {:ok, _, _} = Collector.record(c.db, account.(),
+      {:ok, sample.(10) |> Map.delete(:allowance_evidence)}, 500, 501)
+    assert {200, %{"results" => [%{"sample" => nil}]}} = request(c, :get,
+      "/api/capacity?refresh=cache&verifiedAllowance=true", nil, "synthetic-auth")
+    old_observation = sample.(99)
     old = account.()
     assert {:ok, _, _} = Collector.record(c.db, old, {:ok, sample.(25)}, 1000, 1001)
     assert {200, %{"allowanceRevisions" => revisions}} = read(c)
@@ -249,7 +255,7 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     refute second == first
     assert {200, %{"results" => [%{"sample" => nil, "summary" => summary}]}} = native.()
     assert summary["plan"] == nil
-    assert :superseded = Collector.record(c.db, old, {:ok, sample.(99)}, 2000, 2001)
+    assert :superseded = Collector.record(c.db, old, {:ok, old_observation}, 2000, 2001)
     assert :superseded = Collector.record(c.db, old, {:error, %{code: "UPSTREAM_TIMEOUT"}}, 2002, 2003)
     assert {:ok, _, _} = Collector.record(c.db, account.(), {:error, %{code: "UPSTREAM_TIMEOUT"}}, 2100, 2101)
     assert {200, %{"results" => [%{"sample" => nil}]}} = native.()
