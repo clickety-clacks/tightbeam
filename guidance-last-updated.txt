@@ -84,3 +84,5 @@
 # 2027-01-01: Documented verified account membership, operator confirmation and reconnect readback.
 
 # 2027-01-01: Documented server-side allowance revisions and native cache/watch sample eligibility.
+
+# 2027-01-01: Documented typed shutdown and Claude SDK EOF unknown outcomes in harness support.

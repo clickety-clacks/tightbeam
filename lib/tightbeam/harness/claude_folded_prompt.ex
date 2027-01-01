@@ -67,7 +67,21 @@ defmodule Tightbeam.Harness.ClaudeFoldedPrompt do
   @refusal_anchor ~S'content: { type: "text", text: lastRefusalExplanation },'
   @refusal_chunk @refusal_anchor <> ~S' _meta: { "tightbeam.dev/providerRefusal": true },'
 
+  # Published 0.120.1 resolves a bare SDK EOF using scratch end_turn. Only
+  # a deferred result is authoritative here; never invent a completed result.
+  @eof_anchor "const inFlight = session.activeTurn;"
+  @eof ~S"""
+  const inFlight = session.activeTurn;
+  if (inFlight && !inFlight.settled && !session.cancelled &&
+      inFlight.deferredSettle === undefined) {
+      failActive(RequestError.internalError(
+          { errorKind: "tightbeam_interrupted_outcome_unknown" },
+          "Claude SDK stream ended before the active prompt returned a result; outcome unknown."));
+  }
+  """
+
   @replacements [
+    {@eof_anchor, String.trim_trailing(@eof)},
     {@refusal_anchor, @refusal_chunk},
     {@helper_anchor, @helper_anchor <> "\n" <> @helper},
     {@result_anchor, @result_anchor <> "\n" <> @result},

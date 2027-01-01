@@ -4951,7 +4951,9 @@ defmodule Tightbeam.Gateway do
              %{
                reason: reason,
                terminal:
-                 if(match?({:lifecycle_trace_failed_after_prompt, _, _}, raw_reason),
+                 if(
+                   match?({:lifecycle_trace_failed_after_prompt, _, _}, raw_reason) or
+                     match?({:interrupted_outcome_unknown, _}, raw_reason),
                    do: "failed_unknown",
                    else: "failed"
                  ),

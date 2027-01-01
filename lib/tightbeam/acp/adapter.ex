@@ -274,8 +274,19 @@ defmodule Tightbeam.Acp.Adapter do
   defp call(adapter, message, timeout) do
     GenServer.call(adapter, message, timeout)
   catch
-    :exit, reason -> {:error, {:adapter_unavailable, unavailable_reason(reason)}}
+    :exit, reason ->
+      if match?({:prompt, _, _, _}, message) and Tightbeam.Application.draining?() and
+           shutdown_exit?(reason) do
+        {:error, {:interrupted_outcome_unknown, :gateway_shutdown}}
+      else
+        {:error, {:adapter_unavailable, unavailable_reason(reason)}}
+      end
   end
+
+  defp shutdown_exit?({reason, {GenServer, :call, _args}}), do: shutdown_exit?(reason)
+  defp shutdown_exit?(:shutdown), do: true
+  defp shutdown_exit?({:shutdown, _reason}), do: true
+  defp shutdown_exit?(_reason), do: false
 
   # `:noproc` stays an ATOM: it means the adapter was ALREADY dead when the call
   # went out, so this call carries no reason of its own and the caller should
@@ -1646,7 +1657,8 @@ defmodule Tightbeam.Acp.Adapter do
   @impl true
   def handle_cast(:close, state) do
     if state.conn, do: Conn.close(state.conn)
-    {:stop, :normal, state}
+    reason = if Tightbeam.Application.draining?(), do: :shutdown, else: :normal
+    {:stop, reason, state}
   end
 
   def handle_cast(:resend_running_models, state) do
@@ -2068,7 +2080,12 @@ defmodule Tightbeam.Acp.Adapter do
           reply = %{stop_reason: stop_reason, text: text, messages: messages}
           prompt_meta = Map.put(reply, :non_text_work?, state.prompts[sid][:non_text_work] == true)
 
-          case prompt_result_error(state.harness, prompt_meta) do
+          error =
+            if stop_reason == "cancelled" and Tightbeam.Application.draining?(),
+              do: {:error, {:interrupted_outcome_unknown, :shutdown_cancelled}},
+              else: prompt_result_error(state.harness, prompt_meta)
+
+          case error do
             {:error, reason} ->
               {:error, reason}
 
