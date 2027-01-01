@@ -124,8 +124,10 @@ defmodule Tightbeam.E2E.AccountRestartTest do
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
     assert_received {:stopped, stopped}
     assert [%{"seq" => seq, "status" => "failed_unknown", "cause" => cause}] = stopped
+
     assert cause == "turn:#{seq}",
            failure(ctx, "the stop did not end the turn: #{inspect(stopped)}")
+
     assert Substrate.query(ctx.base_dir, ended) == stopped
 
     asks =
