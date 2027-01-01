@@ -257,6 +257,16 @@ invalidation produces a complete cache-only capacity snapshot in the existing
 NDJSON shape. Reconnect, a sequence gap or reload-required resubscribes and emits
 a new cache snapshot. Re-read groups after every snapshot. Default watch behavior
 is unchanged; the separate operator POST is never part of this read workflow.
+The opt-in reads `refresh=cache&verifiedAllowance=true` internally. It suppresses
+samples and usage-bearing summaries without proven current-allowance evidence.
+Compare each native sample's `allowanceRevision` with the registration's entry in
+verified-groups `allowanceRevisions` before joining, including after reconnect.
+A membership change rotates that revision and clears only native retained state
+before notification; it preserves ordinary observations, history and routing
+windows. Ordinary login lifecycle and capacity behavior still apply separately.
+Unscoped successes and errors cannot overwrite a same-binding valid native sample.
+Current adapters supply no allowance-scoped reading proof; these surfaces alone
+do not establish automatic membership or native readiness.
 
 Membership invalidation observes Tightbeam-managed login changes. Sign-ins or
 credential replacements performed outside Tightbeam do not advance its recorded
