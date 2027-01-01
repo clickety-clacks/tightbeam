@@ -39,6 +39,8 @@ paths = [
   "lib/tightbeam/spinup.ex",
   "lib/tightbeam/spinup/**",
   "lib/tightbeam/turn_*.ex",
+  "lib/tightbeam/tool_activity.ex",
+  "lib/tightbeam/tool_calls.ex",
   "lib/tightbeam/session_lane.ex",
   "lib/tightbeam/credentials.ex",
   "lib/tightbeam/homes.ex",
@@ -70,8 +72,10 @@ paths = [
 
 [area.account-recovery-model]
 paths = [
+  "lib/tightbeam/harness_health/fence_probe.ex",
   "lib/tightbeam/harness/recovery_probe.ex",
   "e2e/account_recovery_model_test.exs",
+  "e2e/support/fence_probe_fixture.exs",
 ]
 
 [area.keychain-free-recovery]
@@ -287,6 +291,7 @@ paths = [
 paths = [
   "lib/tightbeam/harness/opencode.ex",
   "lib/tightbeam/harness/opencode/**",
+  "lib/tightbeam/tool_activity.ex",
   "lib/tightbeam/harness/recovery_probe.ex",
   "lib/tightbeam/harness_process.ex",
   "lib/tightbeam/model_catalog.ex",
@@ -337,13 +342,15 @@ paths = [
 # A work item's history through the packaged CLI, including the decision
 # requests filed on it and their concise asks, with the short ids, session key
 # forms, attest --assignment and artifact-get agents commonly type, and a plan
-# step's fixed review with its scoped witness history, and `run --witness`
+# step's fixed review and file digest with scoped history, a hand-confirmed
+# approval withdrawn by another reviewer of the same build, and `run --witness`
 # command receipts with their working-tree observations
 # (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/job_trace.ex",
   "lib/tightbeam/escalation.ex",
   "lib/tightbeam/artifacts.ex",
+  "lib/tightbeam/artifact_content.ex",
   "e2e/work_item_trace_test.exs",
   "lib/tightbeam/work_item_plans.ex",
   "lib/tightbeam/work_item_plans/**",
@@ -380,6 +387,19 @@ paths = [
   "cli/src/update_watch.rs",
   "priv/sentinels/**",
   "e2e/update_sentinel_test.exs",
+]
+
+[area.sentinel-evidence]
+# A supervised watcher's typed witness observation, its replay and refusals,
+# beside ordinary name-only sentinel posts, and the shipped GitHub and build
+# watchers' typed readings (e2e/sentinel_witness_test.exs).
+paths = [
+  "lib/tightbeam/sentinel_evidence.ex",
+  "lib/tightbeam/sentinel_launches.ex",
+  "priv/kungfu/uncle-enzo/manifest.toml",
+  "priv/kungfu/uncle-enzo/sentinels/github-watch",
+  "priv/kungfu/uncle-enzo/sentinels/build-watch",
+  "e2e/sentinel_witness_test.exs",
 ]
 
 [area.workdir-other-disk]

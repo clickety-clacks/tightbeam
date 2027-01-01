@@ -2,7 +2,7 @@ defmodule Tightbeam.WorkItemPlans do
   @moduledoc "Optional, ordered work plans and independently resolved confirmation sources."
   alias Tightbeam.{DB, WorkItems}
   alias Tightbeam.DB.Txn
-  alias Tightbeam.WorkItemPlans.{FixedReview, History, Witness}
+  alias Tightbeam.WorkItemPlans.{ArtifactDigest, FixedReview, History, Witness}
 
   @ddl """
   CREATE TABLE work_item_plans (
@@ -74,15 +74,14 @@ defmodule Tightbeam.WorkItemPlans do
     History.record_in_txn(txn, id, previous, document)
   end
 
-  # The work item is already indexed by the linked producer. Resolve only
-  # declarations naming the changed producers and preserve all edit metadata.
-  def refresh_in_txn(txn, id, producers, version) do
+  # Resolve only declarations using the changed source and preserve all edit metadata.
+  def refresh_in_txn(txn, id, source, version) do
     previous = load(txn, id)
 
     if previous do
       document =
         Map.update!(previous, "steps", fn steps ->
-          Enum.map(steps, &refresh_step(txn, id, &1, producers))
+          Enum.map(steps, &refresh_step(txn, id, &1, source))
         end)
 
       if document != previous do
@@ -93,15 +92,24 @@ defmodule Tightbeam.WorkItemPlans do
     end
   end
 
-  defp refresh_step(txn, id, %{"witness" => witness} = step, producers) do
+  defp refresh_step(txn, id, %{"witness" => witness} = step, source) do
     results = Map.new(witness["results"], &{&1["id"], &1})
 
     refreshed =
       Witness.reconcile(witness, entries(witness), fn entry ->
-        if entry["subject"]["producerAssignment"] in producers do
-          resolve_review(txn, id, entry, step["claimActors"])
-        else
-          results[entry["id"]]
+        previous = results[entry["id"]]
+
+        case {entry["kind"], source} do
+          {"artifact.digest", {:artifacts, readings}} ->
+            ArtifactDigest.resolve(entry, previous, readings[entry["subject"]["artifactId"]])
+
+          {"review.verdict", producers} when is_list(producers) ->
+            if entry["subject"]["producerAssignment"] in producers,
+              do: resolve_review(txn, id, entry, step["claimActors"]),
+              else: previous
+
+          _ ->
+            previous
         end
       end)
 
@@ -270,12 +278,16 @@ defmodule Tightbeam.WorkItemPlans do
 
       with {:ok, declarations} <- declarations(txn, item_id, old, input),
            {:ok, refs} <- manual_refs(txn, item_id, retained, input, actors, since, declarations) do
+        prior = Map.new(old["witness"]["results"] || [], &{&1["id"], &1})
+
         witness =
-          Witness.reconcile(
-            old["witness"],
-            declarations,
-            &resolve_review(txn, item_id, &1, actors)
-          )
+          Witness.reconcile(old["witness"], declarations, fn
+            %{"kind" => "artifact.digest"} = entry ->
+              ArtifactDigest.resolve(entry, prior[entry["id"]], nil)
+
+            entry ->
+              resolve_review(txn, item_id, entry, actors)
+          end)
 
         candidate =
           Map.merge(Map.take(input, ~w(id title sessionKeys assignmentIds)), %{
@@ -304,16 +316,18 @@ defmodule Tightbeam.WorkItemPlans do
   end
 
   defp declarations(txn, id, _old, %{"expects" => values}) do
-    with {:ok, entries} <- FixedReview.normalize(values),
+    with {:ok, entries} <- Witness.normalize(values),
          true <-
            Enum.all?(entries, fn entry ->
              producer = entry["subject"]["producerAssignment"]
-             Tightbeam.Assignments.resolved_work_item_id_in_txn(txn, producer) == id
+
+             Tightbeam.Assignments.resolved_work_item_id_in_txn(txn, producer) == id and
+               (entry["kind"] != "artifact.digest" or ArtifactDigest.linked?(txn, id, entry))
            end) do
       {:ok, entries}
     else
       _ ->
-        invalid("expects requires fixed review.verdict entries for producers on this work item")
+        invalid("expects requires review.verdict or artifact.digest entries on this work item")
     end
   end
 
@@ -482,15 +496,19 @@ defmodule Tightbeam.WorkItemPlans do
              AND (v.bySession IS NOT NULL OR v.byUser IS NOT NULL)
              AND v.verdictKind IN ('reviewed-clean','verified','merged','release-approved')
              AND NOT EXISTS (
-               SELECT 1 FROM attests newer JOIN assignments newer_assignment ON newer_assignment.id=newer.assignmentId
-               WHERE newer.kind='verdict' AND
-                 (newer.assignmentId=v.assignmentId OR
-                  (v.verdictKind='reviewed-clean' AND a.reviewsAssignmentId IS NOT NULL
-                   AND newer_assignment.reviewsAssignmentId=a.reviewsAssignmentId))
+               SELECT 1 FROM attests newer
+               WHERE newer.assignmentId=v.assignmentId AND newer.kind='verdict'
                  AND (newer.ts>v.ts OR (newer.ts=v.ts AND newer.rowid>v.rowid))
                  AND ((v.verdictKind='reviewed-clean' AND newer.verdictKind IN ('reviewed-clean','changes-requested'))
                    OR (v.verdictKind='verified' AND newer.verdictKind IN ('verified','verification-failed'))
                    OR (v.verdictKind IN ('merged','release-approved')))
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM assignments newer_assignment JOIN attests newer ON newer.assignmentId=newer_assignment.id
+               WHERE v.verdictKind='reviewed-clean' AND a.reviewsAssignmentId IS NOT NULL
+                 AND newer_assignment.reviewsAssignmentId=a.reviewsAssignmentId
+                 AND newer.kind='verdict' AND newer.verdictKind IN ('reviewed-clean','changes-requested')
+                 AND (newer.ts>v.ts OR (newer.ts=v.ts AND newer.rowid>v.rowid))
              )
            """,
            [source_id, id]

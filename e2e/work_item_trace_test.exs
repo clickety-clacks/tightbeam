@@ -141,7 +141,9 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     check_scoped_reads(ctx, user, as_other, item)
     check_help(ctx)
     check_linked_review(ctx, user, lead, worker, other)
+    check_second_reviewer(ctx, user, lead, worker)
     check_restricted_review(ctx, other, as_other)
+    check_artifact_digest(ctx, user, lead, worker, other, as_other)
     check_plan(ctx, user, lead, worker, item, first, other)
     check_witnessed_commands(ctx, user, as_other, lead)
     # Last: it seeds rows that share the item's and assignment's short ids.
@@ -377,6 +379,91 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert Enum.any?(timeline, &(&1["type"] == "attest" and &1["assignmentId"] == producer))
   end
 
+  # A plan step without a declared review is confirmed by hand with one
+  # reviewer's approval of the build. Two reviews are linked to that build. A
+  # request for changes on a review of some other build leaves the seal in
+  # place. A later request for changes from the second reviewer, on their own
+  # review of the same build, withdraws it: the approval no longer counts,
+  # cannot be used to confirm the step again, and stays in the history.
+  defp check_second_reviewer(ctx, user, lead, worker) do
+    person = ctx.sandbox.dir
+    claimant = session_dir(ctx, lead)
+    first = spawn!(ctx, "first reviewer", user)
+    second = spawn!(ctx, "second reviewer", user)
+    first_dir = session_dir(ctx, first)
+    second_dir = session_dir(ctx, second)
+    exact = [%{"repo" => "github.com/example/sprocket", "commit" => String.duplicate("f", 40)}]
+
+    title = ["work-item-create", "--title", "Twice reviewed build"]
+    item = cli!(ctx, person, title ++ user)["id"]
+    open = ["assign", "--work-item", item] ++ user
+    producer = cli!(ctx, person, open ++ ["--subject", "Build", "--session", worker])["id"]
+    spare = ["--subject", "Spare build", "--session", worker]
+    unrelated = cli!(ctx, person, open ++ spare)["id"]
+
+    card = fn holder, target ->
+      ["--subject", "Review", "--session", holder, "--reviews", target]
+    end
+
+    first_review = cli!(ctx, person, open ++ card.(first, producer))
+    second_review = cli!(ctx, person, open ++ card.(second, producer))
+    spare_review = cli!(ctx, person, open ++ card.(second, unrelated))
+    assert first_review["reviewsAssignmentId"] == producer
+    assert second_review["reviewsAssignmentId"] == producer
+    assert spare_review["reviewsAssignmentId"] == unrelated
+    [first_review, second_review, spare_review] =
+      Enum.map([first_review, second_review, spare_review], & &1["id"])
+
+    read = fn ->
+      assert {200, %{"item" => value}} = SimClient.get(ctx.client, "/api/work-items/#{item}")
+      hd(value["plan"]["steps"])
+    end
+
+    verdict = fn dir, assignment, kind ->
+      args = ["attest", assignment, "--kind", "verdict", "--verdict", kind, "--note", kind]
+      out = cli!(ctx, dir, args ++ ["--commit-refs", JSON.encode!(exact)])
+      id = out["id"] || get_in(out, ["attest", "id"])
+      assert is_binary(id), inspect(out)
+      id
+    end
+
+    confirm = fn source ->
+      ["work-item-plan", item, "--step", "built", "--confirm"] ++
+        [JSON.encode!([%{"sourceType" => "attest", "sourceId" => source}])]
+    end
+
+    step = %{"id" => "built", "title" => "Build reviewed", "status" => "pending"}
+    cli!(ctx, claimant, ["work-item-plan", item, "--plan", JSON.encode!(%{"steps" => [step]})])
+    cli!(ctx, claimant, ["work-item-plan", item, "--step", "built", "--assignment", producer])
+    cli!(ctx, claimant, ["work-item-plan", item, "--step", "built", "--status", "done"])
+
+    approval = verdict.(first_dir, first_review, "reviewed-clean")
+    cli!(ctx, claimant, confirm.(approval))
+    assert [seal] = read.()["confirmations"]
+    assert seal["sourceId"] == approval
+    assert seal["confirmedBySession"] == first
+
+    # Changes requested on a different build's review leave the seal.
+    verdict.(second_dir, spare_review, "changes-requested")
+    assert [%{"sourceId" => ^approval}] = read.()["confirmations"]
+
+    # The second reviewer of the same build asks for changes afterwards.
+    withdrawn = verdict.(second_dir, second_review, "changes-requested")
+    step = read.()
+    assert step["confirmations"] == []
+    assert step["status"] == "done"
+    assert step["assignmentIds"] == [producer]
+    refused!(ctx, claimant, confirm.(approval))
+    assert read.()["confirmations"] == []
+
+    shown = cli!(ctx, claimant, ["work-item-get", item])["workItem"]["plan"]["steps"]
+    assert hd(shown)["confirmations"] == []
+
+    timeline = cli!(ctx, person, ["work-item-trace", item] ++ user)["timeline"]
+    traced = for %{"type" => "attest"} = entry <- timeline, do: entry["id"]
+    assert approval in traced and withdrawn in traced
+  end
+
   # A person reads their own reviewed step, but the review that decided it was
   # opened by a process on no work item, so the person may not read it. The
   # history shows the result and the declaration and withholds the verdict.
@@ -435,6 +522,312 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert entry["declaration"] == Map.put(expects, "access", "visible")
     assert entry["manual"] == %{"access" => "visible", "items" => []}
     refute JSON.encode!(page) =~ approval
+  end
+
+  # An agent delivers a file on its build assignment, and the plan step that
+  # reports the delivery declares the file's exact artifact, its rightful
+  # producer and the SHA-256 it should have. Recording the file alone leaves the
+  # step waiting: only a read of the stored copy through artifact-content-fetch
+  # measures the bytes, and each read updates only the artifact it read. Two
+  # files with the same bytes share one stored copy. Rewriting that copy with
+  # the same bytes keeps the approval; different bytes make it stale for both
+  # files; a missing copy and a shared withdrawal make it unknown for both,
+  # while the agent's report stands. A file declared with the wrong digest is
+  # contradicted on its first read. The change notices carry only the result,
+  # and the scoped history keeps each reading's digest, source and time. A
+  # person who cannot read the work can neither read the history nor supply a
+  # reading. All fixtures are synthetic.
+  defp check_artifact_digest(ctx, user, lead, worker, other, as_other) do
+    person = ctx.sandbox.dir
+    claimant = session_dir(ctx, lead)
+    builder = session_dir(ctx, worker)
+    item = cli!(ctx, person, ["work-item-create", "--title", "Delivered file"] ++ user)["id"]
+    open = ["assign", "--work-item", item, "--session", worker] ++ user
+    producer = cli!(ctx, person, open ++ ["--subject", "Build"])["id"]
+    bystander = cli!(ctx, person, open ++ ["--subject", "Other build"])["id"]
+
+    bytes = "synthetic delivered file\n" <> <<0, 1, 255>>
+    digest = sha256(bytes)
+    mislabelled = "synthetic file with another digest\n"
+    wanted_elsewhere = sha256("abc")
+
+    record = fn title, content ->
+      out =
+        cli!(ctx, builder, [
+          "artifact-record",
+          "--kind",
+          "data",
+          "--title",
+          title,
+          "--path",
+          "https://example.org/delivered/#{title}",
+          "--work-item",
+          item,
+          "--produced-by-assignment",
+          producer,
+          "--content-base64",
+          Base.encode64(content)
+        ])
+
+      assert out["custody"] == "pinned", inspect(out)
+      assert out["contentSha256"] == sha256(content)
+      out["artifactId"] || out["id"]
+    end
+
+    first = record.("first", bytes)
+    second = record.("second", bytes)
+    wrong = record.("wrong", mislabelled)
+    assert first != second
+
+    # Both files with the same bytes share one stored copy.
+    prefix = binary_part(digest, 0, 2)
+    assert [blob] = Path.wildcard(Path.join(ctx.base_dir, "**/blobs/#{prefix}/#{digest}"))
+    assert File.read!(blob) == bytes
+
+    file = fn id, artifact, want ->
+      %{
+        "id" => id,
+        "v" => 1,
+        "kind" => "artifact.digest",
+        "mode" => "current",
+        "subject" => %{"producerAssignment" => producer, "artifactId" => artifact},
+        "want" => %{"sha256" => want}
+      }
+    end
+
+    entry = file.("file", first, String.upcase(digest))
+    normalized = put_in(entry, ["want", "sha256"], digest)
+    sibling = file.("copy", second, digest)
+    delivered = %{"id" => "delivered", "title" => "File delivered", "status" => "done"}
+    checked = %{"id" => "checked", "title" => "Label checked", "status" => "done"}
+
+    plan = fn delivered_expects ->
+      JSON.encode!(%{
+        "steps" => [
+          Map.put(delivered, "expects", delivered_expects),
+          Map.put(checked, "expects", [file.("label", wrong, wanted_elsewhere)])
+        ]
+      })
+    end
+
+    # Only the file's own producer, exact artifact and a full SHA-256 declare it.
+    for bad <- [
+          put_in(entry, ["subject", "producerAssignment"], bystander),
+          put_in(entry, ["subject", "artifactId"], "art_00000000-0000-4000-8000-000000000000"),
+          put_in(entry, ["want", "sha256"], "abc")
+        ] do
+      out = refused!(ctx, claimant, ["work-item-plan", item, "--plan", plan.([bad])])
+      assert out =~ "artifact.digest"
+    end
+
+    refused!(ctx, claimant, ["work-item-plan", item, "--plan", plan.([entry, entry])])
+    cli!(ctx, claimant, ["work-item-plan", item, "--plan", plan.([entry, sibling])])
+
+    read = fn ->
+      assert {200, %{"item" => value}} = SimClient.get(ctx.client, "/api/work-items/#{item}")
+      value
+    end
+
+    step = fn id -> Enum.find(read.()["plan"]["steps"], &(&1["id"] == id))["witness"] end
+    result = fn witness, id -> Enum.find(witness["results"], &(&1["id"] == id)) end
+
+    witnesses = fn query ->
+      assert {200, body} = SimClient.get(ctx.client, "/api/work-items/#{item}/witnesses", query)
+      body
+    end
+
+    # A recorded digest is not a reading: the step waits for the bytes.
+    claim = step.("delivered")
+    assert %{"state" => "awaiting", "reportedBy" => %{"kind" => "agent"}} = claim
+    assert is_integer(claim["reportedAt"])
+
+    for id <- ["file", "copy"] do
+      assert %{"state" => "awaiting", "reason" => "no_observation", "asOf" => nil} =
+               result.(claim, id)
+
+      assert %{"authority" => "artifact", "access" => "check", "mode" => "current"} =
+               result.(claim, id)
+    end
+
+    assert [%{"observation" => nil, "declaration" => declared} = waiting] =
+             witnesses.([{"expectationId", "file"}])["items"]
+
+    assert declared == Map.put(normalized, "access", "visible")
+    assert waiting["artifacts"] == %{"access" => "visible", "items" => []}
+
+    {:ok, feed} =
+      SimClient.changes(ctx.client, %{"classes" => ["work_item."], "workItemId" => item})
+
+    assert {:ok, _, feed} =
+             SimClient.await(feed, 0, &(&1["type"] == "subscription_ready"), 10_000)
+
+    # Each call is one read: a refusal is not retried.
+    fetch = fn dir, artifact, caller ->
+      case run(ctx, dir, ["artifact-content-fetch", artifact] ++ caller) do
+        {out, 0} -> {:ok, JSON.decode!(out)}
+        {out, _} -> {:refused, out}
+      end
+    end
+
+    read_back! = fn artifact ->
+      assert {:ok, copy} = fetch.(builder, artifact, [])
+      assert Base.decode64!(copy["contentBase64"]) == bytes
+      assert copy["contentSha256"] == digest
+      copy
+    end
+
+    # Someone who cannot read the file cannot supply a reading.
+    assert {:refused, hidden} = fetch.(person, first, as_other)
+    assert hidden =~ "not_found"
+    assert step.("delivered") == claim
+    assert {404, _} = SimClient.get(other, "/api/work-items/#{item}/witnesses")
+
+    # Reading one file satisfies only that file; the step waits for the copy.
+    read_back!.(first)
+    after_one = step.("delivered")
+    assert result.(after_one, "file")["state"] == "satisfied"
+    assert result.(after_one, "copy")["state"] == "awaiting"
+    assert after_one["state"] == "awaiting"
+
+    read_back!.(second)
+    approved = step.("delivered")
+    assert approved["state"] == "satisfied"
+    assert approved["reportedAt"] == claim["reportedAt"]
+    assert Enum.all?(approved["results"], &(&1["bindingVersion"] == 1))
+    {notice, feed} = witnessed(feed, "satisfied")
+    assert notice == approved
+    refute JSON.encode!(read.()) =~ digest
+    refute JSON.encode!(read.()) =~ first
+
+    # The file declared with another digest is contradicted on its first read.
+    assert {:ok, %{"contentSha256" => measured}} = fetch.(builder, wrong, [])
+    assert measured == sha256(mislabelled)
+    label = step.("checked")
+    assert label["state"] == "contradicted"
+    assert %{"state" => "contradicted", "reason" => "different_digest"} = result.(label, "label")
+    assert step.("delivered") == approved
+
+    # The reading's digest, source and time stay in the scoped history.
+    [current | _] = witnesses.([{"expectationId", "file"}])["items"]
+    reference = %{"artifactId" => first, "sha256" => digest}
+    assert %{"current" => true, "state" => "satisfied", "bindingVersion" => 1} = current
+    assert current["artifacts"] == %{"access" => "visible", "items" => [reference]}
+
+    assert current["observation"] ==
+             Map.merge(reference, %{
+               "access" => "visible",
+               "authority" => "artifact",
+               "source" => "pinned_copy",
+               "at" => result.(approved, "file")["asOf"]
+             })
+
+    # An unrelated plan edit keeps the readings.
+    cli!(ctx, claimant, ["work-item-plan", item, "--plan", plan.([entry, sibling])])
+    assert step.("delivered") == approved
+
+    # The stored copy is rewritten with the same bytes: the approval holds.
+    replace_blob!(blob, bytes)
+    read_back!.(first)
+    kept = step.("delivered")
+    assert kept["state"] == "satisfied"
+
+    for id <- ["file", "copy"] do
+      assert result.(kept, id)["bindingVersion"] == 1
+      assert result.(kept, id)["generation"] == result.(approved, id)["generation"]
+    end
+
+    # Different bytes in the shared copy make the approval stale for both
+    # files. The new reading and the original one both stay in the history.
+    replace_blob!(blob, "changed synthetic bytes\n")
+    changed_digest = sha256("changed synthetic bytes\n")
+    assert {:refused, out} = fetch.(builder, first, [])
+    assert out =~ "artifact_sha_mismatch"
+    stale = step.("delivered")
+    assert stale["state"] == "stale"
+    assert stale["reportedAt"] == claim["reportedAt"]
+
+    for id <- ["file", "copy"] do
+      assert %{"state" => "stale", "reason" => "bytes_changed", "bindingVersion" => 2} =
+               result.(stale, id)
+    end
+
+    {notice, feed} = witnessed(feed, "stale")
+    assert notice == stale
+    refute JSON.encode!(notice) =~ changed_digest
+
+    history = page_all(witnesses, [{"expectationId", "file"}])
+    [newest | earlier] = history
+    assert %{"current" => true, "state" => "stale", "bindingVersion" => 2} = newest
+    assert newest["observation"]["sha256"] == changed_digest
+    assert newest["artifacts"]["items"] == [%{"artifactId" => first, "sha256" => changed_digest}]
+    assert newest["declaration"] == Map.put(normalized, "access", "visible")
+    assert [_ | _] = matched = Enum.filter(earlier, &(&1["observation"]["sha256"] == digest))
+
+    for entry <- matched do
+      assert %{"current" => false, "state" => "satisfied"} = entry
+      assert entry["artifacts"]["items"] == [reference]
+      assert entry["observation"]["source"] == "pinned_copy"
+    end
+
+    first_read = result.(approved, "file")["asOf"]
+    assert Enum.any?(matched, &(&1["observation"]["at"] == first_read))
+
+    # A missing copy makes the result unknown for both files.
+    File.rm!(blob)
+    assert {:refused, _} = fetch.(builder, first, [])
+    lost = step.("delivered")
+    assert lost["state"] == "unknown"
+    assert Enum.all?(lost["results"], &(&1["state"] == "unknown"))
+    {_, feed} = witnessed(feed, "unknown")
+
+    # Restoring the bytes needs a fresh read of each file.
+    replace_blob!(blob, bytes)
+    read_back!.(first)
+    restored = step.("delivered")
+    assert result.(restored, "file")["state"] == "satisfied"
+    assert result.(restored, "copy")["state"] == "unknown"
+    read_back!.(second)
+    assert step.("delivered")["state"] == "satisfied"
+    {_, feed} = witnessed(feed, "satisfied")
+
+    # Withdrawing the shared copy makes both results unknown. The report and
+    # the step's status stand, and a later read keeps the withdrawal as is.
+    reason = ["--reason", "synthetic retirement"]
+    cli!(ctx, person, ["artifact-content-tombstone", digest] ++ reason ++ user)
+    withdrawn = read.()
+    shown = Enum.find(withdrawn["plan"]["steps"], &(&1["id"] == "delivered"))
+    assert shown["status"] == "done"
+    assert shown["witness"]["state"] == "unknown"
+    assert shown["witness"]["reportedAt"] == claim["reportedAt"]
+    assert Enum.all?(shown["witness"]["results"], &(&1["reason"] == "withdrawn"))
+    {notice, feed} = witnessed(feed, "unknown")
+    assert notice == shown["witness"]
+    SimClient.disconnect(feed)
+
+    assert {:refused, out} = fetch.(builder, second, [])
+    assert out =~ "artifact_tombstoned"
+    assert read.()["rowVersion"] == withdrawn["rowVersion"]
+
+    current = Enum.filter(witnesses.([{"stepId", "delivered"}])["items"], & &1["current"])
+    assert Enum.sort(Enum.map(current, & &1["expectationId"])) == ["copy", "file"]
+    assert Enum.all?(current, &(&1["atVersion"] == withdrawn["rowVersion"]))
+    assert Enum.all?(current, &(&1["state"] == "unknown"))
+  end
+
+  defp sha256(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+
+  # Replaces the stored copy's file as a new file at the same place.
+  defp replace_blob!(path, bytes) do
+    mode =
+      case File.stat(path) do
+        {:ok, stat} -> Bitwise.band(stat.mode, 0o777)
+        {:error, _} -> 0o444
+      end
+
+    staged = path <> ".e2e"
+    File.write!(staged, bytes)
+    File.chmod!(staged, mode)
+    File.rename!(staged, path)
   end
 
   # Waits for the change notice that carries the step's result in this state.

@@ -6,43 +6,23 @@ defmodule Tightbeam.WorkItemPlans.FixedReview do
 
   @opposite %{"reviewed-clean" => "changes-requested", "verified" => "verification-failed"}
 
-  # Normalize once, before comparing the declaration with a previous version.
-  # A declaration names immutable pairs only. An attest may additionally carry
-  # the remote and ref that were used to verify those pairs.
-  def normalize(entries) when is_list(entries) do
-    Enum.reduce_while(entries, {:ok, []}, fn entry, {:ok, acc} ->
-      with {:ok, normalized} <- normalize_entry(entry),
-           false <- Enum.any?(acc, &(&1["id"] == normalized["id"])) do
-        {:cont, {:ok, [normalized | acc]}}
-      else
-        _ -> {:halt, :error}
-      end
-    end)
-    |> case do
-      {:ok, reversed} -> {:ok, Enum.reverse(reversed)}
-      :error -> :error
-    end
-  end
-
-  def normalize(_), do: :error
-
-  defp normalize_entry(
-         %{
-           "id" => id,
-           "v" => 1,
-           "kind" => "review.verdict",
-           "mode" => "current",
-           "subject" =>
-             %{
-               "producerAssignment" => producer,
-               "target" => %{"commits" => [_ | _] = commits} = target
-             } = subject,
-           "want" => %{"verdict" => verdict} = want
-         } = entry
-       )
-       when map_size(entry) == 6 and map_size(subject) == 2 and map_size(target) == 1 and
-              map_size(want) == 1 and is_binary(id) and is_binary(producer) and
-              is_map_key(@opposite, verdict) do
+  def normalize_entry(
+        %{
+          "id" => id,
+          "v" => 1,
+          "kind" => "review.verdict",
+          "mode" => "current",
+          "subject" =>
+            %{
+              "producerAssignment" => producer,
+              "target" => %{"commits" => [_ | _] = commits} = target
+            } = subject,
+          "want" => %{"verdict" => verdict} = want
+        } = entry
+      )
+      when map_size(entry) == 6 and map_size(subject) == 2 and map_size(target) == 1 and
+             map_size(want) == 1 and is_binary(id) and is_binary(producer) and
+             is_map_key(@opposite, verdict) do
     with true <- String.trim(id) != "" and String.trim(producer) != "",
          {:ok, refs} <- Assignments.canonical_commit_refs(commits),
          true <- Enum.all?(refs, &(map_size(&1) == 2 and String.trim(&1["repo"]) != "")) do
@@ -52,7 +32,7 @@ defmodule Tightbeam.WorkItemPlans.FixedReview do
     end
   end
 
-  defp normalize_entry(_), do: :error
+  def normalize_entry(_), do: :error
 
   # Called with a normalized entry and the step's server-owned claimActors.
   # Return :unrelated_producer when the declaration has no producer on this

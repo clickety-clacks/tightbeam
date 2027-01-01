@@ -4,6 +4,7 @@ defmodule Tightbeam.WorkspaceCleanup do
   require Logger
 
   alias Tightbeam.{ArtifactOrigins, DB, ErrorDiagnostic, EventLog}
+  alias Tightbeam.WorkItemPlans.ArtifactReadings
   alias Tightbeam.DB.Txn
 
   @ssh_opts [
@@ -287,7 +288,7 @@ defmodule Tightbeam.WorkspaceCleanup do
 
   defp repoint_relocated_entry(db, old, target) do
     {:ok, missing} =
-      DB.transaction(db, fn txn ->
+      ArtifactReadings.transaction(db, fn txn ->
         missing =
           Txn.q(
             txn,
@@ -319,6 +320,7 @@ defmodule Tightbeam.WorkspaceCleanup do
           [old, target, Tightbeam.Placement.local_host_name()]
         )
 
+        ArtifactReadings.archive_loss_in_txn(txn, Enum.map(missing, &elem(&1, 0)))
         missing
       end)
 

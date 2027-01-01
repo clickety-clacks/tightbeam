@@ -6,6 +6,7 @@
 # 2026-12-31: Documented satellite placement for tightbeam run --witness.
 # 2026-12-31: Documented working-tree observations in tightbeam run --witness receipts.
 # 2026-12-31: Documented tightbeam run --witness supervised command receipts in the CLI skill and CLI help.
+# 2026-12-31: Document measured artifact digests and loss of file evidence.
 # 2026-12-31: Documented sentinel launch records and the postOrigin of sentinel post; checked shipped skills, which do not describe sentinel post replies.
 # 2026-12-31: Document fixed review expectations, step results and scoped history.
 # 2026-12-31: Checked cleanup guidance for intentional loss holds and leading-dash filesystem paths; command semantics are unchanged.
