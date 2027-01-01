@@ -48,6 +48,9 @@ REPO = rf"({NAME})/({NAME})"
 PR = re.compile(rf"https://github\.com/{REPO}/pull/([1-9][0-9]*)")
 REF = re.compile(rf"https://api\.github\.com/repos/{REPO}/git/ref/(heads|tags)/([^/]+)")
 RELEASE = re.compile(rf"https://api\.github\.com/repos/{REPO}/releases/tags/([^/]+)")
+# Typed witness subjects accept what the gateway accepts (SentinelEvidence),
+# exactly as written; the legacy URL patterns above stay as they are.
+TYPED_REPO = re.compile(r"github\.com/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+")
 
 
 class ReadError(Exception):
@@ -235,7 +238,7 @@ def witness_subject(short, scope):
     if not isinstance(value, dict) or canonical(value) != scope:
         return None
     repo = value.get("repo")
-    if not isinstance(repo, str) or not re.fullmatch(rf"github\.com/{REPO}", repo):
+    if not isinstance(repo, str) or not TYPED_REPO.fullmatch(repo):
         return None
     if short in ("pr.head", "pr.merge"):
         pull = value.get("pull")
@@ -250,7 +253,8 @@ def witness_subject(short, scope):
 
 
 def witness_demands(response):
-    selected = set()
+    """Demanded witness selections, and the current-state ones asking to resample."""
+    selected, resample = set(), set()
     for entry in response.get("demand", []):
         kind = entry.get("kind", "") if isinstance(entry, dict) else ""
         short = kind.removeprefix(PREFIX) if isinstance(kind, str) else ""
@@ -260,7 +264,9 @@ def witness_demands(response):
         for scope in filters.get("scope", []) if isinstance(filters, dict) else []:
             if isinstance(scope, str) and witness_subject(short, scope):
                 selected.add((short, scope))
-    return sorted(selected)
+                if short == "pr.head" and entry.get("resample") is True:
+                    resample.add((short, scope))
+    return sorted(selected), resample
 
 
 def issue_demands(response):
@@ -314,10 +320,11 @@ class Observer:
             except (ReadError, KeyError, TypeError, ValueError, OSError, AttributeError) as error:
                 print(f"github-watch: incomplete observation for {scope}: {error}", file=sys.stderr)
                 failed = True
-        witnessing = witness_demands(response)
-        # A selection that leaves demand gets a fresh sample when it returns.
-        for selection in set(self.last_sample) - set(witnessing):
-            del self.last_sample[selection]
+        witnessing, resample = witness_demands(response)
+        # A selection that leaves demand gets a fresh sample when it returns,
+        # and so does one whose demand asks for a fresh sample.
+        for selection in (set(self.last_sample) - set(witnessing)) | resample:
+            self.last_sample.pop(selection, None)
         for short, scope in witnessing:
             try:
                 self.claim()

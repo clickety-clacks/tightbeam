@@ -697,6 +697,90 @@ class WitnessSampleTest(unittest.TestCase):
         self.assertEqual(tags, ["v1", "v2", "v1", "v1"])
         self.assertEqual(orders, sorted(set(orders)))
 
+    def test_typed_subjects_accept_the_gateway_repository_names_exactly(self):
+        watch = load(PROGRAM)
+        for repo in ("github.com/Example/Widget", "github.com/example/.github"):
+            scope = json.dumps({"pull": 7, "repo": repo}, separators=(",", ":"), sort_keys=True)
+            self.assertEqual(watch.witness_subject("pr.head", scope), {"pull": 7, "repo": repo})
+        for repo in ("github.com/.example/widget", "github.com/example/widget/extra"):
+            scope = json.dumps({"pull": 7, "repo": repo}, separators=(",", ":"), sort_keys=True)
+            self.assertIsNone(watch.witness_subject("pr.head", scope))
+        self.assertIsNone(watch.PR.fullmatch("https://github.com/Example/Widget/pull/7"))
+
+    def test_pull_head_resample_demand_posts_unchanged_result_afresh(self):
+        watch = load(PROGRAM)
+        scope = '{"pull":7,"repo":"github.com/Example/Widget"}'
+        plain = {"kind": PREFIX + "pr.head", "filter": {"scope": [scope]}}
+        fresh = dict(plain, resample=True)
+        merge = {"kind": PREFIX + "pr.merge", "filter": {"scope": [scope]}, "resample": True}
+
+        class Runner:
+            def __init__(self):
+                self.demand, self.posts = [plain], []
+
+            def tightbeam_json(self, args):
+                if args[:2] == ["sentinel", "demand"]:
+                    return {"demand": self.demand}
+                if args[:2] == ["sentinel", "post"]:
+                    self.posts.append(json.loads(args[-1].removeprefix("witness=")))
+                return {}
+
+            def rest(self, endpoint):
+                return {"head": {"sha": HEAD}, "base": {"ref": "main"}, "state": "open"}
+
+        runner = Runner()
+        with tempfile.TemporaryDirectory() as cursors:
+            observer = watch.Observer(runner, Path(cursors))
+            observer.poll()
+            observer.poll()
+            # The selection never leaves demand; an overlapping entry asks to resample.
+            runner.demand = [plain, fresh]
+            observer.poll()
+            observer.poll()
+            runner.demand = [plain]
+            observer.poll()
+            # A resample bit on an occurrence kind does not touch the head sample.
+            runner.demand = [plain, merge]
+            observer.poll()
+        heads = [post for post in runner.posts if post["type"] == "github.pull.head/v1"]
+        self.assertEqual([post["result"]["head"] for post in heads], [HEAD, HEAD, HEAD])
+        self.assertTrue(all(post["subject"]["repo"] == "github.com/Example/Widget" for post in heads))
+        orders = [post["order"]["value"] for post in heads]
+        self.assertEqual(orders, sorted(set(orders)))
+        self.assertEqual(len({post["occurrence"] for post in heads}), 3)
+
+    def test_route_resample_demand_posts_unchanged_build_afresh(self):
+        watch = load(BUILD_WATCH)
+        scope = '{"route":"staging"}'
+        plain = {"kind": watch.ROUTE_EVENT, "filter": {"scope": [scope]}}
+        state = {"demand": [plain]}
+        posts = []
+
+        def tightbeam(args):
+            if args[:2] == ["sentinel", "demand"]:
+                return {"demand": state["demand"]}
+            if args[:2] == ["sentinel", "post"]:
+                posts.append(json.loads(args[-1].removeprefix("witness=")))
+            return {}
+
+        def urlopen(endpoint, timeout):
+            build = {"product": "widget", "tag": "v1", "sourceCommit": HEAD}
+            return io.BytesIO(json.dumps(build).encode())
+
+        observer = watch.Observer({"staging": "http://staging.invalid/version"}, None)
+        observer.tightbeam = tightbeam
+        with unittest.mock.patch.object(watch, "urlopen", urlopen):
+            observer.poll()
+            observer.poll()
+            state["demand"] = [plain, dict(plain, resample=True)]
+            observer.poll()
+            observer.poll()
+            state["demand"] = [plain]
+            observer.poll()
+        self.assertEqual([post["result"]["build"]["tag"] for post in posts], ["v1", "v1", "v1"])
+        orders = [post["order"]["value"] for post in posts]
+        self.assertEqual(orders, sorted(set(orders)))
+
 
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--gh-fixture":

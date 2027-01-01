@@ -1706,7 +1706,7 @@ defmodule Tightbeam.NoticeBatcher do
     is_binary(resolved) and
       Txn.q(
         txn,
-        "SELECT 1 FROM turns WHERE sessionKey=?1 AND status IN ('running','queued') LIMIT 1",
+        "SELECT 1 FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') LIMIT 1",
         [resolved]
       ) != []
   end
