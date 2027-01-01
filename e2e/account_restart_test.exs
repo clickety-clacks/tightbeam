@@ -93,7 +93,11 @@ defmodule Tightbeam.E2E.AccountRestartTest do
                  "AND subject='Interrupted by a restart'"
              )
 
-    turn = "SELECT seq, status FROM turns WHERE assignmentId='#{assignment}'"
+    # The holder's turns for the assignment. The opener's question about it is
+    # linked to the same assignment and is checked on its own below.
+    turn =
+      "SELECT seq, status FROM turns " <>
+        "WHERE assignmentId='#{assignment}' AND sessionKey='#{holder}'"
 
     assert await(fn ->
              match?([%{"status" => "running"}], Substrate.query(ctx.base_dir, turn)) and
@@ -111,7 +115,7 @@ defmodule Tightbeam.E2E.AccountRestartTest do
     ended =
       "SELECT t.seq, t.status, e.cause FROM turns t " <>
         "LEFT JOIN turn_lifecycle_events e ON e.turnSeq=t.seq AND e.kind='terminal_committed' " <>
-        "WHERE t.assignmentId='#{assignment}'"
+        "WHERE t.assignmentId='#{assignment}' AND t.sessionKey='#{holder}'"
 
     me = self()
 
