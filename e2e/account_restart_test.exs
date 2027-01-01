@@ -66,8 +66,8 @@ defmodule Tightbeam.E2E.AccountRestartTest do
   end
 
   # The opener dispatches an assignment whose answer outlasts the stop's
-  # drain. After the restart its turn is failed_unknown rather than delivered
-  # or failed; the brief reaches the model once; the opener, its accountable
+  # drain. The stopping gateway ends its turn as failed_unknown rather than
+  # delivered or failed; the brief reaches the model once; the opener, its accountable
   # owner, gets one question whether to send it again; and the holder keeps the
   # assignment open and goes on answering.
   defp interrupted_assignment(ctx, opener, holder) do
@@ -102,15 +102,31 @@ defmodule Tightbeam.E2E.AccountRestartTest do
            failure(ctx, "the dispatched assignment never started")
 
     sent = length(slow_requests(ctx))
-    assert {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
+
+    # Read the stopped store before the next start. The stopping gateway itself
+    # must have ended the turn as failed_unknown, from the adapter's own
+    # outcome (cause turn:<seq>). The next start's recovery of a turn still
+    # running (cause boot-recovery) or a plain failure recorded while stopping
+    # would each mean the stop lost what it knew.
+    ended =
+      "SELECT t.seq, t.status, e.cause FROM turns t " <>
+        "LEFT JOIN turn_lifecycle_events e ON e.turnSeq=t.seq AND e.kind='terminal_committed' " <>
+        "WHERE t.assignmentId='#{assignment}'"
+
+    me = self()
+
+    assert {:ok, sandbox} =
+             Sandbox.restart(ctx.sandbox, fn ->
+               send(me, {:stopped, Substrate.query(ctx.base_dir, ended)})
+               :ok
+             end)
+
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
-
-    assert await(fn ->
-             match?([%{"status" => "failed_unknown"}], Substrate.query(ctx.base_dir, turn))
-           end),
-           failure(ctx, "the interrupted turn is not failed_unknown")
-
-    [%{"seq" => seq}] = Substrate.query(ctx.base_dir, turn)
+    assert_received {:stopped, stopped}
+    assert [%{"seq" => seq, "status" => "failed_unknown", "cause" => cause}] = stopped
+    assert cause == "turn:#{seq}",
+           failure(ctx, "the stop did not end the turn: #{inspect(stopped)}")
+    assert Substrate.query(ctx.base_dir, ended) == stopped
 
     asks =
       "SELECT sessionKey, assignmentId, prompt FROM wakes " <>
