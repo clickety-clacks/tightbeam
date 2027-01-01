@@ -210,8 +210,17 @@ Unresolved registrations receive no group ID. Do not display a total account
 count while `membershipComplete` is false. Labels, quota values, plans, and reset
 times do not establish identity. Existing retained identity keys are not migrated
 into verified evidence. A successful fresh provider identity observation is
-required; currently the established Codex subscription sign-in paths provide it.
-Claude and Antigravity require operator verification. Evidence is tied to the
+required and it must distinguish a provider account across users and workspaces.
+The established Codex helper currently supplies only a workspace-scoped key;
+that does not identify a user within the workspace, so it remains unresolved.
+Claude and Antigravity likewise do not supply account-scoped evidence. Current
+adapters therefore require explicit operator verification for this projection.
+The legacy sign-in key remains in use by existing sign-in checks, but is never
+upgraded into positive account membership. A future account-scoped observation
+must establish the user/account and workspace together through a supported
+provider path; this change adds no credential reader. Membership is independent of temporary availability: a rejected or expired
+login retains established membership while it is still the same committed login.
+Evidence is tied to the
 committed login, so replacing or removing a login invalidates its membership.
 
 Read membership and capacity on initial connection, subscription readiness,

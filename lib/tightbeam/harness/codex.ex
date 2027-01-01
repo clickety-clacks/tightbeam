@@ -420,7 +420,7 @@ defmodule Tightbeam.Harness.Codex do
 
     with {:ok, {output, 0}} <- Support.run_account_command(target, script, opts),
          {:ok, %{} = staged} <- JSON.decode(output) do
-      {:ok, Map.take(staged, ["identityKey", "identityReason"])}
+      {:ok, Map.take(staged, ["identityKey", "identityReason", "identityScope"])}
     else
       _ -> {:error, :staged_credential_identity_unavailable}
     end

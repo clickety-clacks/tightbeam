@@ -270,11 +270,17 @@ defmodule Tightbeam.ProviderAccounts do
   def retire_shared_home(db, host, harness) do
     Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       with :ok <- Tightbeam.AccountWriter.idle_in_txn(txn, "#{harness}:shared@#{host}") do
-        Enum.each(Txn.q(txn,
-          "SELECT id FROM provider_accounts WHERE host=?1 AND harness=?2 AND slot='shared'",
-          [host, to_string(harness)]), fn [id] ->
-          Tightbeam.VerifiedAccountGroups.invalidate_login_in_txn(txn, id)
-        end)
+        Enum.each(
+          Txn.q(
+            txn,
+            "SELECT id FROM provider_accounts WHERE host=?1 AND harness=?2 AND slot='shared'",
+            [host, to_string(harness)]
+          ),
+          fn [id] ->
+            Tightbeam.VerifiedAccountGroups.invalidate_login_in_txn(txn, id)
+          end
+        )
+
         Txn.q(
           txn,
           """
@@ -575,7 +581,11 @@ defmodule Tightbeam.ProviderAccounts do
   def check_sign_in_identity(db, account, identity) do
     current = account["identityKey"]
     staged = identity["identityKey"]
-    identity = Map.put(identity, "providerIdentityObserved", is_binary(staged))
+    # A fresh key is still insufficient when its established scope identifies
+    # a workspace shared by several users. Only account-scoped proof may mint
+    # positive membership; current Codex observations are workspace-scoped.
+    identity = Map.put(identity, "providerIdentityObserved",
+      is_binary(staged) and identity["identityScope"] == "provider_account")
 
     cond do
       is_binary(current) and is_binary(staged) and current != staged ->

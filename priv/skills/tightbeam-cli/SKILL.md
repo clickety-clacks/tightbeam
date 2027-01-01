@@ -531,8 +531,10 @@ provider accounts are enabled, returns opaque groups with registration IDs and
 provider/operator evidence, plus separately unresolved registrations and
 `membershipComplete`. Keep registration IDs on the integration server. Do not
 assert a total account count while membership is incomplete. Retained legacy
-identity keys are not verification. Current successful Codex sign-in evidence can
-verify membership; other logins need explicit operator confirmation.
+identity keys are not verification. Current Codex sign-in evidence is workspace-scoped and cannot distinguish
+users in a workspace; current adapters therefore need explicit operator
+confirmation for membership. Account-scoped provider proof, when available
+through an established path, must distinguish both the account/user and workspace.
 
 Read back membership and capacity on connection, subscription readiness,
 reconnect and reload-required, and on capacity refresh. `capacity.changed` does

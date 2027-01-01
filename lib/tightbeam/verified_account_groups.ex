@@ -54,12 +54,18 @@ defmodule Tightbeam.VerifiedAccountGroups do
 
   def invalidate_login_in_txn(txn, account_id) do
     Txn.q(txn, "DELETE FROM verified_login_evidence WHERE accountId=?1", [account_id])
-    Txn.q(txn, """
-    UPDATE account_membership_attestations SET withdrawnAt=?2
-    WHERE withdrawnAt IS NULL AND id IN (
-      SELECT attestationId FROM account_membership_members WHERE accountId=?1
+
+    Txn.q(
+      txn,
+      """
+      UPDATE account_membership_attestations SET withdrawnAt=?2
+      WHERE withdrawnAt IS NULL AND id IN (
+        SELECT attestationId FROM account_membership_members WHERE accountId=?1
+      )
+      """,
+      [account_id, System.system_time(:millisecond)]
     )
-    """, [account_id, System.system_time(:millisecond)])
+
     :ok
   end
 

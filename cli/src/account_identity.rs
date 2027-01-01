@@ -127,7 +127,11 @@ fn identity(provider: &str, raw: &[u8]) -> Result<Value, String> {
             hash.update(provider.as_bytes());
             hash.update([0]);
             hash.update(account.as_bytes());
-            json!({"identityKey": format!("{:x}", hash.finalize()), "identityReason": null})
+            // This established field selects a workspace; it does not identify
+            // an individual user within that workspace. Keep the legacy key
+            // for existing sign-in checks, but never claim account membership.
+            json!({"identityKey": format!("{:x}", hash.finalize()), "identityReason": null,
+                   "identityScope": "workspace"})
         }
         None => json!({"identityKey": null, "identityReason": "not_exposed_by_provider"}),
     })
@@ -266,7 +270,7 @@ mod tests {
         let expected = format!("{:x}", Sha256::digest(b"openai\0account-fixture"));
         assert_eq!(
             identity("openai", codex).unwrap(),
-            json!({"identityKey": expected, "identityReason": null})
+            json!({"identityKey": expected, "identityReason": null, "identityScope": "workspace"})
         );
         let claude =
             br#"{"claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"fixture-refresh"}}"#;
