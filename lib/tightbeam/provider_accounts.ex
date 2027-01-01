@@ -130,7 +130,7 @@ defmodule Tightbeam.ProviderAccounts do
            :ok
          end) do
       {:ok, :ok} ->
-        :ok
+        Tightbeam.VerifiedAccountGroups.ensure_schema(db)
 
       {:error, %Schema.ShapeError{} = error} ->
         raise error
@@ -226,7 +226,7 @@ defmodule Tightbeam.ProviderAccounts do
     {base_dir, ssh} = registration || {nil, nil}
     now = System.system_time(:millisecond)
 
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       with :ok <- AccountWriter.idle_in_txn(txn, "#{harness}:#{slot}@#{host}") do
         rows =
           Txn.q(
@@ -268,8 +268,19 @@ defmodule Tightbeam.ProviderAccounts do
 
   @doc false
   def retire_shared_home(db, host, harness) do
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       with :ok <- Tightbeam.AccountWriter.idle_in_txn(txn, "#{harness}:shared@#{host}") do
+        Enum.each(
+          Txn.q(
+            txn,
+            "SELECT id FROM provider_accounts WHERE host=?1 AND harness=?2 AND slot='shared'",
+            [host, to_string(harness)]
+          ),
+          fn [id] ->
+            Tightbeam.VerifiedAccountGroups.invalidate_login_in_txn(txn, id)
+          end
+        )
+
         Txn.q(
           txn,
           """
@@ -299,7 +310,6 @@ defmodule Tightbeam.ProviderAccounts do
     one(rows, &Map.new(Enum.zip(@serving_fields, &1)))
   end
 
-
   @doc false
   def ensure_pointer_schema(db) do
     {:ok, :ok} =
@@ -313,7 +323,10 @@ defmodule Tightbeam.ProviderAccounts do
           )
           """)
 
-        if Txn.q(txn, "SELECT 1 FROM pragma_table_info('account_pointer_residency') WHERE name='reportAfter'") == [] do
+        if Txn.q(
+             txn,
+             "SELECT 1 FROM pragma_table_info('account_pointer_residency') WHERE name='reportAfter'"
+           ) == [] do
           Txn.exec(txn, "ALTER TABLE account_pointer_residency ADD COLUMN reportAfter INTEGER")
         else
           :ok
@@ -346,7 +359,11 @@ defmodule Tightbeam.ProviderAccounts do
     case DB.transaction(db, fn txn ->
            case Tightbeam.Org.current_pointer_snapshot_in_txn(txn, session_key) do
              %{id: pointer_id, harness_session_id: ^harness_session_id} ->
-               Tightbeam.AccountPointerResidency.bind_pointer_in_txn(txn, pointer_id, {account_id, nil})
+               Tightbeam.AccountPointerResidency.bind_pointer_in_txn(
+                 txn,
+                 pointer_id,
+                 {account_id, nil}
+               )
 
              _ ->
                {:error, :account_pointer_changed}
@@ -443,7 +460,7 @@ defmodule Tightbeam.ProviderAccounts do
 
   @doc "Remove an idle account from selection while retaining its credential files."
   def remove(db, id) do
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       case Txn.q(
              txn,
              "SELECT harness, host, slot FROM provider_accounts WHERE id = ?1 AND loginState != 'removed'",
@@ -564,6 +581,15 @@ defmodule Tightbeam.ProviderAccounts do
   def check_sign_in_identity(db, account, identity) do
     current = account["identityKey"]
     staged = identity["identityKey"]
+    # A fresh key is still insufficient when its established scope identifies
+    # a workspace shared by several users. Only account-scoped proof may mint
+    # positive membership; current Codex observations are workspace-scoped.
+    identity =
+      Map.put(
+        identity,
+        "providerIdentityObserved",
+        is_binary(staged) and identity["identityScope"] == "provider_account"
+      )
 
     cond do
       is_binary(current) and is_binary(staged) and current != staged ->
@@ -606,7 +632,7 @@ defmodule Tightbeam.ProviderAccounts do
   def mark_replacement_pending(db, account_id) do
     now = System.system_time(:millisecond)
 
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       Txn.q(
         txn,
         """
@@ -620,7 +646,24 @@ defmodule Tightbeam.ProviderAccounts do
         [account_id, now]
       )
 
-      if Txn.changes(txn) == 1, do: :ok, else: {:error, :account_not_available_for_sign_in}
+      if Txn.changes(txn) == 1 do
+        Txn.q(txn, "DELETE FROM verified_login_evidence WHERE accountId=?1", [account_id])
+
+        Txn.q(
+          txn,
+          """
+          UPDATE account_membership_attestations SET withdrawnAt=?2
+          WHERE withdrawnAt IS NULL AND id IN (
+            SELECT attestationId FROM account_membership_members WHERE accountId=?1
+          )
+          """,
+          [account_id, now]
+        )
+
+        :ok
+      else
+        {:error, :account_not_available_for_sign_in}
+      end
     end)
   end
 
@@ -629,8 +672,9 @@ defmodule Tightbeam.ProviderAccounts do
       when kind in [nil, :subscription, :api_key] do
     now = System.system_time(:millisecond)
 
-    DB.transaction(db, fn txn ->
-      episode = Tightbeam.RowReactions.CapacityEvents.login_recovery_episode_in_txn(txn, account_id)
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
+      episode =
+        Tightbeam.RowReactions.CapacityEvents.login_recovery_episode_in_txn(txn, account_id)
 
       Txn.q(
         txn,
@@ -654,6 +698,7 @@ defmodule Tightbeam.ProviderAccounts do
       )
 
       if Txn.changes(txn) == 1 do
+        Tightbeam.VerifiedAccountGroups.signed_in_in_txn(txn, account_id, identity)
         publish_home_in_txn(txn, account_id, home)
         Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
 
@@ -695,7 +740,7 @@ defmodule Tightbeam.ProviderAccounts do
     id = "acct_" <> Id.uuid4()
     now = System.system_time(:millisecond)
 
-    case DB.transaction(db, fn txn ->
+    case Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
            Txn.q(
              txn,
              """
@@ -746,7 +791,7 @@ defmodule Tightbeam.ProviderAccounts do
     now = System.system_time(:millisecond)
     {base_dir, ssh} = registration || {nil, nil}
 
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       # A replaced remote worker can finish a read from the old directory after
       # registration changes. Check the source and publish the slot atomically.
       Txn.q(

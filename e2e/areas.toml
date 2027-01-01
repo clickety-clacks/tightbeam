@@ -338,6 +338,24 @@ paths = [
   "e2e/user_accounts_test.exs",
 ]
 
+[area.verified-account-groups]
+# Which provider registrations are one actual account, across machines and
+# default or named logins, and the operator's confirmation and withdrawal
+# through the REST routes and the packaged CLI's read and capacity watch, and
+# native capacity samples bound to the allowance a login belongs to
+# (e2e/verified_account_groups_test.exs).
+paths = [
+  "lib/tightbeam/verified_account_groups.ex",
+  "lib/tightbeam/allowance_bindings.ex",
+  "lib/tightbeam/provider_accounts.ex",
+  "lib/tightbeam/capacity/collector.ex",
+  "lib/tightbeam/capacity/service.ex",
+  "cli/src/accounts_cli.rs",
+  "cli/src/capacity_cli.rs",
+  "e2e/verified_account_groups_test.exs",
+  "e2e/support/firehose_class_filter.py",
+]
+
 [area.work-item-trace]
 # A work item's history through the packaged CLI, including the decision
 # requests filed on it and their concise asks, with the short ids, session key

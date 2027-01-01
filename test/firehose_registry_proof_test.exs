@@ -65,6 +65,9 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
         Enum.map(SubagentMarkers.firehose_sources(), fn {source, class} ->
           {{SubagentMarkers, source}, class}
         end),
+        Enum.map(Tightbeam.VerifiedAccountGroups.firehose_sources(), fn {source, class} ->
+          {{Tightbeam.VerifiedAccountGroups, source}, class}
+        end),
         Enum.map(Tightbeam.Capacity.Collector.firehose_sources(), fn {source, class} ->
           {{Tightbeam.Capacity.Collector, source}, class}
         end)

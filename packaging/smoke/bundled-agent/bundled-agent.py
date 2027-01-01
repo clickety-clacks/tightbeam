@@ -43,6 +43,18 @@ def run(args, env, cwd, expect=0):
     return output
 
 
+def inline_html_skill(cli, env, root):
+    """Read the guidance agents receive from the actual bundled executable."""
+    output = run([cli, "harklight-agent", "skill", "--harness", "tightbeam"], env, root)
+    skill = " ".join(output.split())
+    for instruction in (
+        "Use inline HTML whenever a visual depiction communicates best",
+        "Always keep `title` and `body` meaningful",
+        "they stay the fallback for notifications, previews, search and clients that do not render HTML",
+    ):
+        assert instruction in skill, f"bundled Agent skill lacks: {instruction}"
+
+
 def enroll(root, label, sender=None):
     """Enroll one disposable identity, allowed to send only as `sender`."""
     sandbox = Path.cwd()
@@ -228,7 +240,9 @@ def main(archive, root, configured):
     for command in (cli, link):
         output = run([command, "harklight-agent", "--version"], env, root)
         assert output.strip() == version, output
+        inline_html_skill(command, env, root)
     print(f"PASS tightbeam harklight-agent runs the bundled {version}")
+    print("PASS bundled skill directs inline HTML with meaningful title/body fallback")
 
     session = root / "session"
     expected = json.loads((package / "package.json").read_text())["version"]
@@ -251,6 +265,7 @@ def main(archive, root, configured):
             assert copied.read_bytes() == agent.read_bytes(), "base directory Agent differs"
             output = run([root / "base/bin/tightbeam", "harklight-agent", "--version"], env, root)
             assert output.strip() == version, output
+            inline_html_skill(root / "base/bin/tightbeam", env, root)
             print("PASS the CLI agent sessions use runs the bundled Agent")
 
             # A gateway command. Without a server the Agent refuses; either
