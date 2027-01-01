@@ -10,14 +10,14 @@ payload=$1
 case "$2-$3" in
   linux-x86_64)
     target=x86_64-unknown-linux-gnu
-    pinned=e13a9dfb1c8107712f8c29f4a84154259b320c34d1476f2b2470e5d03050634f ;;
+    pinned=6b62c87b2c14a055d7527c13eda617d1b75de36560f5b9dad5fa6b3eb619f3be ;;
   darwin-aarch64)
     target=aarch64-apple-darwin
-    pinned=e5a018b0981986907d0a6f7d0f63cca35f015ed658212c893baaca2c10c3a3ed ;;
+    pinned=0d6a5bb8fc2bedcc68abfad1b78f85d4a2de5200788a608b9db70754e1cd3305 ;;
   *) echo "harklight agent: unsupported platform $2-$3" >&2; exit 1 ;;
 esac
 repository=https://github.com/clickety-clacks/harklight-agent
-tag=v0.2.58
+tag=v0.2.61
 download=$(mktemp -d)
 trap 'rm -rf "$download"' EXIT HUP INT TERM
 fetch() {
