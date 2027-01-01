@@ -486,6 +486,66 @@ defmodule Tightbeam.ToolCallsTest do
   # codex-acp 2.18.0 AcpToolCallRenderer (terminal_output_delta client, so a
   # command's end carries _meta.terminal_exit) and claude-agent-acp 0.120.1
   # sdk-to-acp (status from the SDK result's is_error, no exit code).
+  test "the ended callback sees each committed tool.ended event inside its transaction", ctx do
+    test_pid = self()
+
+    on_ended = fn txn, event ->
+      [[count]] =
+        DB.Txn.q(txn, "SELECT COUNT(*) FROM turn_events WHERE id=?1", [event.id])
+
+      send(test_pid, {:ended, event.kind, event.tool_call["harnessToolCallId"], count})
+      :ok
+    end
+
+    observe = fn call_id, update, pending ->
+      ToolCalls.observe(
+        ctx.db,
+        ctx.session_key,
+        ctx.turn_seq,
+        call_id,
+        ToolCalls.normalize_notification(update),
+        pending,
+        nil,
+        on_ended
+      )
+    end
+
+    running = %{"kind" => "execute", "status" => "in_progress"}
+    done = %{"status" => "completed"}
+
+    assert {:ok, :started} = observe.("call-late", running, %{})
+    assert {:ok, :buffered} = observe.("call-late", running, %{})
+    refute_received {:ended, _, _, _}
+
+    assert {:ok, :ended} = observe.("call-late", done, %{})
+    assert_received {:ended, "tool.ended", "call-late", 1}
+
+    assert {:ok, :unchanged} = observe.("call-late", done, %{})
+    assert {:ok, :ended} = observe.("call-first", Map.put(running, "status", "failed"), %{})
+    assert_received {:ended, "tool.ended", "call-first", 1}
+    refute_received {:ended, _, _, _}
+
+    # A failing callback rolls back the event it was shown.
+    refused = fn _txn, _event -> {:error, :refused} end
+
+    assert {:error, _} =
+             ToolCalls.observe(
+               ctx.db,
+               ctx.session_key,
+               ctx.turn_seq,
+               "call-refused",
+               ToolCalls.normalize_notification(done),
+               %{},
+               nil,
+               refused
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM tool_calls WHERE harnessToolCallId=?1", [
+               "call-refused"
+             ])
+  end
+
   test "tool events carry the adapter's mapped activity and unmapped reports stay unwitnessed",
        ctx do
     :ok = subscribe(ctx, "tool-activity", ["tool_call.event_recorded"])

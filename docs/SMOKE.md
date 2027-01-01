@@ -276,7 +276,10 @@ on 2026-07-25:
    `activity` on the collection, detail or notice; a leg that recorded no tool
    event for the turn reports this step as manual (not applicable). On every
    leg the notice matches the stored event and assistant segments carry no
-   `activity`.
+   `activity`; each tool call commits exactly one `tool.ended`, alone when
+   the adapter's first notification is terminal or after one `tool.started`,
+   and each tool event is announced exactly once during the turn. A plan that
+   selects a call's outcome is re-read on that one end (docs/tool-activity.md).
 
 ## 2. Session lifecycle
 
