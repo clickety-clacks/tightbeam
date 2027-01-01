@@ -21,7 +21,9 @@ The candidate workflow runs Check A after each native package is built. It
 resolves customer-facing command and flag references using that package's CLI
 help, installs its neutral identity and learns each shipped bundle in a blank
 organization, resolves file and identity references, checks public links without
-signing in, and reports internal record identifiers. Each platform's proof job
+signing in, and reports internal record identifiers and private host names
+written as whole words in any case, matched against a hashed host inventory. A
+host-name finding quotes a digest prefix instead of the name. Each platform's proof job
 requires its Check A job to pass. These are release-time checks.
 
 Check A uses `packaging/customer-boundary-allowlist.json`, initially empty.
