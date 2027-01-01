@@ -226,7 +226,8 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     {:ok, identity} =
       ProviderAccounts.check_sign_in_identity(db, ProviderAccounts.get(db, id), %{
         "identityKey" => key,
-        "identityReason" => nil
+        "identityReason" => nil,
+        "identityScope" => "provider_account"
       })
 
     assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, identity)
