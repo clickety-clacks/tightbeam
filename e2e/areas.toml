@@ -344,7 +344,8 @@ paths = [
 # forms, attest --assignment and artifact-get agents commonly type, and a plan
 # step's fixed review and file digest with scoped history, a hand-confirmed
 # approval withdrawn by another reviewer of the same build, and `run --witness`
-# command receipts (e2e/work_item_trace_test.exs).
+# command receipts with their working-tree observations
+# (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/job_trace.ex",
   "lib/tightbeam/escalation.ex",
@@ -356,6 +357,7 @@ paths = [
   "lib/tightbeam/command_executions/witness.ex",
   "lib/tightbeam/command_executions/witness_launch.ex",
   "cli/src/witness.rs",
+  "cli/src/witness_tree.rs",
   "lib/tightbeam/work_items.ex",
   "lib/tightbeam/work_item_summary.ex",
   "lib/tightbeam/state_resources/witnesses.ex",

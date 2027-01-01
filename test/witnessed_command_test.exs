@@ -139,6 +139,16 @@ defmodule Tightbeam.WitnessedCommandTest do
              "stderr" => %{"state" => "complete", "bytes" => 3, "sha256" => sha("err")}
            }
 
+    # Outside any repository git refuses to answer; that is a git failure
+    # with a fixed reason, not an observation that there is no working tree.
+    outside = %{
+      "state" => "unavailable",
+      "reason" => "git rev-parse --is-inside-work-tree failed"
+    }
+
+    assert %{"before" => ^outside, "after" => ^outside} =
+             drop_times(row.measurement["workingTree"])
+
     # Raw arguments and output stay out of the record.
     {:ok, [[stored]]} =
       DB.query(
@@ -340,10 +350,143 @@ defmodule Tightbeam.WitnessedCommandTest do
     %{ctx | workdir: dir}
   end
 
+  test "a run in a repository records a before and after working-tree observation", ctx do
+    repo = ctx.workdir
+    git!(repo, ["init", "-q"])
+    git!(repo, ["remote", "add", "origin", "https://reader:hunter2@example.invalid/org/repo.git"])
+    File.write!(Path.join(repo, "tracked.txt"), "one\n")
+    File.write!(Path.join(repo, ".gitignore"), "*.log\n")
+    git!(repo, ["add", "tracked.txt", ".gitignore"])
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+    git!(repo, identity ++ ["commit", "-qm", "c"])
+    commit = String.trim(git!(repo, ["rev-parse", "HEAD"]))
+    File.write!(Path.join(repo, "build.log"), "ignored")
+    nested = Path.join(repo, "vendor/inner")
+    File.mkdir_p!(nested)
+    git!(nested, ["init", "-q"])
+    index = File.read!(Path.join(repo, ".git/index"))
+
+    script = "printf two >> tracked.txt; printf new > new.txt"
+    assert {"", 0} = cli(ctx, ["run", "--witness", "--", "sh", "-c", script])
+
+    {receipt, 0} = cli(ctx, ["run", "--witness", "--receipt", only_row(ctx).execution_id])
+    tree = JSON.decode!(receipt)["measured"]["workingTree"]
+
+    # The remote label keeps no user information, and the commit is the one
+    # seen before the command ran.
+    assert tree["repo"] == "https://example.invalid/org/repo.git"
+    assert tree["commit"] == commit
+
+    assert tree["coverage"] == %{
+             "tracked" => "content",
+             "staged" => "content",
+             "untracked" => "content",
+             "ignored" => "count",
+             "nested" => "count"
+           }
+
+    %{"before" => earlier, "after" => later} = tree
+    assert earlier["state"] == "observed" and later["state"] == "observed"
+    assert earlier["root"] == real(repo) and later["commit"] == commit
+    assert is_integer(earlier["observedAt"]) and later["observedAt"] >= earlier["observedAt"]
+
+    # The edit to a tracked file and the new untracked file are seen; the
+    # index, the ignored file and the nested repository are unchanged.
+    assert earlier["tracked"]["changed"] == false and later["tracked"]["changed"] == true
+    assert earlier["tracked"]["sha256"] != later["tracked"]["sha256"]
+    assert %{"state" => "complete", "files" => 0} = earlier["untracked"]
+    assert %{"state" => "complete", "files" => 1} = later["untracked"]
+    assert earlier["untracked"]["sha256"] != later["untracked"]["sha256"]
+    assert earlier["index"] == later["index"] and earlier["index"]["entries"] == 2
+    assert earlier["staged"] == later["staged"] and earlier["staged"]["changed"] == false
+    assert earlier["ignored"] == %{"entries" => 1} and later["ignored"] == %{"entries" => 1}
+    assert earlier["nested"] == %{"submodules" => 0, "repositories" => 1}
+
+    # Observing wrote nothing to the repository, and no credential reached
+    # the record.
+    assert File.read!(Path.join(repo, ".git/index")) == index
+    {:ok, [[stored]]} = DB.query(ctx.db, "SELECT witnessMeasurement FROM command_executions")
+    refute stored =~ "hunter2"
+  end
+
+  defp drop_times(tree),
+    do: Map.new(tree, fn {side, seen} -> {side, Map.delete(seen, "observedAt")} end)
+
+  test "the observed repository is the command's own directory, trailing space included",
+       ctx do
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+
+    [plain, spaced] =
+      for {name, file} <- [{"app", "plain.txt"}, {"app ", "spaced.txt"}] do
+        dir = Path.join(ctx.workdir, name)
+        File.mkdir_p!(dir)
+        git!(dir, ["init", "-q"])
+        File.write!(Path.join(dir, file), name)
+        git!(dir, ["add", file])
+        git!(dir, identity ++ ["commit", "-qm", name])
+        %{dir: dir, commit: String.trim(git!(dir, ["rev-parse", "HEAD"]))}
+      end
+
+    assert plain.commit != spaced.commit
+    in_spaced = %{ctx | workdir: spaced.dir}
+    assert {"", 0} = cli(in_spaced, ["run", "--witness", "--", "true"])
+
+    {receipt, 0} = cli(ctx, ["run", "--witness", "--receipt", only_row(ctx).execution_id])
+    measured = JSON.decode!(receipt)["measured"]
+
+    assert measured["cwd"] == real(spaced.dir)
+    assert measured["workingTree"]["commit"] == spaced.commit
+    assert measured["workingTree"]["before"]["root"] == real(spaced.dir)
+    assert measured["workingTree"]["after"]["commit"] == spaced.commit
+  end
+
+  test "git's own answer, not a failure, says there is no working tree", ctx do
+    repo = ctx.workdir
+    git!(repo, ["init", "-q"])
+    inside_git = %{ctx | workdir: Path.join(repo, ".git")}
+    assert {"", 0} = cli(inside_git, ["run", "--witness", "--", "true"])
+
+    none = %{"state" => "no_working_tree"}
+
+    assert %{"before" => ^none, "after" => ^none} =
+             drop_times(only_row(ctx).measurement["workingTree"])
+  end
+
+  test "an untracked file that cannot be read leaves no untracked digest", ctx do
+    repo = ctx.workdir
+    git!(repo, ["init", "-q"])
+    secret = Path.join(repo, "unreadable.txt")
+    File.write!(secret, "x")
+    File.chmod!(secret, 0o000)
+    on_exit(fn -> File.chmod(secret, 0o600) end)
+
+    assert File.read(secret) == {:error, :eacces},
+           "this fixture needs a runner that file permissions apply to (not root)"
+
+    assert {"", 0} = cli(ctx, ["run", "--witness", "--", "true"])
+    tree = only_row(ctx).measurement["workingTree"]
+
+    for side <- ["before", "after"] do
+      assert %{"state" => "observed", "untracked" => untracked} = tree[side]
+      assert untracked == %{"state" => "unreadable", "files" => 1, "sha256" => nil}
+    end
+  end
+
+  defp git!(dir, args) do
+    {output, 0} = System.cmd("git", args, cd: dir)
+    output
+  end
+
+  # git stops searching at the test's own directory, so a temporary root
+  # inside some enclosing repository never stands in for the test's own.
   defp cli(ctx, args) do
     System.cmd(@binary, args,
       cd: ctx.workdir,
-      env: [{"TIGHTBEAM_URL", nil}, {"TIGHTBEAM_TOKEN", nil}]
+      env: [
+        {"TIGHTBEAM_URL", nil},
+        {"TIGHTBEAM_TOKEN", nil},
+        {"GIT_CEILING_DIRECTORIES", Path.dirname(ctx.workdir)}
+      ]
     )
   end
 
@@ -402,7 +545,7 @@ defmodule Tightbeam.WitnessedCommandTest do
 
   defp real(path) do
     {resolved, 0} = System.cmd("pwd", ["-P"], cd: path)
-    String.trim(resolved)
+    String.replace_suffix(resolved, "\n", "")
   end
 
   defp sha(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
