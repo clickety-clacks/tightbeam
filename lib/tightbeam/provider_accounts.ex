@@ -584,8 +584,12 @@ defmodule Tightbeam.ProviderAccounts do
     # A fresh key is still insufficient when its established scope identifies
     # a workspace shared by several users. Only account-scoped proof may mint
     # positive membership; current Codex observations are workspace-scoped.
-    identity = Map.put(identity, "providerIdentityObserved",
-      is_binary(staged) and identity["identityScope"] == "provider_account")
+    identity =
+      Map.put(
+        identity,
+        "providerIdentityObserved",
+        is_binary(staged) and identity["identityScope"] == "provider_account"
+      )
 
     cond do
       is_binary(current) and is_binary(staged) and current != staged ->

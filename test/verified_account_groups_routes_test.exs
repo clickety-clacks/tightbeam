@@ -67,14 +67,25 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
   test "workspace-only provider evidence cannot establish same-account membership", c do
     a = registration(c.db, "machine-a")
     b = registration(c.db, "machine-b")
+
     for id <- [a, b] do
-      {:ok, identity} = ProviderAccounts.check_sign_in_identity(c.db,
-        ProviderAccounts.get(c.db, id), %{"identityKey" => "synthetic-workspace",
-          "identityReason" => nil, "identityScope" => "workspace"})
+      {:ok, identity} =
+        ProviderAccounts.check_sign_in_identity(c.db, ProviderAccounts.get(c.db, id), %{
+          "identityKey" => "synthetic-workspace",
+          "identityReason" => nil,
+          "identityScope" => "workspace"
+        })
+
       assert {:ok, :ok} = ProviderAccounts.mark_signed_in(c.db, id, identity)
     end
-    assert {200, %{"groups" => [], "membershipComplete" => false,
-      "unverifiedRegistrationIds" => unresolved}} = read(c)
+
+    assert {200,
+            %{
+              "groups" => [],
+              "membershipComplete" => false,
+              "unverifiedRegistrationIds" => unresolved
+            }} = read(c)
+
     assert Enum.sort(unresolved) == Enum.sort([a, b])
     assert {200, _} = write(c, confirmation(c.db, [a, b], "same_account"))
     assert {200, %{"groups" => [%{"evidence" => ["operator_verified"]}]}} = read(c)
