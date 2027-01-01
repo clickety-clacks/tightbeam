@@ -13,6 +13,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   use Tightbeam.E2E.Case, area: "work-item-trace", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.{SimClient, Substrate}
+  alias Tightbeam.E2E.Sandbox
 
   @effect_kinds "--effect-kind is one of code, policy, release, live_mutation, evidence,\n" <>
                   "      review, coordination."
@@ -144,6 +145,292 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     check_unknown_and_ambiguous_ids(ctx, user, item, first)
 
     assert_rows(ctx, rows)
+  end
+
+  # A plan step asks whether the named person chose an exact option on a
+  # published operator question. The optional people relay is off by default:
+  # the question cannot be sent and the step cannot be declared. The gateway is
+  # then restarted with a configured relay, a session in this sandbox that stands
+  # in for the delivery service. Every relay call is the packaged CLI under that
+  # session's own credential; no live relay or provider is involved.
+  #
+  # Only the person's ruling that settled the request, on the delivered local
+  # revision of the same conversation, work item and request, witnesses the
+  # choice. A draft update, an answer to the older revision, another person's
+  # advice and an event from the asking agent do not. A matching refusal
+  # satisfies the step. The plan shows the v1 result; the scoped history keeps
+  # the earlier results and withholds the request and the answer, and a second
+  # person sees neither. A replayed answer and the closed conversation keep
+  # the recorded choice and its time.
+  test "a witnessed choice on a published operator question", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    owner = ctx.client.user_id
+    user = ["--as-user", owner]
+    person = ctx.sandbox.dir
+    fixture = decision_choice_fixture()
+
+    asker = spawn!(ctx, "asker", user)
+    relay = spawn!(ctx, "relay", user)
+    asking = session_dir(ctx, asker)
+    relaying = session_dir(ctx, relay)
+
+    item = cli!(ctx, person, ["work-item-create", "--title", "Held change"] ++ user)["id"]
+    elsewhere = cli!(ctx, person, ["work-item-create", "--title", "Other change"] ++ user)["id"]
+
+    question =
+      "The change renames the export folder. Hold it until the scripts move, " <>
+        "or ship it now?"
+
+    request =
+      request_id(cli!(ctx, asking, ["operator-ask", "--question", question, "--work-item", item]))
+
+    send = %{
+      "work_item_id" => item,
+      "title" => "Hold the rename?",
+      "body" => question,
+      "decision_request_id" => request,
+      "answer_rule" => %{"kind" => "named", "address" => "user:" <> owner},
+      "choices" => fixture["choices"]
+    }
+
+    choice = fn conversation, revision, want ->
+      fixture["declaration"]
+      |> put_in(["subject", "decisionRequestId"], request)
+      |> put_in(["subject", "conversationId"], conversation)
+      |> put_in(["subject", "revision"], revision)
+      |> put_in(["want", "choiceId"], want)
+    end
+
+    plan = fn entry ->
+      step = %{"id" => "respond", "title" => "Respond", "status" => "done"}
+      JSON.encode!(%{"steps" => [Map.put(step, "expects", [entry])]})
+    end
+
+    people = fn verb, params -> ["people-" <> verb, "--json", JSON.encode!(params)] end
+
+    # Disabled by default: no send, no relay read, no declaration.
+    for {dir, verb, params} <- [{asking, "send", send}, {relaying, "collect", %{}}] do
+      assert refused!(ctx, dir, people.(verb, params)) =~ "people_messaging_not_enabled"
+    end
+
+    unbound = choice.("example-question", 1, "hold")
+    assert refused!(ctx, asking, ["work-item-plan", item, "--plan", plan.(unbound)]) =~
+             "decision.choice"
+
+    env = [
+      {"TIGHTBEAM_PEOPLE_MESSAGING", "true"},
+      {"TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", relay}
+    ]
+
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> :ok end, env)
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+
+    relay! = fn verb, params -> cli!(ctx, relaying, people.(verb, params)) end
+    server = "e2e-fixture-server"
+    thread = "e2e-fixture-thread"
+
+    sent = cli!(ctx, asking, people.("send", send))
+    assert %{"relay_configured" => true, "record" => %{"id" => conversation}} = sent
+
+    # The asking agent cannot act as the relay.
+    assert refused!(ctx, asking, people.("collect", %{})) =~ "forbidden"
+    assert %{"records" => [%{"id" => ^conversation}]} = relay!.("collect", %{})
+
+    assert %{"accepted" => true} =
+             relay!.("report", %{
+               "id" => conversation,
+               "server_id" => server,
+               "remote_conversation_id" => thread,
+               "remote_revision" => 1,
+               "outcomes" => [%{"address" => "user:" <> owner, "status" => "reached"}]
+             })
+
+    read = fn ->
+      assert {200, %{"item" => value}} = SimClient.get(ctx.client, "/api/work-items/#{item}")
+      {value["rowVersion"], hd(value["plan"]["steps"])["witness"]}
+    end
+
+    declare! = fn entry -> cli!(ctx, asking, ["work-item-plan", item, "--plan", plan.(entry)]) end
+
+    # Only the same request, conversation and work item, a published revision
+    # and an offered choice ID declare the step. A choice's label is not its ID.
+    original = choice.(conversation, 1, "hold")
+
+    for bad <- [
+          choice.(conversation, 2, "hold"),
+          put_in(original, ["subject", "decisionRequestId"], "different"),
+          put_in(original, ["subject", "conversationId"], "different"),
+          choice.(conversation, 1, "dismiss"),
+          Map.put(original, "mode", "current")
+        ] do
+      assert refused!(ctx, asking, ["work-item-plan", item, "--plan", plan.(bad)]) =~
+               "decision.choice"
+    end
+
+    assert refused!(ctx, asking, ["work-item-plan", elsewhere, "--plan", plan.(original)]) =~
+             "decision.choice"
+
+    declare!.(original)
+    {initial, claim} = read.()
+
+    assert %{"state" => "awaiting", "reportedBy" => %{"kind" => "agent"}} = claim
+
+    assert [
+             %{
+               "id" => "answer",
+               "authority" => "decision",
+               "mode" => "occurrence",
+               "access" => "check",
+               "state" => "awaiting",
+               "reason" => "no_observation",
+               "asOf" => nil
+             }
+           ] = claim["results"]
+
+    # An update the relay has not delivered changes nothing and cannot be named.
+    assert %{"record" => %{"id" => update, "revision" => 2}} =
+             cli!(
+               ctx,
+               asking,
+               people.("update", %{
+                 "conversation_id" => conversation,
+                 "revision" => 1,
+                 "title" => "Hold the rename? (revised)",
+                 "body" => question <> " The scripts move next week."
+               })
+             )
+
+    assert read.() == {initial, claim}
+    revised = choice.(conversation, 2, "hold")
+
+    assert refused!(ctx, asking, ["work-item-plan", item, "--plan", plan.(revised)]) =~
+             "decision.choice"
+
+    assert %{"records" => [%{"id" => ^update}]} = relay!.("collect", %{})
+    remote = fixture["answer"]["remote_revision"]
+
+    assert %{"accepted" => true} =
+             relay!.("report", %{"id" => update, "outcomes" => [], "remote_revision" => remote})
+
+    # Delivering the update replaces the revision the step named.
+    {replaced, %{"state" => "unknown"}} = read.()
+    assert replaced > initial
+
+    declare!.(revised)
+    {waiting, %{"state" => "awaiting"} = pending} = read.()
+    assert waiting > replaced
+
+    answer = fn id, remote_revision, address ->
+      %{
+        "kind" => "answer",
+        "event_id" => id,
+        "server_id" => server,
+        "remote_conversation_id" => thread,
+        "remote_revision" => remote_revision,
+        "content" => fixture["answer"]["content"],
+        "speaker" => %{"address" => address, "display_name" => "Fixture Person"}
+      }
+    end
+
+    # The person's answer to the older revision, another person's matching
+    # answer on the current one, and the asking agent posting the ruling
+    # itself leave the step waiting.
+    assert %{"accepted" => true} = relay!.("event", answer.("old", 1, "user:" <> owner))
+    assert %{"accepted" => true} = relay!.("event", answer.("advice", remote, "user:someone"))
+    ruling = answer.("ruling", remote, "user:" <> owner)
+    assert refused!(ctx, asking, people.("event", ruling)) =~ "forbidden"
+    assert read.() == {waiting, pending}
+
+    {:ok, feed} =
+      SimClient.changes(ctx.client, %{"classes" => ["work_item."], "workItemId" => item})
+
+    assert {:ok, _, feed} =
+             SimClient.await(feed, 0, &(&1["type"] == "subscription_ready"), 10_000)
+
+    # The named person's answer on the delivered revision settles the request
+    # and records the exact choice, here a refusal.
+    assert %{"accepted" => true, "duplicate" => false} = relay!.("event", ruling)
+    {ruled, witness} = read.()
+    assert ruled > waiting
+
+    decided =
+      cli!(ctx, person, ["decision-request", "--request", request] ++ user)["decisionRequest"]
+
+    assert %{"status" => "ruled", "decision" => "dismiss"} = decided
+    ruled_at = hd(witness["results"])["asOf"]
+    assert is_integer(ruled_at)
+
+    expected =
+      fixture["witness"]
+      |> Map.put("incarnation", claim["incarnation"])
+      |> Map.put("reportedAt", claim["reportedAt"])
+      |> put_in(["results", Access.at(0), "asOf"], ruled_at)
+
+    assert witness == expected
+
+    {notice, feed} = witnessed(feed, "satisfied")
+    assert notice == witness
+    SimClient.disconnect(feed)
+
+    shown = JSON.encode!(SimClient.get(ctx.client, "/api/work-items/#{item}"))
+    refute shown =~ request
+    refute shown =~ conversation
+
+    # A replayed answer and the closed conversation keep the choice and time.
+    assert %{"accepted" => true, "duplicate" => true} = relay!.("event", ruling)
+    assert read.() == {ruled, witness}
+
+    closed = %{
+      "kind" => "closed",
+      "event_id" => "close",
+      "server_id" => server,
+      "remote_conversation_id" => thread,
+      "remote_revision" => remote,
+      "content" => %{}
+    }
+
+    assert %{"accepted" => true} = relay!.("event", closed)
+    assert read.() == {ruled, witness}
+
+    # The scoped history keeps each result in order and withholds the
+    # request and answer details.
+    assert {200, history} = SimClient.get(ctx.client, "/api/work-items/#{item}/witnesses")
+    items = history["items"]
+    assert Enum.map(items, & &1["atVersion"]) == [ruled, waiting, replaced, initial]
+
+    assert items ==
+             Enum.zip_with(fixture["collection"]["items"], items, fn row, got ->
+               Map.merge(row, %{
+                 "incarnation" => claim["incarnation"],
+                 "atVersion" => got["atVersion"]
+               })
+             end)
+
+    refute JSON.encode!(history) =~ request
+    refute JSON.encode!(history) =~ conversation
+
+    # A second person sees neither the work item nor its history.
+    other = enroll(ctx, "fixture-chooser-other")
+    assert {404, _} = SimClient.get(other, "/api/work-items/#{item}")
+    assert {404, _} = SimClient.get(other, "/api/work-items/#{item}/witnesses")
+
+    # A different offered choice contradicts the step.
+    declare!.(choice.(conversation, 2, "go"))
+
+    assert {_, %{"state" => "contradicted", "results" => [%{"reason" => "different_choice"}]}} =
+             read.()
+
+    declare!.(revised)
+    assert {_, %{"state" => "satisfied"}} = read.()
+
+    assert_rows(ctx, rows)
+  end
+
+  defp decision_choice_fixture do
+    Path.expand("../test/fixtures/decision_choice_v1.json", __DIR__)
+    |> File.read!()
+    |> JSON.decode!()
   end
 
   # An agent reports a build ready and a separate session, holding a review
