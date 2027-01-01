@@ -529,6 +529,73 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     assert {^changed, ^results} = read.()
   end
 
+  test "receipt settlement refreshes a linked plan in the same write", ctx do
+    alias Tightbeam.CommandExecutions.Witness, as: CommandWitness
+
+    session = ctx.owner_session.session_key
+    item = seed_item(ctx)
+
+    command = fn id ->
+      %{
+        "v" => 1,
+        "id" => id,
+        "mode" => "occurrence",
+        "kind" => "command.receipt",
+        "subject" => %{"producerAssignment" => "build", "executionId" => id},
+        "want" => %{"exitCode" => 0}
+      }
+    end
+
+    read = seed_sources(ctx, item, Enum.map(~w(ok lost never), command))
+
+    rows =
+      for {id, assignment, state} <- [
+            {"ok", "'build'", "started"},
+            {"lost", "'build'", "started"},
+            {"never", "'build'", "prepared"},
+            {"personal", "NULL", "started"}
+          ] do
+        """
+        ('#{id}','#{id}','#{session}',#{assignment},'intent','example','/work','[]','digest',
+         'fixture','holder','p','c','l','s','o','e','n','t','#{state}',1,'{}')
+        """
+      end
+
+    assert :ok =
+             DB.execute(ctx.db, """
+             INSERT INTO command_executions
+               (executionId,idempotencyKey,holderSessionKey,assignmentId,turnIntent,host,cwd,
+                commandJson,commandSha256,cause,principal,preparedPath,claimPath,launcherIdentityPath,
+                startedPath,stdoutPath,stderrPath,notStartedPath,terminalPath,state,preparedAt,
+                witnessRequest)
+             VALUES #{Enum.join(rows, ",")}
+             """)
+
+    {version, results} = read.()
+    assert Enum.map(results, & &1["state"]) == ~w(awaiting awaiting awaiting)
+
+    # The gateway and the boot reconcile pass this callback to receipt writes.
+    refresh = &Tightbeam.WorkItemSummary.source_changed_in_txn/2
+    exit = %{"frame" => "exit", "exitCode" => 0, "signal" => nil, "streams" => nil}
+    :ok = CommandWitness.apply_frame(ctx.db, "personal", exit, refresh)
+    assert {^version, ^results} = read.()
+
+    :ok = CommandWitness.apply_frame(ctx.db, "ok", exit, refresh)
+    {settled, results} = read.()
+    assert settled > version
+    assert Enum.map(results, & &1["state"]) == ~w(satisfied awaiting awaiting)
+
+    :ok = CommandWitness.channel_closed(ctx.db, "lost", "launch channel closed", refresh)
+    :ok = CommandWitness.never_launched(ctx.db, "never", "launch channel could not open", refresh)
+    {closed, results} = read.()
+    assert closed > settled
+    assert Enum.map(results, & &1["state"]) == ~w(satisfied unknown unknown)
+    assert Enum.map(results, & &1["reason"]) == [nil, "incomplete", "incomplete"]
+
+    :ok = CommandWitness.channel_closed(ctx.db, "ok", "launch channel closed", refresh)
+    assert {^closed, ^results} = read.()
+  end
+
   test "an artifact requires measured bytes, loses its seal on change and keeps both readings",
        ctx do
     item = insert_work_item!(ctx.db, "widget", "owner", 100)
