@@ -192,7 +192,9 @@ defmodule Tightbeam.CommandExecutions do
       end
     end)
 
-    :ok
+    # Witnessed runs keep no receipt files; their launch channel did not
+    # survive the restart, so they are settled from their own record.
+    :ok = Tightbeam.CommandExecutions.Witness.reconcile(db)
   end
 
   defp unresolved(db) do

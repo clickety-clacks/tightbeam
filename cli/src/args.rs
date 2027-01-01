@@ -1245,6 +1245,25 @@ COMMANDS:
       List artifact rows matching every supplied exact filter.
   artifact-get <artifactId>
       Print one artifact row.
+  run --witness [--assignment <assignmentId>] [--step <stepId>] [--key <key>] -- <program> [<arg>...]
+      Run one noninteractive command under the installed supervisor on this
+      session's host and record what it measured: the argv digest, the directory,
+      the exit code or signal, and each output stream's byte count and SHA-256.
+      Output still goes to this terminal; arguments and output are not recorded.
+      With no --assignment, a single open assignment you hold supplies accounting;
+      otherwise the run belongs to your session alone. --step needs that
+      assignment's work-item plan to have the step.
+      The same --key with the same request (command, directory, --assignment,
+      --step) returns the existing execution and never runs it again, even if
+      assignments or the plan changed since. Exits with the command's status (128+signal for a
+      signal), 125 when it did not run, 124 when no trustworthy result is known.
+      A stream still open at exit is partial until it closes, and unknown if the
+      gateway loses the launch first. Only sessions on a registered host where
+      the gateway runs are supported for now; sandboxed sessions, Cursor
+      sessions under their dedicated account, satellite hosts and unregistered
+      hosts are refused before launch.
+  run --witness --receipt <executionId>
+      Print the recorded receipt for one execution.
   harklight-connect <name> [--server <https-origin>] [--ca-file <pem-file>]
       Connect your Tightbeam user to Harklight. Open the displayed link to approve it.
       With no --server, connects to Harklight Hosted. No gateway restart is needed.

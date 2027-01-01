@@ -522,6 +522,37 @@ nullable author/summary fields. This keeps shared delivery free of per-subscribe
 database reads. Use authenticated REST readback for source descriptions permitted
 by the reader's existing scope.
 
+## Record what a command did
+
+`tightbeam run --witness -- <program> [<arg>...]` runs one noninteractive
+command under the installed supervisor on your session's host. Output still
+goes to your terminal. The receipt records the command's argument digest and
+count, the directory it ran in, its exit code or signal, and each output
+stream's byte count and SHA-256. It does not record the arguments or output
+themselves. Your echoed command line or a log you write is not a receipt.
+
+```sh
+tightbeam run --witness --key tests-1 -- mix test test/widget_test.exs
+tightbeam run --witness --receipt <executionId>
+```
+
+If you hold exactly one open assignment it supplies accounting; otherwise the
+run belongs to your session alone unless you pass `--assignment`. Pass
+`--step <stepId>` to bind the run to a step on that assignment's work-item plan. A retry
+with the same `--key` and request (command, directory, `--assignment` and
+`--step`) returns the existing execution and does not run it again, even if
+your assignments or the plan changed since; a different request under that key
+is refused. The exit status is
+the command's (128+signal after a signal), 125 when it did not run and 124 when
+no trustworthy result is known. A stream still open when the command exits is
+`partial` until it closes. If the gateway loses the launch or restarts before
+then, that stream becomes `unknown` and the recorded exit stays. If it loses the
+launch before the exit, the receipt stays `started_unknown`; it never becomes a
+successful result. Only sessions on a registered host where the gateway itself
+runs are supported for now. Sandboxed sessions, Cursor sessions under their
+dedicated account, satellite hosts and unregistered hosts are refused before
+launch.
+
 ## Refresh satellite CLIs after deployment
 
 Run the selected packaged `tightbeam update-clients` as an admin once the gateway
