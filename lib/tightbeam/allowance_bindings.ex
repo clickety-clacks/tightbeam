@@ -30,26 +30,41 @@ defmodule Tightbeam.AllowanceBindings do
   # membership API. Current provider adapters do not produce this evidence.
   def qualifies?(txn, id, revision, %{scope: :provider_allowance, group_id: group})
       when is_binary(revision) and is_binary(group) do
-    Txn.q(txn, "SELECT 1 FROM account_allowance_bindings WHERE accountId=?1 AND revision=?2 AND groupId=?3",
-      [id, revision, group]) != []
+    Txn.q(
+      txn,
+      "SELECT 1 FROM account_allowance_bindings WHERE accountId=?1 AND revision=?2 AND groupId=?3",
+      [id, revision, group]
+    ) != []
   end
+
   def qualifies?(_, _, _, _), do: false
 
   def retain_sample_in_txn(txn, id, revision) do
-    Txn.q(txn, """
-    UPDATE account_allowance_bindings SET sample=(
-      SELECT sample FROM capacity_observations WHERE accountId=?1
-    ) WHERE accountId=?1 AND revision=?2 AND groupId IS NOT NULL
-    """, [id, revision])
+    Txn.q(
+      txn,
+      """
+      UPDATE account_allowance_bindings SET sample=(
+        SELECT sample FROM capacity_observations WHERE accountId=?1
+      ) WHERE accountId=?1 AND revision=?2 AND groupId IS NOT NULL
+      """,
+      [id, revision]
+    )
+
     :ok
   end
 
   def sample(txn, id) do
-    case Txn.q(txn, "SELECT sample, revision FROM account_allowance_bindings WHERE accountId=?1 AND groupId IS NOT NULL", [id]) do
+    case Txn.q(
+           txn,
+           "SELECT sample, revision FROM account_allowance_bindings WHERE accountId=?1 AND groupId IS NOT NULL",
+           [id]
+         ) do
       [[raw, revision]] when is_binary(raw) ->
         value = Tightbeam.Capacity.Store.decode_sample(JSON.decode!(raw))
         if value[:allowance_revision] == revision, do: value
-      _ -> nil
+
+      _ ->
+        nil
     end
   end
 

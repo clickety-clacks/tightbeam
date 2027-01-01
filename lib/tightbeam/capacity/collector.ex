@@ -29,26 +29,47 @@ defmodule Tightbeam.Capacity.Collector do
            revision = Tightbeam.AllowanceBindings.revision(txn, account_id)
 
            if same_login?(account, current) and account["allowanceRevision"] == revision do
-             {outcome, qualified?} = case outcome do
-               {:ok, sample} ->
-                 {evidence, sample} = Map.pop(sample, :allowance_evidence)
-                 qualified? = Tightbeam.AllowanceBindings.qualifies?(txn, account_id, revision, evidence)
-                 sample = Map.delete(sample, :allowance_revision)
-                 sample = if qualified?, do: Map.put(sample, :allowance_revision, revision), else: sample
-                 {{:ok, sample}, qualified?}
-               error -> {error, false}
-             end
+             {outcome, qualified?} =
+               case outcome do
+                 {:ok, sample} ->
+                   {evidence, sample} = Map.pop(sample, :allowance_evidence)
+
+                   qualified? =
+                     Tightbeam.AllowanceBindings.qualifies?(txn, account_id, revision, evidence)
+
+                   sample = Map.delete(sample, :allowance_revision)
+
+                   sample =
+                     if qualified?,
+                       do: Map.put(sample, :allowance_revision, revision),
+                       else: sample
+
+                   {{:ok, sample}, qualified?}
+
+                 error ->
+                   {error, false}
+               end
 
              native_before = Tightbeam.AllowanceBindings.sample(txn, account_id)
 
              case Store.record_in_txn(txn, account_id, outcome, attempted_at, received_at) do
                {:ok, previous, next} ->
-                 if qualified?, do: Tightbeam.AllowanceBindings.retain_sample_in_txn(txn, account_id, revision)
+                 if qualified?,
+                   do: Tightbeam.AllowanceBindings.retain_sample_in_txn(txn, account_id, revision)
+
                  :ok = Selection.put_in_txn(txn, account_id, next)
                  :ok = recognize_shared_login(txn, current, outcome, opts)
                  :ok = CapacityEvents.quota_in_txn(txn, current, previous, next)
-                 publish_change(txn, opts[:hub], account_id, previous, next,
-                   native_before != Tightbeam.AllowanceBindings.sample(txn, account_id))
+
+                 publish_change(
+                   txn,
+                   opts[:hub],
+                   account_id,
+                   previous,
+                   next,
+                   native_before != Tightbeam.AllowanceBindings.sample(txn, account_id)
+                 )
+
                  {:ok, previous, next}
 
                :superseded ->
@@ -90,8 +111,9 @@ defmodule Tightbeam.Capacity.Collector do
 
   defp publish_change(txn, hub, id, previous, next, native_changed?) do
     if hub &&
-         (native_changed? or {previous.sample, previous.error, previous.retry_at} !=
-           {next.sample, next.error, next.retry_at}) do
+         (native_changed? or
+            {previous.sample, previous.error, previous.retry_at} !=
+              {next.sample, next.error, next.retry_at}) do
       Publisher.source_invalidation_in_txn(
         txn,
         hub,
