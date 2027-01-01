@@ -238,7 +238,14 @@ the map.
   started is still running must keep its conversation, leave one copy running,
   and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account
   and conversation through a gateway restart, and answer the messages it
-  interrupted once each. Also in restart-recovery, on the Claude leg, a
+  interrupted once each. When one agent's dispatched assignment is still
+  running after a shorter drain, the stopping gateway must itself end its turn
+  as `failed_unknown` from the adapter's outcome (read from the stopped store
+  before the next start, so recovery at that start does not count), send the
+  brief to the model no second time, and ask the agent that dispatched it once
+  whether to send it again; the assignment stays open with its holder, which
+  goes on answering. The same must hold for an assignment the user dispatched
+  to an agent with no parent, with the user's Main asked instead. Also in restart-recovery, on the Claude leg, a
   stopped store is given the older unconstrained `turns.triggerSource`
   column with synthetic history: the next start must build the partial index
   of unrecognized values, read through it when it checks the stored values,

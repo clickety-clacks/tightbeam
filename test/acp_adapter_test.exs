@@ -2444,6 +2444,59 @@ defmodule Tightbeam.Acp.AdapterTest do
              Adapter.prompt(adapter, "sess-1", "fail after dispatch")
   end
 
+  # Native envelope evidence: published Claude ACP 0.120.1 dispose resolves
+  # cancelled. These tests exercise our side of that boundary and OTP shutdown.
+  test "draining cancellation is unknown, while a completed drain stays successful" do
+    :persistent_term.put({Tightbeam.Application, :draining}, true)
+    on_exit(fn -> :persistent_term.erase({Tightbeam.Application, :draining}) end)
+
+    for stop_reason <- ["cancelled", "end_turn"] do
+      {adapter, _} = start_adapter(gate_mode: "stall-turn", probe: false)
+      assert {:ok, sid} = Adapter.new_session(adapter, Model.new("haiku"), "/tmp", [], "guidance")
+      caller = Task.async(fn -> Adapter.prompt(adapter, sid, "stall") end)
+      assert pending_count?(Adapter.conn(adapter), 1)
+      from = :sys.get_state(adapter).prompts[sid].from
+      send(adapter, {:prompt_done, sid, from, {:ok, %{"stopReason" => stop_reason}}})
+
+      if stop_reason == "cancelled" do
+        assert {:error, {:interrupted_outcome_unknown, :shutdown_cancelled}} = Task.await(caller)
+      else
+        assert {:ok, %{stop_reason: "end_turn"}} = Task.await(caller)
+      end
+    end
+  end
+
+  @tag :shutdown_close
+  test "planned adapter close during drain preserves the in-flight outcome uncertainty" do
+    :persistent_term.put({Tightbeam.Application, :draining}, true)
+    on_exit(fn -> :persistent_term.erase({Tightbeam.Application, :draining}) end)
+    {adapter, _} = start_adapter(gate_mode: "stall-turn", probe: false)
+    caller = Task.async(fn -> Adapter.prompt(adapter, "closing", "stall") end)
+    assert pending_count?(Adapter.conn(adapter), 1)
+    assert :ok = Adapter.request_close(adapter)
+    assert {:error, {:interrupted_outcome_unknown, :gateway_shutdown}} = Task.await(caller)
+  end
+
+  test "planned adapter close outside drain keeps ordinary adapter recovery" do
+    refute Tightbeam.Application.draining?()
+    {adapter, _} = start_adapter(gate_mode: "stall-turn", probe: false)
+    caller = Task.async(fn -> Adapter.prompt(adapter, "closing", "stall") end)
+    assert pending_count?(Adapter.conn(adapter), 1)
+    assert :ok = Adapter.request_close(adapter)
+    assert {:error, {:adapter_unavailable, ":normal"}} = Task.await(caller)
+  end
+
+  test "typed OTP shutdown during a dispatched prompt preserves uncertainty" do
+    :persistent_term.put({Tightbeam.Application, :draining}, true)
+    on_exit(fn -> :persistent_term.erase({Tightbeam.Application, :draining}) end)
+    {adapter, _} = start_adapter(gate_mode: "stall-turn", probe: false)
+    assert {:ok, sid} = Adapter.new_session(adapter, Model.new("haiku"), "/tmp", [], "guidance")
+    caller = Task.async(fn -> Adapter.prompt(adapter, sid, "stall") end)
+    assert pending_count?(Adapter.conn(adapter), 1)
+    GenServer.stop(adapter, {:shutdown, :synthetic_drain})
+    assert {:error, {:interrupted_outcome_unknown, :gateway_shutdown}} = Task.await(caller)
+  end
+
   test "caller death cancels its owned prompt and releases the worker" do
     {adapter, capture_path} = start_adapter(gate_mode: "stall-turn", probe: false)
     assert {:ok, sid} = Adapter.new_session(adapter, Model.new("haiku"), "/tmp", [], "guidance")
