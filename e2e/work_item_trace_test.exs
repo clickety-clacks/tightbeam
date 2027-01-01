@@ -616,8 +616,10 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     for declaration <- internal do
       entry = Map.merge(declaration, %{"v" => 1, "id" => "internal"})
       replacement = %{"steps" => [Map.put(ready, "expects", [entry])]}
+
       assert refused!(ctx, claimant, ["work-item-plan", item, "--plan", JSON.encode!(replacement)]) =~
                "expects requires review.verdict, artifact.digest or decision.choice"
+
       assert read.() == approved
       assert witnesses.([{"stepId", "ready"}]) == before_rejection
     end
