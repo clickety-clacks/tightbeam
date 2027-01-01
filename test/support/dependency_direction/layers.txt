@@ -114,6 +114,7 @@ coordination Tightbeam.WorkItemWaits
 coordination Tightbeam.WorkItems
 coordination Tightbeam.WorkState
 policy Tightbeam.AccountSelection
+policy Tightbeam.AllowanceBindings
 policy Tightbeam.Breathing
 policy Tightbeam.Capacity
 policy Tightbeam.Capacity.Forecast
@@ -273,6 +274,7 @@ edges Tightbeam.PiProvider.LocalOpenAi
 edges Tightbeam.PiProvider.OpenCodeGo
 edges Tightbeam.ProductionIdentityEnv
 edges Tightbeam.ProviderAccounts
+edges Tightbeam.VerifiedAccountGroups
 wire Tightbeam.AdminProjection
 wire Tightbeam.CliCompatibility
 wire Tightbeam.D1Read
