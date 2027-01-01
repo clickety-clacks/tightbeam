@@ -235,8 +235,12 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     usage!(ctx, %{"usage_unavailable" => [second()]})
     File.write!(release, "")
 
-    # The late answer was collected under the earlier binding and is refused.
-    assert {409, %{"error" => %{"code" => "CREDENTIAL_CHANGED"}}} = Task.await(late, 30_000)
+    # The late answer was collected under the earlier binding and is refused:
+    # the read reports the change and gives the reading from before it.
+    assert {200, %{"status" => "stale", "error" => %{"code" => "CREDENTIAL_CHANGED"}} = refused} =
+             Task.await(late, 30_000)
+
+    assert used(unbound_sample!(%{"results" => [refused]}, moved)) == [30]
 
     # The ordinary read keeps the reading from before the move, not the refused
     # answer. The membership-only line, the fresh reads after the gap and after
