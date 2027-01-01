@@ -2642,6 +2642,7 @@ defmodule Tightbeam.Schema do
         end),
       work_item_close_reason: column_shape(table_columns.("work_items"), ["closeReason"]),
       command_execution_storage: Tightbeam.Schema.CommandExecutionStorage.upgrade_shape(txn),
+      turn_event_activity: column_shape(table_columns.("turn_events"), ["activity"]),
       turn_provider: column_shape(turn_columns, ["provider"])
     }
   end
@@ -3519,6 +3520,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.WorkItems.ensure_plan_history_schema(db)
     # Sentinel launch records are current-build storage beside the state table.
     :ok = Tightbeam.Sentinels.ensure_launch_schema(db)
+    :ok = Tightbeam.TurnEvents.ensure_activity_schema(db)
     :ok = Tightbeam.Ledger.ensure_provider_column(db)
 
     :ok = ensure_wake_cancellation_replacement_index(db)

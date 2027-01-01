@@ -55,6 +55,33 @@ defmodule Tightbeam.E2E.OpenCodeTest do
     assert List.last(answers(gw, session)) =~ "tool-42"
     assert [conversation] = conversations(gw, session)
 
+    # OpenCode's adapter has no activity mapping (docs/tool-activity.md), so
+    # its tool call is recorded with no activity block on the stored events or
+    # their change-stream notices: nothing is inferred from the call.
+    events = turn_events!(gw, session)
+    tools = Enum.filter(events, &(&1["kind"] in ~w(tool.started tool.ended)))
+    assert Enum.any?(tools, &(&1["kind"] == "tool.ended")), inspect(events)
+    refute Enum.any?(events, &Map.has_key?(&1, "activity")), inspect(tools)
+
+    for event <- tools do
+      assert {200, %{"item" => detail}} =
+               SimClient.get(gw.client, turn_events_path(session) <> "/" <> event["id"])
+
+      refute Map.has_key?(detail, "activity"), inspect(detail)
+    end
+
+    client = SimClient.settle(gw.client, 500)
+    gw = %{gw | client: client}
+
+    notices =
+      client
+      |> SimClient.frames()
+      |> Enum.map(&SimClient.notice(&1, "tool_call.event_recorded"))
+      |> Enum.filter(&(is_map(&1) and &1["sessionKey"] == session))
+
+    assert notices != []
+    refute Enum.any?(notices, &Map.has_key?(&1, "activity")), inspect(notices)
+
     # From here every request shows whether it carries that history.
     probe!(gw, %{"history" => "tool-42"})
     text = &%{"id" => &1, "when" => %{"text" => &1}, "reply" => %{"text" => "Did #{&1}."}}
@@ -183,6 +210,14 @@ defmodule Tightbeam.E2E.OpenCodeTest do
       assert await(fn -> holds(gw) == [] end), "the hold stayed: #{inspect(checks(gw))}"
       assert await(fn -> "Ran." in answers(gw, one) end), inspect(turns(gw, one))
     end
+  end
+
+  defp turn_events_path(session),
+    do: "/api/sessions/#{URI.encode(session, &URI.char_unreserved?/1)}/turn-events"
+
+  defp turn_events!(gw, session) do
+    assert {200, %{"items" => items}} = SimClient.get(gw.client, turn_events_path(session))
+    items
   end
 
   defp observations(gw, sessions) do

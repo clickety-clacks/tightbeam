@@ -256,6 +256,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           List.wrap(marker_step(snapshot, current, :wake_holder_activity_retired)) ++
           provider_accounts_step(snapshot.provider_accounts) ++
           List.wrap(stored_shape_step(snapshot, :work_item_close_reason, :current)) ++
+          List.wrap(stored_shape_step(snapshot, :turn_event_activity, :current)) ++
           List.wrap(stored_shape_step(snapshot, :turn_provider, :current))
 
       {:ok, selected ++ last}
@@ -306,6 +307,16 @@ defmodule Tightbeam.Schema.UpgradePlan do
     # Boot first creates the historical model-rate-limit table. The compactor
     # migration then sees that table without its attempt key.
     step(name, {:stored_shape, name}, {:missing_columns, ["compactionAttemptKey"]}, target)
+  end
+
+  defp stored_shape_step(
+         %{stored_shapes: %{turn_event_activity: :absent}},
+         :turn_event_activity = name,
+         target
+       ) do
+    # Boot first creates the turn-event table. The late activity migration
+    # then sees that table without its activity column.
+    step(name, {:stored_shape, name}, {:missing_columns, ["activity"]}, target)
   end
 
   defp stored_shape_step(snapshot, :toplines_bootstrap, target) do

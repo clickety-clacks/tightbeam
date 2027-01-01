@@ -1377,6 +1377,7 @@
         "toolCallId",
         "content",
         "toolCall",
+        "activity",
         "accountId",
         "accountLabel",
         "rowVersion"
