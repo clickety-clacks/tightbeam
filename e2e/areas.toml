@@ -361,9 +361,10 @@ paths = [
 # requests filed on it and their concise asks, with the short ids, session key
 # forms, attest --assignment and artifact-get agents commonly type, and a plan
 # step's fixed review and file digest with scoped history, a hand-confirmed
-# approval withdrawn by another reviewer of the same build, and `run --witness`
-# command receipts with their working-tree observations
-# (e2e/work_item_trace_test.exs).
+# approval withdrawn by another reviewer of the same build, `run --witness`
+# command receipts with their working-tree observations, and a named person's
+# exact choice on a published operator question carried by a fixture people
+# relay (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/job_trace.ex",
   "lib/tightbeam/escalation.ex",
@@ -379,6 +380,9 @@ paths = [
   "lib/tightbeam/work_items.ex",
   "lib/tightbeam/work_item_summary.ex",
   "lib/tightbeam/state_resources/witnesses.ex",
+  "lib/tightbeam/people_messages.ex",
+  "lib/tightbeam/wait_links.ex",
+  "test/fixtures/decision_choice_v1.json",
 ]
 
 [area.rules]

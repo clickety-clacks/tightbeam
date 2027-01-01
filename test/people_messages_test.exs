@@ -3,6 +3,8 @@ defmodule Tightbeam.PeopleMessagesTest do
 
   alias Tightbeam.{DB, Devices, Escalation, Model, Org, PeopleMessages, PeopleReadiness, Wakes}
 
+  alias Tightbeam.Firehose.Hub
+
   @sender "agent:people:sender"
   @relay "agent:people:relay"
   @work "wi-people"
@@ -10,7 +12,9 @@ defmodule Tightbeam.PeopleMessagesTest do
   @parent "agent:people:parent"
 
   setup tags do
-    Application.put_env(:tightbeam, :people_messaging_enabled, true)
+    if tags[:without_relay],
+      do: Application.delete_env(:tightbeam, :people_messaging_enabled),
+      else: Application.put_env(:tightbeam, :people_messaging_enabled, true)
 
     db = :people_messages_test_db
     start_supervised!({DB, path: ":memory:", name: db})
@@ -279,6 +283,278 @@ defmodule Tightbeam.PeopleMessagesTest do
 
     assert %{"answer_disposition" => "settled", "revision" => 3} = JSON.decode!(current)
     assert %{"answer_disposition" => "advice", "revision" => 1} = JSON.decode!(old)
+  end
+
+  @tag without_relay: true
+  test "declaring an unbound choice leaves the optional relay disabled", %{db: db} do
+    refute PeopleMessages.enabled?()
+    assert %{code: "invalid_plan"} = declare(db, choice_fixture()["declaration"])
+    assert %{code: "people_messaging_not_enabled"} = call(db, @relay, "collect", %{})
+  end
+
+  @tag :tmp_dir
+  test "only the named ruling on the selected publication witnesses the exact choice",
+       %{db: db, tmp_dir: root} do
+    {fixture, entry} = decision_entry(db)
+    id = entry["subject"]["conversationId"]
+    request = entry["subject"]["decisionRequestId"]
+    original = put_in(entry, ["subject", "revision"], 1)
+
+    for invalid <- [
+          entry,
+          put_in(original, ["subject", "decisionRequestId"], "different"),
+          put_in(original, ["subject", "conversationId"], "different"),
+          put_in(original, ["want", "choiceId"], "dismiss"),
+          Map.put(original, "mode", "current")
+        ] do
+      assert %{code: "invalid_plan"} = declare(db, invalid)
+    end
+
+    assert :ok =
+             DB.execute(db, """
+             INSERT INTO work_items (id,title,ownerUserId,createdByUser,createdAt)
+             SELECT 'unrelated',title,ownerUserId,createdByUser,createdAt FROM work_items
+             WHERE id='wi-people'
+             """)
+
+    assert %{code: "invalid_plan"} = declare(db, original, "unrelated")
+    assert %{plan: _} = declare(db, original)
+    {initial, %{"state" => "awaiting"} = report} = read_choice(db)
+
+    assert %{"record" => %{"id" => update}} =
+             call(db, @sender, "update", %{
+               "conversation_id" => id,
+               "revision" => 1,
+               "title" => "Revised question",
+               "body" => "Proceed with the revised file?"
+             })
+
+    assert read_choice(db) == {initial, report}
+
+    assert %{accepted: true} =
+             call(db, @relay, "report", %{
+               "id" => update,
+               "outcomes" => [],
+               "remote_revision" => fixture["answer"]["remote_revision"]
+             })
+
+    {replaced, %{"state" => "unknown"}} = read_choice(db)
+    assert replaced > initial
+    assert %{plan: _} = declare(db, entry)
+    {waiting, %{"state" => "awaiting"} = pending} = read_choice(db)
+
+    answer =
+      event("answer", "ruling", fixture["answer"]["content"])
+      |> put_in(["speaker", "address"], "user:" <> @owner)
+
+    assert %{accepted: true} = call(db, @relay, "event", Map.put(answer, "event_id", "old"))
+    current = Map.merge(answer, fixture["answer"])
+
+    advice =
+      current
+      |> Map.put("event_id", "advice")
+      |> put_in(["speaker", "address"], "user:another-person")
+
+    assert %{accepted: true} = call(db, @relay, "event", advice)
+    assert %{code: "forbidden"} = call(db, @sender, "event", current)
+    assert read_choice(db) == {waiting, pending}
+    observe_choice_gain(db, root)
+    watch_item(db)
+    assert %{accepted: true, duplicate: false} = call(db, @relay, "event", current)
+    {ruled, witness} = read_choice(db)
+    assert ruled > waiting
+
+    assert {:ok, [["dismiss", at]]} =
+             DB.query(db, "SELECT decision,ruledAt FROM decision_requests WHERE id=?1", [request])
+
+    expected =
+      fixture["witness"]
+      |> Map.put("incarnation", report["incarnation"])
+      |> Map.put("reportedAt", report["reportedAt"])
+      |> put_in(["results", Access.at(0), "asOf"], at)
+
+    assert witness == expected
+    assert_receive {:firehose_notice, %{"class" => "work_item.updated", "payload" => payload}}
+    assert payload["rowVersion"] == ruled
+    refute_receive {:firehose_notice, %{"class" => "work_item.updated"}}
+    assert hd(payload["plan"]["steps"])["witness"] == expected
+    refute JSON.encode!(payload) =~ request
+    refute JSON.encode!(payload) =~ id
+    assert %{accepted: true, duplicate: true} = call(db, @relay, "event", current)
+    assert read_choice(db) == {ruled, witness}
+
+    assert {:ok, [[1]]} =
+             DB.query(db, "SELECT count(*) FROM wakes WHERE origin='remedy:choice-gained'")
+
+    assert %{accepted: true} = call(db, @relay, "event", event("closed", "close", %{}))
+    assert read_choice(db) == {ruled, witness}
+
+    assert {^ruled, rows, _} =
+             Tightbeam.StateResources.Witnesses.read(db, @work, reader(), %{}, :latest, 10)
+
+    versions = [ruled, waiting, replaced, initial]
+
+    expected_rows =
+      Enum.zip_with(fixture["collection"]["items"], versions, fn row, v ->
+        Map.merge(row, %{"incarnation" => report["incarnation"], "atVersion" => v})
+      end)
+
+    assert rows == expected_rows
+    Application.put_env(:tightbeam, :people_messaging_enabled, false)
+    assert %{plan: _} = declare(db, nil)
+    assert read_choice(db) == {ruled, witness}
+    Application.put_env(:tightbeam, :people_messaging_enabled, true)
+
+    assert %{plan: _} = declare(db, put_in(entry, ["want", "choiceId"], "go"))
+    assert {_, %{"state" => "contradicted"}} = read_choice(db)
+    assert %{plan: _} = declare(db, original)
+    assert {_, %{"state" => "unknown"}} = read_choice(db)
+  end
+
+  test "operator attribution and matching text cannot replace an authenticated choice", %{db: db} do
+    {_, entry} = decision_entry(db)
+    assert %{plan: _} = declare(db, put_in(entry, ["subject", "revision"], 1))
+
+    assert %{status: "ruled"} =
+             Escalation.operator_rule(db, %{
+               verb: "operator-rule",
+               principal: {:user, @owner},
+               origin: "user:" <> @owner,
+               params: %{request_id: entry["subject"]["decisionRequestId"], response: "dismiss"}
+             })
+
+    assert {_, %{"state" => "unknown", "results" => [%{"asOf" => nil}]}} = read_choice(db)
+  end
+
+  test "withdrawal closes a pending choice without erasing its report", %{db: db} do
+    {_, entry} = decision_entry(db)
+    assert %{plan: _} = declare(db, put_in(entry, ["subject", "revision"], 1))
+    {pending, report} = read_choice(db)
+
+    assert %{status: "withdrawn"} =
+             Escalation.operator_withdraw(db, %{
+               verb: "operator-withdraw",
+               principal: {:user, @owner},
+               origin: "user:" <> @owner,
+               params: %{request_id: entry["subject"]["decisionRequestId"], reason: "Cancelled"}
+             })
+
+    {changed, witness} = read_choice(db)
+    assert changed > pending
+    assert witness["reportedAt"] == report["reportedAt"]
+    assert [%{"state" => "unknown", "reason" => "withdrawn"}] = witness["results"]
+  end
+
+  test "superseding a pending choice publishes one final version for both waits", %{db: db} do
+    {_, entry} = decision_entry(db)
+    assert %{plan: _} = declare(db, put_in(entry, ["subject", "revision"], 1))
+    watch_item(db)
+
+    assert %{status: "open"} =
+             Escalation.operator_ask(db, %{
+               verb: "operator-ask",
+               origin: "agent:people",
+               principal: {:session, @sender},
+               transport_session_key: @sender,
+               params: %{
+                 question: "Try the replacement?",
+                 project: "Fixture",
+                 work_item_id: @work,
+                 supersedes: entry["subject"]["decisionRequestId"]
+               }
+             })
+
+    {version, %{"state" => "unknown"} = witness} = read_choice(db)
+    assert_receive {:firehose_notice, %{"class" => "work_item.updated", "payload" => payload}}
+    assert payload["rowVersion"] == version
+    assert hd(payload["plan"]["steps"])["witness"] == witness
+    refute_receive {:firehose_notice, %{"class" => "work_item.updated"}}
+
+    assert {^version, [%{"atVersion" => ^version, "reason" => "withdrawn"}, _], _} =
+             Tightbeam.StateResources.Witnesses.read(db, @work, reader(), %{}, :latest, 10)
+  end
+
+  defp observe_choice_gain(db, root) do
+    dir = Path.join(root, "identity/rules")
+    File.mkdir_p!(dir)
+
+    File.write!(Path.join(dir, "choice-gained.toml"), """
+    [[rule]]
+    name = "choice-gained"
+    archetypes = ["*"]
+    verb = "work-item-update"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "Record a witnessed choice"
+    deny_when = [
+      { fact = "work_item.witness_edge", op = "eq", value = "gained" },
+      { fact = "caller.origin_class", op = "eq", value = "process" }
+    ]
+
+    [rule.notice]
+    target_session = "#{@sender}"
+    prompt = "Choice recorded"
+    """)
+
+    Tightbeam.Rules.load!(root, Map.keys(Tightbeam.Gateway.handlers(%{db: db})))
+    :ok = Wakes.activate_wait_recognition(db)
+  end
+
+  defp watch_item(db) do
+    start_supervised!({Hub, name: Hub})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: @owner, is_admin: false})
+  end
+
+  defp choice_fixture do
+    Path.join(__DIR__, "fixtures/decision_choice_v1.json") |> File.read!() |> JSON.decode!()
+  end
+
+  defp decision_entry(db) do
+    fixture = choice_fixture()
+
+    request =
+      Escalation.operator_ask(db, %{
+        verb: "operator-ask",
+        origin: "agent:people",
+        principal: {:session, @sender},
+        transport_session_key: @sender,
+        params: %{question: "Proceed?", project: "Fixture", work_item_id: @work}
+      })
+
+    id =
+      send_request(db, %{
+        "answer_rule" => %{"kind" => "named", "address" => "user:" <> @owner},
+        "decision_request_id" => request.id,
+        "choices" => fixture["choices"]
+      })
+
+    bind_remote(db, id)
+
+    entry =
+      fixture["declaration"]
+      |> put_in(["subject", "decisionRequestId"], request.id)
+      |> put_in(["subject", "conversationId"], id)
+
+    {fixture, entry}
+  end
+
+  defp declare(db, entry, work \\ @work) do
+    step = %{"id" => "respond", "title" => "Respond", "status" => "done"}
+    step = if entry, do: Map.put(step, "expects", [entry]), else: step
+
+    Tightbeam.WorkItems.__handle__(db, "work-item-update", %{
+      principal: {:session, @sender},
+      session_key: @sender,
+      origin: "agent:people",
+      params: %{work_item_id: work, plan: %{"steps" => [step]}}
+    })
+  end
+
+  defp reader, do: %{kind: "user", id: @owner, is_admin: false}
+
+  defp read_choice(db) do
+    row = Tightbeam.StateResources.query_work_item(db, @work, %{rest_principal: reader()})
+    {row.row_version, hd(row.plan["steps"])["witness"]}
   end
 
   for layout <- [:inline, :compact] do

@@ -1596,6 +1596,9 @@ COMMANDS:
     A step's expects array can request a linked review.verdict on a fixed commit set.
     For artifact.digest use subject.producerAssignment, subject.artifactId and want.sha256.
     After declaring it, artifact-content-fetch <artifactId> checks the stored bytes.
+    With a configured people relay, decision.choice in occurrence mode uses
+    subject.decisionRequestId, subject.conversationId, the published local
+    subject.revision and want.choiceId. A match records that exact choice.
     Omit expects to keep it or supply [] to clear it. Read the result in step.witness.
     currentStepIds is the ordered active list (always present on non-null readback).
     Legacy currentStepId writes remain supported; reads return the first active id or null.

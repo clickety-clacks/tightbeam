@@ -1,7 +1,7 @@
 defmodule Tightbeam.PeopleMessages do
   @moduledoc "Durable conversations with people and their independent delivery relay."
 
-  alias Tightbeam.{DB, Escalation, Id, Org, Wakes, WakeTriggers}
+  alias Tightbeam.{DB, Escalation, Id, Org, Wakes, WakeTriggers, WorkItemSummary}
   alias Tightbeam.DB.Txn
   alias Tightbeam.PeopleReadiness
 
@@ -95,7 +95,7 @@ defmodule Tightbeam.PeopleMessages do
 
       true ->
         {:ok, result} =
-          DB.transaction(db, fn txn ->
+          transaction(db, command, params, fn txn ->
             case command do
               "collect" ->
                 collect(txn, params)
@@ -133,6 +133,29 @@ defmodule Tightbeam.PeopleMessages do
 
   defp dispatch_enabled(_db, _call, _relay),
     do: error("forbidden", "authenticated session required")
+
+  # A new ruling can also commit a plan edge. Recognize that edge through
+  # the durable follow-up after the original answer and plan have committed.
+  defp transaction(db, "event", %{"kind" => "answer"}, write) do
+    DB.transaction_then(
+      db,
+      write,
+      fn txn, result ->
+        Wakes.row_commit_in_txn(txn, [])
+        result
+      end,
+      data_kind: "row-commit-effects"
+    )
+  end
+
+  defp transaction(db, _, _, write), do: DB.transaction(db, write)
+
+  defp refresh_choice(txn, %{"decision_request_id" => id, "work_item_id" => work})
+       when is_binary(id) do
+    WorkItemSummary.source_changed_in_txn(txn, {:decisions, work, [id]})
+  end
+
+  defp refresh_choice(_, _), do: :ok
 
   defp mutate(txn, kind, session, params, relay) do
     key = params["key"]
@@ -330,6 +353,7 @@ defmodule Tightbeam.PeopleMessages do
       [id, message["conversation_id"], actor, key, JSON.encode!(request), JSON.encode!(record)]
     )
 
+    if kind == "withdraw", do: refresh_choice(txn, message)
     PeopleReadiness.changed_in_txn(txn)
     record
   end
@@ -453,6 +477,9 @@ defmodule Tightbeam.PeopleMessages do
             JSON.encode!(params),
             wake
           ])
+
+          if record["kind"] == "update" and is_integer(params["remote_revision"]),
+            do: refresh_choice(txn, record)
 
           PeopleReadiness.changed_in_txn(txn)
           %{accepted: true, duplicate: false}
@@ -733,6 +760,12 @@ defmodule Tightbeam.PeopleMessages do
         )
       end
 
+      if disposition == "ruled" do
+        request = Escalation.raw_by_id_in_txn(txn, message["decision_request_id"])
+        Escalation.publish_wait_source_in_txn(txn, request)
+      end
+
+      if kind == "closed", do: refresh_choice(txn, message)
       {%{accepted: true, duplicate: false}, ruling_fact}
     end
   end
@@ -852,30 +885,42 @@ defmodule Tightbeam.PeopleMessages do
     if rows != [] do
       successor = successor(txn, session, MapSet.new())
 
-      Enum.each(rows, fn [id] ->
-        {:ok, conversation} = conversation(txn, id)
-        move_pending_wakes(txn, id, session, successor)
-        handoff_ruling_context(txn, conversation, successor)
+      messages =
+        Enum.map(rows, fn [id] ->
+          {:ok, conversation} = conversation(txn, id)
+          move_pending_wakes(txn, id, session, successor)
+          handoff_ruling_context(txn, conversation, successor)
 
-        if successor do
-          Txn.q(txn, "UPDATE people_conversations SET holder=?2 WHERE id=?1", [id, successor])
-        else
-          Txn.q(txn, "UPDATE people_conversations SET holder=NULL,state='closed' WHERE id=?1", [
-            id
-          ])
+          if successor do
+            Txn.q(txn, "UPDATE people_conversations SET holder=?2 WHERE id=?1", [id, successor])
+          else
+            Txn.q(txn, "UPDATE people_conversations SET holder=NULL,state='closed' WHERE id=?1", [
+              id
+            ])
 
-          if conversation.state == "open" do
-            message =
-              Map.put(
-                conversation.message,
-                "body",
-                "This conversation is closing because no agent inherited it."
-              )
+            if conversation.state == "open" do
+              message =
+                Map.put(
+                  conversation.message,
+                  "body",
+                  "This conversation is closing because no agent inherited it."
+                )
 
-            append(txn, "close", session, nil, %{}, message)
+              append(txn, "close", session, nil, %{}, message)
+            end
           end
-        end
-      end)
+
+          conversation.message
+        end)
+
+      unless successor do
+        messages
+        |> Enum.filter(&is_binary(&1["decision_request_id"]))
+        |> Enum.group_by(& &1["work_item_id"], & &1["decision_request_id"])
+        |> Enum.each(fn {work, ids} ->
+          WorkItemSummary.source_changed_in_txn(txn, {:decisions, work, ids})
+        end)
+      end
     end
 
     :ok

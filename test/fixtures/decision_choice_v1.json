@@ -1,0 +1,74 @@
+{
+  "choices": [
+    {"id": "go", "label": "accept"},
+    {"id": "hold", "label": "dismiss"}
+  ],
+  "declaration": {
+    "id": "answer",
+    "v": 1,
+    "kind": "decision.choice",
+    "mode": "occurrence",
+    "subject": {
+      "decisionRequestId": "example-request",
+      "conversationId": "example-question",
+      "revision": 2
+    },
+    "want": {"choiceId": "hold"}
+  },
+  "answer": {"remote_revision": 7, "content": {"answer": "hold"}},
+  "witness": {
+    "v": 1,
+    "incarnation": "example-step",
+    "reportedAt": 1800000000000,
+    "reportedBy": {"kind": "agent", "relation": null},
+    "state": "satisfied",
+    "results": [{
+      "id": "answer", "generation": 2, "bindingVersion": 2,
+      "mode": "occurrence", "authority": "decision",
+      "state": "satisfied", "reason": null, "asOf": 1800000001000, "access": "check"
+    }]
+  },
+  "collection": {
+    "schemaVersion": 1,
+    "workItemId": "example-work",
+    "rowVersion": 44,
+    "items": [
+      {
+        "stepId": "respond", "incarnation": "example-step", "expectationId": "answer",
+        "generation": 2, "bindingVersion": 2, "atVersion": 44, "current": true,
+        "state": "satisfied", "reason": null,
+        "declaration": {"access": "withheld"}, "observation": {"access": "withheld"},
+        "manual": {"access": "visible", "items": []},
+        "artifacts": {"access": "visible", "items": []}
+      },
+      {
+        "stepId": "respond", "incarnation": "example-step", "expectationId": "answer",
+        "generation": 2, "bindingVersion": 2, "atVersion": 43, "current": false,
+        "state": "awaiting", "reason": "no_observation",
+        "declaration": {"access": "withheld"}, "observation": null,
+        "manual": {"access": "visible", "items": []},
+        "artifacts": {"access": "visible", "items": []}
+      },
+      {
+        "stepId": "respond", "incarnation": "example-step", "expectationId": "answer",
+        "generation": 1, "bindingVersion": 1, "atVersion": 42, "current": false,
+        "state": "unknown", "reason": "withdrawn",
+        "declaration": {"access": "withheld"}, "observation": null,
+        "manual": {"access": "visible", "items": []},
+        "artifacts": {"access": "visible", "items": []}
+      },
+      {
+        "stepId": "respond", "incarnation": "example-step", "expectationId": "answer",
+        "generation": 1, "bindingVersion": 1, "atVersion": 41, "current": false,
+        "state": "awaiting", "reason": "no_observation",
+        "declaration": {"access": "withheld"}, "observation": null,
+        "manual": {"access": "visible", "items": []},
+        "artifacts": {"access": "visible", "items": []}
+      }
+    ],
+    "page": {
+      "oldestCursor": "example-before", "newestCursor": "example-after",
+      "hasMoreBefore": false, "hasMoreAfter": false
+    }
+  }
+}

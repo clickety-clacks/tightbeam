@@ -203,6 +203,13 @@ digest. After declaring it, `tightbeam artifact-content-fetch <artifactId>`
 measures the copy in custody. A later read of changed bytes makes the
 previous match stale. Losing access to those bytes makes the result unknown.
 
+Where the people relay is configured, `decision.choice` in occurrence mode
+matches the named person's exact choice on a published operator question.
+The subject names the request, conversation and local revision on the
+work item. `want.choiceId` selects an offered option, including a refusal.
+The plan can show the result and time while the question and answer stay
+withheld. The CLI skill shows the entry.
+
 Read `step.witness` alongside the report. A later request for
 changes on that set removes approval and keeps the report. Use
 `GET /api/work-items/:id/witnesses` for scoped history and manual references.

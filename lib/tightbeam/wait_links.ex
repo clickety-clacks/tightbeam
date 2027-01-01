@@ -351,10 +351,32 @@ defmodule Tightbeam.WaitLinks do
 
   @doc false
   def publish_source_change_in_txn(txn, work_item_id, assignment_id) do
-    publish_source_change_in_txn_enabled(txn, work_item_id, assignment_id)
+    source_items_in_txn(txn, work_item_id, assignment_id)
+    |> Enum.each(fn [id] ->
+      Tightbeam.WorkItemSummary.publish_change_in_txn(txn, id, %{
+        principal: {:process, "tightbeam"},
+        firehose_work_item_summary: true
+      })
+    end)
   end
 
-  defp publish_source_change_in_txn_enabled(txn, work_item_id, assignment_id) do
+  # Superseding an operator question can change two waits on the same item.
+  # Resolve the final plan and publish its wait summary at a single version.
+  @doc false
+  def publish_decisions_in_txn(txn, requests) do
+    ids = Enum.map(requests, & &1.id)
+
+    requests
+    |> Enum.flat_map(fn request ->
+      source_items_in_txn(txn, request.context["workItemId"], request.assignment_id)
+    end)
+    |> Enum.uniq()
+    |> Enum.each(fn [id] ->
+      Tightbeam.WorkItemSummary.publish_decisions_in_txn(txn, id, ids)
+    end)
+  end
+
+  defp source_items_in_txn(txn, work_item_id, assignment_id) do
     ids =
       if is_binary(assignment_id) do
         Enum.map(
@@ -371,14 +393,6 @@ defmodule Tightbeam.WaitLinks do
     Txn.q(txn, "SELECT id FROM work_items WHERE id IN (SELECT value FROM json_each(?1))", [
       JSON.encode!(ids)
     ])
-    |> Enum.each(fn [id] ->
-      Tightbeam.WorkItemSummary.publish_change_in_txn(txn, id, %{
-        principal: {:process, "tightbeam"},
-        firehose_work_item_summary: true
-      })
-    end)
-
-    :ok
   end
 
   @doc false
