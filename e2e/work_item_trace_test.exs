@@ -373,7 +373,8 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert notice == witness
     SimClient.disconnect(feed)
 
-    shown = JSON.encode!(SimClient.get(ctx.client, "/api/work-items/#{item}"))
+    assert {200, body} = SimClient.get(ctx.client, "/api/work-items/#{item}")
+    shown = JSON.encode!(body)
     refute shown =~ request
     refute shown =~ conversation
 
