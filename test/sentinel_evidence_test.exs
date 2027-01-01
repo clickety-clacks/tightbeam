@@ -430,6 +430,8 @@ defmodule Tightbeam.SentinelEvidenceTest do
   defp hook_calls(ctx, fun) do
     owner = Process.whereis(ctx.db)
     traced = {Tightbeam.WorkItemSummary, :source_changed_in_txn, :_}
+    # A pattern matches only loaded code; this file may run first.
+    Code.ensure_loaded!(Tightbeam.WorkItemSummary)
     2 = :erlang.trace_pattern(traced, true, [:global])
     1 = :erlang.trace(owner, true, [:call, {:tracer, self()}])
 
