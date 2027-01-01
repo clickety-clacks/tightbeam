@@ -503,29 +503,33 @@ the map.
   relay's count of WebSocket connections must stay at one, so no reconnect
   printed it. Usage is tracked per allowance: one registration, unchanged and
   still signed in, is moved by the administrator to an allowance metered on
-  its own and then back. Each move must give it a new `allowanceRevision` in
-  the snapshot, switching back included, and reads must leave it unchanged.
-  A Codex usage read observes a workspace, not an allowance, so its usage must
+  its own and then back. Each binding, the first included, must give it a new
+  `allowanceRevision` in the snapshot, and reads must leave it unchanged. A
+  Codex usage read observes a workspace, not an allowance, so its usage must
   appear on the ordinary cache read without a revision and never on the native
-  one (`refresh=cache&verifiedAllowance=true`, the opt-in watch's read). A move
-  must clear the registration's usage from both reads. The membership-only
-  watch line, watches that reconnect after the relay injects a sequence gap or
+  one (`refresh=cache&verifiedAllowance=true`, the opt-in watch's read). No
+  binding change may clear the ordinary reading. The membership-only watch
+  line, watches that reconnect after the relay injects a sequence gap or
   `reload_required`, a fresh watch and the direct native read must give it no
-  sample, plan or usage time. A read that started before the move and
-  finishes after it must be refused, and a failed read after it must bring
-  nothing back. The scripted server holds and fails usage reads on request
-  (`usage_barrier`, `usage_unavailable` in `e2e/fake_model/fake_model.py`).
-  No adapter yet supplies allowance proof, so a native sample matching the
-  snapshot's revision is covered by the route tests, not here. The snapshot
-  must read back the same after a gateway restart and a new client
-  connection. Stored usage stamped with the current revision, as an earlier
-  build stamped it, must stay on the ordinary read and off the native one. The
-  watch must print a fresh line without it after reconnecting by itself, and
-  no account name or identity may appear in the snapshot. Every login is
-  signed in through the packaged `tightbeam onboard`, with the Codex browser
-  sign-in stood in for. Provider-scoped account proof and
-  cross-provider refusals are covered by the route tests, not here. It runs on
-  the Codex leg only.
+  sample, plan or usage time. A read that started before a move and finishes
+  after it must be refused. A failed read after it must leave the native read
+  empty and the ordinary read on its last reading. The scripted server holds
+  and fails usage reads on request (`usage_barrier`, `usage_unavailable` in
+  `e2e/fake_model/fake_model.py`). The snapshot must read back the same after
+  a gateway restart and a new client connection. Stored ordinary usage
+  stamped with the current revision, as an earlier build stamped it, must stay
+  on the ordinary read and off the native one. No adapter yet proves which
+  allowance a reading measured, so the collector's qualification of a reading
+  is covered by the route tests. Instead, while the gateway is stopped, the
+  disposable state is given the native proof such a reading would leave, at a
+  usage no read produced. The native read and the watch, once it reconnects by
+  itself, must give that proof under the snapshot's revision. A newer unproven
+  read must change only the ordinary read. A further move must clear the proof,
+  keep the ordinary reading, and leave the earlier line's revision unmatched.
+  No account name or identity may appear in the snapshot. Every login is signed in through the
+  packaged `tightbeam onboard`, with the Codex browser sign-in stood in for.
+  Provider-scoped account proof and cross-provider refusals are covered by the
+  route tests, not here. It runs on the Codex leg only.
 - **work-item-trace**: `tightbeam work-item-trace` reads back a work item whose
   assignments were opened by a person, an agent and a process, which records no
   opener. Every assignment and its progress must be in the result. It runs on
