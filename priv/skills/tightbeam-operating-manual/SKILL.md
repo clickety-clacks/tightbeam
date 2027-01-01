@@ -241,3 +241,15 @@ Firehose preserves source references and confirmation times while sending null
 nullable author/summary fields. This keeps shared delivery free of per-subscriber
 database reads. Use authenticated REST readback for source descriptions permitted
 by the reader's existing scope.
+
+For a server integration with an existing gateway credential, read
+`tightbeam accounts verified-groups --json --as-process capacity-integration`.
+The process name here is synthetic: keep the integration's existing process name.
+It uses existing credential discovery and the default read principal without a
+new grant. Opt into membership-only updates with
+`tightbeam capacity watch --json --include-membership-changes --as-process capacity-integration`.
+After subscription readiness, either a capacity or verified-membership
+invalidation produces a complete cache-only capacity snapshot in the existing
+NDJSON shape. Reconnect, a sequence gap or reload-required resubscribes and emits
+a new cache snapshot. Re-read groups after every snapshot. Default watch behavior
+is unchanged; the separate operator POST is never part of this read workflow.

@@ -25,6 +25,23 @@ defmodule Tightbeam.VerifiedAccountGroups do
     """)
   end
 
+  def firehose_sources, do: [{:transaction, "accounts.verified_groups.changed"}]
+
+  # Compare the authorized projection inside its mutation transaction. Publish
+  # only through the existing post-COMMIT outbox, never before state is visible.
+  def transaction(db, fun, hub \\ Tightbeam.Firehose.Hub) do
+    DB.transaction(db, fn txn ->
+      before = project(txn)
+      result = fun.(txn)
+      if project(txn) != before do
+        now = System.system_time(:millisecond)
+        Tightbeam.Firehose.Publisher.source_invalidation_in_txn(
+          txn, hub, "accounts.verified_groups.changed", now, now, %{})
+      end
+      result
+    end)
+  end
+
   # Only a fresh observation from the established successful sign-in path may
   # mint provenance. A legacy retained identityKey is deliberately insufficient.
   def signed_in_in_txn(txn, id, %{"providerIdentityObserved" => true}) do
@@ -75,7 +92,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
 
     if valid and Enum.all?(members, &valid_member?/1) and
          length(Enum.uniq_by(members, & &1["registrationId"])) == length(members) do
-      DB.transaction(db, fn txn -> confirm_in_txn(txn, actor, members) end)
+      transaction(db, fn txn -> confirm_in_txn(txn, actor, members) end)
     else
       {:error, :invalid_confirmation}
     end
@@ -84,7 +101,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
   def confirm(_db, _actor, _confirmation, _members), do: {:error, :invalid_confirmation}
 
   def withdraw(db, id) when is_binary(id) do
-    DB.transaction(db, fn txn ->
+    transaction(db, fn txn ->
       Txn.q(
         txn,
         "UPDATE account_membership_attestations SET withdrawnAt=?2 WHERE id=?1 AND withdrawnAt IS NULL",
@@ -164,7 +181,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
     Txn.q(txn, """
     SELECT a.id, a.provider, a.signedInAt, a.loginState, e.groupId
     FROM provider_accounts a LEFT JOIN verified_login_evidence e
-      ON e.accountId=a.id AND e.signedInAt=a.signedInAt AND a.loginState='signed_in'
+      ON e.accountId=a.id AND e.signedInAt=a.signedInAt
     WHERE a.loginState!='removed' ORDER BY a.id
     """)
   end
@@ -179,7 +196,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
     """)
     |> Enum.group_by(&hd/1)
     |> Enum.filter(fn {_, members} ->
-      Enum.all?(members, fn [_, id, login] -> current[id] == {login, "signed_in"} end)
+      Enum.all?(members, fn [_, id, login] -> match?({^login, _}, current[id]) end)
     end)
     |> Enum.map(fn {id, members} -> {id, Enum.map(members, &Enum.at(&1, 1))} end)
   end

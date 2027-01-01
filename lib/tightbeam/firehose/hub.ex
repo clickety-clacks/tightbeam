@@ -405,9 +405,9 @@ defmodule Tightbeam.Firehose.Hub do
   defp deliver_notice(
          %{mode: :filtered, is_admin: false} = socket,
          _pid,
-         %{"class" => "capacity.changed"},
+         %{"class" => class},
          _archetypes
-       ),
+       ) when class in ["capacity.changed", "accounts.verified_groups.changed"],
        do: socket
 
   defp deliver_notice(%{mode: :pending} = socket, _, _, _), do: socket

@@ -25,6 +25,15 @@ defmodule Tightbeam.Firehose.Registry do
 
   @invalidation_rows [
     %{
+      class: "accounts.verified_groups.changed",
+      op: "observe",
+      ref_sets: [[]],
+      source: {Tightbeam.VerifiedAccountGroups, :transaction},
+      version_source: "membership transaction commit observation time",
+      occurred_at_source: "membership transaction commit observation time",
+      visibility: :capacity_visible?
+    },
+    %{
       class: "capacity.changed",
       op: "observe",
       ref_sets: [["accountId"]],

@@ -546,3 +546,15 @@ attestation ID. A correction supersedes the whole previous assertion touching a
 member. Session credentials cannot make human verification claims. See the
 installed public provider-capacity documentation for request fields. Never infer
 membership from account labels, plans, readings or reset times.
+
+For a server integration with an existing gateway credential, read
+`tightbeam accounts verified-groups --json --as-process capacity-integration`.
+The process name here is synthetic: keep the integration's existing process name.
+It uses existing credential discovery and the default read principal without a
+new grant. Opt into membership-only updates with
+`tightbeam capacity watch --json --include-membership-changes --as-process capacity-integration`.
+After subscription readiness, either a capacity or verified-membership
+invalidation produces a complete cache-only capacity snapshot in the existing
+NDJSON shape. Reconnect, a sequence gap or reload-required resubscribes and emits
+a new cache snapshot. Re-read groups after every snapshot. Default watch behavior
+is unchanged; the separate operator POST is never part of this read workflow.

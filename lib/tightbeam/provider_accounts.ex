@@ -226,7 +226,7 @@ defmodule Tightbeam.ProviderAccounts do
     {base_dir, ssh} = registration || {nil, nil}
     now = System.system_time(:millisecond)
 
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       with :ok <- AccountWriter.idle_in_txn(txn, "#{harness}:#{slot}@#{host}") do
         rows =
           Txn.q(
@@ -449,7 +449,7 @@ defmodule Tightbeam.ProviderAccounts do
 
   @doc "Remove an idle account from selection while retaining its credential files."
   def remove(db, id) do
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       case Txn.q(
              txn,
              "SELECT harness, host, slot FROM provider_accounts WHERE id = ?1 AND loginState != 'removed'",
@@ -613,7 +613,7 @@ defmodule Tightbeam.ProviderAccounts do
   def mark_replacement_pending(db, account_id) do
     now = System.system_time(:millisecond)
 
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       Txn.q(
         txn,
         """
@@ -653,7 +653,7 @@ defmodule Tightbeam.ProviderAccounts do
       when kind in [nil, :subscription, :api_key] do
     now = System.system_time(:millisecond)
 
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       episode =
         Tightbeam.RowReactions.CapacityEvents.login_recovery_episode_in_txn(txn, account_id)
 
@@ -721,7 +721,7 @@ defmodule Tightbeam.ProviderAccounts do
     id = "acct_" <> Id.uuid4()
     now = System.system_time(:millisecond)
 
-    case DB.transaction(db, fn txn ->
+    case Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
            Txn.q(
              txn,
              """
@@ -772,7 +772,7 @@ defmodule Tightbeam.ProviderAccounts do
     now = System.system_time(:millisecond)
     {base_dir, ssh} = registration || {nil, nil}
 
-    DB.transaction(db, fn txn ->
+    Tightbeam.VerifiedAccountGroups.transaction(db, fn txn ->
       # A replaced remote worker can finish a read from the old directory after
       # registration changes. Check the source and publish the slot atomically.
       Txn.q(

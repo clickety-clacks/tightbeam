@@ -80,13 +80,14 @@ pub(crate) fn run_accounts(
     json: bool,
 ) -> Result<(), String> {
     let path = match action {
+        AccountAction::VerifiedGroups => "/api/accounts/verified-groups".into(),
         AccountAction::List => "/api/accounts".into(),
         AccountAction::Show(account) => format!("/api/accounts/{}", encode_path(account)),
         _ => return Err("account mutations use dispatch".into()),
     };
     let selection = read_selection(endpoint, identity)?;
     let body = read_json(endpoint, &selection, &path).map_err(|error| error.to_string())?;
-    let output = if json {
+    let output = if json || matches!(action, AccountAction::VerifiedGroups) {
         format!("{body}\n")
     } else if matches!(action, AccountAction::List) {
         let accounts = body["accounts"]

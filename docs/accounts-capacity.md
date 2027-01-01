@@ -244,3 +244,37 @@ Conflicting provider identities or different providers cannot be merged. Later
 conflicting provider evidence invalidates the whole affected operator assertion.
 Read back the snapshot after every change. No real operator membership is enrolled
 automatically, and source support does not establish installed readiness.
+
+### CLI integration and membership invalidations
+
+The supported integration commands use the same credential discovery and default
+read principal as existing account/capacity reads. From the integration server's
+clean working directory, using its existing gateway credential:
+
+```sh
+tightbeam accounts verified-groups --json --as-process capacity-integration
+tightbeam capacity watch --json --include-membership-changes --as-process capacity-integration
+```
+
+The process name is synthetic; use the integration's existing process name.
+`--as-process` does not select another user or grant new authority. The first
+command emits exactly the verified-groups snapshot described above. The operator
+POST is a separate human verification workflow and is not used by these reads.
+
+The optional watch flag subscribes to both `capacity.changed` and
+`accounts.verified_groups.changed` using the existing administrator-authenticated
+Firehose connection. The membership notice is a source invalidation with empty
+refs and no identity payload. It is queued on the committing transaction and
+published only after commit when the membership projection changes: registration
+addition/removal, login replacement or fresh evidence, or operator confirmation,
+correction or withdrawal. Unchanged projections produce no notice.
+
+After subscription readiness and on either class, the watcher emits a complete
+existing-shape capacity snapshot as one NDJSON line, using `refresh=cache` only.
+The integration re-reads verified groups after each line, including lines whose
+usage values are unchanged. Reconnect, a sequence gap, or `reload_required`
+resubscribes first and then emits a fresh cache snapshot. Membership-enabled
+subscriptions are global, including when an account read filter is specified;
+any invalidation refreshes that requested cache. The unfiltered bulk command
+above is the integration's normal path. Without the flag, watch keeps its
+existing capacity-only subscription, filtering, output and behavior.
