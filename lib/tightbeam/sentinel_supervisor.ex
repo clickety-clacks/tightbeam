@@ -76,7 +76,13 @@ defmodule Tightbeam.SentinelSupervisor do
   def handle_continue(:reconcile, state) do
     DB.background_pass(fn ->
       # Children of a previous supervisor are not ours; their credentials end here.
-      :ok = SentinelLaunches.close_host(state.db, state.host, "supervisor-restart")
+      :ok =
+        SentinelLaunches.close_host(
+          state.db,
+          state.host,
+          "supervisor-restart",
+          &coverage_changed_in_txn/2
+        )
       Sentinels.enable_shipped(state.db, state.host)
     end)
 
@@ -236,13 +242,17 @@ defmodule Tightbeam.SentinelSupervisor do
     started_at = System.system_time(:millisecond)
 
     {launch_id, credential} =
-      SentinelLaunches.open(state.db, %{
-        host: state.host,
-        sentinel: qualified,
-        revision: revision,
-        command_sha256: sha256,
-        started_at: started_at
-      })
+      SentinelLaunches.open(
+        state.db,
+        %{
+          host: state.host,
+          sentinel: qualified,
+          revision: revision,
+          command_sha256: sha256,
+          started_at: started_at
+        },
+        &coverage_changed_in_txn/2
+      )
 
     IO.binwrite(
       log,
@@ -416,8 +426,16 @@ defmodule Tightbeam.SentinelSupervisor do
     ArgumentError -> true
   end
 
+  @doc false
+  # Launches this supervisor ended or replaced, told to the work-item plans
+  # that read their current-state samples, in the launch transaction.
+  def coverage_changed_in_txn(txn, launches),
+    do: Tightbeam.WorkItemSummary.source_changed_in_txn(txn, {:sentinel_coverage, launches})
+
   defp close_launch(state, launch_id, reason) do
-    DB.background_pass(fn -> SentinelLaunches.close(state.db, launch_id, reason) end)
+    DB.background_pass(fn ->
+      SentinelLaunches.close(state.db, launch_id, reason, &coverage_changed_in_txn/2)
+    end)
   catch
     :exit, _reason -> :ok
   end

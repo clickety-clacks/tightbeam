@@ -13,11 +13,13 @@ defmodule Tightbeam.SentinelLaunches do
   sentinel supersedes it or the next supervisor start on the host closes every
   row left open there.
 
-  A transaction that opens a replacement, closes a launch or closes a host's
-  launches tells `Tightbeam.WorkItemSummary.source_changed_in_txn/2` once,
-  after its writes, with every launch it ended (and the replacement), so a
-  work-item plan that reads those launches' current-state samples is
-  reevaluated in the same transaction. A close that ends nothing says nothing.
+  `open`, `close` and `close_host` take an optional coverage callback. A
+  transaction that opens a replacement, closes a launch or closes a host's
+  launches calls it once, after its writes, with every launch it ended (and
+  the replacement). The supervisor passes
+  `Tightbeam.SentinelSupervisor.coverage_changed_in_txn/2`, so a work-item plan
+  that reads those launches' current-state samples is reevaluated in the same
+  transaction. A close that ends nothing makes no call.
 
   `tightbeam sentinel post` forwards the credential when its environment
   carries one. The post is bound to its launch only when the credential matches
@@ -61,6 +63,9 @@ defmodule Tightbeam.SentinelLaunches do
     ON condition_fact_sentinel_launch (launchId, factId);
   """
 
+  @typedoc "Told, inside the launch transaction, of the launches it ended or replaced."
+  @type coverage() :: (Txn.t(), [map()] -> :ok)
+
   @doc "The environment variable that carries a launch credential to its child."
   @spec env_name() :: String.t()
   def env_name, do: @env
@@ -84,10 +89,11 @@ defmodule Tightbeam.SentinelLaunches do
   Open a launch for `sentinel` on `host` and return its id and credential. Any
   launch of the same sentinel still open on the host is closed as superseded.
   """
-  @spec open(DB.server(), map()) :: {String.t(), String.t()}
+  @spec open(DB.server(), map(), coverage() | nil) :: {String.t(), String.t()}
   def open(
         db,
-        %{host: host, sentinel: sentinel, command_sha256: sha256, started_at: started_at} = launch
+        %{host: host, sentinel: sentinel, command_sha256: sha256, started_at: started_at} = launch,
+        coverage \\ nil
       ) do
     launch_id = "sl_" <> Tightbeam.Id.uuid4()
     credential = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
@@ -106,7 +112,7 @@ defmodule Tightbeam.SentinelLaunches do
           [launch_id, host, sentinel, launch[:revision], sha256, digest(credential), started_at]
         )
 
-        if replaced != [], do: coverage_changed_in_txn(txn, replaced ++ [launch_id])
+        if replaced != [], do: coverage_changed_in_txn(txn, coverage, replaced ++ [launch_id])
         :ok
       end)
 
@@ -114,8 +120,8 @@ defmodule Tightbeam.SentinelLaunches do
   end
 
   @doc "Close one launch with its reason. Closing a closed launch changes nothing."
-  @spec close(DB.server(), String.t(), String.t()) :: :ok
-  def close(db, launch_id, reason) do
+  @spec close(DB.server(), String.t(), String.t(), coverage() | nil) :: :ok
+  def close(db, launch_id, reason, coverage \\ nil) do
     {:ok, :ok} =
       transaction(db, fn txn ->
         txn
@@ -127,15 +133,15 @@ defmodule Tightbeam.SentinelLaunches do
           """,
           [launch_id, now(), reason]
         )
-        |> closed_in_txn(txn)
+        |> closed_in_txn(txn, coverage)
       end)
 
     :ok
   end
 
   @doc "Close every launch still open on `host`, as a starting supervisor does."
-  @spec close_host(DB.server(), String.t(), String.t()) :: :ok
-  def close_host(db, host, reason) do
+  @spec close_host(DB.server(), String.t(), String.t(), coverage() | nil) :: :ok
+  def close_host(db, host, reason, coverage \\ nil) do
     {:ok, :ok} =
       transaction(db, fn txn ->
         txn
@@ -147,7 +153,7 @@ defmodule Tightbeam.SentinelLaunches do
           """,
           [host, now(), reason]
         )
-        |> closed_in_txn(txn)
+        |> closed_in_txn(txn, coverage)
       end)
 
     :ok
@@ -262,16 +268,17 @@ defmodule Tightbeam.SentinelLaunches do
     |> Enum.map(fn [id] -> id end)
   end
 
-  defp closed_in_txn(rows, txn) do
-    if rows != [], do: coverage_changed_in_txn(txn, Enum.map(rows, fn [id] -> id end))
+  defp closed_in_txn(rows, txn, coverage) do
+    if rows != [], do: coverage_changed_in_txn(txn, coverage, Enum.map(rows, fn [id] -> id end))
     :ok
   end
 
-  # One notice per transaction, after all of its launch writes. An unchanged
-  # close reaches neither this nor the plan.
-  defp coverage_changed_in_txn(txn, launch_ids) do
-    launches = Enum.map(launch_ids, &get(txn, &1))
-    :ok = Tightbeam.WorkItemSummary.source_changed_in_txn(txn, {:sentinel_coverage, launches})
+  # One call per transaction, after all of its launch writes. An unchanged
+  # close makes none.
+  defp coverage_changed_in_txn(_txn, nil, _launch_ids), do: :ok
+
+  defp coverage_changed_in_txn(txn, coverage, launch_ids) do
+    :ok = coverage.(txn, Enum.map(launch_ids, &get(txn, &1)))
   end
 
   # A plain DB.transaction drops the row-commit edges a plan refresh records.

@@ -2,7 +2,7 @@ defmodule Tightbeam.SentinelEvidenceTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{DB, Gateway, Identity, Placement, Schema}
-  alias Tightbeam.{SentinelEvidence, SentinelLaunches}
+  alias Tightbeam.{SentinelEvidence, SentinelLaunches, SentinelSupervisor}
 
   @head "witness/github/head"
   @merge "witness/github/merge"
@@ -396,19 +396,21 @@ defmodule Tightbeam.SentinelEvidenceTest do
 
     assert obs.selection == %{event: @head, scope: SentinelEvidence.selection(pull)}
 
-    {second, _} = launch!(ctx, "witness/github")
-    {other, _} = launch!(ctx, "witness/route")
-    {elsewhere, _} = launch!(ctx, "witness/github", host: "elsewhere")
+    # The supervisor's callback is the production path from launch changes to plans.
+    coverage = &SentinelSupervisor.coverage_changed_in_txn/2
+    {second, _} = launch!(ctx, "witness/github", coverage: coverage)
+    {other, _} = launch!(ctx, "witness/route", coverage: coverage)
+    {elsewhere, _} = launch!(ctx, "witness/github", host: "elsewhere", coverage: coverage)
 
     calls =
       hook_calls(ctx, fn ->
         # Opening the first launch of a sentinel on a host replaces nothing.
-        launch!(ctx, "witness/other")
-        :ok = SentinelLaunches.close(ctx.db, first, "exited")
-        :ok = SentinelLaunches.close(ctx.db, second, "exited")
-        :ok = SentinelLaunches.close(ctx.db, second, "exited")
-        :ok = SentinelLaunches.close_host(ctx.db, ctx.host, "supervisor-restart")
-        :ok = SentinelLaunches.close_host(ctx.db, ctx.host, "supervisor-restart")
+        launch!(ctx, "witness/other", coverage: coverage)
+        :ok = SentinelLaunches.close(ctx.db, first, "exited", coverage)
+        :ok = SentinelLaunches.close(ctx.db, second, "exited", coverage)
+        :ok = SentinelLaunches.close(ctx.db, second, "exited", coverage)
+        :ok = SentinelLaunches.close_host(ctx.db, ctx.host, "supervisor-restart", coverage)
+        :ok = SentinelLaunches.close_host(ctx.db, ctx.host, "supervisor-restart", coverage)
       end)
 
     assert [{:sentinel_coverage, [closed]}, {:sentinel_coverage, host_closed}] = calls
@@ -418,7 +420,10 @@ defmodule Tightbeam.SentinelEvidenceTest do
     refute elsewhere in Enum.map(host_closed, & &1.launch_id)
     assert other in Enum.map(host_closed, & &1.launch_id)
 
-    calls = hook_calls(ctx, fn -> launch!(ctx, "witness/github", host: "elsewhere") end)
+    calls =
+      hook_calls(ctx, fn ->
+        launch!(ctx, "witness/github", host: "elsewhere", coverage: coverage)
+      end)
 
     assert [{:sentinel_coverage, [%{launch_id: ^elsewhere, end_reason: "superseded"}, added]}] =
              calls
@@ -461,13 +466,17 @@ defmodule Tightbeam.SentinelEvidenceTest do
   end
 
   defp launch!(ctx, sentinel, opts \\ []) do
-    SentinelLaunches.open(ctx.db, %{
-      host: Keyword.get(opts, :host, ctx.host),
-      sentinel: sentinel,
-      revision: nil,
-      command_sha256: String.duplicate("0", 64),
-      started_at: Keyword.get(opts, :started_at, System.system_time(:millisecond))
-    })
+    SentinelLaunches.open(
+      ctx.db,
+      %{
+        host: Keyword.get(opts, :host, ctx.host),
+        sentinel: sentinel,
+        revision: nil,
+        command_sha256: String.duplicate("0", 64),
+        started_at: Keyword.get(opts, :started_at, System.system_time(:millisecond))
+      },
+      Keyword.get(opts, :coverage)
+    )
   end
 
   defp head_obs(pull, occurrence, sample, head, observed_at) do
