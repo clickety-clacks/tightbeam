@@ -5,10 +5,12 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
   #
   # The gateway runs beside a second machine behind its own sshd (the satellite).
   # Every Codex login is signed in through the packaged `tightbeam onboard`, on
-  # the machine it belongs to, so provider evidence comes from Tightbeam's own
-  # sign-in path. The accounts are the scripted server's: `e2e-account` and
+  # the machine it belongs to. A Codex credential names a workspace, not an
+  # account, so no sign-in here is provider proof of membership: every login
+  # stays unresolved until an administrator confirms which logins are one
+  # account. The accounts are the scripted server's: `e2e-account` and
   # `e2e-second`, whose usage reads the same, and logins whose credential names
-  # no account, as a provider that exposes no account identity leaves them.
+  # no workspace at all.
   use Tightbeam.E2E.Case, area: "verified-account-groups", harnesses: ["codex"]
 
   import Tightbeam.E2E.Accounts,
@@ -71,8 +73,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert groups!(ctx) == snapshot
 
     # Confirmed again, then signed in through Tightbeam: the managed
-    # replacement ends the null-baseline confirmation, and only provider
-    # evidence remains for this login (asserted below).
+    # replacement ends the null-baseline confirmation (asserted below).
     _replaced_baseline = confirm!(ctx, standalone_members(found.()))
     assert group_of!(groups!(ctx), here_default)["evidence"] == ["operator_verified"]
 
@@ -97,22 +98,33 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     Satellite.cli!(satellite, user, ["onboard", "openai", "--account", "new", "--label", "Work"])
     there_named = new_account!(ctx, [there_default], "satellite")
 
+    # Each pair shares a workspace, which is not proof of one account: all four
+    # logins are unresolved, including the found default, whose null-baseline
+    # confirmation the managed sign-in ended.
+    aliases = [here_default, there_named, here_named, there_default]
+    snapshot = groups!(ctx)
+    assert snapshot["groups"] == []
+    assert Enum.all?(aliases, &(&1 in snapshot["unverifiedRegistrationIds"]))
+    assert snapshot["membershipComplete"] == false
+
+    # The administrator confirms each account's default and named logins across
+    # the two machines. The two accounts read the same usage and stay two.
+    assert readings!(ctx, here_default) == readings!(ctx, here_named)
+    confirm!(ctx, confirmation(ctx, "same_account", [here_default, there_named]))
+    confirm!(ctx, confirmation(ctx, "same_account", [here_named, there_default]))
     snapshot = groups!(ctx)
     first = group_of!(snapshot, here_default)
     other = group_of!(snapshot, here_named)
     assert first["registrationIds"] == Enum.sort([here_default, there_named])
     assert other["registrationIds"] == Enum.sort([here_named, there_default])
-    assert first["evidence"] == ["provider_verified"]
-    assert other["evidence"] == ["provider_verified"]
+    assert first["evidence"] == ["operator_verified"]
+    assert other["evidence"] == ["operator_verified"]
     assert first["id"] != other["id"]
+    refute Enum.any?(aliases, &(&1 in snapshot["unverifiedRegistrationIds"]))
     assert_one_group_each!(snapshot)
     assert_no_identity!(ctx, snapshot)
 
-    # The two accounts read the same usage, and still stay two accounts.
-    assert readings!(ctx, here_default) == readings!(ctx, here_named)
-    assert groups!(ctx)["groups"] == snapshot["groups"]
-
-    # A login whose credential names no account stays unresolved on either
+    # A login whose credential names no workspace stays unresolved on either
     # machine, and the snapshot says membership is incomplete.
     choose_unidentified_sign_in!(ctx, "e2e-unlinked")
     before = ids(ctx)
@@ -141,7 +153,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     refute Enum.any?(snapshot["groups"], &(here_unlinked in &1["registrationIds"]))
     refute Enum.any?(snapshot["groups"], &(there_unlinked in &1["registrationIds"]))
     assert snapshot["membershipComplete"] == false
-    provider_groups = snapshot["groups"]
+    alias_groups = snapshot["groups"]
 
     # The integration's own invocation, from a clean working directory under its
     # process name: the CLI read is the same snapshot, and the opt-in watch
@@ -175,7 +187,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert {403, _} =
              SimClient.post_json_as(ctx.client, session_token!(ctx), @verification, same)
 
-    assert groups!(ctx)["groups"] == provider_groups
+    assert groups!(ctx)["groups"] == alias_groups
 
     # The operator confirms the two unidentified logins are one account.
     # A membership-only change, with no usage change, still prints a line, and
@@ -195,14 +207,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     stale = update_in(same, ["members"], &Enum.map(&1, fn m -> %{m | "signedInAt" => 1} end))
     assert {409, _} = post(ctx, stale)
 
-    # Accounts the provider shows are different are never merged.
-    assert {409, _} = post(ctx, confirmation(ctx, "same_account", [here_default, here_named]))
     assert groups!(ctx)["groups"] == snapshot["groups"]
-
-    # A standalone claim cannot contradict provider evidence: a login the
-    # provider shows shares an account with another is not confirmed alone.
-    assert {409, _} = post(ctx, confirmation(ctx, "standalone", [there_named]))
-    assert group_of!(groups!(ctx), there_named)["evidence"] == ["provider_verified"]
 
     # Correction: a standalone confirmation replaces the whole earlier one.
     standalone =
@@ -226,19 +231,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     stop_watch(filtered)
     snapshot = integration_groups!(ctx)
     assert Enum.all?(unlinked, &(&1 in snapshot["unverifiedRegistrationIds"]))
-    assert snapshot["groups"] == provider_groups
-
-    # Operator evidence joins provider evidence for the same account.
-    joined = confirm!(ctx, confirmation(ctx, "same_account", [here_unlinked, here_default]))
-    snapshot = groups!(ctx)
-    joined_group = group_of!(snapshot, here_default)
-
-    assert joined_group["registrationIds"] ==
-             Enum.sort([here_default, there_named, here_unlinked])
-
-    assert joined_group["evidence"] == ["provider_verified", "operator_verified"]
-    assert there_unlinked in snapshot["unverifiedRegistrationIds"]
-    assert {200, _} = post(ctx, withdrawal(joined))
+    assert snapshot["groups"] == alias_groups
 
     # Replacing a login's current sign-in ends what was confirmed about it.
     held = confirmation(ctx, "same_account", unlinked)
@@ -251,7 +244,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
 
     snapshot = integration_groups!(ctx)
     assert Enum.all?(unlinked, &(&1 in snapshot["unverifiedRegistrationIds"]))
-    assert snapshot["groups"] == provider_groups
+    assert snapshot["groups"] == alias_groups
     assert {409, _} = post(ctx, held)
 
     # Removing a confirmed login ends the confirmation for every member, and
@@ -262,7 +255,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     refute there_unlinked in snapshot["unverifiedRegistrationIds"]
     refute Enum.any?(snapshot["groups"], &(there_unlinked in &1["registrationIds"]))
     assert here_unlinked in snapshot["unverifiedRegistrationIds"]
-    assert snapshot["groups"] == provider_groups
+    assert snapshot["groups"] == alias_groups
 
     # Confirm the remaining login as its own account, then read it all back
     # across a gateway restart and a fresh client connection.

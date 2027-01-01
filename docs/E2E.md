@@ -473,27 +473,26 @@ the map.
   leg only.
 - **verified-account-groups**: one actual provider account, signed in on the
   gateway's machine and on a satellite (a second base directory behind its own
-  `sshd`), under a default login on one and a named login on the other, must
-  read as one verified group over `GET /api/accounts/verified-groups`, with
-  provider evidence from Tightbeam's own sign-in. A second account whose usage
-  reads the same must stay a separate group. A default login found on disk, and
-  logins whose credential names no account, must stay unresolved with
-  membership incomplete. The operator may confirm the found login by its
-  explicit null `signedInAt` (leaving the field out must be refused), and
-  withdrawing that returns it to unresolved; confirmed again, signing it in
-  through Tightbeam must end that confirmation. The operator's `POST /api/accounts/verification` must
-  refuse another user's and an agent session's credential, a stale login, a
-  merge of accounts the provider shows are different, and a standalone claim
-  for a login that shares provider evidence with another; a confirmation must group
-  the unresolved logins, a standalone confirmation must replace it, withdrawal
-  must return them to unresolved, and operator evidence must join provider
-  evidence for the same account. Signing a confirmed login in again, or
-  removing one, must end its confirmation for every member, and a removed
-  registration must leave the snapshot. A metered API-key registration, stored
-  while the gateway is stopped as an earlier sign-in left one, must neither
-  appear nor make membership incomplete. As an integration server runs it, from an empty working
-  directory with `--as-process`, `tightbeam accounts verified-groups --json`
-  must print the same snapshot, and `tightbeam capacity watch --json
+  `sshd`), under a default login on one and a named login on the other. A Codex
+  sign-in observes a workspace, not an account, so every such login must read
+  as unresolved over `GET /api/accounts/verified-groups`, with membership
+  incomplete, until an administrator confirms the aliases through
+  `POST /api/accounts/verification`; each account must then read as one
+  operator-verified group, and a second account whose usage reads the same must
+  stay a separate group. The found default login may be confirmed by its
+  explicit null `signedInAt` (leaving the field out must be refused);
+  withdrawal returns it to unresolved, and signing it in through Tightbeam ends
+  a renewed confirmation. Logins whose credential names no workspace stay
+  unresolved. The route must refuse another user's and an agent session's
+  credential and a stale login; a standalone confirmation must replace an
+  earlier one and withdrawal must return its logins to unresolved. Signing a
+  confirmed login in again, or removing one, must end its confirmation for
+  every member, and a removed registration must leave the snapshot. A metered
+  API-key registration, stored while the gateway is stopped as an earlier
+  sign-in left one, must neither appear nor make membership incomplete. As an
+  integration server runs it, from an empty working directory with
+  `--as-process`, `tightbeam accounts verified-groups --json` must print the
+  same snapshot, and `tightbeam capacity watch --json
   --include-membership-changes` must print a capacity snapshot line once
   subscribed and after each operator change, login replacement and removal,
   though usage did not change. A second watch reaches the gateway through a
@@ -501,12 +500,13 @@ the map.
   `capacity.changed` frame and renumbers the stream, so its line after each
   operator-only change can only come from the membership invalidation; the
   relay's count of WebSocket connections must stay at one, so no reconnect
-  printed it. The
-  snapshot must read back the same after a gateway restart and a new client
-  connection, the watch must print a fresh line after reconnecting by itself,
-  and no account name or identity may appear in the snapshot.
-  Every login is signed in through the packaged `tightbeam onboard`, with the
-  Codex browser sign-in stood in for. It runs on the Codex leg only.
+  printed it. The snapshot must read back the same after a gateway restart and
+  a new client connection, the watch must print a fresh line after
+  reconnecting by itself, and no account name or identity may appear in the
+  snapshot. Every login is signed in through the packaged `tightbeam onboard`,
+  with the Codex browser sign-in stood in for. Provider-scoped account proof and
+  cross-provider refusals are covered by the route tests, not here. It runs on
+  the Codex leg only.
 - **work-item-trace**: `tightbeam work-item-trace` reads back a work item whose
   assignments were opened by a person, an agent and a process, which records no
   opener. Every assignment and its progress must be in the result. It runs on
