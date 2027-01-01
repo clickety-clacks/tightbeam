@@ -169,6 +169,20 @@ defmodule Tightbeam.Ledger do
     :ok
   end
 
+  # Additive and nullable, added after the base table exists. A turn that
+  # ended before the upgrade, or whose snapshot failed, keeps null: its tool
+  # coverage was not recorded.
+  @doc false
+  @spec ensure_tool_coverage_column(db()) :: :ok
+  def ensure_tool_coverage_column(db) do
+    {:ok, columns} = DB.query(db, "PRAGMA table_info(turns)")
+
+    unless Enum.any?(columns, &(Enum.at(&1, 1) == "toolCoverage")),
+      do: :ok = DB.execute(db, "ALTER TABLE turns ADD COLUMN toolCoverage TEXT")
+
+    :ok
+  end
+
   @doc """
   Transactionally enqueue a turn (call inside the same DB.transaction that
   persists the message row, so message+turn commit together).
@@ -2105,6 +2119,10 @@ defmodule Tightbeam.Ledger do
   def end_turns_in_txn(_txn, [], _terminal, _kind, _opts), do: []
 
   def end_turns_in_txn(%Txn{} = txn, seqs, terminal, kind, opts) do
+    Txn.side_record(txn, "turn end tool coverage", fn ->
+      Enum.each(seqs, &record_tool_coverage_in_txn(txn, &1))
+    end)
+
     run = fn
       :history ->
         Enum.each(seqs, &append_terminal_in_txn(txn, &1, terminal, opts))
@@ -2175,6 +2193,24 @@ defmodule Tightbeam.Ledger do
     Enum.flat_map(terminal_effects(kind), fn effect ->
       Txn.side_record(txn, "turn end #{effect}", fn -> run.(effect) end) || []
     end)
+  end
+
+  # The tool calls this turn started and had not ended when it ended, read from
+  # committed rows. Written once; a later tool.ended is still exact evidence.
+  defp record_tool_coverage_in_txn(txn, seq) do
+    Txn.q(
+      txn,
+      """
+      UPDATE turns SET toolCoverage = json_object('v', 1, 'openCalls', json(COALESCE((
+        SELECT json_group_array(harnessToolCallId) FROM (
+          SELECT c.harnessToolCallId FROM tool_calls c
+          WHERE c.sessionKey = turns.sessionKey AND c.turnSeq = turns.seq
+            AND c.status NOT IN ('completed', 'failed')
+          ORDER BY c.harnessToolCallId)), '[]')))
+      WHERE seq = ?1 AND toolCoverage IS NULL
+      """,
+      [seq]
+    )
   end
 
   # These sequences preserve the established ordering of row reactions and

@@ -67,6 +67,15 @@ in the same transaction that commits that call's `tool.ended` event, both when
 the adapter's first notification is already terminal and when a started call
 ends. Started, buffered and repeated notifications do not re-evaluate plans.
 
+When a turn ends, by any path (a normal finish, a cancel, a retirement drain
+or restart recovery), the gateway records the tool calls that turn had started
+and not yet ended, in the same transaction as the turn's terminal status. It
+is internal turn data used by work item plans, not a wire field. A call listed
+there has no result from the adapter. A plan reads it as incomplete, never as
+a success or failure. If the call's `tool.ended` commits later, that event is
+still the call's evidence. Turns that ended before this was recorded carry no
+record, and neither does a turn whose record could not be written.
+
 A tool's report and an operating-system receipt for a command are separate
 evidence. They are joined only by an execution identifier both records bind;
 version 1 has none, so they stay separate.
