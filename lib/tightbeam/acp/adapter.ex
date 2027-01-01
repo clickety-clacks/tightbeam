@@ -2817,7 +2817,8 @@ defmodule Tightbeam.Acp.Adapter do
                id,
                fields,
                pending_fields,
-               compaction_from
+               compaction_from,
+               &adapter_activity_changed/2
              ) do
           {:ok, :started} ->
             pending =
@@ -2868,6 +2869,11 @@ defmodule Tightbeam.Acp.Adapter do
 
   # Only a harness whose pinned adapter version has a field mapping reports
   # activity; the raw notification is read before any gateway rewriting.
+  # A work item's plan may select this call's outcome; the plan re-reads it in
+  # the transaction that commits the immutable tool.ended event.
+  defp adapter_activity_changed(txn, event),
+    do: Tightbeam.WorkItemSummary.source_changed_in_txn(txn, {:adapter_activity, event})
+
   defp put_activity_input(fields, harness, update) do
     case Tightbeam.ToolActivity.mapping(harness, Harness.module!(harness).adapter_version()) do
       nil -> fields

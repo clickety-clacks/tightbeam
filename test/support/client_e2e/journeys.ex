@@ -116,9 +116,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
       action:
         "read step 4's tool turn events from GET /api/sessions/:key/turn-events?turnSeq=, each event's detail route, and the tool_call.event_recorded notices on the change stream",
       client:
-        "on the codex and claude legs every tool event carries a v1 `activity` block with exactly the v1 keys, mapped for the pinned adapter (codex-acp@2.18.0 or claude-agent-acp@0.120.1); phase matches the event kind; omitted names exactly the covered fields the adapter did not send; an ended block reports `completed`; on codex an execute call's ended block reports exit code 0 under `termination`, on claude `termination` is null and not covered; observedAt is the tool call's own startedAt/endedAt. On any other harness no tool event carries `activity` on the collection, detail or notice; a leg with no tool event there records this step as manual (not applicable). On every leg the notice matches the stored event, detail equals the collection item, and assistant segments carry no `activity`",
+        "on the codex and claude legs every tool event carries a v1 `activity` block with exactly the v1 keys, mapped for the pinned adapter (codex-acp@2.18.0 or claude-agent-acp@0.120.1); phase matches the event kind; omitted names exactly the covered fields the adapter did not send; an ended block reports `completed`; on codex an execute call's ended block reports exit code 0 under `termination`, on claude `termination` is null and not covered; observedAt is the tool call's own startedAt/endedAt. On any other harness no tool event carries `activity` on the collection, detail or notice; a leg with no tool event there records this step as manual (not applicable). On every leg the notice matches the stored event, detail equals the collection item, and assistant segments carry no `activity`; each tool call has exactly one tool.ended, alone (terminal on first sight) or after exactly one tool.started (a started call that ended), and each tool event's notice arrives exactly once during step 4's turn",
       substrate:
-        "the events' sessionKey, turnSeq and toolCallId are the gateway's own: Main, step 4's turn seq and the tool call's id"
+        "the events' sessionKey, turnSeq and toolCallId are the gateway's own: Main, step 4's turn seq and the tool call's id; the collection's commit order puts a call's start before its end"
     },
     %{
       journey: "J2",
@@ -3174,11 +3174,12 @@ defmodule Tightbeam.ClientE2E.Journeys do
         tools = Enum.filter(items, &(&1["kind"] in ["tool.started", "tool.ended"]))
         others = items -- tools
 
-        notices =
+        recorded =
           result.frames
           |> Enum.map(&SimClient.notice(&1, "tool_call.event_recorded"))
           |> Enum.filter(&(is_map(&1) and &1["sessionKey"] == ctx.main_key))
-          |> Map.new(&{&1["id"], &1})
+
+        notices = Map.new(recorded, &{&1["id"], &1})
 
         mapped? = Map.has_key?(@activity_mappings, harness)
 
@@ -3198,10 +3199,11 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
           mapped? ->
             Enum.find_value(tools, &tool_event_error(ctx, path, &1, seq, harness, notices)) ||
-              ended_error(tools, harness)
+              commit_error(tools, recorded) || ended_error(tools, harness)
 
           true ->
-            Enum.find_value(tools, &unmapped_event_error(ctx, path, &1, seq, harness, notices))
+            Enum.find_value(tools, &unmapped_event_error(ctx, path, &1, seq, harness, notices)) ||
+              commit_error(tools, recorded)
         end
 
       other ->
@@ -3304,6 +3306,35 @@ defmodule Tightbeam.ClientE2E.Journeys do
   defp notice_error(notice, event) do
     Map.take(notice, ~w(id sessionKey turnSeq kind toolCallId activity)) !=
       Map.take(event, ~w(id sessionKey turnSeq kind toolCallId activity))
+  end
+
+  # A work item plan that selects a call's reported outcome is re-read when
+  # the call's tool.ended commits, so each call commits exactly one end: alone
+  # when the adapter's first notification is already terminal, or after one
+  # start when a started call ends. Each committed event is announced once
+  # during its own turn; a repeated notification or a later turn re-ends
+  # nothing. The collection is in commit order.
+  defp commit_error(tools, recorded) do
+    announced = Enum.frequencies_by(recorded, & &1["id"])
+
+    tools
+    |> Enum.group_by(& &1["toolCallId"])
+    |> Enum.find_value(fn {call, events} ->
+      kinds = Enum.map(events, & &1["kind"])
+
+      cond do
+        kinds not in [["tool.ended"], ["tool.started", "tool.ended"]] ->
+          "tool call #{call} did not commit exactly one end after at most one start: " <>
+            inspect(kinds)
+
+        twice = Enum.find(events, &(Map.get(announced, &1["id"]) != 1)) ->
+          "tool_call.event_recorded for #{twice["id"]} arrived " <>
+            "#{Map.get(announced, twice["id"], 0)} times, not once"
+
+        true ->
+          nil
+      end
+    end)
   end
 
   # The call ended as the adapter reported it, and on codex the shell call was
