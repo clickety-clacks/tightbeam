@@ -2,7 +2,7 @@
 # kungfu guidance) was last updated for a change in agent-facing behavior.
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
-2026-12-31
+2027-01-01
 # 2026-12-31: Document measured artifact digests and loss of file evidence.
 # 2026-12-31: Documented sentinel launch records and the postOrigin of sentinel post; checked shipped skills, which do not describe sentinel post replies.
 # 2026-12-31: Document fixed review expectations, step results and scoped history.
@@ -78,3 +78,5 @@
 # 2026-12-28: Documented exact-release cross-platform update-clients in the CLI skill.
 
 # 2026-12-29: Documented the optional artifact blob budget and unchanged disk free-space floor.
+
+# 2027-01-01: Documented verified account membership, operator confirmation and reconnect readback.

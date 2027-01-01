@@ -194,3 +194,53 @@ Lachesis keep separate login homes and usage history. Forecasts start building
 from Tightbeam's own samples. The Tightbeam serving account reflects gateway
 routing for its host and harness. A desktop app can have a different selected
 login.
+
+## Verified account membership
+
+Authenticated `GET /api/accounts/verified-groups` uses the existing account-read
+credentials and `provider_accounts_enabled` capability. It is a read-only
+snapshot with `groups`, `unverifiedRegistrationIds`, and `membershipComplete`.
+Each group contains an opaque `id`, `registrationIds`, and an `evidence` list
+containing `provider_verified`, `operator_verified`, or both. Registration IDs
+join the capacity cache's `accountId`; keep this join on the integration server.
+Do not forward these IDs or internal provider identities to a browser.
+
+Unresolved registrations receive no group ID. Do not display a total account
+count while `membershipComplete` is false. Labels, quota values, plans, and reset
+times do not establish identity. Existing retained identity keys are not migrated
+into verified evidence. A successful fresh provider identity observation is
+required; currently the established Codex subscription sign-in paths provide it.
+Claude and Antigravity require operator verification. Evidence is tied to the
+committed login, so replacing or removing a login invalidates its membership.
+
+Read membership and capacity on initial connection, subscription readiness,
+reconnect, and reload-required. Re-read membership with capacity refreshes after
+`capacity.changed`. That event does not cover every membership change: integrations
+must also offer an independent membership readback, for example a refresh action
+that fetches both snapshots, including after an operator confirmation or withdrawal.
+Select the newest valid capacity sample in each verified group and keep that
+sample's windows and resets together. A later rejected sample does not replace it.
+
+### Operator confirmation
+
+`POST /api/accounts/verification` is separate from the consumer read. It accepts
+existing admin device authentication or organization CLI authentication (optionally
+with the existing `asUser` query). Session credentials and non-admin users cannot
+make human verification claims. This route does not inspect credentials.
+
+To confirm membership send `action: "confirm"`, `confirmation: "same_account"`,
+and `members`, a list of objects containing `registrationId` and the expected
+`signedInAt` from the authorized accounts read. Confirm a separate account using
+`confirmation: "standalone"` and exactly one member. The operator must verify
+these are the current logins before sending the request. A changed or unavailable
+login returns HTTP 409. Success returns an opaque `attestationId`.
+
+A new confirmation supersedes every prior assertion touching any supplied member,
+including all members of those older assertions. Correct a mistaken group by
+confirming the intended membership again; explicitly confirm any resulting
+standalone account separately. Withdraw a confirmation with `action: "withdraw"`
+and its `attestationId`. Assertions record the confirming admin and time durably.
+Conflicting provider identities or different providers cannot be merged. Later
+conflicting provider evidence invalidates the whole affected operator assertion.
+Read back the snapshot after every change. No real operator membership is enrolled
+automatically, and source support does not establish installed readiness.

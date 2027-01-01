@@ -130,7 +130,7 @@ defmodule Tightbeam.ProviderAccounts do
            :ok
          end) do
       {:ok, :ok} ->
-        :ok
+        Tightbeam.VerifiedAccountGroups.ensure_schema(db)
 
       {:error, %Schema.ShapeError{} = error} ->
         raise error
@@ -564,6 +564,7 @@ defmodule Tightbeam.ProviderAccounts do
   def check_sign_in_identity(db, account, identity) do
     current = account["identityKey"]
     staged = identity["identityKey"]
+    identity = Map.put(identity, "providerIdentityObserved", is_binary(staged))
 
     cond do
       is_binary(current) and is_binary(staged) and current != staged ->
@@ -620,7 +621,18 @@ defmodule Tightbeam.ProviderAccounts do
         [account_id, now]
       )
 
-      if Txn.changes(txn) == 1, do: :ok, else: {:error, :account_not_available_for_sign_in}
+      if Txn.changes(txn) == 1 do
+        Txn.q(txn, "DELETE FROM verified_login_evidence WHERE accountId=?1", [account_id])
+        Txn.q(txn, """
+        UPDATE account_membership_attestations SET withdrawnAt=?2
+        WHERE withdrawnAt IS NULL AND id IN (
+          SELECT attestationId FROM account_membership_members WHERE accountId=?1
+        )
+        """, [account_id, now])
+        :ok
+      else
+        {:error, :account_not_available_for_sign_in}
+      end
     end)
   end
 
@@ -654,6 +666,7 @@ defmodule Tightbeam.ProviderAccounts do
       )
 
       if Txn.changes(txn) == 1 do
+        Tightbeam.VerifiedAccountGroups.signed_in_in_txn(txn, account_id, identity)
         publish_home_in_txn(txn, account_id, home)
         Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
 

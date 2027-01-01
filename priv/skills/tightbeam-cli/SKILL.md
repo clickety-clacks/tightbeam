@@ -523,3 +523,26 @@ an untagged cross-target source build fails explicitly. Current or newer builds
 of the same version are kept. Check every host outcome; a gateway upgrade alone
 does not prove satellites were upgraded. See [docs/UPGRADE.md](https://github.com/clickety-clacks/tightbeam/blob/main/docs/UPGRADE.md) for target naming
 and published-asset availability.
+
+## Verified provider account groups
+
+The authenticated `GET /api/accounts/verified-groups` integration read, when
+provider accounts are enabled, returns opaque groups with registration IDs and
+provider/operator evidence, plus separately unresolved registrations and
+`membershipComplete`. Keep registration IDs on the integration server. Do not
+assert a total account count while membership is incomplete. Retained legacy
+identity keys are not verification. Current successful Codex sign-in evidence can
+verify membership; other logins need explicit operator confirmation.
+
+Read back membership and capacity on connection, subscription readiness,
+reconnect and reload-required, and on capacity refresh. `capacity.changed` does
+not announce every membership change, so provide an independent refresh/readback.
+Use the newest valid sample per group with its own windows and resets.
+
+Human verification uses the separate admin-authorized
+`POST /api/accounts/verification` surface: explicit `same_account` or `standalone`
+confirmation bound to the expected current login timestamps, or withdrawal by
+attestation ID. A correction supersedes the whole previous assertion touching a
+member. Session credentials cannot make human verification claims. See the
+installed public provider-capacity documentation for request fields. Never infer
+membership from account labels, plans, readings or reset times.
