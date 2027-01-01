@@ -349,6 +349,7 @@ paths = [
   "cli/src/accounts_cli.rs",
   "cli/src/capacity_cli.rs",
   "e2e/verified_account_groups_test.exs",
+  "e2e/support/firehose_class_filter.py",
 ]
 
 [area.work-item-trace]

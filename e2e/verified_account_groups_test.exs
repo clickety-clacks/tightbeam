@@ -48,20 +48,33 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert here_default in snapshot["unverifiedRegistrationIds"]
     assert snapshot["membershipComplete"] == false
 
-    # With no sign-in observed for it, there is no login for an operator to
-    # vouch for: confirming it is refused until it is signed in through
-    # Tightbeam, and it stays unresolved.
+    # With no sign-in observed for it, the operator vouches for the login that
+    # is registered now by echoing its explicit null signedInAt. Leaving the
+    # field out is not the same claim and is refused.
     assert %{"signedInAt" => nil} = account!(ctx, here_default)
+    found = fn -> [%{"registrationId" => here_default, "signedInAt" => nil}] end
 
-    unobserved = %{
-      "action" => "confirm",
-      "confirmation" => "standalone",
-      "members" => [%{"registrationId" => here_default, "signedInAt" => nil}]
-    }
+    assert {400, _} =
+             post(ctx, %{
+               "action" => "confirm",
+               "confirmation" => "standalone",
+               "members" => [%{"registrationId" => here_default}]
+             })
 
-    assert {status, _} = post(ctx, unobserved)
-    assert status in [400, 409]
+    null_baseline = confirm!(ctx, standalone_members(found.()))
+
+    assert %{"evidence" => ["operator_verified"], "registrationIds" => [^here_default]} =
+             group_of!(groups!(ctx), here_default)
+
+    # Withdrawn, it is unresolved again.
+    assert {200, _} = post(ctx, withdrawal(null_baseline))
     assert groups!(ctx) == snapshot
+
+    # Confirmed again, then signed in through Tightbeam: the managed
+    # replacement ends the null-baseline confirmation, and only provider
+    # evidence remains for this login (asserted below).
+    _replaced_baseline = confirm!(ctx, standalone_members(found.()))
+    assert group_of!(groups!(ctx), here_default)["evidence"] == ["operator_verified"]
 
     # e2e-account: the default login here, signed in again, and a named login on
     # the satellite. e2e-second: a named login here and the satellite's default.
@@ -137,6 +150,14 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     watch = start_watch!(ctx)
     assert %{"results" => _} = next_line!(watch)
 
+    # A second watch reaches the same gateway through a relay that withholds
+    # every capacity.changed frame (e2e/support/firehose_class_filter.py), so a
+    # line it prints after subscribing can only come from a membership
+    # invalidation, and the relay's connection count shows it did not
+    # reconnect to print it.
+    filtered = start_filtered_watch!(ctx)
+    assert %{"results" => _} = next_line!(filtered)
+
     # Only an administrator's own credential may claim a human verification:
     # not another user's, not an agent session's.
     unlinked = [here_unlinked, there_unlinked]
@@ -159,7 +180,8 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     # The operator confirms the two unidentified logins are one account.
     # A membership-only change, with no usage change, still prints a line, and
     # the membership read after it shows the change.
-    first_confirmation = on_line!(watch, fn -> confirm!(ctx, same) end)
+    first_confirmation = on_line!([watch, filtered], fn -> confirm!(ctx, same) end)
+    assert_one_connection!(filtered)
     snapshot = integration_groups!(ctx)
     assert snapshot == groups!(ctx)
 
@@ -184,7 +206,11 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
 
     # Correction: a standalone confirmation replaces the whole earlier one.
     standalone =
-      on_line!(watch, fn -> confirm!(ctx, confirmation(ctx, "standalone", [here_unlinked])) end)
+      on_line!([watch, filtered], fn ->
+        confirm!(ctx, confirmation(ctx, "standalone", [here_unlinked]))
+      end)
+
+    assert_one_connection!(filtered)
 
     snapshot = integration_groups!(ctx)
 
@@ -195,7 +221,9 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert {409, _} = post(ctx, withdrawal(first_confirmation))
 
     # Withdrawal: the account goes back to unresolved.
-    on_line!(watch, fn -> assert({200, _} = post(ctx, withdrawal(standalone))) end)
+    on_line!([watch, filtered], fn -> assert({200, _} = post(ctx, withdrawal(standalone))) end)
+    assert_one_connection!(filtered)
+    stop_watch(filtered)
     snapshot = integration_groups!(ctx)
     assert Enum.all?(unlinked, &(&1 in snapshot["unverifiedRegistrationIds"]))
     assert snapshot["groups"] == provider_groups
@@ -436,8 +464,11 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     body
   end
 
-  defp start_watch!(ctx) do
+  defp start_watch!(ctx, explicit \\ []) do
     {dir, env} = integration_env(ctx)
+
+    env =
+      if explicit == [], do: env, else: List.keydelete(env, "TIGHTBEAM_BASE_DIR", 0) ++ explicit
 
     port =
       Port.open({:spawn_executable, Path.join(ctx.base_dir, "bin/tightbeam")}, [
@@ -476,11 +507,56 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
   end
 
   # Runs `change` and requires the watch to print a line after it.
-  defp on_line!(watch, change) do
-    flush_lines(watch)
+  defp on_line!(watches, change) do
+    watches = List.wrap(watches)
+    Enum.each(watches, &flush_lines/1)
     result = change.()
-    assert %{"results" => _} = next_line!(watch)
+    for watch <- watches, do: assert(%{"results" => _} = next_line!(watch))
     result
+  end
+
+  # The watch behind the relay: explicit gateway settings name the relay, with
+  # the organization credential the integration's discovery finds.
+  defp start_filtered_watch!(ctx) do
+    stats =
+      Path.join(ctx.sandbox.dir, "firehose-filter-#{System.unique_integer([:positive])}.json")
+
+    relay =
+      Port.open({:spawn_executable, System.find_executable("python3")}, [
+        :binary,
+        :exit_status,
+        {:line, 1024},
+        args: [
+          "-I",
+          Path.expand("support/firehose_class_filter.py", __DIR__),
+          Integer.to_string(ctx.port),
+          "capacity.changed",
+          stats
+        ]
+      ])
+
+    {:os_pid, relay_pid} = Port.info(relay, :os_pid)
+    on_exit(fn -> System.cmd("kill", [Integer.to_string(relay_pid)], stderr_to_stdout: true) end)
+
+    port =
+      receive do
+        {^relay, {:data, {:eol, line}}} -> String.to_integer(String.trim(line))
+        {^relay, {:exit_status, code}} -> flunk("the Firehose relay exited #{code}")
+      after
+        30_000 -> flunk("the Firehose relay did not start")
+      end
+
+    watch =
+      start_watch!(ctx, [
+        {"TIGHTBEAM_URL", "http://127.0.0.1:#{port}"},
+        {"TIGHTBEAM_TOKEN", ctx.client.cli_token}
+      ])
+
+    Map.put(watch, :stats, stats)
+  end
+
+  defp assert_one_connection!(%{stats: stats}) do
+    assert %{"websockets" => 1} = stats |> File.read!() |> JSON.decode!()
   end
 
   defp stop_watch(%{port: port, pid: pid}) do
@@ -489,6 +565,9 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
   rescue
     ArgumentError -> :ok
   end
+
+  defp standalone_members(members),
+    do: %{"action" => "confirm", "confirmation" => "standalone", "members" => members}
 
   defp withdrawal(id), do: %{"action" => "withdraw", "attestationId" => id}
 
