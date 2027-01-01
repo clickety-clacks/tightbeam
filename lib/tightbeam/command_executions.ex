@@ -136,7 +136,10 @@ defmodule Tightbeam.CommandExecutions do
   @spec list(DB.server()) :: [map()]
   def list(db \\ DB) do
     {:ok, rows} =
-      DB.query(db, "SELECT #{@columns} FROM command_executions ORDER BY preparedAt DESC")
+      DB.query(
+        db,
+        "SELECT #{@columns} FROM command_executions WHERE witnessRequest IS NULL ORDER BY preparedAt DESC"
+      )
 
     Enum.map(rows, &decode_row/1)
   end
@@ -200,6 +203,7 @@ defmodule Tightbeam.CommandExecutions do
         SELECT executionId
           FROM command_executions
          WHERE state IN ('prepared','started','started_unknown')
+           AND witnessRequest IS NULL
          ORDER BY preparedAt DESC
         """
       )
@@ -420,7 +424,7 @@ defmodule Tightbeam.CommandExecutions do
       execution_id: execution_id,
       idempotency_key: required_string!(attrs, :idempotency_key),
       holder_session_key: required_string!(attrs, :holder_session_key),
-      assignment_id: required_string!(attrs, :assignment_id),
+      assignment_id: optional_string!(attrs, :assignment_id),
       turn_intent: required_string!(attrs, :turn_intent),
       turn_seq: valid_turn_seq!(Map.get(attrs, :turn_seq)),
       host: required_string!(attrs, :host),
@@ -480,6 +484,15 @@ defmodule Tightbeam.CommandExecutions do
     case Map.fetch!(attrs, key) do
       value when is_binary(value) and value != "" -> value
       _ -> raise ArgumentError, "#{key} must be a non-empty string"
+    end
+  end
+
+  # A run can belong to its holder session alone.
+  defp optional_string!(attrs, key) do
+    case Map.get(attrs, key) do
+      nil -> nil
+      value when is_binary(value) and value != "" -> value
+      _ -> raise ArgumentError, "#{key} must be nil or a non-empty string"
     end
   end
 
