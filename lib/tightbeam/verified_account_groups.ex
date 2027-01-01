@@ -15,11 +15,12 @@ defmodule Tightbeam.VerifiedAccountGroups do
     );
     CREATE TABLE IF NOT EXISTS account_membership_attestations (
       id TEXT PRIMARY KEY, confirmedBy TEXT NOT NULL, confirmedAt INTEGER NOT NULL,
+      confirmation TEXT NOT NULL CHECK (confirmation IN ('same_account', 'standalone')),
       withdrawnAt INTEGER
     );
     CREATE TABLE IF NOT EXISTS account_membership_members (
       attestationId TEXT NOT NULL REFERENCES account_membership_attestations(id),
-      accountId TEXT NOT NULL REFERENCES provider_accounts(id), signedInAt INTEGER NOT NULL,
+      accountId TEXT NOT NULL REFERENCES provider_accounts(id), signedInAt INTEGER,
       PRIMARY KEY (attestationId, accountId)
     );
     """)
@@ -33,11 +34,20 @@ defmodule Tightbeam.VerifiedAccountGroups do
     DB.transaction(db, fn txn ->
       before = project(txn)
       result = fun.(txn)
+
       if project(txn) != before do
         now = System.system_time(:millisecond)
+
         Tightbeam.Firehose.Publisher.source_invalidation_in_txn(
-          txn, hub, "accounts.verified_groups.changed", now, now, %{})
+          txn,
+          hub,
+          "accounts.verified_groups.changed",
+          now,
+          now,
+          %{}
+        )
       end
+
       result
     end)
   end
@@ -92,7 +102,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
 
     if valid and Enum.all?(members, &valid_member?/1) and
          length(Enum.uniq_by(members, & &1["registrationId"])) == length(members) do
-      transaction(db, fn txn -> confirm_in_txn(txn, actor, members) end)
+      transaction(db, fn txn -> confirm_in_txn(txn, actor, confirmation, members) end)
     else
       {:error, :invalid_confirmation}
     end
@@ -117,11 +127,11 @@ defmodule Tightbeam.VerifiedAccountGroups do
   def withdraw(_db, _id), do: {:error, :invalid_confirmation}
 
   defp valid_member?(%{"registrationId" => id, "signedInAt" => login}),
-    do: is_binary(id) and is_integer(login)
+    do: is_binary(id) and (is_integer(login) or is_nil(login))
 
   defp valid_member?(_), do: false
 
-  defp confirm_in_txn(txn, actor, members) do
+  defp confirm_in_txn(txn, actor, confirmation, members) do
     current = accounts(txn)
 
     if Enum.all?(members, fn m ->
@@ -146,10 +156,8 @@ defmodule Tightbeam.VerifiedAccountGroups do
         )
       end)
 
-      Txn.q(txn, "INSERT INTO account_membership_attestations VALUES (?1, ?2, ?3, NULL)", [
-        id,
-        actor,
-        now
+      Txn.q(txn, "INSERT INTO account_membership_attestations VALUES (?1, ?2, ?3, ?4, NULL)", [
+        id, actor, now, confirmation
       ])
 
       Enum.each(members, fn m ->
@@ -163,7 +171,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
       {_groups, conflicts} = membership(txn)
 
       result =
-        if conflicts == [] do
+        if not Enum.any?(conflicts, fn ids -> Enum.any?(members, &(&1["registrationId"] in ids)) end) do
           %{"attestationId" => id}
         else
           Txn.exec(txn, "ROLLBACK TO membership_confirmation")
@@ -182,7 +190,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
     SELECT a.id, a.provider, a.signedInAt, a.loginState, e.groupId
     FROM provider_accounts a LEFT JOIN verified_login_evidence e
       ON e.accountId=a.id AND e.signedInAt=a.signedInAt
-    WHERE a.loginState!='removed' ORDER BY a.id
+    WHERE a.loginState!='removed' AND a.kind='subscription' ORDER BY a.id
     """)
   end
 
@@ -190,15 +198,15 @@ defmodule Tightbeam.VerifiedAccountGroups do
     current = Map.new(rows, fn [id, _, login, state, _] -> {id, {login, state}} end)
 
     Txn.q(txn, """
-    SELECT v.id, m.accountId, m.signedInAt FROM account_membership_attestations v
+    SELECT v.id, m.accountId, m.signedInAt, v.confirmation FROM account_membership_attestations v
     JOIN account_membership_members m ON m.attestationId=v.id
     WHERE v.withdrawnAt IS NULL ORDER BY v.id, m.accountId
     """)
     |> Enum.group_by(&hd/1)
     |> Enum.filter(fn {_, members} ->
-      Enum.all?(members, fn [_, id, login] -> match?({^login, _}, current[id]) end)
+      Enum.all?(members, fn [_, id, login, _] -> match?({^login, _}, current[id]) end)
     end)
-    |> Enum.map(fn {id, members} -> {id, Enum.map(members, &Enum.at(&1, 1))} end)
+    |> Enum.map(fn {id, members} -> {id, Enum.map(members, &Enum.at(&1, 1)), Enum.at(hd(members), 3)} end)
   end
 
   # Compute connected components, then reject every operator edge in a
@@ -224,11 +232,15 @@ defmodule Tightbeam.VerifiedAccountGroups do
         identities =
           selected |> Enum.map(&Enum.at(&1, 4)) |> Enum.reject(&is_nil/1) |> Enum.uniq()
 
-        length(providers) > 1 or length(identities) > 1
+        standalone_conflict = length(ids) > 1 and Enum.any?(assertions, fn
+          {_, [member], "standalone"} -> member in ids
+          _ -> false
+        end)
+        length(providers) > 1 or length(identities) > 1 or standalone_conflict
       end)
 
     bad = List.flatten(conflicting)
-    good_assertions = Enum.reject(assertions, fn {_, ids} -> Enum.any?(ids, &(&1 in bad)) end)
+    good_assertions = Enum.reject(assertions, fn {_, ids, _} -> Enum.any?(ids, &(&1 in bad)) end)
 
     groups =
       components(
@@ -239,7 +251,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
         provider = Enum.find_value(rows, fn [id, _, _, _, g] -> if id in ids, do: g end)
 
         operator =
-          Enum.find_value(good_assertions, fn {id, members} -> if hd(members) in ids, do: id end)
+          Enum.find_value(good_assertions, fn {id, members, _} -> if hd(members) in ids, do: id end)
 
         if provider || operator do
           [

@@ -66,9 +66,7 @@ impl std::fmt::Display for ReadError {
 
 fn read_selection(endpoint: &Endpoint, identity: &Identity) -> Result<ReadSelection, String> {
     if matches!(identity, Identity::User(_)) && !is_org_credential(endpoint) {
-        return Err(
-            "--as-user for account reads requires an organization credential".into(),
-        );
+        return Err("--as-user for account reads requires an organization credential".into());
     }
     Ok(ReadSelection::for_invocation(endpoint, identity))
 }
@@ -165,7 +163,9 @@ mod tests {
         };
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut headers = String::new();
             let mut reader = BufReader::new(&mut stream);
             loop {
@@ -177,7 +177,11 @@ mod tests {
                 headers.push_str(&line);
             }
             assert!(headers.starts_with("GET /api/accounts?asUser=fixture%20admin HTTP/1.1"));
-            assert!(headers.to_ascii_lowercase().contains("authorization: bearer tbc_fixture"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer tbc_fixture")
+            );
             let body = r#"{"accounts":[]}"#;
             write!(
                 stream,
@@ -195,5 +199,4 @@ mod tests {
         );
         server.join().unwrap();
     }
-
 }

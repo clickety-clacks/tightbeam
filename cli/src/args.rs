@@ -6207,10 +6207,13 @@ fn parse_capacity(parsed: &Flags) -> Result<Command, String> {
         ),
         ["forecast"] => (CapacityAction::Forecast { account }, &["account", "json"]),
         ["health"] => (CapacityAction::Health, &["json"]),
-        ["watch"] => (CapacityAction::Watch {
-            account,
-            include_membership_changes: flags.contains_key("include-membership-changes"),
-        }, &["account", "json", "include-membership-changes"]),
+        ["watch"] => (
+            CapacityAction::Watch {
+                account,
+                include_membership_changes: flags.contains_key("include-membership-changes"),
+            },
+            &["account", "json", "include-membership-changes"],
+        ),
         _ => return Err("usage: tightbeam help capacity".into()),
     };
     Ok(Command::Capacity {
@@ -6603,7 +6606,10 @@ fn parse_accounts(parsed: &Flags) -> Result<Command, String> {
         }
         _ => return Err("usage: tightbeam help accounts".into()),
     };
-    let read = matches!(action, AccountAction::List | AccountAction::Show(_) | AccountAction::VerifiedGroups);
+    let read = matches!(
+        action,
+        AccountAction::List | AccountAction::Show(_) | AccountAction::VerifiedGroups
+    );
     let flags: &[&str] = if read { &["json"] } else { &[] };
     Ok(Command::Accounts {
         identity: validate_account_flags("accounts", parsed, flags, read)?,

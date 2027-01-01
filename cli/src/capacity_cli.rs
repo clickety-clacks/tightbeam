@@ -131,10 +131,19 @@ pub(crate) fn run_capacity(
 ) -> Result<(), String> {
     let selection = read_selection(endpoint, identity)?;
     let path = capacity_path(action);
-    if let CapacityAction::Watch { account, include_membership_changes } = action {
-        return watch(endpoint, &selection, &path, account.as_deref(), *include_membership_changes, |body| {
-            emit(&format_capacity(action, body, json))
-        });
+    if let CapacityAction::Watch {
+        account,
+        include_membership_changes,
+    } = action
+    {
+        return watch(
+            endpoint,
+            &selection,
+            &path,
+            account.as_deref(),
+            *include_membership_changes,
+            |body| emit(&format_capacity(action, body, json)),
+        );
     }
     let body = read_json(endpoint, &selection, &path, &mut io::stderr())
         .map_err(|error| error.to_string())?;
@@ -302,7 +311,13 @@ fn watch(
     let mut backoff = Duration::from_millis(250);
     loop {
         let cycle = (|| {
-            let mut socket = open_watch(endpoint, selection, account, include_membership_changes, &mut warnings)?;
+            let mut socket = open_watch(
+                endpoint,
+                selection,
+                account,
+                include_membership_changes,
+                &mut warnings,
+            )?;
             let mut seq = 0_u64;
             loop {
                 // The socket is already subscribed. Arrivals during the read stay
@@ -344,8 +359,10 @@ fn watch(
                                 ));
                             }
                             seq += 1;
-                            if frame["class"] == CAPACITY_CHANGED ||
-                                (include_membership_changes && frame["class"] == MEMBERSHIP_CHANGED) {
+                            if frame["class"] == CAPACITY_CHANGED
+                                || (include_membership_changes
+                                    && frame["class"] == MEMBERSHIP_CHANGED)
+                            {
                                 break;
                             }
                         }

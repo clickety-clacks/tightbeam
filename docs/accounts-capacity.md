@@ -198,7 +198,8 @@ login.
 ## Verified account membership
 
 Authenticated `GET /api/accounts/verified-groups` uses the existing account-read
-credentials and `provider_accounts_enabled` capability. It is a read-only
+credentials and `provider_accounts_enabled` capability. It covers the same non-removed subscription registrations as the capacity join;
+API-key registrations are outside that set. It is a read-only
 snapshot with `groups`, `unverifiedRegistrationIds`, and `membershipComplete`.
 Each group contains an opaque `id`, `registrationIds`, and an `evidence` list
 containing `provider_verified`, `operator_verified`, or both. Registration IDs
@@ -230,7 +231,10 @@ make human verification claims. This route does not inspect credentials.
 
 To confirm membership send `action: "confirm"`, `confirmation: "same_account"`,
 and `members`, a list of objects containing `registrationId` and the expected
-`signedInAt` from the authorized accounts read. Confirm a separate account using
+`signedInAt` from the authorized accounts read. A discovered working default
+login can have a null `signedInAt`: echo that explicit null to bind the operator
+assertion to that registered login until a managed replacement/publication.
+Replacement pending withdraws its assertions even if replacement later fails. Confirm a separate account using
 `confirmation: "standalone"` and exactly one member. The operator must verify
 these are the current logins before sending the request. A changed or unavailable
 login returns HTTP 409. Success returns an opaque `attestationId`.
@@ -240,7 +244,10 @@ including all members of those older assertions. Correct a mistaken group by
 confirming the intended membership again; explicitly confirm any resulting
 standalone account separately. Withdraw a confirmation with `action: "withdraw"`
 and its `attestationId`. Assertions record the confirming admin and time durably.
-Conflicting provider identities or different providers cannot be merged. Later
+Conflicting provider identities or different providers cannot be merged.
+A standalone assertion is an explicit separation claim: it cannot be confirmed
+for a registration with a known provider alias, and it stops contributing
+operator evidence if a later provider observation establishes an alias. Later
 conflicting provider evidence invalidates the whole affected operator assertion.
 Read back the snapshot after every change. No real operator membership is enrolled
 automatically, and source support does not establish installed readiness.

@@ -81,7 +81,7 @@ defmodule Tightbeam.StateVisibility do
 
   def visible?(db, %{"class" => class} = notice, user_id, is_admin)
       when class in ["capacity.changed", "accounts.verified_groups.changed"],
-    do: capacity_visible?(db, notice, user_id, is_admin)
+      do: capacity_visible?(db, notice, user_id, is_admin)
 
   def visible?(_db, _notice, _user_id, true), do: true
 

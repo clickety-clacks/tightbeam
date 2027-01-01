@@ -902,7 +902,9 @@ defmodule Tightbeam.Wire.Router do
         case result do
           {:ok, %{} = response} -> json(conn, 200, response)
           {:ok, {:error, reason}} -> error(conn, 409, to_string(reason), nil)
+          {:error, :invalid_confirmation} -> error(conn, 400, "invalid_confirmation", nil)
           {:error, reason} when is_atom(reason) -> error(conn, 409, to_string(reason), nil)
+          {:error, _reason} -> error(conn, 500, "verification_unavailable", nil)
         end
       end)
     else

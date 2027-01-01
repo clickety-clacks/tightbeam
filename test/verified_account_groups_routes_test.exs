@@ -63,6 +63,21 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
              read(%{c | options: Keyword.put(c.options, :provider_accounts_enabled, false)})
   end
 
+  test "home publication advances the login without carrying old evidence", c do
+    a = registration(c.db, "machine-a")
+    sign_in(c.db, a, "synthetic-a")
+    assert {200, %{"membershipComplete" => true}} = read(c)
+    # Availability is independent from identity: rejection does not replace a login.
+    DB.query(c.db, "UPDATE provider_accounts SET loginState='needs_sign_in' WHERE id=?1", [a])
+    assert {200, %{"membershipComplete" => true}} = read(c)
+    assert {:ok, :ok} = ProviderAccounts.publish_home(c.db, "machine-a", "codex", "shared",
+      %{epoch: "synthetic-epoch", path: "/synthetic/managed-home"}, nil)
+    assert {200, %{"groups" => [], "unverifiedRegistrationIds" => [^a],
+      "membershipComplete" => false}} = read(c)
+    sign_in(c.db, a, "synthetic-a")
+    assert {200, %{"membershipComplete" => true}} = read(c)
+  end
+
   test "operator confirmations are explicit, correctable, withdrawable and login-bound", c do
     a = registration(c.db, "machine-a", "anthropic", "claude")
     b = registration(c.db, "machine-b", "anthropic", "claude")
@@ -99,6 +114,39 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     assert {409, _} = write(c, confirmation(c.db, [a, claude], "same_account"))
     assert {200, %{"groups" => groups, "unverifiedRegistrationIds" => [^claude]}} = read(c)
     assert length(groups) == 2
+  end
+
+  test "capacity membership excludes API keys and accepts explicitly verified discovered logins", c do
+    a = registration(c.db, "machine-a", "anthropic", "claude")
+    key = registration(c.db, "machine-key")
+    DB.query(c.db, "UPDATE provider_accounts SET kind='api_key' WHERE id=?1", [key])
+    DB.query(c.db, "UPDATE provider_accounts SET signedInAt=NULL WHERE id=?1", [a])
+    assert {200, %{"unverifiedRegistrationIds" => [^a]}} = read(c)
+    assert {200, _} = write(c, confirmation(c.db, [a], "standalone"))
+    assert {200, %{"membershipComplete" => true}} = read(c)
+    assert {:ok, :ok} = ProviderAccounts.mark_replacement_pending(c.db, a)
+    assert {200, %{"groups" => [], "unverifiedRegistrationIds" => [^a]}} = read(c)
+  end
+
+  test "standalone confirmations cannot claim operator evidence for provider aliases", c do
+    a = registration(c.db, "machine-a")
+    b = registration(c.db, "machine-b")
+    sign_in(c.db, a, "synthetic-a")
+    sign_in(c.db, b, "synthetic-a")
+    assert {409, _} = write(c, confirmation(c.db, [a], "standalone"))
+    # An explicit standalone claim made before another alias is discovered must
+    # stop contributing operator evidence once that provider alias is observed.
+    c_id = registration(c.db, "machine-c")
+    assert {200, _} = write(c, confirmation(c.db, [c_id], "standalone"))
+    [[group]] = elem(DB.query(c.db, "SELECT groupId FROM verified_login_evidence WHERE accountId=?1", [a]), 1)
+    login = ProviderAccounts.get(c.db, c_id)["signedInAt"]
+    DB.query(c.db, "INSERT INTO verified_login_evidence VALUES (?1, ?2, ?3)", [c_id, login, group])
+    assert {200, %{"groups" => [returned]}} = read(c)
+    assert returned["registrationIds"] == Enum.sort([a, b, c_id])
+    assert returned["evidence"] == ["provider_verified"]
+    # An unrelated valid confirmation remains possible despite that stale claim.
+    other = registration(c.db, "machine-other", "anthropic", "claude")
+    assert {200, _} = write(c, confirmation(c.db, [other], "standalone"))
   end
 
   test "later provider conflicts invalidate the entire operator assertion", c do

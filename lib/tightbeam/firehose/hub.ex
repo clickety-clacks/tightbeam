@@ -407,7 +407,8 @@ defmodule Tightbeam.Firehose.Hub do
          _pid,
          %{"class" => class},
          _archetypes
-       ) when class in ["capacity.changed", "accounts.verified_groups.changed"],
+       )
+       when class in ["capacity.changed", "accounts.verified_groups.changed"],
        do: socket
 
   defp deliver_notice(%{mode: :pending} = socket, _, _, _), do: socket

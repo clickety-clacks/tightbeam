@@ -4784,7 +4784,8 @@ where
             &artifact_id,
         ),
         Command::Accounts {
-            action: action @ (AccountAction::List | AccountAction::Show(_) | AccountAction::VerifiedGroups),
+            action:
+                action @ (AccountAction::List | AccountAction::Show(_) | AccountAction::VerifiedGroups),
             identity,
             json,
         } => crate::accounts_cli::run_accounts(&discover_endpoint()?, &identity, &action, json),
