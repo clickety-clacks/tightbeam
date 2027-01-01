@@ -39,13 +39,16 @@ defmodule Tightbeam.Capacity.Collector do
                error -> {error, false}
              end
 
+             native_before = Tightbeam.AllowanceBindings.sample(txn, account_id)
+
              case Store.record_in_txn(txn, account_id, outcome, attempted_at, received_at) do
                {:ok, previous, next} ->
                  if qualified?, do: Tightbeam.AllowanceBindings.retain_sample_in_txn(txn, account_id, revision)
                  :ok = Selection.put_in_txn(txn, account_id, next)
                  :ok = recognize_shared_login(txn, current, outcome, opts)
                  :ok = CapacityEvents.quota_in_txn(txn, current, previous, next)
-                 publish_change(txn, opts[:hub], account_id, previous, next)
+                 publish_change(txn, opts[:hub], account_id, previous, next,
+                   native_before != Tightbeam.AllowanceBindings.sample(txn, account_id))
                  {:ok, previous, next}
 
                :superseded ->
@@ -85,10 +88,10 @@ defmodule Tightbeam.Capacity.Collector do
 
   defp recognize_shared_login(_txn, _account, _outcome, _opts), do: :ok
 
-  defp publish_change(txn, hub, id, previous, next) do
+  defp publish_change(txn, hub, id, previous, next, native_changed?) do
     if hub &&
-         {previous.sample, previous.error, previous.retry_at} !=
-           {next.sample, next.error, next.retry_at} do
+         (native_changed? or {previous.sample, previous.error, previous.retry_at} !=
+           {next.sample, next.error, next.retry_at}) do
       Publisher.source_invalidation_in_txn(
         txn,
         hub,

@@ -615,3 +615,11 @@ mean no native reading. The opt-in membership watcher uses the corresponding
 verified-allowance cache projection: changed bindings clear prior samples and
 history transactionally, and late old observations are rejected. Ordinary watch
 behavior is unchanged; no new provider allowance evidence is claimed.
+
+A successful ordinary read or membership confirmation does not itself prove its
+reported allowance. Native eligibility requires explicit allowance-scoped reading
+evidence bound to the current revision; current provider adapters do not supply
+that proof. The binding retains its last proven native sample separately, so
+unverified successes and failures within the same binding do not replace it.
+Observed binding changes clear shared per-registration observations, history,
+selection windows and that retained native sample before notification.
