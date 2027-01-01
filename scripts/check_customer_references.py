@@ -295,8 +295,9 @@ def main():
             check(args, root, report, env, room)
         except (OSError, ValueError) as error:
             report['errors'].append(str(error))
-    # Redact before allowlist matching, so an entry quotes the report's text.
-    return finish(redact(report), args.allowlist, args.output)
+    # Redact before allowlist matching, so an entry quotes the report's text;
+    # the approval attached to a finding is redacted too.
+    return finish(redact(report), args.allowlist, args.output, redact)
 
 
 if __name__ == '__main__':

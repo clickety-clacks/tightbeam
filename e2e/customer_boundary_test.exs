@@ -134,7 +134,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
       allowlist!(work, "host-approved", [
         entry(s, record["quote"]),
         entry(g, lower["quote"]),
-        entry(g, path["quote"]),
+        entry(g, path["quote"], "approved for #{@host} staging notes"),
         entry(s, upper["quote"])
       ])
 
@@ -144,6 +144,16 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
            "Check A still blocks after the host approvals:\n#{findings(a.report)}#{a.out}"
 
     assert a.report["clean"] == true
+
+    # An approval's own text naming the host is redacted in the final report.
+    refute String.contains?(String.downcase(File.read!(a.output) <> a.out), @host),
+           "Check A printed the private host name from an approval"
+
+    assert Enum.any?(
+             a.report["findings"],
+             &(&1["file"] == g and &1["quote"] == path["quote"] and
+                 &1["approval"]["reason"] =~ "<private host ")
+           )
 
     for file <- [g, s] do
       assert Enum.any?(
@@ -261,11 +271,11 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
 
   defp findings(_), do: ""
 
-  defp entry(file, quote) do
+  defp entry(file, quote, reason \\ "journey approval") do
     %{
       "file" => file,
       "quote" => quote,
-      "reason" => "journey approval",
+      "reason" => reason,
       "approved_by" => "release owner"
     }
   end
