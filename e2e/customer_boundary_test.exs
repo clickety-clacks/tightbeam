@@ -22,6 +22,8 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
   # No real host name appears here; the real inventory holds only digests.
   @host "zephyrquartz"
   @host_passage "Deploy from #{@host} after review."
+  # A missing path naming the host is also a path finding; its quote is redacted.
+  @host_path "Setup notes are in `./#{@host}/readme.md`."
   @host_upper "Staging lives on #{String.upcase(@host)} for now."
   # Longer words that merely contain the name stay valid.
   @host_substrings "The #{@host}es, pre#{@host} and #{@host}7 builds are examples."
@@ -97,6 +99,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     others = shipped_all!(copy, "**/lib/tightbeam-*/priv/skills/*/SKILL.md") -- [skill]
     substrings = List.last(others) || flunk("the package ships only one skill")
     append!(guidance, @host_passage)
+    append!(guidance, @host_path)
     append!(skill, @host_upper)
     append!(substrings, @host_substrings)
     u = Path.relative_to(substrings, copy)
@@ -116,6 +119,8 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     lower = blocking!(a.report, g, host_quote?)
     upper = blocking!(a.report, s, host_quote?)
     assert lower["quote"] == upper["quote"], "case changed the host finding"
+    path = blocking!(a.report, g, &String.ends_with?(&1, "/readme.md"))
+    assert path["quote"] =~ "<private host ", "the path finding kept the host name"
 
     refute Enum.any?(a.report["findings"], &(&1["file"] == u)),
            "a word containing the host name was reported:\n#{findings(a.report)}"
@@ -129,6 +134,7 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
       allowlist!(work, "host-approved", [
         entry(s, record["quote"]),
         entry(g, lower["quote"]),
+        entry(g, path["quote"]),
         entry(s, upper["quote"])
       ])
 
