@@ -1619,7 +1619,10 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
              end)
 
     {:ok, client} =
-      SimClient.connect(ctx.host, ctx.port, client.token, device_id: client.device_id)
+      SimClient.connect(ctx.host, ctx.port, client.token,
+        device_id: client.device_id,
+        cli_token: client.cli_token
+      )
 
     ctx = %{ctx | client: client, sandbox: sandbox, gateway: sandbox.gateway}
 
@@ -1658,7 +1661,10 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert coverage.() == before
 
     {:ok, client} =
-      SimClient.connect(ctx.host, ctx.port, client.token, device_id: client.device_id)
+      SimClient.connect(ctx.host, ctx.port, client.token,
+        device_id: client.device_id,
+        cli_token: client.cli_token
+      )
 
     # No adapter.tool declaration is admitted here. The reader follow-up must
     # assert a bound plan result is unwitnessed after this gap, never satisfied
