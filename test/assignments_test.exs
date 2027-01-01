@@ -7347,7 +7347,7 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   describe "fixed review expectations" do
-    alias Tightbeam.WorkItemPlans.FixedReview
+    alias Tightbeam.WorkItemPlans.{FixedReview, Witness}
 
     setup ctx do
       item = create_work_item(ctx, "Widget change")
@@ -7392,7 +7392,7 @@ defmodule Tightbeam.AssignmentsTest do
         result
       end
 
-      {:ok, [normalized]} = FixedReview.normalize([entry])
+      {:ok, [normalized]} = Witness.normalize([entry])
 
       %{
         item: item,
@@ -7411,9 +7411,9 @@ defmodule Tightbeam.AssignmentsTest do
       entry = ctx.entry
       refs = ["subject", "target", "commits"]
       uppercase = Map.update!(ctx.a, "commit", &String.upcase/1)
-      assert {:ok, [^entry]} = FixedReview.normalize([put_in(entry, refs, [uppercase, ctx.b])])
-      assert {:ok, []} = FixedReview.normalize([])
-      assert :error = FixedReview.normalize([entry, entry])
+      assert {:ok, [^entry]} = Witness.normalize([put_in(entry, refs, [uppercase, ctx.b])])
+      assert {:ok, []} = Witness.normalize([])
+      assert :error = Witness.normalize([entry, entry])
 
       for invalid <- [
             Map.put(entry, "state", "satisfied"),
@@ -7423,7 +7423,7 @@ defmodule Tightbeam.AssignmentsTest do
             put_in(entry, refs, [ctx.a, uppercase]),
             put_in(entry, refs, [%{ctx.a | "commit" => "abc"}])
           ] do
-        assert :error = FixedReview.normalize([invalid])
+        assert :error = Witness.normalize([invalid])
       end
     end
 

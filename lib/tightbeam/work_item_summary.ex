@@ -205,6 +205,15 @@ defmodule Tightbeam.WorkItemSummary do
   end
 
   @doc false
+  def source_changed_in_txn(txn, {:artifacts, id, readings}) do
+    if WorkItemPlans.refresh_in_txn(txn, id, {:artifacts, readings}, :advance) do
+      publish_projection(txn, id, %{principal: {:process, "tightbeam"}, firehose_in_txn: true})
+    end
+
+    :ok
+  end
+
+  @doc false
   def publish_change_in_txn(%Txn{} = txn, work_item_id, call)
       when is_binary(work_item_id) do
     WorkItems.touch_version_in_txn(txn, work_item_id)

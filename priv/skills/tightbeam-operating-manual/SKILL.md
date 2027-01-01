@@ -185,6 +185,12 @@ match, pass the complete `subject.target.commits` array to `--commit-refs`,
 including every repository and full commit ID. Repository strings are compared
 exactly. The CLI skill shows the declaration and matching verdict command.
 
+For a file, `artifact.digest` in current mode names the artifact and its
+producing assignment on this work item. Set `want.sha256` to the expected
+digest. After declaring it, `tightbeam artifact-content-fetch <artifactId>`
+measures the copy in custody. A later read of changed bytes makes the
+previous match stale. Losing access to those bytes makes the result unknown.
+
 Read `step.witness` alongside the report. A later request for
 changes on that set removes approval and keeps the report. Use
 `GET /api/work-items/:id/witnesses` for scoped history and manual references.

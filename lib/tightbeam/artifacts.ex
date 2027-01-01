@@ -779,7 +779,7 @@ defmodule Tightbeam.Artifacts do
   @doc "Mark an archived artifact as released from Tightbeam custody."
   @spec release(DB.server(), String.t()) :: map() | nil
   def release(db \\ Tightbeam.DB, artifact_id) do
-    case DB.transaction(db, fn txn ->
+    case Tightbeam.WorkItemPlans.ArtifactReadings.transaction(db, fn txn ->
            transition_in_txn(txn, artifact_id, "archived", "released", nil, now())
            get_in_txn(txn, artifact_id)
          end) do
@@ -824,6 +824,10 @@ defmodule Tightbeam.Artifacts do
 
         if Txn.changes(txn) != 1, do: raise(ArgumentError, "artifact_transition_race")
         publish_in_txn(txn, "artifact." <> state, id)
+
+        if state == "released",
+          do: Tightbeam.WorkItemPlans.ArtifactReadings.archive_loss_in_txn(txn, [id]),
+          else: :ok
 
       _ ->
         :ok
@@ -924,5 +928,4 @@ defmodule Tightbeam.Artifacts do
       fields: %{present: %{old: false, new: true}}
     }
   end
-
 end

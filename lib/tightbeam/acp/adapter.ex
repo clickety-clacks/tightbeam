@@ -2767,7 +2767,11 @@ defmodule Tightbeam.Acp.Adapter do
           do: update |> Tightbeam.ToolCalls.with_command_output(output),
           else: update
 
-      fields = Tightbeam.ToolCalls.normalize_notification(fields)
+      fields =
+        fields
+        |> Tightbeam.ToolCalls.normalize_notification()
+        |> put_activity_input(state.harness, update)
+
       pending_fields = Map.get(pending, :fields, %{})
 
       known? = Map.has_key?(state.pending_tool_calls, key)
@@ -2844,6 +2848,15 @@ defmodule Tightbeam.Acp.Adapter do
   end
 
   defp record_tool_call(state, _sid, _update), do: state
+
+  # Only a harness whose pinned adapter version has a field mapping reports
+  # activity; the raw notification is read before any gateway rewriting.
+  defp put_activity_input(fields, harness, update) do
+    case Tightbeam.ToolActivity.mapping(harness, Harness.module!(harness).adapter_version()) do
+      nil -> fields
+      mapping -> Map.put(fields, :activity_input, Tightbeam.ToolActivity.input(mapping, update))
+    end
+  end
 
   defp context_usage_label({:ok, %{used: used, size: size}}),
     do: "#{used}/#{size} tokens"
