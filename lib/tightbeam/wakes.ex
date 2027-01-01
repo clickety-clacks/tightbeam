@@ -3565,9 +3565,17 @@ defmodule Tightbeam.Wakes do
   end
 
   defp interrupted_redelivery_parent_in_txn(txn, source_session_key, assignment_id) do
-    # Without an opener or ancestor the existing health policy retries on
-    # recovery. The owner's stream can still receive the initial failure notice.
-    case Tightbeam.TurnFailureNotice.recipient(txn, source_session_key, assignment_id, false) do
+    # An interrupted assignment still needs its accountable owner's decision
+    # when its opener and ancestors are unavailable. Ordinary unlinked messages
+    # retain the existing parentless health recovery policy.
+    owner_fallback? = interrupted_assignment_in_txn?(txn, source_session_key, assignment_id)
+
+    case Tightbeam.TurnFailureNotice.recipient(
+           txn,
+           source_session_key,
+           assignment_id,
+           owner_fallback?
+         ) do
       {recipient, _route} -> recipient
       nil -> nil
     end
@@ -4023,7 +4031,19 @@ defmodule Tightbeam.Wakes do
               (marker == {:account_switch, source_turn_seq} and is_nil(cycle_release_correlation)) or
               (is_tuple(marker) and tuple_size(marker) == 2 and elem(marker, 0) == :cycle_release and
                  is_binary(elem(marker, 1)) and elem(marker, 1) == cycle_release_correlation) do
-    if health_redelivery_assignment_open_in_txn?(txn, assignment_id) and
+    held? =
+      hold_interrupted_assignment_in_txn?(
+        txn,
+        idempotency_key,
+        session_key,
+        source_turn_seq,
+        assignment_id,
+        message_id,
+        origin,
+        prompt
+      )
+
+    if not held? and health_redelivery_assignment_open_in_txn?(txn, assignment_id) and
          Ledger.enqueueable_in_txn?(txn, session_key) do
       attrs = %{
         session_key: session_key,
@@ -4152,6 +4172,72 @@ defmodule Tightbeam.Wakes do
       """,
       [idempotency_key, restoration_turn_seq, redelivery_turn_seq]
     )
+  end
+
+  defp interrupted_assignment_in_txn?(_txn, _session_key, nil), do: false
+
+  defp interrupted_assignment_in_txn?(txn, session_key, assignment_id) do
+    Txn.q(
+      txn,
+      "SELECT 1 FROM assignments WHERE id=?1 AND holderKey=?2 AND state='open'",
+      [assignment_id, session_key]
+    ) != []
+  end
+
+  # A recipient can be temporarily absent. Keep unknown assignment effects
+  # held, then deliver the same deduplicated question when recovery finds one.
+  defp hold_interrupted_assignment_in_txn?(
+         txn,
+         key,
+         session_key,
+         source_seq,
+         assignment_id,
+         message_id,
+         origin,
+         prompt
+       ) do
+    case Txn.q(
+           txn,
+           "SELECT failed.error FROM health_redelivery_attempts attempt " <>
+             "JOIN turns failed ON failed.seq=attempt.sourceTurnSeq " <>
+             "WHERE attempt.idempotencyKey=?1 AND attempt.failureClass='interrupted-outcome-unknown'",
+           [key]
+         ) do
+      [[error]] ->
+        if interrupted_assignment_in_txn?(txn, session_key, assignment_id) do
+          recipient = interrupted_redelivery_parent_in_txn(txn, session_key, assignment_id)
+
+          if is_binary(recipient) do
+            Txn.q(
+              txn,
+              "UPDATE health_redelivery_attempts SET parentSessionKey=?2 " <>
+                "WHERE idempotencyKey=?1 AND parentSessionKey IS NULL AND redeliveryTurnSeq IS NULL",
+              [key, recipient]
+            )
+
+            if Txn.changes(txn) == 1 do
+              ask_interrupted_redelivery_parent_in_txn(
+                txn,
+                recipient,
+                session_key,
+                source_seq,
+                assignment_id,
+                message_id,
+                origin,
+                prompt,
+                error
+              )
+            end
+          end
+
+          true
+        else
+          false
+        end
+
+      [] ->
+        false
+    end
   end
 
   defp health_redelivery_assignment_open_in_txn?(_txn, nil), do: true
