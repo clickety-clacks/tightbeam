@@ -48,6 +48,21 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert here_default in snapshot["unverifiedRegistrationIds"]
     assert snapshot["membershipComplete"] == false
 
+    # With no sign-in observed for it, there is no login for an operator to
+    # vouch for: confirming it is refused until it is signed in through
+    # Tightbeam, and it stays unresolved.
+    assert %{"signedInAt" => nil} = account!(ctx, here_default)
+
+    unobserved = %{
+      "action" => "confirm",
+      "confirmation" => "standalone",
+      "members" => [%{"registrationId" => here_default, "signedInAt" => nil}]
+    }
+
+    assert {status, _} = post(ctx, unobserved)
+    assert status in [400, 409]
+    assert groups!(ctx) == snapshot
+
     # e2e-account: the default login here, signed in again, and a named login on
     # the satellite. e2e-second: a named login here and the satellite's default.
     onboard!(ctx, shared())
@@ -162,6 +177,11 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert {409, _} = post(ctx, confirmation(ctx, "same_account", [here_default, here_named]))
     assert groups!(ctx)["groups"] == snapshot["groups"]
 
+    # A standalone claim cannot contradict provider evidence: a login the
+    # provider shows shares an account with another is not confirmed alone.
+    assert {409, _} = post(ctx, confirmation(ctx, "standalone", [there_named]))
+    assert group_of!(groups!(ctx), there_named)["evidence"] == ["provider_verified"]
+
     # Correction: a standalone confirmation replaces the whole earlier one.
     standalone =
       on_line!(watch, fn -> confirm!(ctx, confirmation(ctx, "standalone", [here_unlinked])) end)
@@ -197,24 +217,43 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     _replaced = confirm!(ctx, held)
     choose_unidentified_sign_in!(ctx, "e2e-unlinked")
 
-    cli!(ctx, ["onboard", "openai", "--account", here_unlinked], [{"PATH", sign_in_path(ctx)}])
+    on_line!(watch, fn ->
+      cli!(ctx, ["onboard", "openai", "--account", here_unlinked], [{"PATH", sign_in_path(ctx)}])
+    end)
 
-    snapshot = groups!(ctx)
+    snapshot = integration_groups!(ctx)
     assert Enum.all?(unlinked, &(&1 in snapshot["unverifiedRegistrationIds"]))
     assert snapshot["groups"] == provider_groups
     assert {409, _} = post(ctx, held)
 
-    # Confirm again on the current logins, then read it all back across a
-    # gateway restart and a fresh client connection.
+    # Removing a confirmed login ends the confirmation for every member, and
+    # the removed registration leaves the snapshot.
     confirm!(ctx, confirmation(ctx, "same_account", unlinked))
+    on_line!(watch, fn -> cli!(ctx, ["accounts", "remove", there_unlinked]) end)
+    snapshot = integration_groups!(ctx)
+    refute there_unlinked in snapshot["unverifiedRegistrationIds"]
+    refute Enum.any?(snapshot["groups"], &(there_unlinked in &1["registrationIds"]))
+    assert here_unlinked in snapshot["unverifiedRegistrationIds"]
+    assert snapshot["groups"] == provider_groups
+
+    # Confirm the remaining login as its own account, then read it all back
+    # across a gateway restart and a fresh client connection.
+    confirm!(ctx, confirmation(ctx, "standalone", [here_unlinked]))
     before_restart = groups!(ctx)
     assert_one_group_each!(before_restart)
     assert_no_identity!(ctx, before_restart)
 
     flush_lines(watch)
-    {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
+    # While the gateway is stopped, a metered API-key registration is stored
+    # as an earlier sign-in left one. It has no usage windows to join and is
+    # not a subscription login, so it neither appears nor makes membership
+    # incomplete.
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn -> store_api_key_registration!(ctx, here_named) end)
+
     {:ok, client} = ctx.client |> SimClient.disconnect() |> SimClient.reconnect()
     ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway, client: client}
+    assert %{"kind" => "api_key"} = account!(ctx, @metered)
     assert groups!(ctx) == before_restart
 
     # The watch reconnects by itself and prints a fresh snapshot, and the
@@ -337,6 +376,31 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
           %{"registrationId" => id, "signedInAt" => at}
         end)
     }
+  end
+
+  @metered "acct_e2e_metered"
+
+  defp account!(ctx, id) do
+    assert [account] = Enum.filter(codex_accounts(ctx), &(&1["id"] == id))
+    account
+  end
+
+  defp store_api_key_registration!(ctx, like) do
+    sql = """
+    INSERT INTO provider_accounts
+      (id, host, provider, harness, label, kind, slot, loginState, loginReason,
+       identityKey, identityReason, enabled, signedInAt, updatedAt, rowVersion)
+    SELECT '#{@metered}', host, provider, harness, 'Metered', 'api_key', '#{@metered}',
+           'signed_in', loginReason, NULL, 'not_exposed_by_provider', enabled,
+           updatedAt, updatedAt, rowVersion
+    FROM provider_accounts WHERE id='#{like}'
+    """
+
+    {out, status} =
+      System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql], stderr_to_stdout: true)
+
+    assert status == 0, out
+    :ok
   end
 
   @process "e2e-account-readings"
