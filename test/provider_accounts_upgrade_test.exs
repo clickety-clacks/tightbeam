@@ -42,6 +42,9 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
       snapshot = credential_files([codex, claude])
 
       assert :ok = Schema.ensure_all(db)
+      # Enabled startup/upgrade initializes the native binding slot before any
+      # account lifecycle or capacity service starts; it needs no ordinary cache.
+      assert {:ok, []} = DB.query(db, "SELECT accountId, groupId, revision, sample FROM account_allowance_bindings")
       assert ProviderAccounts.list(db) == []
       assert DB.query(db, "SELECT seq,status FROM turns ORDER BY seq") == {:ok, original_turns}
       assert DB.query(db, "SELECT seq FROM turns WHERE accountId IS NOT NULL") == {:ok, []}

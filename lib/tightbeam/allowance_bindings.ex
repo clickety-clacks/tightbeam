@@ -98,9 +98,6 @@ defmodule Tightbeam.AllowanceBindings do
           """,
           [id, current[id], "allowance_revision_" <> Id.uuid4()]
         )
-
-        :ok = Tightbeam.Capacity.Store.delete_in_txn(txn, id)
-        :ok = Tightbeam.Capacity.Selection.delete_in_txn(txn, id)
       end
     end)
 

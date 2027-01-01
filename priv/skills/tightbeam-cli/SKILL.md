@@ -612,8 +612,8 @@ Verified membership also returns server-only `allowanceRevisions` by registratio
 The native capacity sample's `allowanceRevision` must match the current map entry
 before joining, even for already-emitted frames. Missing/mismatched revisions
 mean no native reading. The opt-in membership watcher uses the corresponding
-verified-allowance cache projection: changed bindings clear prior samples and
-history transactionally, and late old observations are rejected. Ordinary watch
+verified-allowance cache projection: changed bindings clear prior native samples
+and native derived values transactionally, and late old observations are rejected. Ordinary watch
 behavior is unchanged; no new provider allowance evidence is claimed.
 
 A successful ordinary read or membership confirmation does not itself prove its
@@ -621,5 +621,6 @@ reported allowance. Native eligibility requires explicit allowance-scoped readin
 evidence bound to the current revision; current provider adapters do not supply
 that proof. The binding retains its last proven native sample separately, so
 unverified successes and failures within the same binding do not replace it.
-Observed binding changes clear shared per-registration observations, history,
-selection windows and that retained native sample before notification.
+Observed binding changes clear that retained native sample before notification.
+Membership changes alone preserve ordinary observations, history and routing
+selection windows; existing separate login lifecycle and capacity behavior apply.

@@ -331,12 +331,12 @@ plan and are not group IDs. Keep both fields on the integration server.
 The opt-in membership watcher reads the native cache projection using
 `refresh=cache&verifiedAllowance=true`. This returns null samples and no retained
 summary values when the sample lacks the current verified binding revision.
-Ordinary read/watch projection remains available without that selector and
-preserves ordinary observations at an unchanged binding. Observed binding changes
-invalidate the shared per-registration observations, history and selection
-windows regardless of which projection reads them. Binding
-changes rotate the revision and clear retained observations/history and selection
-windows in the same transaction, before publishing the membership event.
+Ordinary read/watch projection remains available without that selector.
+Adding, changing or removing verified membership alone preserves ordinary
+observations, history and routing selection windows. Binding changes rotate
+the revision and clear only the retained native sample and native derived
+values in the same transaction, before publishing the membership event.
+Existing separate ordinary login lifecycle and capacity behavior still apply.
 Collection captures the binding before reading and rejects obsolete in-flight
 results. A failed current reading cannot revive a previous allowance's sample;
 a failure within an unchanged allowance retains its last valid sample.
