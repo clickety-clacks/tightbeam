@@ -870,6 +870,49 @@ defmodule Tightbeam.Wire.Router do
     account_read(conn, nil)
   end
 
+  get "/api/accounts/verified-groups", operation: "http.api_accounts.verified_groups" do
+    account_read(conn, :verified_groups)
+  end
+
+  post "/api/accounts/verification", operation: "http.api_accounts.verification" do
+    with {:ok, auth} <- d1_bearer_auth(conn),
+         {:ok, query} <- d1_query(conn.query_string),
+         {:ok, principal} <- d1_principal(auth, query, conn),
+         true <- not match?({:session, _}, auth) and principal.is_admin,
+         :ok <- provider_accounts_available(conn),
+         :ok <- d1_detail_request(query) do
+      with_json(conn, fn body, conn ->
+        result =
+          case body["action"] do
+            "confirm" ->
+              Tightbeam.VerifiedAccountGroups.confirm(
+                db(conn),
+                principal.id,
+                body["confirmation"],
+                body["members"]
+              )
+
+            "withdraw" ->
+              Tightbeam.VerifiedAccountGroups.withdraw(db(conn), body["attestationId"])
+
+            _ ->
+              {:error, :invalid_confirmation}
+          end
+
+        case result do
+          {:ok, %{} = response} -> json(conn, 200, response)
+          {:ok, {:error, reason}} -> error(conn, 409, to_string(reason), nil)
+          {:error, :invalid_confirmation} -> error(conn, 400, "invalid_confirmation", nil)
+          {:error, reason} when is_atom(reason) -> error(conn, 409, to_string(reason), nil)
+          {:error, _reason} -> error(conn, 500, "verification_unavailable", nil)
+        end
+      end)
+    else
+      false -> error(conn, 403, "admin_required", nil)
+      {:error, status, code, message} -> error(conn, status, code, message)
+    end
+  end
+
   get "/api/accounts/:account_id", operation: "http.api_accounts.get" do
     account_read(conn, account_id)
   end
@@ -3640,6 +3683,9 @@ defmodule Tightbeam.Wire.Router do
     end
   end
 
+  defp account_body(conn, :verified_groups),
+    do: {:ok, Tightbeam.VerifiedAccountGroups.snapshot(db(conn))}
+
   defp account_body(conn, nil),
     do: {:ok, %{"accounts" => Tightbeam.Capacity.AccountView.list(db(conn))}}
 
@@ -3681,6 +3727,9 @@ defmodule Tightbeam.Wire.Router do
     end
   end
 
+  defp capacity_mode(:usage, %{"refresh" => ["cache"], "verifiedAllowance" => ["true"]} = query)
+       when map_size(query) == 2, do: {:ok, :verified_snapshot}
+
   defp capacity_mode(:usage, %{"refresh" => [value]} = query) when map_size(query) == 1 do
     case value do
       "background" -> {:ok, :background}
@@ -3711,7 +3760,7 @@ defmodule Tightbeam.Wire.Router do
           :usage ->
             result = service.usage(db(conn), capacity_server(conn), account, mode)
 
-            if mode != :snapshot and result.status == "error",
+            if mode not in [:snapshot, :verified_snapshot] and result.status == "error",
               do: {:error, result.error},
               else: {:ok, result}
 

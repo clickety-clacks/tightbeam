@@ -249,7 +249,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 AccountAction::Disable(account) => ("disable", account, None),
                 AccountAction::Remove(account) => ("remove", account, None),
                 AccountAction::Verify(account) => ("verify", account, None),
-                AccountAction::List | AccountAction::Show(_) => {
+                AccountAction::List | AccountAction::Show(_) | AccountAction::VerifiedGroups => {
                     return Err("account reads use REST".into());
                 }
             };
@@ -4784,7 +4784,8 @@ where
             &artifact_id,
         ),
         Command::Accounts {
-            action: action @ (AccountAction::List | AccountAction::Show(_)),
+            action:
+                action @ (AccountAction::List | AccountAction::Show(_) | AccountAction::VerifiedGroups),
             identity,
             json,
         } => crate::accounts_cli::run_accounts(&discover_endpoint()?, &identity, &action, json),

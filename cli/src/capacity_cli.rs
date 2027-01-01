@@ -110,8 +110,16 @@ fn capacity_path(action: &CapacityAction) -> String {
             format!("{}/forecast", usage_path(account.as_deref()))
         }
         CapacityAction::Health => "/api/capacity/health".into(),
-        CapacityAction::Watch { account } => {
-            format!("{}?refresh=cache", usage_path(account.as_deref()))
+        CapacityAction::Watch {
+            account,
+            include_membership_changes,
+        } => {
+            let suffix = if *include_membership_changes {
+                "&verifiedAllowance=true"
+            } else {
+                ""
+            };
+            format!("{}?refresh=cache{suffix}", usage_path(account.as_deref()))
         }
     }
 }
@@ -131,10 +139,19 @@ pub(crate) fn run_capacity(
 ) -> Result<(), String> {
     let selection = read_selection(endpoint, identity)?;
     let path = capacity_path(action);
-    if let CapacityAction::Watch { account } = action {
-        return watch(endpoint, &selection, &path, account.as_deref(), |body| {
-            emit(&format_capacity(action, body, json))
-        });
+    if let CapacityAction::Watch {
+        account,
+        include_membership_changes,
+    } = action
+    {
+        return watch(
+            endpoint,
+            &selection,
+            &path,
+            account.as_deref(),
+            *include_membership_changes,
+            |body| emit(&format_capacity(action, body, json)),
+        );
     }
     let body = read_json(endpoint, &selection, &path, &mut io::stderr())
         .map_err(|error| error.to_string())?;
@@ -152,6 +169,7 @@ fn emit(text: &str) -> Result<(), String> {
 const SUBSCRIPTION_ID: &str = "capacity-watch";
 const PROTOCOL: u64 = 2;
 const CAPACITY_CHANGED: &str = "capacity.changed";
+const MEMBERSHIP_CHANGED: &str = "accounts.verified_groups.changed";
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
@@ -206,6 +224,7 @@ fn open_watch(
     endpoint: &Endpoint,
     selection: &ReadSelection,
     account: Option<&str>,
+    include_membership_changes: bool,
     warnings: &mut impl Write,
 ) -> Result<Socket, WatchError> {
     let url = websocket_url(&endpoint.base, PROTOCOL);
@@ -242,9 +261,17 @@ fn open_watch(
         ));
     }
 
-    let mut filters = json!({"classes": [CAPACITY_CHANGED]});
-    if let Some(account) = account {
-        filters["accountId"] = json!(account);
+    let mut filters = if include_membership_changes {
+        json!({"classes": [CAPACITY_CHANGED, MEMBERSHIP_CHANGED]})
+    } else {
+        json!({"classes": [CAPACITY_CHANGED]})
+    };
+    // Membership invalidations concern the whole projection and carry no
+    // account reference. In opt-in mode read the requested cache on either class.
+    if !include_membership_changes {
+        if let Some(account) = account {
+            filters["accountId"] = json!(account);
+        }
     }
     socket
         .send(Message::Text(
@@ -285,13 +312,20 @@ fn watch(
     selection: &ReadSelection,
     path: &str,
     account: Option<&str>,
+    include_membership_changes: bool,
     mut output: impl FnMut(&Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut warnings = io::stderr();
     let mut backoff = Duration::from_millis(250);
     loop {
         let cycle = (|| {
-            let mut socket = open_watch(endpoint, selection, account, &mut warnings)?;
+            let mut socket = open_watch(
+                endpoint,
+                selection,
+                account,
+                include_membership_changes,
+                &mut warnings,
+            )?;
             let mut seq = 0_u64;
             loop {
                 // The socket is already subscribed. Arrivals during the read stay
@@ -333,7 +367,10 @@ fn watch(
                                 ));
                             }
                             seq += 1;
-                            if frame["class"] == CAPACITY_CHANGED {
+                            if frame["class"] == CAPACITY_CHANGED
+                                || (include_membership_changes
+                                    && frame["class"] == MEMBERSHIP_CHANGED)
+                            {
                                 break;
                             }
                         }

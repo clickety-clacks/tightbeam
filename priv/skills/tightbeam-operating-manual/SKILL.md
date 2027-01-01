@@ -89,6 +89,18 @@ switching and `accounts use` move only unpinned sessions. `--account none` retur
 session to the serving account. `tightbeam spawn --account <accountId>` hires a
 session already pinned; the account supplies its harness and host.
 
+The integration read `GET /api/accounts/verified-groups` returns opaque verified
+membership separately from unresolved registrations. Keep registration IDs on
+the integration server and do not assert an account count while membership is
+incomplete. Provider evidence must come from the current sign-in and distinguish the
+account/user within its workspace; retained legacy identity keys are insufficient.
+The established Codex observation identifies only a workspace, so current adapters
+require explicit operator confirmation for account membership. Human confirmations use the separate
+admin-authorized `POST /api/accounts/verification` surface and can be corrected
+or withdrawn. Read membership and capacity after reconnect and independently
+after an alias-only update; `capacity.changed` does not cover every membership
+change. The CLI skill describes the integration surfaces.
+
 ## Identity changes
 
 Read `tightbeam identity --help` and `identity status`; use the supported edit,
@@ -231,3 +243,33 @@ Firehose preserves source references and confirmation times while sending null
 nullable author/summary fields. This keeps shared delivery free of per-subscriber
 database reads. Use authenticated REST readback for source descriptions permitted
 by the reader's existing scope.
+
+For a server integration with an existing gateway credential, read
+`tightbeam accounts verified-groups --json --as-process capacity-integration`.
+The process name here is synthetic: keep the integration's existing process name.
+It uses existing credential discovery and the default read principal without a
+new grant. The watcher requires the integration's existing administrator
+credential; `--as-process` does not grant that authority. Opt into membership-only
+updates with
+`tightbeam capacity watch --json --include-membership-changes --as-process capacity-integration`.
+After subscription readiness, either a capacity or verified-membership
+invalidation produces a complete cache-only capacity snapshot in the existing
+NDJSON shape. Reconnect, a sequence gap or reload-required resubscribes and emits
+a new cache snapshot. Re-read groups after every snapshot. Default watch behavior
+is unchanged; the separate operator POST is never part of this read workflow.
+The opt-in reads `refresh=cache&verifiedAllowance=true` internally. It suppresses
+samples and usage-bearing summaries without proven current-allowance evidence.
+Compare each native sample's `allowanceRevision` with the registration's entry in
+verified-groups `allowanceRevisions` before joining, including after reconnect.
+A membership change rotates that revision and clears only native retained state
+before notification; it preserves ordinary observations, history and routing
+windows. Ordinary login lifecycle and capacity behavior still apply separately.
+Unscoped successes and errors cannot overwrite a same-binding valid native sample.
+Current adapters supply no allowance-scoped reading proof; these surfaces alone
+do not establish automatic membership or native readiness.
+
+Membership invalidation observes Tightbeam-managed login changes. Sign-ins or
+credential replacements performed outside Tightbeam do not advance its recorded
+login generation, and do not automatically invalidate operator membership. The
+operator must withdraw or re-confirm that membership explicitly after such a
+change; this includes discovered logins with a null baseline timestamp.

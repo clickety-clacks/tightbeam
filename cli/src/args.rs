@@ -51,6 +51,7 @@ pub enum TuneControl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountAction {
     List,
+    VerifiedGroups,
     Show(String),
     Use(String),
     Rename { account: String, label: String },
@@ -75,6 +76,7 @@ pub enum CapacityAction {
     Health,
     Watch {
         account: Option<String>,
+        include_membership_changes: bool,
     },
 }
 
@@ -1514,8 +1516,11 @@ COMMANDS:
       capacity history --account <accountId> [--json]
       capacity forecast [--account <accountId>] [--json]
       capacity health [--json]
-      capacity watch [--account <accountId>] [--json]
+      capacity watch [--account <accountId>] [--json] [--include-membership-changes]
       Watch prints an initial snapshot and live updates, then rebuilds after reconnect.
+      --include-membership-changes also refreshes after verified membership invalidations.
+      The opt-in suppresses samples without proven matching verified allowance evidence.
+      It uses cache-only reads and adds allowanceRevision to eligible samples.
       With --json, watch prints one JSON value per line.
 
   session-connect --session <sessionKey> [--as-user <userId> | --as-process <name>]
@@ -1974,6 +1979,8 @@ COMMANDS:
       Add a user, optionally as an admin. An existing admin may run this over
       the ordinary gateway path. On an empty local org, the first user is
       created directly and becomes admin by the existing cold-start rule.
+  accounts verified-groups [--json]
+      Read opaque verified groups and separately unresolved registrations using existing read authority.
   accounts list | show <accountId>
       List provider accounts and see their login and serving status.
       Pass --json for the API response. With an organization credential,
@@ -2373,7 +2380,7 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
                 .and_then(|verb: &String| presence(verb, name));
             if described.unwrap_or_else(|| {
                 BOOLEAN_FLAGS.contains(&name)
-                    || (name == "refresh"
+                    || (matches!(name, "refresh" | "include-membership-changes")
                         && positional.first().is_some_and(|verb| verb == "capacity"))
             }) {
                 if flags.insert(name.to_owned(), String::new()).is_some() {
@@ -6228,7 +6235,13 @@ fn parse_capacity(parsed: &Flags) -> Result<Command, String> {
         ),
         ["forecast"] => (CapacityAction::Forecast { account }, &["account", "json"]),
         ["health"] => (CapacityAction::Health, &["json"]),
-        ["watch"] => (CapacityAction::Watch { account }, &["account", "json"]),
+        ["watch"] => (
+            CapacityAction::Watch {
+                account,
+                include_membership_changes: flags.contains_key("include-membership-changes"),
+            },
+            &["account", "json", "include-membership-changes"],
+        ),
         _ => return Err("usage: tightbeam help capacity".into()),
     };
     Ok(Command::Capacity {
@@ -6600,6 +6613,7 @@ fn parse_accounts(parsed: &Flags) -> Result<Command, String> {
     let args: Vec<_> = parsed.positional[1..].iter().map(String::as_str).collect();
     let action = match args.as_slice() {
         ["list"] => AccountAction::List,
+        ["verified-groups"] => AccountAction::VerifiedGroups,
         [verb, account] if !account.trim().is_empty() => {
             let account = (*account).to_owned();
             match *verb {
@@ -6620,7 +6634,10 @@ fn parse_accounts(parsed: &Flags) -> Result<Command, String> {
         }
         _ => return Err("usage: tightbeam help accounts".into()),
     };
-    let read = matches!(action, AccountAction::List | AccountAction::Show(_));
+    let read = matches!(
+        action,
+        AccountAction::List | AccountAction::Show(_) | AccountAction::VerifiedGroups
+    );
     let flags: &[&str] = if read { &["json"] } else { &[] };
     Ok(Command::Accounts {
         identity: validate_account_flags("accounts", parsed, flags, read)?,

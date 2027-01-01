@@ -179,3 +179,15 @@ work-item row version and `refs.workItemId`. The payload includes the optional
 `plan` projection; no plan is null. See [work item plans](work-item-plans.md)
 for the REST search, write API and confirmation source contract. Legacy partial
 payloads and reconnect recovery retain the existing readback behavior.
+
+### Verified membership invalidation
+
+`accounts.verified_groups.changed` is an administrator-visible source invalidation
+with operation `observe`, empty `refs`, and no identity payload. It is queued on
+the transaction's existing outbox only when its verified-membership projection
+changes, and delivered after commit. Consumers read
+`GET /api/accounts/verified-groups` again. The optional CLI
+`capacity watch --include-membership-changes` subscribes to this class alongside
+`capacity.changed` and emits the existing cache-only capacity snapshot shape.
+Subscription readiness and reconnect/gap/reload recovery read back the cache
+after subscribing. Default capacity watch behavior remains unchanged.

@@ -24,7 +24,7 @@ defmodule Tightbeam.Capacity.Store do
   # SQLite stores only normalized projections. Enumerating fields prevents a
   # stored string from becoming an atom and makes the shape independent of the
   # keys present in an upstream response.
-  @sample ~w(plan observed_at windows diagnostics subscription)a
+  @sample ~w(plan observed_at windows diagnostics subscription allowance_revision)a
   @window ~w(id name used_percent resets_at window_seconds scope model)a
   @subscription ~w(status status_reason observed_at plan_unknown_reason period_end_at
                     period_end_kind period_end_unknown_reason)a
@@ -146,7 +146,8 @@ defmodule Tightbeam.Capacity.Store do
     }
   end
 
-  defp decode_sample(raw) do
+  @doc false
+  def decode_sample(raw) do
     raw
     |> fields(@sample)
     |> Map.update!(:windows, &Enum.map(&1, fn window -> fields(window, @window) end))

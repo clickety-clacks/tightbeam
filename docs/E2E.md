@@ -478,6 +478,65 @@ the map.
   reads its own user's list without naming the user, each change shows on the
   next lookup, and the lists survive a packaged restart. It runs on the Codex
   leg only.
+- **verified-account-groups**: one actual provider account, signed in on the
+  gateway's machine and on a satellite (a second base directory behind its own
+  `sshd`), under a default login on one and a named login on the other. A Codex
+  sign-in observes a workspace, not an account, so every such login must read
+  as unresolved over `GET /api/accounts/verified-groups`, with membership
+  incomplete. Two logins in one workspace with equal usage, confirmed as
+  separate accounts, must read as two groups. An administrator then confirms
+  the aliases through `POST /api/accounts/verification`; each account must then read as one
+  operator-verified group, and a second account whose usage reads the same must
+  stay a separate group. The found default login may be confirmed by its
+  explicit null `signedInAt` (leaving the field out must be refused);
+  withdrawal returns it to unresolved, and signing it in through Tightbeam ends
+  a renewed confirmation. Logins whose credential names no workspace stay
+  unresolved. The route must refuse another user's and an agent session's
+  credential and a stale login; a standalone confirmation must replace an
+  earlier one and withdrawal must return its logins to unresolved. Signing a
+  confirmed login in again, or removing one, must end its confirmation for
+  every member, and a removed registration must leave the snapshot. A metered
+  API-key registration, stored while the gateway is stopped as an earlier
+  sign-in left one, must neither appear nor make membership incomplete. As an
+  integration server runs it, from an empty working directory with
+  `--as-process`, `tightbeam accounts verified-groups --json` must print the
+  same snapshot, and `tightbeam capacity watch --json
+  --include-membership-changes` must print a capacity snapshot line once
+  subscribed and after each operator change, login replacement and removal,
+  though usage did not change. A second watch reaches the gateway through a
+  relay (`e2e/support/firehose_class_filter.py`) that withholds every
+  `capacity.changed` frame and renumbers the stream, so its line after each
+  operator-only change can only come from the membership invalidation; the
+  relay's count of WebSocket connections must stay at one, so no reconnect
+  printed it. Usage is tracked per allowance: one registration, unchanged and
+  still signed in, is moved by the administrator to an allowance metered on
+  its own and then back. Each binding, the first included, must give it a new
+  `allowanceRevision` in the snapshot, and reads must leave it unchanged. A
+  Codex usage read observes a workspace, not an allowance, so its usage must
+  appear on the ordinary cache read without a revision and never on the native
+  one (`refresh=cache&verifiedAllowance=true`, the opt-in watch's read). No
+  binding change may clear the ordinary reading. The membership-only watch
+  line, watches that reconnect after the relay injects a sequence gap or
+  `reload_required`, a fresh watch and the direct native read must give it no
+  sample, plan or usage time. A read that started before a move and finishes
+  after it must be refused. A failed read after it must leave the native read
+  empty and the ordinary read on its last reading. The scripted server holds
+  and fails usage reads on request (`usage_barrier`, `usage_unavailable` in
+  `e2e/fake_model/fake_model.py`). The snapshot must read back the same after
+  a gateway restart and a new client connection. Stored ordinary usage
+  stamped with the current revision, as an earlier build stamped it, must stay
+  on the ordinary read and off the native one. No adapter yet proves which
+  allowance a reading measured, so the collector's qualification of a reading
+  is covered by the route tests. Instead, while the gateway is stopped, the
+  disposable state is given the native proof such a reading would leave, at a
+  usage no read produced. The native read and the watch, once it reconnects by
+  itself, must give that proof under the snapshot's revision. A newer unproven
+  read must change only the ordinary read. A further move must clear the proof,
+  keep the ordinary reading, and leave the earlier line's revision unmatched.
+  No account name or identity may appear in the snapshot. Every login is signed in through the
+  packaged `tightbeam onboard`, with the Codex browser sign-in stood in for.
+  Provider-scoped account proof and cross-provider refusals are covered by the
+  route tests, not here. It runs on the Codex leg only.
 - **work-item-trace**: `tightbeam work-item-trace` reads back a work item whose
   assignments were opened by a person, an agent and a process, which records no
   opener. Every assignment and its progress must be in the result. It runs on
