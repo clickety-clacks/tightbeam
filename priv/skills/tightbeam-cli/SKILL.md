@@ -465,7 +465,21 @@ tightbeam attest example-review --kind verdict --verdict reviewed-clean \
   --commit-refs '[{"repo":"github.com/example/widget","commit":"0123456789abcdef0123456789abcdef01234567"}]'
 ```
 
-Read `step.witness` alongside `step.status`. You can also request `verified`.
+You can also request `verified` for a review.
+
+For a file, include an entry like this in `expects`. Substitute the artifact
+ID, its `--produced-by-assignment` value and the expected SHA-256.
+
+```json
+{"id":"file","v":1,"kind":"artifact.digest","mode":"current","subject":{"producerAssignment":"example-build","artifactId":"example-file"},"want":{"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}
+```
+
+After declaring the entry, `tightbeam artifact-content-fetch example-file`
+checks the stored bytes. A recorded digest alone leaves the entry waiting.
+A later read of changed bytes makes a match stale. An unavailable copy
+or a tombstone makes the result unknown.
+
+Read `step.witness` alongside `step.status`.
 Omit `expects` to keep it or set it to `[]` to
 retire it. Manual references stay in inspection while `confirmations` reads
 as empty on a declared step.
