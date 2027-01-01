@@ -478,8 +478,8 @@ the map.
   provider evidence from Tightbeam's own sign-in. A second account whose usage
   reads the same must stay a separate group. A default login found on disk, and
   logins whose credential names no account, must stay unresolved with
-  membership incomplete; confirming the found login before it is signed in
-  through Tightbeam must be refused. The operator's `POST /api/accounts/verification` must
+  membership incomplete. The operator may confirm the found login by its null
+  `signedInAt`; signing it in through Tightbeam must end that confirmation. The operator's `POST /api/accounts/verification` must
   refuse another user's and an agent session's credential, a stale login, a
   merge of accounts the provider shows are different, and a standalone claim
   for a login that shares provider evidence with another; a confirmation must group
@@ -494,7 +494,12 @@ the map.
   must print the same snapshot, and `tightbeam capacity watch --json
   --include-membership-changes` must print a capacity snapshot line once
   subscribed and after each operator change, login replacement and removal,
-  though usage did not change. The
+  though usage did not change. A second watch reaches the gateway through a
+  relay (`e2e/support/firehose_class_filter.py`) that withholds every
+  `capacity.changed` frame and renumbers the stream, so its line after each
+  operator-only change can only come from the membership invalidation; the
+  relay's count of WebSocket connections must stay at one, so no reconnect
+  printed it. The
   snapshot must read back the same after a gateway restart and a new client
   connection, the watch must print a fresh line after reconnecting by itself,
   and no account name or identity may appear in the snapshot.
