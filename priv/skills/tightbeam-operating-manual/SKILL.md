@@ -89,6 +89,16 @@ switching and `accounts use` move only unpinned sessions. `--account none` retur
 session to the serving account. `tightbeam spawn --account <accountId>` hires a
 session already pinned; the account supplies its harness and host.
 
+The integration read `GET /api/accounts/verified-groups` returns opaque verified
+membership separately from unresolved registrations. Keep registration IDs on
+the integration server and do not assert an account count while membership is
+incomplete. Provider evidence must come from the current sign-in; retained
+legacy identity keys are insufficient. Human confirmations use the separate
+admin-authorized `POST /api/accounts/verification` surface and can be corrected
+or withdrawn. Read membership and capacity after reconnect and independently
+after an alias-only update; `capacity.changed` does not cover every membership
+change. The CLI skill describes the integration surfaces.
+
 ## Identity changes
 
 Read `tightbeam identity --help` and `identity status`; use the supported edit,
