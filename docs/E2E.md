@@ -476,8 +476,9 @@ the map.
   `sshd`), under a default login on one and a named login on the other. A Codex
   sign-in observes a workspace, not an account, so every such login must read
   as unresolved over `GET /api/accounts/verified-groups`, with membership
-  incomplete, until an administrator confirms the aliases through
-  `POST /api/accounts/verification`; each account must then read as one
+  incomplete. Two logins in one workspace with equal usage, confirmed as
+  separate accounts, must read as two groups. An administrator then confirms
+  the aliases through `POST /api/accounts/verification`; each account must then read as one
   operator-verified group, and a second account whose usage reads the same must
   stay a separate group. The found default login may be confirmed by its
   explicit null `signedInAt` (leaving the field out must be refused);

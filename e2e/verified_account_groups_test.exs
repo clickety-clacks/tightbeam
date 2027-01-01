@@ -107,9 +107,21 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert Enum.all?(aliases, &(&1 in snapshot["unverifiedRegistrationIds"]))
     assert snapshot["membershipComplete"] == false
 
-    # The administrator confirms each account's default and named logins across
-    # the two machines. The two accounts read the same usage and stay two.
+    # A shared workspace and equal usage do not make one account: two logins
+    # in e2e-account's workspace, confirmed as separate people, read as two
+    # groups, whatever their readings.
     assert readings!(ctx, here_default) == readings!(ctx, here_named)
+    confirm!(ctx, confirmation(ctx, "standalone", [here_default]))
+    confirm!(ctx, confirmation(ctx, "standalone", [there_named]))
+    snapshot = groups!(ctx)
+    apart = [group_of!(snapshot, here_default), group_of!(snapshot, there_named)]
+    assert Enum.map(apart, & &1["registrationIds"]) == [[here_default], [there_named]]
+    assert Enum.all?(apart, &(&1["evidence"] == ["operator_verified"]))
+    assert hd(apart)["id"] != List.last(apart)["id"]
+
+    # The administrator then confirms each account's default and named logins
+    # across the two machines, which replaces both standalone confirmations.
+    # The two accounts read the same usage and stay two.
     confirm!(ctx, confirmation(ctx, "same_account", [here_default, there_named]))
     confirm!(ctx, confirmation(ctx, "same_account", [here_named, there_default]))
     snapshot = groups!(ctx)
