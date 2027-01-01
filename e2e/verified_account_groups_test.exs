@@ -11,9 +11,10 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
   # account. The accounts are the scripted server's: `e2e-account` and
   # `e2e-second`, whose usage reads the same, and logins whose credential names
   # no workspace at all. Usage is tracked per allowance: moving one login to
-  # another allowance gives it a new revision and clears its usage, and since
-  # a Codex usage read is no proof of an allowance, the integration's native
-  # capacity read never gives one.
+  # another allowance gives it a new revision and keeps its ordinary reading.
+  # A Codex usage read is no proof of an allowance, so the integration's native
+  # capacity read never gives one; a proven native reading is staged in the
+  # disposable state while the gateway is stopped.
   use Tightbeam.E2E.Case, area: "verified-account-groups", harnesses: ["codex"]
 
   import Tightbeam.E2E.Accounts,
@@ -140,6 +141,12 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert_one_group_each!(snapshot)
     assert_no_identity!(ctx, snapshot)
 
+    # Binding e2e-second's named login for the first time leaves its ordinary
+    # usage read above in place, and gives no native sample: membership is no
+    # proof of which allowance a reading measured.
+    assert used(unbound_sample!(ordinary_cache!(ctx), here_named)) == [1]
+    suppressed!(native_cache!(ctx), here_named)
+
     # A login whose credential names no workspace stays unresolved on either
     # machine, and the snapshot says membership is incomplete.
     choose_unidentified_sign_in!(ctx, "e2e-unlinked")
@@ -175,7 +182,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     # prints one capacity snapshot line once it is subscribed.
     assert integration_groups!(ctx) == snapshot
     watch = start_watch!(ctx)
-    assert %{"results" => _} = next_line!(watch)
+    suppressed!(next_line!(watch), here_named)
 
     # A second watch reaches the same gateway through a relay that withholds
     # every capacity.changed frame (e2e/support/firehose_class_filter.py), so a
@@ -191,8 +198,8 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     # allowanceRevision in the snapshot, and an integration joins a capacity
     # sample to membership only when the sample carries that revision. A Codex
     # usage read observes a workspace, not an allowance, so no read here is
-    # proof of one: the ordinary cache read keeps it, the integration's native
-    # read and watch never give it, and a move clears it from both.
+    # proof of one: the ordinary cache read keeps it across moves, and the
+    # integration's native read and watch never give it.
     moved = here_named
     signed_in_at = account!(ctx, moved)["signedInAt"]
 
@@ -231,11 +238,11 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     # The late answer was collected under the earlier binding and is refused.
     assert {409, %{"error" => %{"code" => "CREDENTIAL_CHANGED"}}} = Task.await(late, 30_000)
 
-    # The move cleared the first binding's usage from the ordinary read too, and
-    # the refused answer left none. The membership-only line, the fresh reads
-    # after the gap and after reload_required, a fresh watch and the direct
-    # native read give the moved login no sample and no plan or usage time.
-    assert result_for!(ordinary_cache!(ctx), moved)["sample"] == nil
+    # The ordinary read keeps the reading from before the move, not the refused
+    # answer. The membership-only line, the fresh reads after the gap and after
+    # reload_required, a fresh watch and the direct native read give the moved
+    # login no sample and no plan or usage time.
+    assert used(unbound_sample!(ordinary_cache!(ctx), moved)) == [30]
     suppressed!(next_line!(filtered), moved)
     assert_one_connection!(filtered)
 
@@ -258,11 +265,12 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     second_revision = revision!(ctx, moved)
     refute second_revision == first_revision
 
-    # A failed read under the new binding brings nothing back on either read.
-    assert {503, %{"error" => %{"code" => "UPSTREAM_UNAVAILABLE"}}} =
+    # A failed read under the new binding gives the native read nothing; the
+    # ordinary read keeps its last reading.
+    assert {200, %{"status" => "stale", "error" => %{"code" => "UPSTREAM_UNAVAILABLE"}}} =
              SimClient.get(ctx.client, "/api/capacity/#{moved}", refresh: "wait")
 
-    assert result_for!(ordinary_cache!(ctx), moved)["sample"] == nil
+    assert used(unbound_sample!(ordinary_cache!(ctx), moved)) == [30]
     suppressed!(native_cache!(ctx), moved)
 
     # A successful read under the new binding is ordinary usage only, and
@@ -274,8 +282,8 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert revision!(ctx, moved) == second_revision
 
     # Moving back to the allowance shared with the satellite's default login is
-    # another change: a third revision, and the usage read under the second
-    # binding is cleared.
+    # another change: a third revision, still no native sample, and the
+    # ordinary reading kept.
     back =
       lines_after!([filtered], fn ->
         confirm!(ctx, confirmation(ctx, "same_account", [moved, there_default]))
@@ -287,7 +295,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert group_of!(snapshot, moved)["registrationIds"] == Enum.sort([moved, there_default])
     third_revision = revision!(ctx, moved)
     refute third_revision in [first_revision, second_revision]
-    assert result_for!(ordinary_cache!(ctx), moved)["sample"] == nil
+    assert used(unbound_sample!(ordinary_cache!(ctx), moved)) == [64]
     suppressed!(native_cache!(ctx), moved)
 
     usage!(ctx, %{"used_percent" => %{second() => 48}})
@@ -394,12 +402,18 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     # While the gateway is stopped, a metered API-key registration is stored
     # as an earlier sign-in left one. It has no usage windows to join and is
     # not a subscription login, so it neither appears nor makes membership
-    # incomplete. The moved login's stored usage is stamped with its current
-    # revision, as an earlier build stamped every read under a binding.
+    # incomplete. The moved login's stored ordinary reading is stamped with its
+    # current revision, as an earlier build stamped every read under a binding.
+    # And since no adapter yet proves which allowance a reading measured, the
+    # disposable state is given the native proof such a reading would leave,
+    # at a usage (20) no read produced. Whether the collector qualifies a
+    # reading is the route tests' to show; this shows what the integration's
+    # native read and watch do with one.
     {:ok, sandbox} =
       Sandbox.restart(ctx.sandbox, fn ->
         store_api_key_registration!(ctx, here_named)
         stamp_stored_sample!(ctx, moved, third_revision)
+        store_native_proof!(ctx, moved, 20)
       end)
 
     {:ok, client} = ctx.client |> SimClient.disconnect() |> SimClient.reconnect()
@@ -407,19 +421,39 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     assert %{"kind" => "api_key"} = account!(ctx, @metered)
     assert groups!(ctx) == before_restart
 
-    # The ordinary cache read still gives that stored sample, revision and
-    # all; the native read does not take it as proof of the allowance, though
-    # the membership and its revision are unchanged.
+    # The ordinary read gives the stamped reading; the native read gives only
+    # the proof, under the revision the membership read names.
     assert %{"sample" => %{"allowanceRevision" => ^third_revision} = legacy} =
              result_for!(ordinary_cache!(ctx), moved)
 
     assert used(legacy) == [48]
-    suppressed!(native_cache!(ctx), moved)
+    assert used(bound_sample!(native_cache!(ctx), moved, third_revision)) == [20]
 
-    # The watch reconnects by itself and prints a fresh snapshot without it,
-    # and the membership read after it is unchanged.
-    suppressed!(next_line!(watch), moved)
+    # The watch reconnects by itself and prints a fresh snapshot with the proof
+    # (no line before the restart carried a native sample), and the membership
+    # read after it is unchanged.
+    proven = line_until!(watch, &bound?(&1, moved, third_revision))
+    assert used(result_for!(proven, moved)["sample"]) == [20]
     assert integration_groups!(ctx) == before_restart
+
+    # A newer read with no allowance proof changes the ordinary read only.
+    usage!(ctx, %{"used_percent" => %{second() => 55}})
+    flush_lines(watch)
+    assert [%{"usedPercent" => 55}] = readings!(ctx, moved)
+    assert used(unbound_sample!(ordinary_cache!(ctx), moved)) == [55]
+    assert used(bound_sample!(native_cache!(ctx), moved, third_revision)) == [20]
+    assert used(bound_sample!(next_line!(watch), moved, third_revision)) == [20]
+
+    # Moving the login again clears the proof from the native read and watch,
+    # keeps the ordinary reading, and the line printed with the proof carries
+    # a revision the membership read no longer names.
+    confirm!(ctx, confirmation(ctx, "standalone", [moved]))
+    line_until!(watch, &suppressed?(&1, moved))
+    suppressed!(native_cache!(ctx), moved)
+    assert used(unbound_sample!(ordinary_cache!(ctx), moved)) == [55]
+    fourth_revision = revision!(ctx, moved)
+    refute fourth_revision in [first_revision, second_revision, third_revision]
+    refute sample_revision(proven, moved) == fourth_revision
     stop_watch(watch)
 
     assert_rows(ctx, rows)
@@ -538,6 +572,18 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     result
   end
 
+  defp sample_revision(body, id),
+    do: get_in(result_for!(body, id), ["sample", "allowanceRevision"])
+
+  defp bound?(body, id, revision), do: sample_revision(body, id) == revision
+
+  defp bound_sample!(body, id, revision) do
+    assert %{"sample" => %{"allowanceRevision" => ^revision, "windows" => [_ | _]} = sample} =
+             result_for!(body, id)
+
+    sample
+  end
+
   # Usage from a read that is no proof of an allowance: it carries no revision.
   defp unbound_sample!(body, id) do
     assert %{"sample" => %{"windows" => [_ | _]} = sample} = result_for!(body, id)
@@ -608,13 +654,37 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     account
   end
 
-  # The stored usage as a build that stamped every read under a binding left it.
+  # The stored ordinary reading as a build that stamped every read under a
+  # binding left it.
   defp stamp_stored_sample!(ctx, id, revision) do
     sql = """
     UPDATE capacity_observations
     SET sample = json_set(sample, '$.allowance_revision', '#{revision}')
     WHERE accountId = '#{id}' AND sample IS NOT NULL
       AND json_extract(sample, '$.allowance_revision') IS NULL;
+    SELECT changes();
+    """
+
+    {out, status} =
+      System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql], stderr_to_stdout: true)
+
+    assert status == 0, out
+    assert String.trim(out) == "1", out
+    :ok
+  end
+
+  # The native proof of the registration's current binding, as a reading
+  # carrying allowance evidence would leave it: its stored reading at `used`.
+  defp store_native_proof!(ctx, id, used) do
+    sql = """
+    UPDATE account_allowance_bindings
+    SET sample = (
+      SELECT json_set(o.sample,
+        '$.allowance_revision', account_allowance_bindings.revision,
+        '$.windows[0].used_percent', #{used})
+      FROM capacity_observations o WHERE o.accountId = account_allowance_bindings.accountId
+    )
+    WHERE accountId = '#{id}' AND groupId IS NOT NULL;
     SELECT changes();
     """
 
@@ -716,6 +786,18 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
       {^port, {:data, _}} -> flush_lines(watch)
     after
       0 -> :ok
+    end
+  end
+
+  # The first line the watch prints that satisfies `check`; lines from other
+  # changes may come first.
+  defp line_until!(watch, check, left \\ 20) do
+    line = next_line!(watch)
+
+    cond do
+      check.(line) -> line
+      left > 1 -> line_until!(watch, check, left - 1)
+      true -> flunk("capacity watch printed no matching line: #{inspect(line)}")
     end
   end
 
