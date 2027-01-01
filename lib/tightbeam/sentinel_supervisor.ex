@@ -83,6 +83,7 @@ defmodule Tightbeam.SentinelSupervisor do
           "supervisor-restart",
           &coverage_changed_in_txn/2
         )
+
       Sentinels.enable_shipped(state.db, state.host)
     end)
 
