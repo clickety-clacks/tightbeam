@@ -2108,6 +2108,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     receipt_step =
       Map.put(hd(steps), "expects", [
         %{
+          "v" => 1,
           "id" => "exit",
           "kind" => "command.receipt",
           "mode" => "occurrence",
@@ -2226,7 +2227,13 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     end
 
     running = Task.async(fn -> witness_run(ctx, dir, request) end)
-    started = await_receipt(ctx, runner_dir, admitted, &(&1["state"] == "started"))
+
+    # The started frame follows exec, so the shell may not have written its
+    # marker yet when the receipt first reads started. Wait for both.
+    started =
+      await_receipt(ctx, runner_dir, admitted, fn receipt ->
+        receipt["state"] == "started" and launches.() == {:ok, "launch\n"}
+      end)
 
     execution = started["executionId"]
 
