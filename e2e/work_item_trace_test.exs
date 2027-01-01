@@ -15,6 +15,8 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   # argv digest, directory, exit code and per-stream byte counts and SHA-256,
   # session-only or bound to an assignment and plan step, read back within its
   # scope, and a retried key that returns the execution without running again.
+  # A bound receipt settled by its exit, or left unknown by a gateway restart,
+  # leaves its work item's plan as it was while no step may declare it.
   use Tightbeam.E2E.Case, area: "work-item-trace", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.{SimClient, Substrate}
@@ -146,7 +148,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     check_restricted_review(ctx, other, as_other)
     check_artifact_digest(ctx, user, lead, worker, other, as_other)
     check_plan(ctx, user, lead, worker, item, first, other)
-    check_witnessed_commands(ctx, user, as_other, lead)
+    ctx = check_witnessed_commands(ctx, user, as_other, lead)
     # Last: it seeds rows that share the item's and assignment's short ids.
     check_unknown_and_ambiguous_ids(ctx, user, item, first)
 
@@ -1937,6 +1939,13 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   # also after the opener finishes the assignment those runs were bound to. A
   # different command under a key, an unknown step and another session's
   # assignment are refused before anything launches.
+  #
+  # A plan step cannot yet declare a command receipt: work-item-plan refuses a
+  # command.receipt expectation naming the bound run. Until one can, a
+  # receipt settling refreshes nothing on its work item, so the item's version,
+  # plan and witness history stay exactly as they were: after the bound and
+  # implicit runs settle, after the refused declaration, after replays, and
+  # when a gateway restart settles a bound run as unknown.
   defp check_witnessed_commands(ctx, user, as_other, lead) do
     runner = spawn!(ctx, "command runner", user)
     runner_dir = session_dir(ctx, runner)
@@ -2042,6 +2051,9 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assignment = cli!(ctx, lead_dir, assign)["id"]
     steps = [%{"id" => "measure", "title" => "Measure the probe", "status" => "pending"}]
     cli!(ctx, runner_dir, ["work-item-plan", item, "--plan", JSON.encode!(%{"steps" => steps})])
+    planned = plan_state(ctx, item)
+    assert {_, %{"steps" => [%{"id" => "measure", "status" => "pending"} = step]}, []} = planned
+    refute Map.has_key?(step, "witness")
 
     # A step that is not on the plan, and an assignment the runner does not
     # hold, refuse before launch.
@@ -2087,6 +2099,27 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert receipt(ctx, lead_dir, tied) == tied_receipt
     assert receipt(ctx, stranger_dir, tied) == tied_receipt
 
+    # The bound receipt settled with its exit and complete streams; with no
+    # step able to declare it, the work item is exactly as it was planned.
+    assert plan_state(ctx, item) == planned
+
+    # Declaring that receipt on its own step, by its producing assignment, is
+    # refused, and the refusal changes nothing on the work item.
+    receipt_step =
+      Map.put(hd(steps), "expects", [
+        %{
+          "id" => "exit",
+          "kind" => "command.receipt",
+          "mode" => "occurrence",
+          "subject" => %{"executionId" => tied, "producerAssignment" => assignment},
+          "want" => %{"exitCode" => 7}
+        }
+      ])
+
+    declare = ["work-item-plan", item, "--plan", JSON.encode!(%{"steps" => [receipt_step]})]
+    assert refused!(ctx, runner_dir, declare) =~ "expects requires"
+    assert plan_state(ctx, item) == planned
+
     # Reusing the bound key returns that execution, still without a launch.
     {code, stdout, stderr} = witness_run(ctx, runner_dir, bound)
     assert {code, stdout} == {7, ""}, stderr
@@ -2104,6 +2137,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     held_receipt = finished_receipt(ctx, runner_dir, held)
     assert %{"assignmentId" => ^assignment, "stepId" => nil} = held_receipt
     assert held_receipt["measured"]["streams"] == expected_streams
+    assert plan_state(ctx, item) == planned
 
     # The accounting changes: the opener finishes the assignment the runs were
     # bound to. Repeating each original request unchanged under its key still
@@ -2112,6 +2146,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     refute cli!(ctx, lead_dir, ["assignment-get", assignment])["state"] == "open"
     recorded = Enum.sort([solo, tied, held])
     assert executions(ctx, runner) == recorded
+    revoked = plan_state(ctx, item)
 
     for {request, execution, before} <- [
           {bound, tied, tied_receipt},
@@ -2136,8 +2171,137 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     assert launches.() == {:ok, three}
     assert executions(ctx, runner) == recorded
+    assert plan_state(ctx, item) == revoked
 
     check_witnessed_working_tree(ctx, runner, runner_dir)
+    check_witnessed_restart(ctx, lead_dir, runner, runner_dir, item)
+  end
+
+  # The gateway restarts while a run bound to an assignment and plan step is
+  # still running. The launch channel does not survive it, so the receipt is
+  # started_unknown with its reason and no exit, never finished. When the
+  # command later exits, the supervisor can no longer report it, the caller is
+  # told no trustworthy result was recorded, and the receipt stays unknown. The
+  # same key replays that unknown receipt with status 124 and runs nothing. The
+  # work item's version, plan and witness history never change. Returns the
+  # context after the restart.
+  #
+  # Not asserted yet, for the slice that admits command.receipt declarations:
+  # a step declaring this bound receipt (by its producing assignment, wanting
+  # an exit code) reads awaiting while it runs and moves to unknown with
+  # reason incomplete, without a manual plan write, when the restart settles
+  # it, as it moves to satisfied or contradicted when an exit settles it; the
+  # work item's version advances once per such change and a work_item.updated
+  # notice carries the step; a session-only receipt cannot be declared and its
+  # settlement changes no work item; a same-key replay changes nothing.
+  defp check_witnessed_restart(ctx, lead_dir, runner, runner_dir, item) do
+    dir = Path.join(runner_dir, "witness-restart")
+    File.mkdir_p!(dir)
+    launches = fn -> File.read(Path.join(dir, "launches")) end
+
+    script =
+      ~s(printf 'launch\\n' >> launches; ) <>
+        ~s(while [ ! -e release ]; do sleep 0.1; done; exit 3)
+
+    argv = ["/bin/sh", "-c", script]
+
+    assign = ["assign", "--subject", "Measure across a restart", "--session", runner]
+    assignment = cli!(ctx, lead_dir, assign ++ ["--work-item", item])["id"]
+    before = plan_state(ctx, item)
+
+    request =
+      ["run", "--witness", "--key", "e2e-restart", "--assignment", assignment] ++
+        ["--step", "measure", "--"] ++ argv
+
+    # The CLI names the execution only when it returns; read its admitted id.
+    admitted = fn ->
+      sql =
+        "SELECT executionId FROM command_executions WHERE holderSessionKey='#{runner}' " <>
+          "AND assignmentId='#{assignment}' AND witnessRequest IS NOT NULL"
+
+      case Substrate.query(ctx.base_dir, sql) do
+        [%{"executionId" => id}] -> id
+        [] -> nil
+      end
+    end
+
+    running = Task.async(fn -> witness_run(ctx, dir, request) end)
+    started = await_receipt(ctx, runner_dir, admitted, &(&1["state"] == "started"))
+
+    execution = started["executionId"]
+
+    assert %{"assignmentId" => ^assignment, "stepId" => "measure", "reason" => nil} = started
+    assert started["measured"]["exitCode"] == nil
+    assert launches.() == {:ok, "launch\n"}
+    assert plan_state(ctx, item) == before
+
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+
+    settled = await_receipt(ctx, runner_dir, fn -> execution end, &(&1["state"] != "started"))
+
+    assert %{
+             "executionId" => ^execution,
+             "assignmentId" => ^assignment,
+             "stepId" => "measure",
+             "state" => "started_unknown",
+             "finishedAt" => nil
+           } = settled
+
+    assert settled["reason"] =~ "launch channel"
+    assert %{"exitCode" => nil, "signal" => nil} = settled["measured"]
+    assert plan_state(ctx, item) == before
+
+    # The command exits after the restart. Its caller gets no recorded result.
+    File.write!(Path.join(dir, "release"), "")
+    {code, stdout, stderr} = Task.await(running, 30_000)
+    assert stdout == ""
+
+    case code do
+      3 -> assert stderr =~ "the gateway has not confirmed it recorded this result"
+      124 -> assert stderr =~ "no trustworthy result is known"
+      other -> flunk("run --witness across a restart exited #{other}: #{stderr}")
+    end
+
+    assert receipt(ctx, runner_dir, execution) == settled
+    assert plan_state(ctx, item) == before
+
+    # The same key returns the unknown receipt, with 124, and runs nothing.
+    {code, stdout, stderr} = witness_run(ctx, dir, request)
+    assert {code, stdout} == {124, ""}, stderr
+    assert stderr =~ "execution #{execution} already exists for this key (state started_unknown)"
+    assert stderr =~ "it was not run again"
+    assert launches.() == {:ok, "launch\n"}
+    assert receipt(ctx, runner_dir, execution) == settled
+    assert plan_state(ctx, item) == before
+
+    ctx
+  end
+
+  # The owner's view of a work item: its version, its plan and its scoped
+  # witness history.
+  defp plan_state(ctx, item) do
+    assert {200, %{"item" => value}} = SimClient.get(ctx.client, "/api/work-items/#{item}")
+    assert {200, history} = SimClient.get(ctx.client, "/api/work-items/#{item}/witnesses")
+    {value["rowVersion"], value["plan"], history["items"]}
+  end
+
+  # Poll the receipt of the execution `id_fun` names until `done?` holds.
+  defp await_receipt(ctx, dir, id_fun, done?, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 15_000
+    receipt = if id = id_fun.(), do: receipt(ctx, dir, id)
+
+    cond do
+      receipt && done?.(receipt) ->
+        receipt
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("witnessed execution never reached the expected state: #{inspect(receipt)}")
+
+      true ->
+        Process.sleep(100)
+        await_receipt(ctx, dir, id_fun, done?, deadline)
+    end
   end
 
   # `run --witness` in a synthetic git working tree. Its origin URL carries a
