@@ -10,7 +10,10 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
   # stays unresolved until an administrator confirms which logins are one
   # account. The accounts are the scripted server's: `e2e-account` and
   # `e2e-second`, whose usage reads the same, and logins whose credential names
-  # no workspace at all.
+  # no workspace at all. Usage is tracked per allowance: moving one login to
+  # another allowance gives it a new revision and clears its usage, and since
+  # a Codex usage read is no proof of an allowance, the integration's native
+  # capacity read never gives one.
   use Tightbeam.E2E.Case, area: "verified-account-groups", harnesses: ["codex"]
 
   import Tightbeam.E2E.Accounts,
@@ -21,6 +24,7 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
       cli!: 3,
       onboard!: 2,
       script!: 2,
+      script!: 4,
       second: 0,
       shared: 0,
       sign_in_shared!: 1
@@ -165,7 +169,6 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     refute Enum.any?(snapshot["groups"], &(here_unlinked in &1["registrationIds"]))
     refute Enum.any?(snapshot["groups"], &(there_unlinked in &1["registrationIds"]))
     assert snapshot["membershipComplete"] == false
-    alias_groups = snapshot["groups"]
 
     # The integration's own invocation, from a clean working directory under its
     # process name: the CLI read is the same snapshot, and the opt-in watch
@@ -181,6 +184,117 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     # reconnect to print it.
     filtered = start_filtered_watch!(ctx)
     assert %{"results" => _} = next_line!(filtered)
+
+    # Usage is tracked per allowance. e2e-second's named login here stays
+    # registered and signed in, unchanged, while the administrator moves it to
+    # an allowance metered on its own and then back. Each binding has its own
+    # allowanceRevision in the snapshot, and an integration joins a capacity
+    # sample to membership only when the sample carries that revision. A Codex
+    # usage read observes a workspace, not an allowance, so no read here is
+    # proof of one: the ordinary cache read keeps it, the integration's native
+    # read and watch never give it, and a move clears it from both.
+    moved = here_named
+    signed_in_at = account!(ctx, moved)["signedInAt"]
+
+    # Two more watches behind relays that also withhold capacity.changed: one
+    # sees the next membership invalidation arrive after a missing sequence
+    # number, the other sees reload_required in its place. Each must reconnect
+    # and read afresh to print anything.
+    gap = start_filtered_watch!(ctx, ["accounts.verified_groups.changed", "gap"])
+    reload = start_filtered_watch!(ctx, ["accounts.verified_groups.changed", "reload"])
+    for w <- [gap, reload], do: assert(%{"results" => _} = next_line!(w))
+
+    # A successful read under the first binding: ordinary, not native.
+    usage!(ctx, %{"used_percent" => %{second() => 30}})
+    first_revision = revision!(ctx, moved)
+    assert [%{"usedPercent" => 30}] = readings!(ctx, moved)
+    assert used(unbound_sample!(ordinary_cache!(ctx), moved)) == [30]
+    suppressed!(native_cache!(ctx), moved)
+    assert revision!(ctx, moved) == first_revision
+
+    # A read starts under the first binding and is still in flight when the
+    # administrator moves the login; OpenAI's usage reads fail from then on.
+    entered = Path.join(ctx.sandbox.dir, "allowance-read-entered")
+    release = Path.join(ctx.sandbox.dir, "allowance-read-release")
+    barrier = %{"account" => second(), "entered" => entered, "release" => release}
+    usage!(ctx, %{"used_percent" => %{second() => 77}, "usage_barrier" => barrier})
+
+    late =
+      Task.async(fn -> SimClient.get(ctx.client, "/api/capacity/#{moved}", refresh: "wait") end)
+
+    await_file!(entered)
+    Enum.each([filtered, gap, reload], &flush_lines/1)
+    confirm!(ctx, confirmation(ctx, "standalone", [moved]))
+    usage!(ctx, %{"usage_unavailable" => [second()]})
+    File.write!(release, "")
+
+    # The late answer was collected under the earlier binding and is refused.
+    assert {409, %{"error" => %{"code" => "CREDENTIAL_CHANGED"}}} = Task.await(late, 30_000)
+
+    # The move cleared the first binding's usage from the ordinary read too, and
+    # the refused answer left none. The membership-only line, the fresh reads
+    # after the gap and after reload_required, a fresh watch and the direct
+    # native read give the moved login no sample and no plan or usage time.
+    assert result_for!(ordinary_cache!(ctx), moved)["sample"] == nil
+    suppressed!(next_line!(filtered), moved)
+    assert_one_connection!(filtered)
+
+    for w <- [gap, reload] do
+      suppressed!(next_line!(w), moved)
+      assert %{"websockets" => 2, "disrupted" => 1} = stats!(w)
+      stop_watch(w)
+    end
+
+    suppressed!(native_cache!(ctx), moved)
+    fresh = start_watch!(ctx)
+    suppressed!(next_line!(fresh), moved)
+    stop_watch(fresh)
+
+    # The registration is the same one, now its own group under a new revision.
+    snapshot = groups!(ctx)
+    assert account!(ctx, moved)["signedInAt"] == signed_in_at
+    assert group_of!(snapshot, moved)["registrationIds"] == [moved]
+    assert there_default in snapshot["unverifiedRegistrationIds"]
+    second_revision = revision!(ctx, moved)
+    refute second_revision == first_revision
+
+    # A failed read under the new binding brings nothing back on either read.
+    assert {503, %{"error" => %{"code" => "UPSTREAM_UNAVAILABLE"}}} =
+             SimClient.get(ctx.client, "/api/capacity/#{moved}", refresh: "wait")
+
+    assert result_for!(ordinary_cache!(ctx), moved)["sample"] == nil
+    suppressed!(native_cache!(ctx), moved)
+
+    # A successful read under the new binding is ordinary usage only, and
+    # reads leave the revision as it was.
+    usage!(ctx, %{"used_percent" => %{second() => 64}})
+    assert [%{"usedPercent" => 64}] = readings!(ctx, moved)
+    assert used(unbound_sample!(ordinary_cache!(ctx), moved)) == [64]
+    suppressed!(native_cache!(ctx), moved)
+    assert revision!(ctx, moved) == second_revision
+
+    # Moving back to the allowance shared with the satellite's default login is
+    # another change: a third revision, and the usage read under the second
+    # binding is cleared.
+    back =
+      lines_after!([filtered], fn ->
+        confirm!(ctx, confirmation(ctx, "same_account", [moved, there_default]))
+      end)
+
+    suppressed!(hd(back), moved)
+    assert_one_connection!(filtered)
+    snapshot = groups!(ctx)
+    assert group_of!(snapshot, moved)["registrationIds"] == Enum.sort([moved, there_default])
+    third_revision = revision!(ctx, moved)
+    refute third_revision in [first_revision, second_revision]
+    assert result_for!(ordinary_cache!(ctx), moved)["sample"] == nil
+    suppressed!(native_cache!(ctx), moved)
+
+    usage!(ctx, %{"used_percent" => %{second() => 48}})
+    assert [%{"usedPercent" => 48}] = readings!(ctx, moved)
+    assert used(unbound_sample!(ordinary_cache!(ctx), moved)) == [48]
+    suppressed!(native_cache!(ctx), moved)
+    alias_groups = groups!(ctx)["groups"]
 
     # Only an administrator's own credential may claim a human verification:
     # not another user's, not an agent session's.
@@ -280,18 +394,31 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     # While the gateway is stopped, a metered API-key registration is stored
     # as an earlier sign-in left one. It has no usage windows to join and is
     # not a subscription login, so it neither appears nor makes membership
-    # incomplete.
+    # incomplete. The moved login's stored usage is stamped with its current
+    # revision, as an earlier build stamped every read under a binding.
     {:ok, sandbox} =
-      Sandbox.restart(ctx.sandbox, fn -> store_api_key_registration!(ctx, here_named) end)
+      Sandbox.restart(ctx.sandbox, fn ->
+        store_api_key_registration!(ctx, here_named)
+        stamp_stored_sample!(ctx, moved, third_revision)
+      end)
 
     {:ok, client} = ctx.client |> SimClient.disconnect() |> SimClient.reconnect()
     ctx = %{ctx | sandbox: sandbox, gateway: sandbox.gateway, client: client}
     assert %{"kind" => "api_key"} = account!(ctx, @metered)
     assert groups!(ctx) == before_restart
 
-    # The watch reconnects by itself and prints a fresh snapshot, and the
-    # membership read after it is unchanged.
-    assert %{"results" => _} = next_line!(watch)
+    # The ordinary cache read still gives that stored sample, revision and
+    # all; the native read does not take it as proof of the allowance, though
+    # the membership and its revision are unchanged.
+    assert %{"sample" => %{"allowanceRevision" => ^third_revision} = legacy} =
+             result_for!(ordinary_cache!(ctx), moved)
+
+    assert used(legacy) == [48]
+    suppressed!(native_cache!(ctx), moved)
+
+    # The watch reconnects by itself and prints a fresh snapshot without it,
+    # and the membership read after it is unchanged.
+    suppressed!(next_line!(watch), moved)
     assert integration_groups!(ctx) == before_restart
     stop_watch(watch)
 
@@ -376,6 +503,69 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     windows |> Enum.map(&Map.take(&1, ["usedPercent", "windowSeconds"])) |> Enum.sort()
   end
 
+  # Rescripts OpenAI's usage answers (e2e/fake_model/fake_model.py).
+  defp usage!(ctx, extra), do: script!(ctx, [], [], extra)
+
+  defp revision!(ctx, id) do
+    assert %{^id => revision} = groups!(ctx)["allowanceRevisions"]
+    assert is_binary(revision)
+    revision
+  end
+
+  # The integration's native cache read, as its watch makes it, and the
+  # ordinary cache read.
+  defp native_cache!(ctx) do
+    assert {200, %{"results" => _} = body} =
+             SimClient.get(ctx.client, "/api/capacity",
+               refresh: "cache",
+               verifiedAllowance: "true"
+             )
+
+    body
+  end
+
+  defp ordinary_cache!(ctx) do
+    assert {200, %{"results" => _} = body} =
+             SimClient.get(ctx.client, "/api/capacity", refresh: "cache")
+
+    body
+  end
+
+  defp result_for!(body, id) do
+    assert [result] = Enum.filter(body["results"], &(&1["accountId"] == id)),
+           "no single capacity result for #{id}: #{inspect(body)}"
+
+    result
+  end
+
+  # Usage from a read that is no proof of an allowance: it carries no revision.
+  defp unbound_sample!(body, id) do
+    assert %{"sample" => %{"windows" => [_ | _]} = sample} = result_for!(body, id)
+    refute Map.has_key?(sample, "allowanceRevision")
+    sample
+  end
+
+  # No usage from another allowance: no sample, and no plan or observation
+  # time kept in the summary.
+  defp suppressed?(body, id) do
+    match?(
+      %{
+        "sample" => nil,
+        "summary" => %{"plan" => nil, "usageObservedAt" => nil, "subscriptionObservedAt" => nil}
+      },
+      result_for!(body, id)
+    )
+  end
+
+  defp suppressed!(body, id),
+    do:
+      assert(
+        suppressed?(body, id),
+        "#{id} still carries usage: #{inspect(result_for!(body, id))}"
+      )
+
+  defp used(sample), do: Enum.map(sample["windows"], & &1["usedPercent"])
+
   defp codex_accounts(ctx) do
     assert {200, %{"accounts" => accounts}} = SimClient.get(ctx.client, "/api/accounts")
     Enum.filter(accounts, &(&1["harness"] == "codex"))
@@ -416,6 +606,24 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
   defp account!(ctx, id) do
     assert [account] = Enum.filter(codex_accounts(ctx), &(&1["id"] == id))
     account
+  end
+
+  # The stored usage as a build that stamped every read under a binding left it.
+  defp stamp_stored_sample!(ctx, id, revision) do
+    sql = """
+    UPDATE capacity_observations
+    SET sample = json_set(sample, '$.allowance_revision', '#{revision}')
+    WHERE accountId = '#{id}' AND sample IS NOT NULL
+      AND json_extract(sample, '$.allowance_revision') IS NULL;
+    SELECT changes();
+    """
+
+    {out, status} =
+      System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql], stderr_to_stdout: true)
+
+    assert status == 0, out
+    assert String.trim(out) == "1", out
+    :ok
   end
 
   defp store_api_key_registration!(ctx, like) do
@@ -511,6 +719,27 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     end
   end
 
+  # Runs `change`, then returns the line each watch prints after it.
+  defp lines_after!(watches, change) do
+    Enum.each(watches, &flush_lines/1)
+    change.()
+    Enum.map(watches, &next_line!/1)
+  end
+
+  defp await_file!(path, deadline \\ System.monotonic_time(:millisecond) + 30_000) do
+    cond do
+      File.exists?(path) ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("the usage read never reached the scripted server")
+
+      true ->
+        Process.sleep(20)
+        await_file!(path, deadline)
+    end
+  end
+
   # Runs `change` and requires the watch to print a line after it.
   defp on_line!(watches, change) do
     watches = List.wrap(watches)
@@ -522,7 +751,8 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
 
   # The watch behind the relay: explicit gateway settings name the relay, with
   # the organization credential the integration's discovery finds.
-  defp start_filtered_watch!(ctx) do
+  # `disruption` is the relay's optional [class, "gap" | "reload"].
+  defp start_filtered_watch!(ctx, disruption \\ []) do
     stats =
       Path.join(ctx.sandbox.dir, "firehose-filter-#{System.unique_integer([:positive])}.json")
 
@@ -531,13 +761,14 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
         :binary,
         :exit_status,
         {:line, 1024},
-        args: [
-          "-I",
-          Path.expand("support/firehose_class_filter.py", __DIR__),
-          Integer.to_string(ctx.port),
-          "capacity.changed",
-          stats
-        ]
+        args:
+          [
+            "-I",
+            Path.expand("support/firehose_class_filter.py", __DIR__),
+            Integer.to_string(ctx.port),
+            "capacity.changed",
+            stats
+          ] ++ disruption
       ])
 
     {:os_pid, relay_pid} = Port.info(relay, :os_pid)
@@ -560,9 +791,9 @@ defmodule Tightbeam.E2E.VerifiedAccountGroupsTest do
     Map.put(watch, :stats, stats)
   end
 
-  defp assert_one_connection!(%{stats: stats}) do
-    assert %{"websockets" => 1} = stats |> File.read!() |> JSON.decode!()
-  end
+  defp stats!(%{stats: stats}), do: stats |> File.read!() |> JSON.decode!()
+
+  defp assert_one_connection!(watch), do: assert(%{"websockets" => 1} = stats!(watch))
 
   defp stop_watch(%{port: port, pid: pid}) do
     System.cmd("kill", [Integer.to_string(pid)], stderr_to_stdout: true)

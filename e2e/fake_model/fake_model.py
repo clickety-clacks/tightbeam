@@ -76,6 +76,13 @@ account by its account id, a Claude one by its access token, which starts with
 their usage reads 100 percent. "used_percent" maps other accounts, named the
 same way, to the percent their usage reads; any other reads 1 percent.
 
+"usage_unavailable" lists ChatGPT account ids whose usage read answers 503,
+as a provider outage does. "usage_barrier" is {"account", "entered",
+"release"}: a usage read for that account id decides its answer when it
+arrives, creates the entered marker, then withholds that answer until the test
+creates the release file, so a test can change things while a read is in
+flight. Paths belong to the disposable sandbox.
+
 A Claude refusal and usage reading name when the account resets: by default
 "claude_reset_after_seconds" from now ("claude_account_reset_after_seconds"
 per account), rounded up to a whole minute. "claude_account_resets_at" maps a
@@ -920,7 +927,18 @@ class Handler(BaseHTTPRequestHandler):
         if not accepted:
             return self._json(401, {"detail": "Could not parse your authentication token. Please try signing in again."})
         if path == "/backend-api/wham/usage":
+            # The answer is decided on arrival, so a held read answers as the
+            # script stood then.
+            unavailable = self._account() in self.script.get("usage_unavailable", [])
             window = {"used_percent": self._used_percent(), "limit_window_seconds": 18000, "reset_after_seconds": 3600}
+            barrier = self.script.get("usage_barrier") or {}
+            if barrier.get("account") == self._account() and not os.path.exists(barrier["release"]):
+                with open(barrier["entered"], "w") as entered:
+                    entered.write("entered\n")
+                while not os.path.exists(barrier["release"]):
+                    time.sleep(0.05)
+            if unavailable:
+                return self._json(503, {"detail": "Try again later."})
             return self._json(200, {"plan_type": "pro", "rate_limit": {"primary_window": window}})
         account = self.headers.get("chatgpt-account-id") or "e2e-account"
         return self._json(200, {"accounts": [{

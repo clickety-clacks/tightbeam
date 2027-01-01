@@ -501,11 +501,29 @@ the map.
   `capacity.changed` frame and renumbers the stream, so its line after each
   operator-only change can only come from the membership invalidation; the
   relay's count of WebSocket connections must stay at one, so no reconnect
-  printed it. The snapshot must read back the same after a gateway restart and
-  a new client connection, the watch must print a fresh line after
-  reconnecting by itself, and no account name or identity may appear in the
-  snapshot. Every login is signed in through the packaged `tightbeam onboard`,
-  with the Codex browser sign-in stood in for. Provider-scoped account proof and
+  printed it. Usage is tracked per allowance: one registration, unchanged and
+  still signed in, is moved by the administrator to an allowance metered on
+  its own and then back. Each move must give it a new `allowanceRevision` in
+  the snapshot, switching back included, and reads must leave it unchanged.
+  A Codex usage read observes a workspace, not an allowance, so its usage must
+  appear on the ordinary cache read without a revision and never on the native
+  one (`refresh=cache&verifiedAllowance=true`, the opt-in watch's read). A move
+  must clear the registration's usage from both reads. The membership-only
+  watch line, watches that reconnect after the relay injects a sequence gap or
+  `reload_required`, a fresh watch and the direct native read must give it no
+  sample, plan or usage time. A read that started before the move and
+  finishes after it must be refused, and a failed read after it must bring
+  nothing back. The scripted server holds and fails usage reads on request
+  (`usage_barrier`, `usage_unavailable` in `e2e/fake_model/fake_model.py`).
+  No adapter yet supplies allowance proof, so a native sample matching the
+  snapshot's revision is covered by the route tests, not here. The snapshot
+  must read back the same after a gateway restart and a new client
+  connection. Stored usage stamped with the current revision, as an earlier
+  build stamped it, must stay on the ordinary read and off the native one. The
+  watch must print a fresh line without it after reconnecting by itself, and
+  no account name or identity may appear in the snapshot. Every login is
+  signed in through the packaged `tightbeam onboard`, with the Codex browser
+  sign-in stood in for. Provider-scoped account proof and
   cross-provider refusals are covered by the route tests, not here. It runs on
   the Codex leg only.
 - **work-item-trace**: `tightbeam work-item-trace` reads back a work item whose

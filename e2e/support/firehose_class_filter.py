@@ -2,7 +2,7 @@
 """A relay between the packaged CLI and a real test gateway that withholds one
 Firehose change class.
 
-    firehose_class_filter.py <upstream port> <withheld class> <stats file>
+    firehose_class_filter.py <upstream port> <withheld class> <stats file> [<class> gap|reload]
 
 It listens on a free loopback port and prints that port on its first line.
 REST requests pass through unchanged, one per connection. On a WebSocket
@@ -10,7 +10,13 @@ upgrade, frames from the client pass through unchanged; text frames from the
 gateway are JSON, and a "change" frame of the withheld class is dropped, with
 later "change" and "heartbeat" sequence numbers lowered to close the gap, so the
 client sees a continuous stream without that class. The stats file always holds
-{"websockets": <upgrades relayed>, "withheld": <frames dropped>}.
+{"websockets": <upgrades relayed>, "withheld": <frames dropped>,
+"disrupted": <frames disrupted>}.
+
+With the optional pair, the first "change" frame of that class on each
+connection is disrupted: "gap" raises its sequence number by one, as if a frame
+had been lost, and "reload" replaces it with the gateway's reload_required
+frame. Either way the client must drop the connection and read afresh.
 
 The test uses it to show that a line the watch prints can only have come from
 the classes that remain. It changes nothing the gateway does.
@@ -26,9 +32,11 @@ import threading
 UPSTREAM = int(sys.argv[1])
 WITHHELD = sys.argv[2]
 STATS = sys.argv[3]
+DISRUPTED, DISRUPTION = (sys.argv[4], sys.argv[5]) if len(sys.argv) > 5 else (None, None)
+assert DISRUPTION in (None, "gap", "reload"), DISRUPTION
 
 lock = threading.Lock()
-stats = {"websockets": 0, "withheld": 0}
+stats = {"websockets": 0, "withheld": 0, "disrupted": 0}
 
 
 def save():
@@ -104,6 +112,7 @@ def frame(opcode, payload):
 def filter_frames(upstream, client, pending):
     buf = [pending]
     offset = 0
+    disrupted = False
     try:
         while True:
             b0, b1 = read_exact(upstream, 2, buf)
@@ -128,6 +137,13 @@ def filter_frames(upstream, client, pending):
                 continue
             if kind in ("change", "heartbeat") and isinstance(message.get("seq"), int):
                 message["seq"] -= offset
+            if kind == "change" and message.get("class") == DISRUPTED and not disrupted:
+                disrupted = True
+                bump("disrupted")
+                if DISRUPTION == "gap":
+                    message["seq"] += 1
+                else:
+                    message = {"type": "reload_required"}
             client.sendall(frame(1, json.dumps(message).encode()))
     except (EOFError, OSError, ValueError):
         pass
