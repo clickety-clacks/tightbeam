@@ -215,6 +215,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     end
 
     unbound = choice.("example-question", 1, "hold")
+
     assert refused!(ctx, asking, ["work-item-plan", item, "--plan", plan.(unbound)]) =~
              "decision.choice"
 
