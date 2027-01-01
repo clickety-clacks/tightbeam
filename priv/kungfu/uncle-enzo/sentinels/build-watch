@@ -123,14 +123,19 @@ class Observer:
                                  "--kind-prefix", ROUTE_EVENT])
         scopes = set()
         routes = set()
+        resample = set()
         for entry in demand["demand"]:
             if entry["kind"] == EVENT:
                 scopes.update(entry.get("filter", {}).get("scope", []))
             elif entry["kind"] == ROUTE_EVENT:
-                routes.update(entry.get("filter", {}).get("scope", []))
-        # A route that leaves demand gets a fresh sample when it returns.
-        for route in set(self.last_sample) - routes:
-            del self.last_sample[route]
+                selected = entry.get("filter", {}).get("scope", [])
+                routes.update(selected)
+                if entry.get("resample") is True:
+                    resample.update(selected)
+        # A route that leaves demand gets a fresh sample when it returns, and
+        # so does one whose demand asks for a fresh sample.
+        for route in (set(self.last_sample) - routes) | resample:
+            self.last_sample.pop(route, None)
         complete = True
         for scope in sorted(scopes):
             try:

@@ -99,7 +99,7 @@ details = [
 
 [[sentinels.events]]
 name = "pr.head"
-description = "A demanded pull request's head, base and state as GitHub reported them, or that the pull request could not be read; sent when it changes, after each watcher start and when demand resumes."
+description = "A demanded pull request's head, base and state as GitHub reported them, or that the pull request could not be read; sent when it changes, after each watcher start, when demand resumes and on each poll while a demand entry carries resample: true."
 witness = "github.pull.head/v1"
 details = [
   { name = "scope", description = "Canonical JSON {\"pull\":<number>,\"repo\":\"github.com/<owner>/<repo>\"}." },
@@ -193,7 +193,7 @@ requires = ["BUILD_WATCH_TARGETS"]
 
 [[sentinels.events]]
 name = "route.build"
-description = "The build a configured route actually returned, even a different one, or that the route could not be read; sent when it changes, after each watcher start and when demand resumes."
+description = "The build a configured route actually returned, even a different one, or that the route could not be read; sent when it changes, after each watcher start, when demand resumes and on each poll while a demand entry carries resample: true."
 witness = "route.build/v1"
 details = [
   { name = "scope", description = "Canonical JSON {\"route\":\"<configured route>\"}." },

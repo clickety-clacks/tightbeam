@@ -374,6 +374,90 @@ defmodule Tightbeam.SentinelEvidenceTest do
     assert SentinelEvidence.current(ctx.db, selection) == :awaiting
   end
 
+  test "plans hear each new observation once and each launch change that ends a launch", ctx do
+    {first, credential} = launch!(ctx, "witness/github")
+    pull = %{"repo" => @repo, "pull" => 11}
+    late = head_obs(pull, "s1", 1, @a, 900)
+
+    calls =
+      hook_calls(ctx, fn ->
+        filed = post!(ctx, @head, credential, head_obs(pull, "s2", 2, @a, 1_000))
+        # The same post retried, a reread under a new key and a delayed sample.
+        post!(ctx, @head, credential, head_obs(pull, "s2", 2, @a, 1_000))
+        post!(ctx, @head, credential, head_obs(pull, "s2", 2, @a, 1_500), "reread")
+        delayed = post!(ctx, @head, credential, late)
+        send(self(), {:filed, filed.event.fact_id, delayed.event.fact_id})
+      end)
+
+    assert_received {:filed, filed, delayed}
+
+    assert [{:sentinel, %{fact_id: ^filed} = obs, %{}}, {:sentinel, %{fact_id: ^delayed}, %{}}] =
+             calls
+
+    assert obs.selection == %{event: @head, scope: SentinelEvidence.selection(pull)}
+
+    {second, _} = launch!(ctx, "witness/github")
+    {other, _} = launch!(ctx, "witness/route")
+    {elsewhere, _} = launch!(ctx, "witness/github", host: "elsewhere")
+
+    calls =
+      hook_calls(ctx, fn ->
+        # Opening the first launch of a sentinel on a host replaces nothing.
+        launch!(ctx, "witness/other")
+        :ok = SentinelLaunches.close(ctx.db, first, "exited")
+        :ok = SentinelLaunches.close(ctx.db, second, "exited")
+        :ok = SentinelLaunches.close(ctx.db, second, "exited")
+        :ok = SentinelLaunches.close_host(ctx.db, ctx.host, "supervisor-restart")
+        :ok = SentinelLaunches.close_host(ctx.db, ctx.host, "supervisor-restart")
+      end)
+
+    assert [{:sentinel_coverage, [closed]}, {:sentinel_coverage, host_closed}] = calls
+    assert %{launch_id: ^second, end_reason: "exited", ended_at: ended} = closed
+    assert is_integer(ended)
+    assert Enum.all?(host_closed, &(&1.end_reason == "supervisor-restart"))
+    refute elsewhere in Enum.map(host_closed, & &1.launch_id)
+    assert other in Enum.map(host_closed, & &1.launch_id)
+
+    calls = hook_calls(ctx, fn -> launch!(ctx, "witness/github", host: "elsewhere") end)
+
+    assert [{:sentinel_coverage, [%{launch_id: ^elsewhere, end_reason: "superseded"}, added]}] =
+             calls
+
+    assert %{host: "elsewhere", ended_at: nil} = added
+  end
+
+  # Source calls into the plan hook made by the database owner, in order.
+  defp hook_calls(ctx, fun) do
+    owner = Process.whereis(ctx.db)
+    traced = {Tightbeam.WorkItemSummary, :source_changed_in_txn, :_}
+    2 = :erlang.trace_pattern(traced, true, [:global])
+    1 = :erlang.trace(owner, true, [:call, {:tracer, self()}])
+
+    try do
+      fun.()
+    after
+      :erlang.trace(owner, false, [:call])
+      :erlang.trace_pattern(traced, false, [:global])
+    end
+
+    collect_hook_calls(owner, [])
+  end
+
+  defp collect_hook_calls(owner, acc) do
+    receive do
+      {:trace, ^owner, :call, {Tightbeam.WorkItemSummary, :source_changed_in_txn, args}} ->
+        call =
+          case args do
+            [_txn, {kind, value}] -> {kind, value}
+            [_txn, {kind, value}, call] -> {kind, value, call}
+          end
+
+        collect_hook_calls(owner, [call | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
   defp launch!(ctx, sentinel, opts \\ []) do
     SentinelLaunches.open(ctx.db, %{
       host: Keyword.get(opts, :host, ctx.host),
