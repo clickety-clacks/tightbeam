@@ -4,26 +4,28 @@ defmodule Tightbeam.VerifiedAccountGroups do
   alias Tightbeam.DB.Txn
 
   def ensure_schema(db) do
-    :ok = DB.execute(db, """
-    CREATE TABLE IF NOT EXISTS verified_provider_identities (
-      provider TEXT NOT NULL, identityKey TEXT NOT NULL, groupId TEXT NOT NULL UNIQUE,
-      PRIMARY KEY (provider, identityKey)
-    );
-    CREATE TABLE IF NOT EXISTS verified_login_evidence (
-      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
-      signedInAt INTEGER NOT NULL, groupId TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS account_membership_attestations (
-      id TEXT PRIMARY KEY, confirmedBy TEXT NOT NULL, confirmedAt INTEGER NOT NULL,
-      confirmation TEXT NOT NULL CHECK (confirmation IN ('same_account', 'standalone')),
-      withdrawnAt INTEGER
-    );
-    CREATE TABLE IF NOT EXISTS account_membership_members (
-      attestationId TEXT NOT NULL REFERENCES account_membership_attestations(id),
-      accountId TEXT NOT NULL REFERENCES provider_accounts(id), signedInAt INTEGER,
-      PRIMARY KEY (attestationId, accountId)
-    );
-    """)
+    :ok =
+      DB.execute(db, """
+      CREATE TABLE IF NOT EXISTS verified_provider_identities (
+        provider TEXT NOT NULL, identityKey TEXT NOT NULL, groupId TEXT NOT NULL UNIQUE,
+        PRIMARY KEY (provider, identityKey)
+      );
+      CREATE TABLE IF NOT EXISTS verified_login_evidence (
+        accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+        signedInAt INTEGER NOT NULL, groupId TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS account_membership_attestations (
+        id TEXT PRIMARY KEY, confirmedBy TEXT NOT NULL, confirmedAt INTEGER NOT NULL,
+        confirmation TEXT NOT NULL CHECK (confirmation IN ('same_account', 'standalone')),
+        withdrawnAt INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS account_membership_members (
+        attestationId TEXT NOT NULL REFERENCES account_membership_attestations(id),
+        accountId TEXT NOT NULL REFERENCES provider_accounts(id), signedInAt INTEGER,
+        PRIMARY KEY (attestationId, accountId)
+      );
+      """)
+
     Tightbeam.AllowanceBindings.ensure_schema(db)
   end
 

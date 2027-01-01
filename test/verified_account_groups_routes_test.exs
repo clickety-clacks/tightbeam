@@ -262,15 +262,22 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     assert {200, %{"allowanceRevisions" => stable}} = read(c)
     assert stable[id] == third
     assert {:ok, _, _} = Collector.record(c.db, account.(), {:error, %{code: "UPSTREAM_TIMEOUT"}}, 3100, 3101)
-    assert {200, %{"results" => [%{"sample" => ^current}]}} = native.()
+    assert {200, %{"results" => [%{"sample" => retained}]}} = native.()
+    assert retained["allowanceRevision"] == third
+    assert retained["windows"] == current["windows"]
   end
 
   test "unbound legacy capacity remains ordinary-readable but is not native eligible", c do
     alias Tightbeam.Capacity.Store
     id = registration(c.db, "legacy-machine")
-    # A failed observation with retained historical values cannot provide a native reading.
-    DB.transaction(c.db, fn txn -> Store.record_in_txn(txn, id,
-      {:error, %{code: "UPSTREAM_TIMEOUT"}}, 1, 2) end)
+    # A legacy normalized observation has no verified allowance revision.
+    legacy = %{plan: "free", observed_at: 1, diagnostics: [], subscription: %{},
+      windows: [%{id: "primary", name: "Primary", scope: "account", model: nil,
+        used_percent: 25, resets_at: 9999999, window_seconds: 300}]}
+    DB.transaction(c.db, fn txn -> Store.record_in_txn(txn, id, {:ok, legacy}, 1, 2) end)
+    assert {200, %{"results" => [%{"sample" => ordinary}]}} = request(c, :get,
+      "/api/capacity?refresh=cache", nil, "synthetic-auth")
+    assert ordinary["plan"] == "free"
     assert {200, %{"allowanceRevisions" => %{}}} = read(c)
     assert {200, %{"results" => [%{"sample" => nil}]}} = request(c, :get,
       "/api/capacity?refresh=cache&verifiedAllowance=true", nil, "synthetic-auth")

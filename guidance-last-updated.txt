@@ -81,3 +81,5 @@
 # 2026-12-29: Documented the optional artifact blob budget and unchanged disk free-space floor.
 
 # 2027-01-01: Documented verified account membership, operator confirmation and reconnect readback.
+
+# 2027-01-01: Documented server-side allowance revisions and native cache/watch sample eligibility.

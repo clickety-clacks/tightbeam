@@ -107,7 +107,9 @@ defmodule Tightbeam.Capacity.View do
       diagnostics: sample.diagnostics
     }
     |> then(fn value ->
-      if is_binary(sample[:allowance_revision]), do: Map.put(value, :allowance_revision, sample.allowance_revision), else: value
+      if is_binary(sample[:allowance_revision]),
+        do: Map.put(value, :allowance_revision, sample.allowance_revision),
+        else: value
     end)
   end
 
