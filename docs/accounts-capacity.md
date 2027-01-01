@@ -257,7 +257,11 @@ A new confirmation supersedes every prior assertion touching any supplied member
 including all members of those older assertions. Correct a mistaken group by
 confirming the intended membership again; explicitly confirm any resulting
 standalone account separately. Withdraw a confirmation with `action: "withdraw"`
-and its `attestationId`. Assertions record the confirming admin and time durably.
+and its `attestationId`. Assertions durably record the resolved admin principal and time. With an
+organization credential and no `asUser`, that is the gateway's default read
+principal (its first admin, or `org`), which does not identify the human who
+verified the membership. An admin device or an explicit admin `asUser` selects
+the attributed user under the existing authority.
 Conflicting provider identities or different providers cannot be merged.
 A standalone assertion is an explicit separation claim: it cannot be confirmed
 for a registration with a known provider alias, and it stops contributing
