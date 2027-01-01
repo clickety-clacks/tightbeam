@@ -157,7 +157,10 @@ defmodule Tightbeam.VerifiedAccountGroups do
       end)
 
       Txn.q(txn, "INSERT INTO account_membership_attestations VALUES (?1, ?2, ?3, ?4, NULL)", [
-        id, actor, now, confirmation
+        id,
+        actor,
+        now,
+        confirmation
       ])
 
       Enum.each(members, fn m ->
@@ -171,7 +174,9 @@ defmodule Tightbeam.VerifiedAccountGroups do
       {_groups, conflicts} = membership(txn)
 
       result =
-        if not Enum.any?(conflicts, fn ids -> Enum.any?(members, &(&1["registrationId"] in ids)) end) do
+        if not Enum.any?(conflicts, fn ids ->
+             Enum.any?(members, &(&1["registrationId"] in ids))
+           end) do
           %{"attestationId" => id}
         else
           Txn.exec(txn, "ROLLBACK TO membership_confirmation")
@@ -206,7 +211,9 @@ defmodule Tightbeam.VerifiedAccountGroups do
     |> Enum.filter(fn {_, members} ->
       Enum.all?(members, fn [_, id, login, _] -> match?({^login, _}, current[id]) end)
     end)
-    |> Enum.map(fn {id, members} -> {id, Enum.map(members, &Enum.at(&1, 1)), Enum.at(hd(members), 3)} end)
+    |> Enum.map(fn {id, members} ->
+      {id, Enum.map(members, &Enum.at(&1, 1)), Enum.at(hd(members), 3)}
+    end)
   end
 
   # Compute connected components, then reject every operator edge in a
@@ -232,10 +239,13 @@ defmodule Tightbeam.VerifiedAccountGroups do
         identities =
           selected |> Enum.map(&Enum.at(&1, 4)) |> Enum.reject(&is_nil/1) |> Enum.uniq()
 
-        standalone_conflict = length(ids) > 1 and Enum.any?(assertions, fn
-          {_, [member], "standalone"} -> member in ids
-          _ -> false
-        end)
+        standalone_conflict =
+          length(ids) > 1 and
+            Enum.any?(assertions, fn
+              {_, [member], "standalone"} -> member in ids
+              _ -> false
+            end)
+
         length(providers) > 1 or length(identities) > 1 or standalone_conflict
       end)
 
@@ -251,7 +261,9 @@ defmodule Tightbeam.VerifiedAccountGroups do
         provider = Enum.find_value(rows, fn [id, _, _, _, g] -> if id in ids, do: g end)
 
         operator =
-          Enum.find_value(good_assertions, fn {id, members, _} -> if hd(members) in ids, do: id end)
+          Enum.find_value(good_assertions, fn {id, members, _} ->
+            if hd(members) in ids, do: id
+          end)
 
         if provider || operator do
           [

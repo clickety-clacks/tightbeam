@@ -70,10 +70,21 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     # Availability is independent from identity: rejection does not replace a login.
     DB.query(c.db, "UPDATE provider_accounts SET loginState='needs_sign_in' WHERE id=?1", [a])
     assert {200, %{"membershipComplete" => true}} = read(c)
-    assert {:ok, :ok} = ProviderAccounts.publish_home(c.db, "machine-a", "codex", "shared",
-      %{epoch: "synthetic-epoch", path: "/synthetic/managed-home"}, nil)
-    assert {200, %{"groups" => [], "unverifiedRegistrationIds" => [^a],
-      "membershipComplete" => false}} = read(c)
+
+    assert {:ok, :ok} =
+             ProviderAccounts.publish_home(
+               c.db,
+               "machine-a",
+               "codex",
+               "shared",
+               %{epoch: "synthetic-epoch", path: "/synthetic/managed-home"},
+               nil
+             )
+
+    assert {200,
+            %{"groups" => [], "unverifiedRegistrationIds" => [^a], "membershipComplete" => false}} =
+             read(c)
+
     sign_in(c.db, a, "synthetic-a")
     assert {200, %{"membershipComplete" => true}} = read(c)
   end
@@ -116,7 +127,8 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     assert length(groups) == 2
   end
 
-  test "capacity membership excludes API keys and accepts explicitly verified discovered logins", c do
+  test "capacity membership excludes API keys and accepts explicitly verified discovered logins",
+       c do
     a = registration(c.db, "machine-a", "anthropic", "claude")
     key = registration(c.db, "machine-key")
     DB.query(c.db, "UPDATE provider_accounts SET kind='api_key' WHERE id=?1", [key])
@@ -138,9 +150,17 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     # stop contributing operator evidence once that provider alias is observed.
     c_id = registration(c.db, "machine-c")
     assert {200, _} = write(c, confirmation(c.db, [c_id], "standalone"))
-    [[group]] = elem(DB.query(c.db, "SELECT groupId FROM verified_login_evidence WHERE accountId=?1", [a]), 1)
+
+    [[group]] =
+      elem(
+        DB.query(c.db, "SELECT groupId FROM verified_login_evidence WHERE accountId=?1", [a]),
+        1
+      )
+
     login = ProviderAccounts.get(c.db, c_id)["signedInAt"]
+
     DB.query(c.db, "INSERT INTO verified_login_evidence VALUES (?1, ?2, ?3)", [c_id, login, group])
+
     assert {200, %{"groups" => [returned]}} = read(c)
     assert returned["registrationIds"] == Enum.sort([a, b, c_id])
     assert returned["evidence"] == ["provider_verified"]
