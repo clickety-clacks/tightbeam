@@ -110,8 +110,9 @@ fn capacity_path(action: &CapacityAction) -> String {
             format!("{}/forecast", usage_path(account.as_deref()))
         }
         CapacityAction::Health => "/api/capacity/health".into(),
-        CapacityAction::Watch { account, .. } => {
-            format!("{}?refresh=cache", usage_path(account.as_deref()))
+        CapacityAction::Watch { account, include_membership_changes } => {
+            let suffix = if *include_membership_changes { "&verifiedAllowance=true" } else { "" };
+            format!("{}?refresh=cache{suffix}", usage_path(account.as_deref()))
         }
     }
 }

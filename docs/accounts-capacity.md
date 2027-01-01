@@ -314,3 +314,30 @@ subscriptions are global, including when an account read filter is specified;
 any invalidation refreshes that requested cache. The unfiltered bulk command
 above is the integration's normal path. Without the flag, watch keeps its
 existing capacity-only subscription, filtering, output and behavior.
+
+### Allowance revisions and native cache selection
+
+The verified-groups response adds `allowanceRevisions`, an object keyed by
+verified registration ID with an opaque binding revision. A verified capacity
+sample adds `allowanceRevision`. Compare these for equality before joining a
+sample to current membership, including a frame emitted before a subsequent
+membership read. Missing or unequal revisions make that sample unavailable.
+Revisions stay stable for an unchanged binding, rotate on a binding switch,
+and rotate again when switching back. They identify neither a provider nor a
+plan and are not group IDs. Keep both fields on the integration server.
+
+The opt-in membership watcher reads the native cache projection using
+`refresh=cache&verifiedAllowance=true`. This returns null samples and no retained
+summary values when the sample lacks the current verified binding revision.
+Ordinary read/watch behavior remains available without that selector. Binding
+changes rotate the revision and clear retained observations/history and selection
+windows in the same transaction, before publishing the membership event.
+Collection captures the binding before reading and rejects obsolete in-flight
+results. A failed current reading cannot revive a previous allowance's sample;
+a failure within an unchanged allowance retains its last valid sample.
+
+This is correlation infrastructure, not proof of a provider allowance. No new
+provider claims, operator enrollment or automatic allowance coverage is added.
+Legacy/unbound samples are not promoted into native eligible samples. The app
+must apply revision equality on readiness, membership-only updates, reconnect,
+sequence gaps and reload readback before its existing newest-valid selection.

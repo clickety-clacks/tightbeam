@@ -11,6 +11,7 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     :ok = ProviderAccounts.ensure_schema(db)
     :ok = ProviderAccounts.ensure_home_schema(db)
     :ok = Tightbeam.AccountWriter.ensure_schema(db)
+    :ok = Tightbeam.Capacity.Store.ensure_schema(db)
     Devices.add_user(db, "admin", true)
     Devices.add_user(db, "reader", false)
     %{db: db, options: [db: db, cli_token: "synthetic-auth", provider_accounts_enabled: true]}
@@ -215,6 +216,64 @@ defmodule Tightbeam.VerifiedAccountGroupsRoutesTest do
     assert {200, %{"groups" => groups}} = read(c)
     assert length(groups) == 2
     assert Enum.all?(groups, &(&1["evidence"] == ["provider_verified"]))
+  end
+
+  test "allowance revisions prevent old frames and late results crossing a binding change", c do
+    alias Tightbeam.{AllowanceBindings, VerifiedAccountGroups}
+    alias Tightbeam.Capacity.Collector
+    alias Tightbeam.DB.Txn
+    id = registration(c.db, "allowance-machine")
+    sign_in(c.db, id, "synthetic-allowance-a")
+    account = fn -> Map.put(ProviderAccounts.get(c.db, id), "allowanceRevision", AllowanceBindings.revision(c.db, id)) end
+    sample = fn used -> %{plan: "free", observed_at: 1000, diagnostics: [], subscription: %{},
+      windows: [%{id: "primary", name: "Primary", scope: "account", model: nil,
+        used_percent: used, resets_at: 9999999, window_seconds: 300}]} end
+    old = account.()
+    assert {:ok, _, _} = Collector.record(c.db, old, {:ok, sample.(25)}, 1000, 1001)
+    assert {200, %{"allowanceRevisions" => revisions}} = read(c)
+    first = revisions[id]
+    assert is_binary(first)
+    native = fn -> request(c, :get, "/api/capacity?refresh=cache&verifiedAllowance=true", nil, "synthetic-auth") end
+    assert {200, %{"results" => [%{"sample" => old_frame}]}} = native.()
+    assert old_frame["allowanceRevision"] == first
+    [[group_a]] = elem(DB.query(c.db, "SELECT groupId FROM verified_login_evidence WHERE accountId=?1", [id]), 1)
+    change = fn group ->
+      VerifiedAccountGroups.transaction(c.db, fn txn ->
+        Txn.q(txn, "UPDATE verified_login_evidence SET groupId=?2 WHERE accountId=?1", [id, group])
+      end)
+    end
+    change.("group_synthetic_allowance_b")
+    second = AllowanceBindings.revision(c.db, id)
+    refute second == first
+    assert {200, %{"results" => [%{"sample" => nil, "summary" => summary}]}} = native.()
+    assert summary["plan"] == nil
+    assert :superseded = Collector.record(c.db, old, {:ok, sample.(99)}, 2000, 2001)
+    assert :superseded = Collector.record(c.db, old, {:error, %{code: "UPSTREAM_TIMEOUT"}}, 2002, 2003)
+    assert {:ok, _, _} = Collector.record(c.db, account.(), {:error, %{code: "UPSTREAM_TIMEOUT"}}, 2100, 2101)
+    assert {200, %{"results" => [%{"sample" => nil}]}} = native.()
+    change.(group_a)
+    third = AllowanceBindings.revision(c.db, id)
+    refute third in [first, second]
+    refute old_frame["allowanceRevision"] == third
+    assert {:ok, _, _} = Collector.record(c.db, account.(), {:ok, sample.(40)}, 3000, 3001)
+    assert {200, %{"results" => [%{"sample" => current}]}} = native.()
+    assert current["allowanceRevision"] == third
+    assert hd(current["windows"])["usedPercent"] == 40
+    assert {200, %{"allowanceRevisions" => stable}} = read(c)
+    assert stable[id] == third
+    assert {:ok, _, _} = Collector.record(c.db, account.(), {:error, %{code: "UPSTREAM_TIMEOUT"}}, 3100, 3101)
+    assert {200, %{"results" => [%{"sample" => ^current}]}} = native.()
+  end
+
+  test "unbound legacy capacity remains ordinary-readable but is not native eligible", c do
+    alias Tightbeam.Capacity.Store
+    id = registration(c.db, "legacy-machine")
+    # A failed observation with retained historical values cannot provide a native reading.
+    DB.transaction(c.db, fn txn -> Store.record_in_txn(txn, id,
+      {:error, %{code: "UPSTREAM_TIMEOUT"}}, 1, 2) end)
+    assert {200, %{"allowanceRevisions" => %{}}} = read(c)
+    assert {200, %{"results" => [%{"sample" => nil}]}} = request(c, :get,
+      "/api/capacity?refresh=cache&verifiedAllowance=true", nil, "synthetic-auth")
   end
 
   defp registration(db, host, provider \\ "openai", harness \\ "codex") do

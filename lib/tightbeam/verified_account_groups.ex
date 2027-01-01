@@ -4,7 +4,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
   alias Tightbeam.DB.Txn
 
   def ensure_schema(db) do
-    DB.execute(db, """
+    :ok = DB.execute(db, """
     CREATE TABLE IF NOT EXISTS verified_provider_identities (
       provider TEXT NOT NULL, identityKey TEXT NOT NULL, groupId TEXT NOT NULL UNIQUE,
       PRIMARY KEY (provider, identityKey)
@@ -24,6 +24,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
       PRIMARY KEY (attestationId, accountId)
     );
     """)
+    Tightbeam.AllowanceBindings.ensure_schema(db)
   end
 
   def firehose_sources, do: [{:transaction, "accounts.verified_groups.changed"}]
@@ -34,6 +35,9 @@ defmodule Tightbeam.VerifiedAccountGroups do
     DB.transaction(db, fn txn ->
       before = project(txn)
       result = fun.(txn)
+
+      {groups, _} = membership(txn)
+      Tightbeam.AllowanceBindings.reconcile_in_txn(txn, groups)
 
       if project(txn) != before do
         now = System.system_time(:millisecond)
@@ -314,6 +318,7 @@ defmodule Tightbeam.VerifiedAccountGroups do
 
     %{
       "groups" => groups,
+      "allowanceRevisions" => Tightbeam.AllowanceBindings.revisions(txn, verified),
       "unverifiedRegistrationIds" => unresolved,
       "membershipComplete" => unresolved == []
     }

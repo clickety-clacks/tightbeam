@@ -26,7 +26,13 @@ defmodule Tightbeam.Capacity.Collector do
     case DB.transaction(db, fn txn ->
            current = ProviderAccounts.get(txn, account_id)
 
-           if same_login?(account, current) do
+           revision = Tightbeam.AllowanceBindings.revision(txn, account_id)
+           if same_login?(account, current) and account["allowanceRevision"] == revision do
+             outcome = case outcome do
+               {:ok, sample} when is_binary(revision) -> {:ok, Map.put(sample, :allowance_revision, revision)}
+               {:ok, sample} -> {:ok, Map.delete(sample, :allowance_revision)}
+               error -> error
+             end
              case Store.record_in_txn(txn, account_id, outcome, attempted_at, received_at) do
                {:ok, previous, next} ->
                  :ok = Selection.put_in_txn(txn, account_id, next)

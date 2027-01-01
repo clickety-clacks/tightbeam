@@ -3727,6 +3727,9 @@ defmodule Tightbeam.Wire.Router do
     end
   end
 
+  defp capacity_mode(:usage, %{"refresh" => ["cache"], "verifiedAllowance" => ["true"]} = query)
+       when map_size(query) == 2, do: {:ok, :verified_snapshot}
+
   defp capacity_mode(:usage, %{"refresh" => [value]} = query) when map_size(query) == 1 do
     case value do
       "background" -> {:ok, :background}
@@ -3757,7 +3760,7 @@ defmodule Tightbeam.Wire.Router do
           :usage ->
             result = service.usage(db(conn), capacity_server(conn), account, mode)
 
-            if mode != :snapshot and result.status == "error",
+            if mode not in [:snapshot, :verified_snapshot] and result.status == "error",
               do: {:error, result.error},
               else: {:ok, result}
 

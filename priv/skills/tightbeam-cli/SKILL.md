@@ -607,3 +607,11 @@ routing is optional/experimental. The normal probe does not request experimental
 capability; a complete same-current-login pair has not been established through
 that path. Do not combine partial observations or retained legacy keys to fill
 that gap. Use explicit operator verification for unresolved registrations.
+
+Verified membership also returns server-only `allowanceRevisions` by registration.
+The native capacity sample's `allowanceRevision` must match the current map entry
+before joining, even for already-emitted frames. Missing/mismatched revisions
+mean no native reading. The opt-in membership watcher uses the corresponding
+verified-allowance cache projection: changed bindings clear prior samples and
+history transactionally, and late old observations are rejected. Ordinary watch
+behavior is unchanged; no new provider allowance evidence is claimed.
