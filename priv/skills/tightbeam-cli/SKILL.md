@@ -531,6 +531,23 @@ count, the directory it ran in, its exit code or signal, and each output
 stream's byte count and SHA-256. It does not record the arguments or output
 themselves. Your echoed command line or a log you write is not a receipt.
 
+The receipt also holds two observations of the directory's git working tree,
+`before` (just before the command starts) and `after` (just after it exits).
+An observed one stores the repository root path, the origin remote URL without
+any user information (a label, not proof of which repository it is), the
+commit, digests of the index and of the staged and unstaged diffs, a digest of
+untracked files, and counts of ignored entries (an ignored directory counts
+once) and nested repositories. The receipt's top-level `repo` and `commit` are
+those of the `before` observation, and its `coverage` says what each category
+covers. An observation's `state` is `observed`, `no_working_tree` (git said the
+directory is not in a working tree) or `unavailable` with a reason (git failed,
+including outside any repository). The untracked digest is `unstable` when an
+entry vanished or changed kind while it was read and `unreadable` when one
+could not be read; either has no digest. An observation the gateway never
+received, such as `after` when the launch was lost, is null. The supervisor
+does not control the files between the two observations, so an unchanged pair
+does not prove exactly what the command read.
+
 ```sh
 tightbeam run --witness --key tests-1 -- mix test test/widget_test.exs
 tightbeam run --witness --receipt <executionId>
