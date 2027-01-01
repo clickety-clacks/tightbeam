@@ -580,6 +580,48 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     {notice, feed} = witnessed(feed, "satisfied")
     assert notice == approved["witness"]
 
+    # Source evaluators do not admit new declarations before their writers
+    # are connected. Rejected replacements must leave the existing review,
+    # report and scoped history intact, including its committed row version.
+    internal = [
+      %{
+        "kind" => "review.pull",
+        "mode" => "current",
+        "subject" => %{
+          "producerAssignment" => producer,
+          "target" => %{
+            "repo" => "github.com/example/widget",
+            "pull" => 7,
+            "event" => "example/head"
+          }
+        },
+        "want" => %{"verdict" => "reviewed-clean"}
+      },
+      %{
+        "kind" => "adapter.tool",
+        "mode" => "occurrence",
+        "subject" => %{"sessionKey" => worker, "turnSeq" => 1, "harnessToolCallId" => "check"},
+        "want" => %{"reportedStatus" => "completed"}
+      },
+      %{
+        "kind" => "command.receipt",
+        "mode" => "occurrence",
+        "subject" => %{"producerAssignment" => producer, "executionId" => "example-run"},
+        "want" => %{"exitCode" => 0}
+      }
+    ]
+
+    before_rejection = witnesses.([{"stepId", "ready"}])
+
+    for declaration <- internal do
+      entry = Map.merge(declaration, %{"v" => 1, "id" => "internal"})
+      replacement = %{"steps" => [Map.put(ready, "expects", [entry])]}
+      assert refused!(ctx, claimant, ["work-item-plan", item, "--plan", JSON.encode!(replacement)]) =~
+               "expects requires review.verdict, artifact.digest or decision.choice"
+      assert read.() == approved
+      assert witnesses.([{"stepId", "ready"}]) == before_rejection
+    end
+
     # A manual reference to the approval is kept for inspection, but a declared
     # step's confirmations read empty, so an older client cannot mistake them
     # for the review. A full replacement from that client, which omits expects
