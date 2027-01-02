@@ -486,6 +486,80 @@ defmodule Tightbeam.ToolCallsTest do
   # codex-acp 2.18.0 AcpToolCallRenderer (terminal_output_delta client, so a
   # command's end carries _meta.terminal_exit) and claude-agent-acp 0.120.1
   # sdk-to-acp (status from the SDK result's is_error, no exit code).
+  test "a turn's end records the tool calls it left open, once", ctx do
+    assert {:ok, %{seq: seq} = turn} =
+             Ledger.claim_next(ctx.db, ctx.session_key, "tool-coverage-owner")
+
+    assert seq == ctx.turn_seq
+
+    observe = fn call_id, update ->
+      ToolCalls.observe(
+        ctx.db,
+        ctx.session_key,
+        seq,
+        call_id,
+        ToolCalls.normalize_notification(update),
+        %{},
+        nil
+      )
+    end
+
+    coverage = fn ->
+      {:ok, [[value]]} = DB.query(ctx.db, "SELECT toolCoverage FROM turns WHERE seq=?1", [seq])
+      value && JSON.decode!(value)
+    end
+
+    assert {:ok, :ended} = observe.("call-done", %{"kind" => "read", "status" => "completed"})
+    assert {:ok, :started} = observe.("call-late", %{"kind" => "execute", "status" => "pending"})
+    assert {:ok, :ended} = observe.("call-late", %{"status" => "failed"})
+
+    assert {:ok, :started} =
+             observe.("call-open", %{"kind" => "execute", "status" => "in_progress"})
+
+    assert {:ok, :started} = observe.("call-b-open", %{"kind" => "read", "status" => "pending"})
+    assert coverage.() == nil
+
+    assert :ok = Ledger.finish(ctx.db, seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert coverage.() == %{"v" => 1, "openCalls" => ["call-b-open", "call-open"]}
+
+    # A call that ends after its turn still commits exact evidence; the
+    # snapshot of what was open at the end stays as written.
+    assert {:ok, :ended} = observe.("call-open", %{"status" => "completed"})
+
+    assert :already_terminal =
+             Ledger.finish(ctx.db, seq, "failed", nil, owner_lease: turn.owner_lease)
+
+    assert coverage.() == %{"v" => 1, "openCalls" => ["call-b-open", "call-open"]}
+  end
+
+  test "a turn still ends when its tool coverage cannot be written", ctx do
+    assert {:ok, %{seq: seq} = turn} =
+             Ledger.claim_next(ctx.db, ctx.session_key, "tool-coverage-owner")
+
+    assert {:ok, :started} =
+             ToolCalls.observe(
+               ctx.db,
+               ctx.session_key,
+               seq,
+               "call-open",
+               ToolCalls.normalize_notification(%{"kind" => "execute", "status" => "pending"}),
+               %{},
+               nil
+             )
+
+    :ok =
+      DB.execute(ctx.db, """
+      CREATE TEMP TRIGGER refuse_tool_coverage BEFORE UPDATE OF toolCoverage ON turns
+      BEGIN SELECT RAISE(ABORT, 'coverage refused'); END
+      """)
+
+    assert :ok = Ledger.finish(ctx.db, seq, "delivered", nil, owner_lease: turn.owner_lease)
+    :ok = DB.execute(ctx.db, "DROP TRIGGER temp.refuse_tool_coverage")
+
+    assert {:ok, [["delivered", nil]]} =
+             DB.query(ctx.db, "SELECT status, toolCoverage FROM turns WHERE seq=?1", [seq])
+  end
+
   test "the ended callback sees each committed tool.ended event inside its transaction", ctx do
     test_pid = self()
 
