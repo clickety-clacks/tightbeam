@@ -71,7 +71,7 @@ defmodule Tightbeam.AntigravityRecoveryRouteTest do
 
     assert {:uncheckable, reached} = RecoveryProbe.run_route(base, db, route, 5_000)
     refute {:uncheckable, reached} == @unresolved
-    assert reached =~ "Antigravity requires a verified runtime"
+    assert reached == "Antigravity cannot launch on this placement."
 
     assert RecoveryProbe.run_route(base, db, %{route | "accountVersion" => version + 1}, 5_000) ==
              @unresolved
