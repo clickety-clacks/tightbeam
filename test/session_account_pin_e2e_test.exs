@@ -480,7 +480,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     # the home Tightbeam resolves for the routed slot, the same resolution
     # Placement launches them with, and record that home as their login.
     engine_sup = :"session_account_pin_engine_sup_#{nonce}"
-    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: engine_sup}, id: engine_sup)
+
+    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: engine_sup},
+      id: engine_sup
+    )
+
     {:ok, engines} = start_supervised({Agent, fn -> %{} end})
     home_config = %{base_dir: base, db: db, provider_accounts_enabled: true}
     {:ok, target} = Tightbeam.Placement.account_target(home_config, @host)
@@ -669,7 +673,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
                tune_account(ctx, session, second)
 
       assert %{id: ^second, pinned: true} = listed_account(ctx, session)
-      assert %{id: ^second, pinned: true} = Gateway.session_status(session, ctx.db).display.account
+
+      assert %{id: ^second, pinned: true} =
+               Gateway.session_status(session, ctx.db).display.account
 
       on_second = send_message(ctx, session, "ON_SECOND")
       assert_receive {:turn_terminal, ^session, ^on_second}, 10_000
@@ -957,7 +963,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
     assert_delivered(ctx, one, second)
     assert_delivered(ctx, two, second)
-    %{"accountId" => ^second, "revision" => revision} = ProviderAccounts.serving(ctx.db, "codex", @host)
+
+    %{"accountId" => ^second, "revision" => revision} =
+      ProviderAccounts.serving(ctx.db, "codex", @host)
 
     File.write!(Path.join(ctx.quota_dir, "release"), "")
     assert_receive {:turn_terminal, ^late, ^slow}, 10_000
@@ -989,8 +997,13 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert prompts(ctx, "LIMITED") |> Enum.map(& &1["login"]) == ["codex-shared", "codex-shared"]
   end
 
-  for {harness, stated_ms} <- [{"claude", nil}, {"pi", 3 * 86_400_000}, {"antigravity", 1_672_000}] do
-    test "at the reset #{harness}'s provider stated, the held message runs on the account again", ctx do
+  for {harness, stated_ms} <- [
+        {"claude", nil},
+        {"pi", 3 * 86_400_000},
+        {"antigravity", 1_672_000}
+      ] do
+    test "at the reset #{harness}'s provider stated, the held message runs on the account again",
+         ctx do
       harness = unquote(harness)
       %{shared: shared, second: second} = ctx.accounts[harness]
       login = login_of(ctx, harness, shared)
@@ -1418,7 +1431,12 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         {:ok, :ok} =
           DB.transaction(
             ctx.db,
-            &Tightbeam.AccountSelection.clear_limit_in_txn(&1, limit["id"], System.system_time(:millisecond), "reset_passed")
+            &Tightbeam.AccountSelection.clear_limit_in_txn(
+              &1,
+              limit["id"],
+              System.system_time(:millisecond),
+              "reset_passed"
+            )
           )
 
         :ok = LaneManager.ensure_lane(ctx.lane_manager, "cx-pinned")
@@ -1428,7 +1446,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       assert redelivered != limited
       expected = if unquote(switching) == "off", do: shared, else: second
       assert turn(ctx.db, redelivered) == ["delivered", nil, expected]
-      assert List.last(prompted_by(ctx, "PINNED_LIMITED")) == if(unquote(switching) == "off", do: "codex-shared", else: "codex-second")
+
+      assert List.last(prompted_by(ctx, "PINNED_LIMITED")) ==
+               if(unquote(switching) == "off", do: "codex-shared", else: "codex-second")
     end
   end
 
@@ -1483,7 +1503,12 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         )
 
       assert_first_message(ctx, harness, key, second)
-      assert Enum.any?(calls(ctx, "session/load", login_of(ctx, harness, second)), &(&1["sessionId"] == gone))
+
+      assert Enum.any?(
+               calls(ctx, "session/load", login_of(ctx, harness, second)),
+               &(&1["sessionId"] == gone)
+             )
+
       assert_goes_on(ctx, harness, key, second)
     end
 
@@ -1522,7 +1547,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       File.write!(
         fault,
         JSON.encode!(%{
-          error: %{code: -32_603, message: "Internal error", data: %{details: "request timed out"}}
+          error: %{
+            code: -32_603,
+            message: "Internal error",
+            data: %{details: "request timed out"}
+          }
         })
       )
 
@@ -1780,8 +1809,16 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert_goes_on(ctx, "codex", key, ctx.accounts["codex"].shared)
 
     assert [
-             %{"method" => "session/close", "login" => "codex-shared on oldhost", "sessionId" => ^conversation},
-             %{"method" => "session/load", "login" => "codex-shared", "sessionId" => ^conversation}
+             %{
+               "method" => "session/close",
+               "login" => "codex-shared on oldhost",
+               "sessionId" => ^conversation
+             },
+             %{
+               "method" => "session/load",
+               "login" => "codex-shared",
+               "sessionId" => ^conversation
+             }
            ] = moves(ctx, before)
 
     File.write!(Path.join(ctx.store_dir, "background-ends"), "")
@@ -1887,8 +1924,10 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     cycle = due_cycle!(ctx, hold_id, second)
     checks = start_checks!(ctx, hold_id, cycle)
     assert Enum.map(checks, &elem(&1, 1)) == [route]
+
     {:ok, :ok} =
       ProviderAccounts.mark_signed_in(ctx.db, second, %{"identityReason" => "not_checked"})
+
     %{"rowVersion" => renewed_version} = ProviderAccounts.get(ctx.db, second)
     assert renewed_version > route["accountVersion"]
 
@@ -2036,14 +2075,17 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     _ = held
 
     model = @harnesses["pi"].model
+
     recovery_prompts =
       Enum.filter(prompts(ctx, ~s(Reply with exactly {"ok":true}.)), &(&1["login"] == login))
+
     assert recovery_prompts != []
 
     # The recovery conversation is its own and selects only the held model.
     refute Enum.any?(recovery_prompts, &(&1["sessionId"] in pointer_conversations(ctx, two)))
 
-    for call <- calls(ctx, "session/set_config_option", login), call["configId"] == "model",
+    for call <- calls(ctx, "session/set_config_option", login),
+        call["configId"] == "model",
         do: assert(call["value"] == model)
 
     assert_recovery_cleaned!(ctx)
@@ -2087,9 +2129,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert outcome in [:inconclusive, :failed]
     assert asked.() == before
     assert_recovery_cleaned!(ctx)
+
     finish_checks!(ctx, hold_id, cycle, [{unoffered_key, unoffered}], fn _ ->
       to_string(outcome)
     end)
+
     assert hold_open?(ctx)
 
     # While a close is pending on the fence, the recovery launch is refused.
@@ -2558,6 +2602,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     # Codex's subscription is the interactive staged sign-in (its device-code
     # login writes auth.json into the staged home), so no source is named.
     params = %{provider: "openai", kind: "subscription", machine: @host}
+
     call = %{
       origin: "user:synthetic-admin",
       principal: nil,
@@ -2607,25 +2652,32 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     {:ok, rows} =
       DB.query(
         ctx.db,
-        "SELECT eventId, outcome, routeJson, errorExcerpt FROM harness_health_recovery_checks " <>
+        "SELECT eventId, cycleId, outcome, routeJson, errorExcerpt " <>
+          "FROM harness_health_recovery_checks " <>
           "WHERE holdId=?1 AND harness='pi' AND outcome!='running' ORDER BY finishedAt, eventId",
         [hold_id]
       )
 
-    for [id, outcome, route, excerpt] <- rows,
-        do: %{id: id, outcome: outcome, route: JSON.decode!(route), excerpt: excerpt}
+    for [id, cycle, outcome, route, excerpt] <- rows do
+      %{id: id, cycle: cycle, outcome: outcome, route: JSON.decode!(route), excerpt: excerpt}
+    end
   end
 
   # Asks for a probe of `account` and runs due cycles with the real scheduler
-  # and Pi's recovery launch. The checks this request finished are on the held
-  # Pi model and the account's route, and one has the `expected` outcome; a
-  # failure prints those checks' routes and error excerpts.
+  # and Pi's recovery launch. The checks this request finished (new event ids)
+  # are on the held Pi model and the account's route, the engine received the
+  # recovery request on the account's login, and one check has the `expected`
+  # outcome; a failure prints those checks' cycles, routes and error excerpts.
   defp scheduled_pi_check!(ctx, hold_id, account, expected) do
     # A check already running (the reset's, or an earlier request's) finishes
     # first, so its outcome is not read as this one's.
     wait_until(fn -> not pi_check_running?(ctx, hold_id) end, 1_500)
     seen = MapSet.new(finished_pi_checks(ctx, hold_id), & &1.id)
     added = fn -> Enum.reject(finished_pi_checks(ctx, hold_id), &MapSet.member?(seen, &1.id)) end
+    login = login_of(ctx, "pi", account)
+    recovery = ~s(Reply with exactly {"ok":true}.)
+    asked = fn -> Enum.count(prompts(ctx, recovery), &(&1["login"] == login)) end
+    asked_before = asked.()
 
     now = System.system_time(:millisecond)
 
@@ -2641,6 +2693,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       assert check.route["accountId"] in [nil, account], inspect(checks)
     end
 
+    assert asked.() > asked_before, inspect(checks)
     assert expected in Enum.map(checks, & &1.outcome), inspect(checks)
   end
 
@@ -2777,7 +2830,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
                origin: "user:#{@user}",
                principal: {:user, @user},
                lane_manager: ctx.lane_manager,
-               params: %{assignment_id: assignment, action: action, idempotency_key: "repair-once"}
+               params: %{
+                 assignment_id: assignment,
+                 action: action,
+                 idempotency_key: "repair-once"
+               }
              })
 
     assert_receive {:turn_terminal, ^key, ^seq}, 10_000
@@ -2850,7 +2907,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   defp closes(ctx), do: Enum.filter(captured(ctx), &(&1["method"] == "session/close"))
 
   defp engine_key(ctx, harness, account_id) do
-    {:ok, [[slot]]} = DB.query(ctx.db, "SELECT slot FROM provider_accounts WHERE id=?1", [account_id])
+    {:ok, [[slot]]} =
+      DB.query(ctx.db, "SELECT slot FROM provider_accounts WHERE id=?1", [account_id])
+
     {@harnesses[harness].atom, slot, @host}
   end
 
@@ -2861,13 +2920,23 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     accounts = ctx.accounts[harness]
     use_account(ctx.db, harness, accounts.second)
     [key] = sessions!(ctx, from, 1)
-    start_conversation(ctx, key, ctx.accounts[from].shared, login_of(ctx, from, ctx.accounts[from].shared))
+
+    start_conversation(
+      ctx,
+      key,
+      ctx.accounts[from].shared,
+      login_of(ctx, from, ctx.accounts[from].shared)
+    )
 
     assert %{ok: true} =
              ctx.handlers["tune"].(%{
                origin: "user:#{@user}",
                session_key: key,
-               params: %{setting: "set_harness", harness: harness, model: @harnesses[harness].model}
+               params: %{
+                 setting: "set_harness",
+                 harness: harness,
+                 model: @harnesses[harness].model
+               }
              })
 
     assert Org.get(ctx.db, key).harness == harness
@@ -2912,7 +2981,10 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     first = send_message(ctx, key, "BEFORE_LIMIT #{key}")
     assert_receive {:turn_terminal, ^key, ^first}, 10_000
     assert turn(ctx.db, first) == ["delivered", nil, account]
-    assert [%{"sessionId" => conversation, "login" => ^login}] = prompts(ctx, "BEFORE_LIMIT #{key}")
+
+    assert [%{"sessionId" => conversation, "login" => ^login}] =
+             prompts(ctx, "BEFORE_LIMIT #{key}")
+
     conversation
   end
 
@@ -2950,7 +3022,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     %{shared: shared} = ctx.accounts[harness]
     assert_delivered(ctx, key, second)
 
-    assert prompted_by(ctx, text) == [login_of(ctx, harness, shared), login_of(ctx, harness, second)]
+    assert prompted_by(ctx, text) == [
+             login_of(ctx, harness, shared),
+             login_of(ctx, harness, second)
+           ]
+
     assert %{"sessionId" => ^conversation} = List.last(prompts(ctx, text))
 
     assert Enum.any?(
@@ -2994,7 +3070,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     due_wake_id = String.replace(wake_id, ":#{reset_at}:", ":#{due_at}:")
 
     {:ok, []} =
-      DB.query(ctx.db, "UPDATE wakes SET wakeId=?2,dueAt=?3 WHERE wakeId=?1", [wake_id, due_wake_id, due_at])
+      DB.query(ctx.db, "UPDATE wakes SET wakeId=?2,dueAt=?3 WHERE wakeId=?1", [
+        wake_id,
+        due_wake_id,
+        due_at
+      ])
 
     {:ok, []} = DB.query(ctx.db, "UPDATE account_limits SET resetAt=?2 WHERE id=?1", [id, due_at])
     assert {:ok, released} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: due_wake_id})
@@ -3083,7 +3163,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     do: home_of(ctx, harness, account_id)
 
   defp login_of(ctx, harness, account_id),
-    do: if(account_id == ctx.accounts[harness].shared, do: "#{harness}-shared", else: "#{harness}-second")
+    do:
+      if(account_id == ctx.accounts[harness].shared,
+        do: "#{harness}-shared",
+        else: "#{harness}-second"
+      )
 
   defp home_of(ctx, harness, account_id) do
     %{"slot" => slot} = ProviderAccounts.get(ctx.db, account_id)
