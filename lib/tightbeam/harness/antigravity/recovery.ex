@@ -127,12 +127,19 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
     end
   end
 
-  # A reply that reports the selection must report the held model.
+  # The selection counts only when the reply reads back the held model as the
+  # current one, as a session reads its model from the returned configOptions.
+  # A reply that reports no model, or another one, leaves the hold.
   defp confirm_model(result, model) do
     case model_option(result) do
-      %{"currentValue" => ^model} -> :ok
-      %{"currentValue" => other} -> {:uncheckable, "Antigravity selected #{other}, not #{model}"}
-      _ -> :ok
+      %{"currentValue" => ^model} ->
+        :ok
+
+      %{"currentValue" => other} when is_binary(other) ->
+        {:uncheckable, "Antigravity selected #{other}, not #{model}"}
+
+      _ ->
+        {:uncheckable, "Antigravity did not confirm #{model} as the selected model"}
     end
   end
 

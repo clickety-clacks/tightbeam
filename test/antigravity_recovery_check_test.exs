@@ -70,7 +70,26 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
         id: msg.id,
         result: { configOptions: [{ id: "model", currentValue: "gemini-default", options: [] }] }
       });
-    } else if (msg.method === "session/set_config_option" || msg.method === "session/close") {
+    } else if (msg.method === "session/set_config_option" && scenario === "no_readback") {
+      send({ id: msg.id, result: {} });
+    } else if (msg.method === "session/set_config_option") {
+      // ACP answers with the session's config options, the model now current.
+      send({
+        id: msg.id,
+        result: {
+          configOptions: [
+            {
+              id: "model",
+              currentValue: msg.params.value,
+              options: [
+                { value: "gemini-default", name: "Gemini Default" },
+                { value: "gemini-held", name: "Gemini Held" }
+              ]
+            }
+          ]
+        }
+      });
+    } else if (msg.method === "session/close") {
       send({ id: msg.id, result: {} });
     } else if (msg.method === "session/prompt") {
       const sid = msg.params.sessionId;
@@ -228,6 +247,13 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
     assert {{:uncheckable, reason}, requests} = check(ctx, "wrong_model")
     assert reason =~ "gemini-default"
     refute "session/prompt" in methods(requests)
+  end
+
+  test "a selection Antigravity does not read back cannot be checked", ctx do
+    assert {{:uncheckable, reason}, requests} = check(ctx, "no_readback")
+    assert reason =~ "gemini-held"
+    refute "session/prompt" in methods(requests)
+    assert List.last(methods(requests)) == "session/close"
   end
 
   test "a signed-out login fails the check before any request", ctx do
