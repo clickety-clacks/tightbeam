@@ -441,7 +441,12 @@ defmodule Tightbeam.Acp.ConnTest do
             Conn.request(
               conn,
               "session/prompt",
-              %{sessionId: "resident", prompt: [], permissionFixtures: [], completionDelayMs: 1_000},
+              %{
+                sessionId: "resident",
+                prompt: [],
+                permissionFixtures: [],
+                completionDelayMs: 1_000
+              },
               owner: self(),
               prompt_deadline: :infinity,
               permission_workspace: root
@@ -464,6 +469,7 @@ defmodule Tightbeam.Acp.ConnTest do
       else
         assert {:error, ^cause} = Task.await(prompt)
       end
+
       send(owner, :stop)
 
       assert {:ok, result} =

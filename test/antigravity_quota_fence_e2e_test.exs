@@ -540,6 +540,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     {seq, assignment} = dispatch_review(ctx, "TRIGGER_ORDINARY_CANCEL_WITH_WORK")
 
     assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+
     assert {:ok, [["failed_unknown"]]} =
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
 
@@ -549,25 +550,38 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     assert_recovery_and_no_replay(ctx, seq, assignment, "TRIGGER_ORDINARY_CANCEL_WITH_WORK")
   end
 
-  test "refused permission followed by an empty end_turn fails, while a useful reply survives", ctx do
+  test "refused permission followed by an empty end_turn fails, while a useful reply survives",
+       ctx do
     {seq, assignment} = dispatch_review(ctx, "TRIGGER_PERMISSION_REFUSED")
     assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+
     assert {:ok, [["failed_unknown", error]]} =
              DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [seq])
+
     assert error =~ "permission_refused"
     assert_recovery_and_no_replay(ctx, seq, assignment, "TRIGGER_PERMISSION_REFUSED")
+
     assert Enum.any?(captured_prompts(ctx.capture_path), fn entry ->
              entry["permissionOutcome"] == %{"outcome" => "cancelled"}
            end)
 
     seq =
-      enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-2", "TRIGGER_PERMISSION_REFUSED_WITH_REPLY")
+      enqueue_and_dispatch(
+        ctx.db,
+        ctx.lane_manager,
+        "agy-2",
+        "TRIGGER_PERMISSION_REFUSED_WITH_REPLY"
+      )
 
     assert_receive {:turn_terminal, "agy-2", ^seq}, 10_000
+
     assert {:ok, [["delivered"]]} =
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
-    assert Enum.any?(Projection.list_after(ctx.db, "agy-2", nil, 50),
-             &(&1.content == "The command was refused. Here is the source review."))
+
+    assert Enum.any?(
+             Projection.list_after(ctx.db, "agy-2", nil, 50),
+             &(&1.content == "The command was refused. Here is the source review.")
+           )
   end
 
   test "quota warning chunk fails the turn, fences Antigravity until reset, and normal prose mentioning quota delivers without fencing",
@@ -864,6 +878,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     # A successful later turn must neither erase custody nor release a replay.
     control = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "COMPLETED_CONTROL")
     assert_receive {:turn_terminal, "agy-1", ^control}, 10_000
+
     assert {:ok, [["delivered"]]} =
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [control])
 
@@ -888,6 +903,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
              )
 
     assert {:ok, [["agy-2", ^assignment, ^recovery]]} = notice.()
+
     assert Enum.count(captured_prompts(ctx.capture_path), fn entry ->
              String.contains?(entry["prompt"] || "", prompt)
            end) == 1

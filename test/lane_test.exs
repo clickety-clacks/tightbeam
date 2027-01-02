@@ -3343,36 +3343,57 @@ defmodule Tightbeam.LaneTest do
     seq = enqueue!(ctx.db, "k1", "partial cancelled reply")
 
     runner = fn _turn ->
-      {:error, %{
-        reason: {:interrupted_outcome_unknown, :antigravity_prompt_cancelled},
-        terminal: "failed_unknown",
-        record_required: true,
-        terminal_publish: fn terminal -> send(parent, {:partial_terminal, terminal}) end,
-        record_in_txn: fn txn ->
-          attempt = Agent.get_and_update(attempts, fn count -> {count + 1, count + 1} end)
-          {:appended, _} = Projection.append_in_txn(txn, %{
-            session_key: "k1", role: "assistant", sender: "tightbeam", content: "Useful partial reply."
-          })
-          if attempt == 1, do: raise("first partial reply transaction fails")
-          fn -> send(parent, :partial_committed) end
-        end
-      }}
+      {:error,
+       %{
+         reason: {:interrupted_outcome_unknown, :antigravity_prompt_cancelled},
+         terminal: "failed_unknown",
+         record_required: true,
+         terminal_publish: fn terminal -> send(parent, {:partial_terminal, terminal}) end,
+         record_in_txn: fn txn ->
+           attempt = Agent.get_and_update(attempts, fn count -> {count + 1, count + 1} end)
+
+           {:appended, _} =
+             Projection.append_in_txn(txn, %{
+               session_key: "k1",
+               role: "assistant",
+               sender: "tightbeam",
+               content: "Useful partial reply."
+             })
+
+           if attempt == 1, do: raise("first partial reply transaction fails")
+           fn -> send(parent, :partial_committed) end
+         end
+       }}
     end
 
-    {:ok, _mgr} = LaneManager.start_link(
-      db: ctx.db, lane_sup: ctx.lane_sup, task_sup: ctx.task_sup, runner: runner,
-      interval: 60_000, name: :lane_required_partial_reply_mgr)
+    {:ok, _mgr} =
+      LaneManager.start_link(
+        db: ctx.db,
+        lane_sup: ctx.lane_sup,
+        task_sup: ctx.task_sup,
+        runner: runner,
+        interval: 60_000,
+        name: :lane_required_partial_reply_mgr
+      )
 
     assert_receive :partial_committed
     assert_receive {:partial_terminal, "failed_unknown"}
     assert Agent.get(attempts, & &1) == 2
+
     assert {:ok, [["failed_unknown"]]} =
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
-    assert Enum.count(Projection.list_after(ctx.db, "k1", nil, 50),
-             &(&1.content == "Useful partial reply.")) == 1
-    assert {:ok, [[1]]} = DB.query(ctx.db,
-      "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='terminal_committed'",
-      [seq])
+
+    assert Enum.count(
+             Projection.list_after(ctx.db, "k1", nil, 50),
+             &(&1.content == "Useful partial reply.")
+           ) == 1
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='terminal_committed'",
+               [seq]
+             )
   end
 
   test "finalize preparation failures remain eligible for abandoned-owner recovery", ctx do

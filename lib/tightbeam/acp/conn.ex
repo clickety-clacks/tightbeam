@@ -581,7 +581,8 @@ defmodule Tightbeam.Acp.Conn do
   end
 
   defp route(%{"id" => id, "method" => method}, %{callback_policy: policy} = state)
-       when is_binary(method) and policy in [:antigravity, :antigravity_managed, :refuse_unhandled] do
+       when is_binary(method) and
+              policy in [:antigravity, :antigravity_managed, :refuse_unhandled] do
     reply =
       case method do
         "session/request_permission" -> %{result: %{outcome: %{outcome: "cancelled"}}}
