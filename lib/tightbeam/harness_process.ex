@@ -276,7 +276,7 @@ defmodule Tightbeam.HarnessProcess do
                WHERE (adapterKey=?1 OR (adapterKey=?2 AND ?3=1) OR (?4=1 AND adapterKey=?5))
                  AND (?4=0 OR EXISTS (
                    SELECT 1 FROM harness_park_fence_owners owner
-                   WHERE owner.adapterKey=harness_park_fences.adapterKey
+                   WHERE owner.adapterKey=harness_park_fences.adapterKey AND owner.closePending=1
                  ) OR EXISTS (
                    SELECT 1 FROM harness_processes process
                    WHERE process.adapterKey=harness_park_fences.adapterKey
