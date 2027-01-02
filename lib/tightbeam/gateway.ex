@@ -8481,7 +8481,17 @@ defmodule Tightbeam.Gateway do
 
     {:ok, kind} = Harness.onboarding_kind(nil, result[:credential_kind])
 
-    if not managed_shared_login?(config, db, provider, machine, to_string(kind)) do
+    if managed_shared_login?(config, db, provider, machine, to_string(kind)) do
+      account =
+        Tightbeam.ProviderAccounts.for_slot(
+          db,
+          machine,
+          Tightbeam.Credentials.account_harness(provider),
+          "shared"
+        )
+
+      Tightbeam.HarnessHealth.RecoverySchedule.sign_in_renewed(db, account)
+    else
       recheck_legacy_rate_limit(db, provider, machine)
     end
 

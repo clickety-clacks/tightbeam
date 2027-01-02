@@ -203,7 +203,9 @@ resolve after every exact bound route succeeds at the current login and serving
 versions. This does not select a new serving account or release an aggregate
 account-route park. Ordinary and mixed holds retain their existing witness rules.
 
-A credential-change or verified credential-renewal notification validates that
+Successful managed shared-login re-onboarding uses the existing sign-in renewal
+notification after the login commit. A credential-change or verified
+credential-renewal notification validates that
 the same account ID, slot, harness and host remain eligible and signed in. If its
 version changed, a renewed structured recovery route records the current version.
 The model remains unchanged. This version refresh is not proof of recovery: a
