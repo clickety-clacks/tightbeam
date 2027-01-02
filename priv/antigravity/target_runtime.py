@@ -325,7 +325,7 @@ def recovery_prompt(config, request):
     try:
         return bounded_run(
             [request["binary"], "-p", request["prompt"], "--model", request["model"],
-             "--output-format", "json", "--disable-telemetry"],
+             "--output-format", "stream-json", "--disable-telemetry"],
             request,
             workspace,
         )

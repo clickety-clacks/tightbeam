@@ -1,11 +1,14 @@
 defmodule Tightbeam.AntigravityRecoveryCheckTest do
-  # How Antigravity's recovery check reads one `agy -p --output-format json`
-  # run: exit status, the printed result object and stderr. The quota notice is
-  # the provider's recorded individual-quota text, which Antigravity can print
-  # as an ordinary reply. The result keys (`status`, `response`,
-  # `finished_reason`, `denied_actions`) and the exit 3 `AGY_ERROR` line follow
-  # the pinned 1.5.22 binary's release notes and result field names; the
-  # packaged journey runs the pinned binary itself.
+  # How Antigravity's recovery check reads one `agy -p --model <held>
+  # --output-format stream-json` run: exit status, the NDJSON events and
+  # stderr. The event shapes are the vendor's documented headless output
+  # (https://antigravity.google/docs/cli/headless/#streaming-json): an `init`
+  # event whose `init.model` is the model given with `--model`, `step_update`
+  # events, and a closing `result` event with `status`, `response` and, on
+  # failure, `error`. An unknown model ends with an `ERROR` result, exit 1 and
+  # no fallback. The quota notice is the provider's recorded individual-quota
+  # text, which Antigravity can send as an ordinary reply. These are not
+  # recordings of the pinned binary; the packaged journey runs that binary.
   use ExUnit.Case, async: true
 
   alias Tightbeam.Harness.Antigravity.Recovery
@@ -13,82 +16,113 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
   @model "gemini-held"
   @quota_notice "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s."
 
-  defp result(fields), do: JSON.encode!(Map.merge(%{"status" => "SUCCESS"}, fields))
+  defp init(fields \\ %{"model" => @model}) do
+    JSON.encode!(%{
+      "event" => "init",
+      "conversation_id" => "c1",
+      "init" =>
+        Map.merge(
+          %{"cwd" => "/tmp/w", "tools" => ["view_file"], "permission_mode" => "request-review"},
+          fields
+        )
+    })
+  end
 
-  test "the requested answer from a run that ended normally is room" do
-    assert Recovery.outcome(0, result(%{"response" => ~s({"ok":true})}), "", @model) ==
+  defp step(fields) do
+    JSON.encode!(%{
+      "event" => "step_update",
+      "step_update" =>
+        Map.merge(%{"conversation_id" => "c1", "step_index" => 1, "state" => "DONE"}, fields)
+    })
+  end
+
+  defp result(fields) do
+    JSON.encode!(%{
+      "event" => "result",
+      "result" => Map.merge(%{"conversation_id" => "c1", "status" => "SUCCESS"}, fields)
+    })
+  end
+
+  defp run(lines), do: Enum.join(lines, "\n") <> "\n"
+
+  defp answer(response \\ ~s({"ok":true})) do
+    [
+      init(),
+      step(%{"step_type" => "agent_response", "text_delta" => response}),
+      result(%{"response" => response})
+    ]
+  end
+
+  test "the requested answer from the held model is room" do
+    assert Recovery.outcome(0, run(answer()), "", @model) == {:succeeded, nil}
+
+    assert Recovery.outcome(0, run(answer("```json\n{\"ok\": true}\n```\n")), "", @model) ==
              {:succeeded, nil}
-
-    fenced = result(%{"response" => "```json\n{\"ok\": true}\n```", "model" => @model})
-    assert Recovery.outcome(0, fenced, "", @model) == {:succeeded, nil}
   end
 
   test "a quota notice fails the check wherever it appears" do
-    assert {:failed, excerpt} =
-             Recovery.outcome(0, result(%{"response" => @quota_notice}), "", @model)
-
+    assert {:failed, excerpt} = Recovery.outcome(0, run(answer(@quota_notice)), "", @model)
     assert excerpt =~ "Individual quota reached"
 
     assert {:failed, _} =
-             Recovery.outcome(
-               0,
-               result(%{"response" => ~s({"ok":true}\n\n) <> @quota_notice}),
-               "",
-               @model
-             )
+             Recovery.outcome(0, run(answer(~s({"ok":true}\n\n) <> @quota_notice)), "", @model)
 
-    agy_error =
-      ~s(AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","code":429,"retryable":false,"message":"#{@quota_notice}"})
+    agy_error = ~s(AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","code":429,"retryable":false})
 
-    assert {:failed, ^agy_error} =
-             Recovery.outcome(3, result(%{"status" => "ERROR"}), agy_error <> "\n", @model)
+    failed = [init(), result(%{"status" => "ERROR", "error" => @quota_notice})]
+    assert {:failed, ^agy_error} = Recovery.outcome(3, run(failed), agy_error <> "\n", @model)
   end
 
   test "another model or agent failure fails the check" do
     agy_error = ~s(AGY_ERROR: {"status":"UNAVAILABLE","code":503,"retryable":true})
+    failed = [init(), result(%{"status" => "ERROR", "error" => "model unavailable"})]
 
-    assert {:failed, ^agy_error} =
-             Recovery.outcome(3, result(%{"status" => "ERROR"}), agy_error, @model)
+    assert {:failed, ^agy_error} = Recovery.outcome(3, run(failed), agy_error, @model)
   end
 
-  test "a model agy does not know, or a different model, cannot be checked" do
-    assert {:uncheckable, _} =
-             Recovery.outcome(1, "", ~s(error: unknown model "gemini-held": not offered), @model)
+  test "an unknown model, or another model in use, cannot be checked" do
+    refused =
+      result(%{
+        "conversation_id" => "",
+        "status" => "ERROR",
+        "error" =>
+          "model gemini-held is not recognized as a known model or custom model in settings"
+      })
 
-    assert {:uncheckable, "Antigravity answered with gemini-default, not gemini-held"} =
-             Recovery.outcome(
-               0,
-               result(%{"response" => ~s({"ok":true}), "model" => "gemini-default"}),
-               "",
-               @model
-             )
+    assert {:uncheckable, _} = Recovery.outcome(1, run([refused]), "", @model)
+
+    other = [init(%{"model" => "gemini-default"}) | tl(answer())]
+
+    assert Recovery.outcome(0, run(other), "", @model) ==
+             {:uncheckable, "Antigravity ran gemini-default, not gemini-held"}
+  end
+
+  test "missing or ambiguous model evidence leaves the fence" do
+    [_init | rest] = answer()
+
+    for lines <- [rest, [init(%{}) | rest], [init(), init() | rest]] do
+      assert {:inconclusive, _} = Recovery.outcome(0, run(lines), "", @model)
+    end
   end
 
   test "anything short of the requested answer leaves the fence" do
-    for output <- [
-          result(%{"response" => "I cannot do that right now."}),
-          result(%{"response" => ~s({"ok":true}), "finished_reason" => "error"}),
-          result(%{
-            "response" => ~s({"ok":true}),
-            "denied_actions" => [%{"tool_name" => "shell"}]
-          }),
-          result(%{"status" => "ERROR", "response" => ~s({"ok":true})}),
-          result(%{"result" => ~s({"ok":true})}),
-          ~s({"ok":true}),
-          ""
+    tool = step(%{"step_type" => "tool", "tool_name" => "run_command"})
+
+    for lines <- [
+          answer("I cannot do that right now."),
+          [init(), tool, result(%{"response" => ~s({"ok":true})})],
+          [init(), result(%{"status" => "CANCELED", "response" => ~s({"ok":true})})],
+          [init(), result(%{"response" => ~s({"ok":true}), "finished_reason" => "error"})],
+          [init()],
+          answer() ++ [result(%{"response" => ~s({"ok":true})})],
+          []
         ] do
-      assert {:inconclusive, _} = Recovery.outcome(0, output, "", @model), output
+      assert {:inconclusive, _} = Recovery.outcome(0, run(lines), "", @model)
     end
 
-    assert {:inconclusive, _} =
-             Recovery.outcome(
-               0,
-               result(%{"response" => ~s({"ok":true})}),
-               "AGY_ERROR: {}",
-               @model
-             )
+    assert {:inconclusive, _} = Recovery.outcome(0, run(answer()), "AGY_ERROR: {}", @model)
 
     assert {:inconclusive, "agy exited with status 1: " <> _} =
-             Recovery.outcome(1, "", "error: not signed in", @model)
+             Recovery.outcome(1, "", "error: authentication required", @model)
   end
 end
