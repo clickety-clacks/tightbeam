@@ -1700,6 +1700,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     ctx = %{ctx | client: client, sandbox: sandbox, gateway: sandbox.gateway}
     assert read_item.(ctx) == recovered
+
     assert {200, %{"item" => ^call}} =
              SimClient.get(ctx.client, path <> "/tool-calls/e2e-open-call")
 
