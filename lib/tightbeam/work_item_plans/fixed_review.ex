@@ -1,7 +1,7 @@
 defmodule Tightbeam.WorkItemPlans.FixedReview do
   @moduledoc false
 
-  alias Tightbeam.Assignments
+  alias Tightbeam.{Assignments, SentinelEvidence}
   alias Tightbeam.DB.Txn
 
   @opposite %{"reviewed-clean" => "changes-requested", "verified" => "verification-failed"}
@@ -10,29 +10,46 @@ defmodule Tightbeam.WorkItemPlans.FixedReview do
         %{
           "id" => id,
           "v" => 1,
-          "kind" => "review.verdict",
+          "kind" => kind,
           "mode" => "current",
-          "subject" =>
-            %{
-              "producerAssignment" => producer,
-              "target" => %{"commits" => [_ | _] = commits} = target
-            } = subject,
+          "subject" => %{"producerAssignment" => producer, "target" => target} = subject,
           "want" => %{"verdict" => verdict} = want
         } = entry
       )
-      when map_size(entry) == 6 and map_size(subject) == 2 and map_size(target) == 1 and
+      when map_size(entry) == 6 and map_size(subject) == 2 and
              map_size(want) == 1 and is_binary(id) and is_binary(producer) and
              is_map_key(@opposite, verdict) do
     with true <- String.trim(id) != "" and String.trim(producer) != "",
-         {:ok, refs} <- Assignments.canonical_commit_refs(commits),
-         true <- Enum.all?(refs, &(map_size(&1) == 2 and String.trim(&1["repo"]) != "")) do
-      {:ok, put_in(entry, ["subject", "target", "commits"], refs)}
+         {:ok, normalized} <- normalize_target(kind, target) do
+      {:ok, put_in(entry, ["subject", "target"], normalized)}
     else
       _ -> :error
     end
   end
 
   def normalize_entry(_), do: :error
+
+  defp normalize_target("review.verdict", %{"commits" => [_ | _] = commits} = target)
+       when map_size(target) == 1 do
+    with {:ok, refs} <- Assignments.canonical_commit_refs(commits),
+         true <- Enum.all?(refs, &(map_size(&1) == 2 and String.trim(&1["repo"]) != "")) do
+      {:ok, %{"commits" => refs}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp normalize_target("review.pull", %{"event" => event} = target) when is_binary(event) do
+    with [bundle, watcher, name] <- String.split(event, "/", parts: 3),
+         true <- Enum.all?([bundle, watcher, name], &(String.trim(&1) != "")),
+         true <- SentinelEvidence.pull?(Map.delete(target, "event")) do
+      {:ok, target}
+    else
+      _ -> :error
+    end
+  end
+
+  defp normalize_target(_, _), do: :error
 
   # Called with a normalized entry and the step's server-owned claimActors.
   # Return :unrelated_producer when the declaration has no producer on this

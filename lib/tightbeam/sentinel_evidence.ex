@@ -193,7 +193,12 @@ defmodule Tightbeam.SentinelEvidence do
   """
   @spec current(Txn.t() | DB.server(), %{event: String.t(), scope: String.t()}) ::
           {:ok, map(), map()} | {:unknown, String.t(), map() | nil} | :awaiting
-  def current(source, %{event: event, scope: scope}) do
+  def current(source, selection), do: elem(current_with_sample(source, selection), 0)
+
+  # Keep the ordered sample for history even when the reading failed.
+  # Only the answer determines whether it can supply a current value.
+  @doc false
+  def current_with_sample(source, %{event: event, scope: scope}) do
     params = [event, scope]
 
     # Each question reads the whole selection, so no window of recent samples
@@ -210,6 +215,10 @@ defmodule Tightbeam.SentinelEvidence do
         params
       )
 
+    {answer(source, params, newest), newest}
+  end
+
+  defp answer(source, params, newest) do
     cond do
       is_nil(newest) ->
         :awaiting

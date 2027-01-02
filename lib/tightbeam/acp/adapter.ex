@@ -611,7 +611,13 @@ defmodule Tightbeam.Acp.Adapter do
         db = Keyword.get(opts, :db, DB)
         expected = Antigravity.satellite_command(config)
 
-        case HarnessProcess.verify_satellite_launch(db, opts, "antigravity", expected, destination) do
+        case HarnessProcess.verify_satellite_launch(
+               db,
+               opts,
+               "antigravity",
+               expected,
+               destination
+             ) do
           {:ok, command} -> {command, []}
           {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
         end
@@ -2078,12 +2084,27 @@ defmodule Tightbeam.Acp.Adapter do
         {:ok, response} ->
           stop_reason = response["stopReason"] || "unknown"
           reply = %{stop_reason: stop_reason, text: text, messages: messages}
-          prompt_meta = Map.put(reply, :non_text_work?, state.prompts[sid][:non_text_work] == true)
+
+          prompt_meta =
+            Map.put(reply, :non_text_work?, state.prompts[sid][:non_text_work] == true)
 
           error =
-            if stop_reason == "cancelled" and Tightbeam.Application.draining?(),
-              do: {:error, {:interrupted_outcome_unknown, :shutdown_cancelled}},
-              else: prompt_result_error(state.harness, prompt_meta)
+            cond do
+              stop_reason == "cancelled" and Tightbeam.Application.draining?() ->
+                if state.harness == :antigravity,
+                  do: incomplete_prompt(:shutdown_cancelled, reply),
+                  else: {:error, {:interrupted_outcome_unknown, :shutdown_cancelled}}
+
+              state.harness == :antigravity and stop_reason == "cancelled" ->
+                incomplete_prompt(:antigravity_prompt_cancelled, reply)
+
+              state.harness == :antigravity and response[:permission_refused] == true and
+                  String.trim(text) == "" ->
+                incomplete_prompt(:antigravity_permission_refused, reply)
+
+              true ->
+                prompt_result_error(state.harness, prompt_meta)
+            end
 
           case error do
             {:error, reason} ->
@@ -2110,6 +2131,19 @@ defmodule Tightbeam.Acp.Adapter do
     }
 
     next_prompt(state, sid)
+  end
+
+  # Cancellation confirms the prompt stopped, not that its earlier effects were
+  # undone. Keep useful replies for the terminal transaction without declaring
+  # the promised work complete or replaying it.
+  defp incomplete_prompt(cause, reply) do
+    reason = {:interrupted_outcome_unknown, cause}
+
+    if String.trim(reply.text) == "" do
+      {:error, reason}
+    else
+      {:error, {:prompt_incomplete, reason, reply}}
+    end
   end
 
   defp prompt_result_error(harness, reply) do
@@ -2797,11 +2831,12 @@ defmodule Tightbeam.Acp.Adapter do
         # ACP can emit one update per output chunk or progress message. Once
         # the row exists, keep nonterminal updates in adapter memory so only
         # first sight and terminal updates take the database writer.
-        pending = %{
-          fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
-          context_usage_before: context_usage_before
-        }
-        |> put_pending_output(output)
+        pending =
+          %{
+            fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
+            context_usage_before: context_usage_before
+          }
+          |> put_pending_output(output)
 
         pending =
           if compaction_from,
@@ -2822,7 +2857,10 @@ defmodule Tightbeam.Acp.Adapter do
              ) do
           {:ok, :started} ->
             pending =
-              put_pending_output(%{fields: %{}, context_usage_before: context_usage_before}, output)
+              put_pending_output(
+                %{fields: %{}, context_usage_before: context_usage_before},
+                output
+              )
 
             pending =
               if compaction_from,
@@ -2832,11 +2870,12 @@ defmodule Tightbeam.Acp.Adapter do
             put_in(state.pending_tool_calls[key], pending)
 
           {:ok, :buffered} ->
-            pending = %{
-              fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
-              context_usage_before: context_usage_before
-            }
-            |> put_pending_output(output)
+            pending =
+              %{
+                fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
+                context_usage_before: context_usage_before
+              }
+              |> put_pending_output(output)
 
             pending =
               if compaction_from,

@@ -1615,9 +1615,13 @@ defmodule Tightbeam.Gateway do
       {"sentinel-demand", []} => fn call ->
         prefixes = call.params[:kind_prefixes] || []
 
-        if is_list(prefixes) and Enum.all?(prefixes, &(is_binary(&1) and &1 != "")),
-          do: SentinelSubscriptions.demand(db, prefixes),
-          else: %{code: "invalid", message: "--kind-prefix requires nonempty strings"}
+        if is_list(prefixes) and Enum.all?(prefixes, &(is_binary(&1) and &1 != "")) do
+          SentinelSubscriptions.demand(db, prefixes, call, fn ->
+            Sentinels.learned_events(config.base_dir)
+          end)
+        else
+          %{code: "invalid", message: "--kind-prefix requires nonempty strings"}
+        end
       end,
       {"sentinel-events", []} => fn _call ->
         %{events: Sentinels.learned_events(config.base_dir)}
@@ -4845,7 +4849,10 @@ defmodule Tightbeam.Gateway do
           end
         else
           {:error, failure} ->
-            {failed_stage, reason, active_session} = turn_failure_context(failure, session)
+            {failed_stage, reason, active_session, partial_reply} =
+              turn_failure_context(failure, session)
+
+            attention_tier = elected_attention(db, turn.seq)
 
             # A FAILED TURN FAILS. It does not freeze the session behind a
             # ruling. Adjudication — episodes, holds, an escalation ladder, a
@@ -4921,6 +4928,16 @@ defmodule Tightbeam.Gateway do
             # fault and a prompt-dispatch fault all read identically after the
             # fact.
             record_in_txn = fn txn ->
+              if partial_reply do
+                append_assistant_messages_in_txn(
+                  txn,
+                  turn,
+                  echo,
+                  partial_reply,
+                  attention_tier
+                )
+              end
+
               detail =
                 try do
                   JSON.encode!(
@@ -4993,6 +5010,7 @@ defmodule Tightbeam.Gateway do
                  ),
                terminal_publish: failure_publish,
                record_in_txn: record_in_txn,
+               record_required: not is_nil(partial_reply),
                prewrite_evidence: prewrite_evidence
              }}
         end
@@ -5060,11 +5078,17 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  defp turn_failure_context(
+         {:prompt, {:prompt_incomplete, reason, reply}, session},
+         _fallback
+       ),
+       do: {:prompt, reason, session, reply}
+
   defp turn_failure_context({failed_stage, reason, session}, _fallback),
-    do: {failed_stage, reason, session}
+    do: {failed_stage, reason, session, nil}
 
   defp turn_failure_context({failed_stage, reason}, fallback),
-    do: {failed_stage, reason, fallback}
+    do: {failed_stage, reason, fallback, nil}
 
   @doc false
   def adapter_key(%{harness: harness} = session, slot \\ "shared") do
