@@ -12,13 +12,18 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
   # The pinned runtime helper runs agy on the launch's host with the launch's
   # environment and verified settings (strict tool permission), no input, and
   # the check's own deadline. `agy --help` must first list the options the
-  # request uses, as the Claude and Codex checks read their help first.
+  # request uses, as the Claude and Codex checks read their help first. The
+  # pinned agy's help comes from Go's standard flag package (its `Usage of %s:`
+  # and `  -%s` formats are in the binary), which writes help to stderr and
+  # lists each option with one dash (`-model`) while accepting one or two. The
+  # scan reads both streams and compares option names however they are dashed.
 
   alias Tightbeam.{ErrorDiagnostic, Sandbox}
   alias Tightbeam.Harness.Antigravity
 
   @prompt ~s(Reply with exactly {"ok":true}.)
-  @required_options ["-p", "--model", "--output-format"]
+  @required_options ["p", "model", "output-format"]
+  @option ~r/(?<![A-Za-z0-9_-])--?([A-Za-z0-9][A-Za-z0-9-]*)/
   # agy's refusals of a model it does not know. It fails rather than running
   # another model.
   @model_refused ~r/\b(?:unknown model|invalid model|no model named|unknown model id|unrecognized model string|not recognized as a known model)\b/i
@@ -65,8 +70,8 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
 
   defp options(target, config, deadline) do
     case run(target, config, "recovery_help", %{}, deadline) do
-      {:ok, %{"exit" => 0, "output" => help}} when is_binary(help) ->
-        if options_present?(help),
+      {:ok, %{"exit" => 0, "output" => output} = help} when is_binary(output) ->
+        if options_present?(output <> "\n" <> Map.get(help, "error", "")),
           do: :ok,
           else: {:uncheckable, "required harness options are unavailable"}
 
@@ -80,7 +85,8 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
 
   defp options_present?(help) do
     listed =
-      Regex.scan(~r/(?<![A-Za-z0-9_-])--?[A-Za-z0-9][A-Za-z0-9-]*/, help)
+      @option
+      |> Regex.scan(help, capture: :all_but_first)
       |> List.flatten()
       |> MapSet.new()
 
