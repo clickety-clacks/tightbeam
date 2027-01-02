@@ -1646,8 +1646,10 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert JSON.decode!(snapshot) == %{"v" => 1, "openCalls" => ["e2e-open"]}
 
     path = "/api/sessions/#{URI.encode(session, &URI.char_unreserved?/1)}"
+
     assert {200, %{"item" => call}} =
              SimClient.get(ctx.client, path <> "/tool-calls/e2e-open-call")
+
     assert call["status"] == "in_progress"
     assert call["endedAt"] == nil
     assert call["activity"] == nil
