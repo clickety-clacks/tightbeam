@@ -107,8 +107,10 @@ defmodule Tightbeam.E2E.Antigravity do
   Every start of agy is recorded: its home in `path <> ".launches"`
   (`launch_home/2`), the checksums of the sign-in and settings it starts with
   in `path <> ".profile.<pid>"` (`launch_profile/2`) and its arguments in
-  `path <> ".argv.<pid>"` (`runs/1`). A start as a session engine also has its
-  ACP traffic in `path <> ".acp.<pid>.in"` and `".out"` (`acp_messages/1`).
+  `path <> ".argv.<pid>"` (`runs/1`). A headless (`-p`) run also has its exit
+  status, standard output and standard error kept (`runs/1`). A start as a
+  session engine also has its ACP traffic in `path <> ".acp.<pid>.in"` and
+  `".out"` (`acp_messages/1`).
   """
   def recording!(path) do
     release = release!()
@@ -130,6 +132,15 @@ defmodule Tightbeam.E2E.Antigravity do
         '#{tee}' -a '#{path}.acp.'"$$"'.in' | '#{agy}' "$@" | '#{tee}' -a '#{path}.acp.'"$$"'.out'
         exit 0
         ;;
+      *" -p "*)
+        # A headless run: keep what it printed and how it exited.
+        '#{agy}' "$@" > '#{path}.stdout.'"$$" 2> '#{path}.stderr.'"$$"
+        status=$?
+        echo "$status" > '#{path}.exit.'"$$"
+        cat '#{path}.stdout.'"$$"
+        cat '#{path}.stderr.'"$$" >&2
+        exit "$status"
+        ;;
     esac
     exec '#{agy}' "$@"
     """)
@@ -144,10 +155,26 @@ defmodule Tightbeam.E2E.Antigravity do
   def runs(path) do
     prefix = Path.basename(path) <> ".argv."
     dir = Path.dirname(path)
+    read = fn kind, pid -> File.read(Path.join(dir, "#{Path.basename(path)}.#{kind}.#{pid}")) end
 
     for file <- Enum.sort(File.ls!(dir)), String.starts_with?(file, prefix) do
+      pid = String.replace_prefix(file, prefix, "")
       args = dir |> Path.join(file) |> File.read!() |> String.split("\n") |> Enum.drop(-1)
-      %{pid: String.replace_prefix(file, prefix, ""), args: args}
+
+      headless =
+        case read.("exit", pid) do
+          {:ok, status} ->
+            %{
+              exit: status |> String.trim() |> String.to_integer(),
+              stdout: elem(read.("stdout", pid), 1),
+              stderr: elem(read.("stderr", pid), 1)
+            }
+
+          {:error, _} ->
+            nil
+        end
+
+      %{pid: pid, args: args, headless: headless}
     end
   end
 
