@@ -514,6 +514,13 @@ defmodule Tightbeam.Harness.Antigravity do
   @impl true
   def fetch_catalog(state), do: Tightbeam.Harness.Antigravity.Catalog.fetch(state)
 
+  # One small request to the held model with the held login. Antigravity
+  # answers an exhausted quota with an ordinary reply carrying its quota
+  # notice, so that reply fails the check.
+  @impl true
+  def recovery_check(target, home, model, timeout_ms),
+    do: Tightbeam.Harness.Antigravity.Recovery.check(target, home, model, timeout_ms)
+
   @impl true
   def conformance_vectors do
     disabled =
