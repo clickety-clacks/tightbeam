@@ -364,9 +364,12 @@ paths = [
 # approval withdrawn by another reviewer of the same build, `run --witness`
 # command receipts with their working-tree observations, and a named person's
 # exact choice on a published operator question carried by a fixture people
-# relay (e2e/work_item_trace_test.exs).
+# relay, plus interrupted-turn recovery refreshing the linked item without
+# inferring a terminal tool result (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/job_trace.ex",
+  "lib/tightbeam/ledger.ex",
+  "lib/tightbeam/firehose/publisher.ex",
   "lib/tightbeam/escalation.ex",
   "lib/tightbeam/artifacts.ex",
   "lib/tightbeam/artifact_content.ex",
