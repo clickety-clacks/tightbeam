@@ -455,73 +455,105 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
 
   def cycle_routes_in_txn(
         txn,
-        %{"routesComplete" => true, "routes" => [primary | _]} = hold,
+        %{"routesComplete" => true, "routes" => [_ | _]} = hold,
         cycle_id
       ) do
-    # Explicit producer routes stay on the account that actually failed.
-    # Ordinary turn holds retain the established account-selection recovery.
-    account_bound? = Enum.any?(hold["routes"], &is_binary(&1["accountId"]))
+    {bound, ordinary} = Enum.split_with(hold["routes"], &is_binary(&1["accountId"]))
+    bound = Enum.map(bound, &bound_cycle_route_in_txn(txn, &1))
 
-    if not account_bound? and Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) do
-      route_parked? = route_parked?(txn, hold)
-      switching? = Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"])
+    expanded =
+      if ordinary != [] and Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) do
+        primary = hd(ordinary)
+        route_parked? = route_parked?(txn, hold)
+        switching? = Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"])
 
-      retry_all? =
-        switching? and RecoverySchedule.operator_requested_in_txn?(txn, hold["id"], cycle_id)
+        retry_all? =
+          switching? and RecoverySchedule.operator_requested_in_txn?(txn, hold["id"], cycle_id)
 
-      Txn.q(
-        txn,
-        """
-        SELECT account.id,account.slot,account.rowVersion,COALESCE(serving.revision,0)
-        FROM provider_accounts account
-        LEFT JOIN account_recovery_due due ON due.accountId=account.id
-        LEFT JOIN account_serving serving
-          ON serving.harness=account.harness AND serving.host=account.host
-        WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
-          AND account.loginState='signed_in'
-          AND (?5=1 OR account.slot='shared')
-          AND (account.kind='subscription' OR (
-            account.kind='api_key' AND account.slot='shared' AND due.accountId IS NOT NULL
-          ))
-          AND (?5=0 OR ?3=1 OR due.accountId IS NOT NULL OR (
-            (?4=1 OR account.id=serving.accountId) AND NOT EXISTS (
-              SELECT 1 FROM account_recovery_due requested
-              JOIN provider_accounts candidate ON candidate.id=requested.accountId
-              WHERE candidate.harness=?1 AND candidate.host=?2 AND candidate.enabled=1
-                AND candidate.loginState='signed_in'
-                AND (?5=1 OR candidate.slot='shared')
-                AND (candidate.kind='subscription' OR (
-                  candidate.kind='api_key' AND candidate.slot='shared'
-                ))
-            )
-          ))
-        ORDER BY account.signedInAt,account.id
-        """,
-        [
-          hold["harness"],
-          hold["host"],
-          if(retry_all?, do: 1, else: 0),
-          if(switching?, do: 1, else: 0),
-          if(route_parked?, do: 1, else: 0)
-        ]
-      )
-      |> Enum.map(fn [id, slot, version, revision] ->
-        %{
-          "harness" => hold["harness"],
-          "host" => hold["host"],
-          "model" => primary["model"],
-          "sharedAccount" => slot,
-          "accountId" => id,
-          "accountVersion" => version,
-          "servingRevision" => revision
-        }
-      end)
-    else
-      hold["routes"]
-    end
+        Txn.q(
+          txn,
+          """
+          SELECT account.id,account.slot,account.rowVersion,COALESCE(serving.revision,0)
+          FROM provider_accounts account
+          LEFT JOIN account_recovery_due due ON due.accountId=account.id
+          LEFT JOIN account_serving serving
+            ON serving.harness=account.harness AND serving.host=account.host
+          WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
+            AND account.loginState='signed_in'
+            AND (?5=1 OR account.slot='shared')
+            AND (account.kind='subscription' OR (
+              account.kind='api_key' AND account.slot='shared' AND due.accountId IS NOT NULL
+            ))
+            AND (?5=0 OR ?3=1 OR due.accountId IS NOT NULL OR (
+              (?4=1 OR account.id=serving.accountId) AND NOT EXISTS (
+                SELECT 1 FROM account_recovery_due requested
+                JOIN provider_accounts candidate ON candidate.id=requested.accountId
+                WHERE candidate.harness=?1 AND candidate.host=?2 AND candidate.enabled=1
+                  AND candidate.loginState='signed_in'
+                  AND (?5=1 OR candidate.slot='shared')
+                  AND (candidate.kind='subscription' OR (
+                    candidate.kind='api_key' AND candidate.slot='shared'
+                  ))
+              )
+            ))
+          ORDER BY account.signedInAt,account.id
+          """,
+          [
+            hold["harness"],
+            hold["host"],
+            if(retry_all?, do: 1, else: 0),
+            if(switching?, do: 1, else: 0),
+            if(route_parked?, do: 1, else: 0)
+          ]
+        )
+        |> Enum.map(fn [id, slot, version, revision] ->
+          %{
+            "harness" => hold["harness"],
+            "host" => hold["host"],
+            "model" => primary["model"],
+            "sharedAccount" => slot,
+            "accountId" => id,
+            "accountVersion" => version,
+            "servingRevision" => revision
+          }
+        end)
+      else
+        ordinary
+      end
+
+    Enum.uniq(bound ++ expanded)
   end
 
   def cycle_routes_in_txn(_txn, _hold, _cycle_id), do: []
+
+  # Refresh the serving generation at probe time without changing the failed
+  # account, slot, login version or model. The result path rechecks this same
+  # generation before clearing the due row or accepting a positive witness.
+  defp bound_cycle_route_in_txn(txn, route) do
+    case Txn.q(
+           txn,
+           """
+           SELECT COALESCE(serving.revision,0)
+           FROM provider_accounts account
+           LEFT JOIN account_serving serving
+             ON serving.harness=account.harness AND serving.host=account.host
+           WHERE account.id=?1 AND account.harness=?2 AND account.host=?3
+             AND account.slot=?4 AND account.rowVersion=?5
+             AND account.enabled=1 AND account.loginState='signed_in'
+             AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
+           """,
+           [
+             route["accountId"],
+             route["harness"],
+             route["host"],
+             route["sharedAccount"],
+             route["accountVersion"]
+           ]
+         ) do
+      [[revision]] -> Map.put(route, "servingRevision", revision)
+      [] -> route
+    end
+  end
 
   @doc false
   def wait_for_reset_in_txn?(txn, account_id) do

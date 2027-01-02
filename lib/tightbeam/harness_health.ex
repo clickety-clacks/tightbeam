@@ -1778,7 +1778,8 @@ defmodule Tightbeam.HarnessHealth do
       Map.merge(route, %{
         "accountId" => input.account_id,
         "sharedAccount" => input[:account_slot],
-        "accountVersion" => input[:account_version]
+        "accountVersion" => input[:account_version],
+        "servingRevision" => input[:serving_revision]
       })
     else
       route

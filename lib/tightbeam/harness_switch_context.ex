@@ -1668,7 +1668,7 @@ defmodule Tightbeam.HarnessSwitchContext do
       case DB.query(
              db,
              """
-             SELECT account.id,account.slot,account.loginState,account.enabled,account.rowVersion
+             SELECT account.id,account.slot,account.loginState,account.enabled,account.rowVersion,serving.revision
              FROM account_serving serving
              LEFT JOIN provider_accounts account ON account.id=COALESCE(
                (SELECT pin.accountId FROM session_account_pins pin
@@ -1682,8 +1682,14 @@ defmodule Tightbeam.HarnessSwitchContext do
              [harness.wire_name(), session.host, Map.get(session, :session_key)]
            ) do
         {:ok, []} -> {:ok, nil}
-        {:ok, [[id, slot, "signed_in", 1, version]]} ->
-          {:ok, %{account_id: id, account_slot: slot, account_version: version}}
+        {:ok, [[id, slot, "signed_in", 1, version, revision]]} ->
+          {:ok,
+           %{
+             account_id: id,
+             account_slot: slot,
+             account_version: version,
+             serving_revision: revision
+           }}
         _ -> {:error, :credential_unavailable}
       end
     else
@@ -1793,6 +1799,7 @@ defmodule Tightbeam.HarnessSwitchContext do
       account_id: Map.get(route, :account_id),
       account_slot: Map.get(route, :account_slot),
       account_version: Map.get(route, :account_version),
+      serving_revision: Map.get(route, :serving_revision),
       reason: reason,
       observed_at: System.system_time(:millisecond)
     })
