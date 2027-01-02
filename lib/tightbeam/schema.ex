@@ -3414,6 +3414,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.ConditionFacts.ensure_landing_indexes(db)
     :ok = ensure_lifecycle_runtime_indexes(db)
     :ok = ensure_idle_cleanup_runtime_indexes(db)
+    :ok = ensure_workspace_cleanup_artifact_indexes(db)
     :ok = ensure_rest_collection_indexes(db)
     :ok = ensure_decision_request_collection_indexes(db)
     :ok = ensure_rest_wake_collection_indexes(db)
@@ -5230,6 +5231,44 @@ defmodule Tightbeam.Schema do
   # Idle cleanup examines per-session activity inside each sweep transaction.
   # These paths make each activity source a keyed lookup instead of a table scan;
   # the assignment work-item path also bounds the cleanup custody check.
+  # Additive indexes only: existing artifact rows and historical schema stay intact.
+  defp ensure_workspace_cleanup_artifact_indexes(db) do
+    indexes = [
+      {"artifacts_cleanup_workspace",
+       "CREATE INDEX IF NOT EXISTS artifacts_cleanup_workspace " <>
+         "ON artifacts(originWorkspace) WHERE state='in-workspace'"},
+      {"artifacts_cleanup_path",
+       "CREATE INDEX IF NOT EXISTS artifacts_cleanup_path " <>
+         "ON artifacts(originPath) WHERE state='in-workspace'"},
+      {"artifacts_cleanup_legacy_suffix",
+       """
+       CREATE INDEX IF NOT EXISTS artifacts_cleanup_legacy_suffix ON artifacts((
+         CAST(CASE WHEN instr(originPath, char(0)) > 0
+           OR instr(substr(originPath, instr(originPath, ':/') + 1), ':/') > 0
+           THEN '' ELSE substr(originPath, instr(originPath, ':/') + 1) END AS BLOB)
+       )) WHERE state='in-workspace' AND instr(originPath, ':/') > 0
+       """}
+    ]
+
+    case DB.migration_transaction(db, :workspace_cleanup_artifact_indexes, [], [], fn txn ->
+           Enum.each(indexes, fn {name, sql} ->
+             started = System.monotonic_time(:millisecond)
+             Logger.info("database migration workspace-cleanup index #{name}: begin")
+             :ok = Txn.exec(txn, sql)
+             elapsed = System.monotonic_time(:millisecond) - started
+
+             Logger.info(
+               "database migration workspace-cleanup index #{name}: finished elapsed_ms=#{elapsed}"
+             )
+           end)
+
+           :ok
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> raise error
+    end
+  end
+
   defp ensure_idle_cleanup_runtime_indexes(db) do
     indexes = [
       {"supervision_entitlements_due",
