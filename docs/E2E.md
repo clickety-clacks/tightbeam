@@ -806,3 +806,19 @@ idempotent evidence dispatch, verdict/completion, and the owner's remaining
 open request and repair handoff for a remaining regression or an old browser
 asset. These supplied measurements test the recording workflow; they do not
 measure a deployed product or establish recovery on a deployment.
+
+## Antigravity terminal recovery companion
+
+`test/antigravity_quota_fence_e2e_test.exs` extends the gateway journey for
+cancelled turns and empty replies after permission refusal. A scripted ACP
+peer drives the real adapter and gateway settlement path. The assertions cover
+`failed_unknown`, visible failure markers, useful partial output, one actionable
+notice to the assignment dispatcher, retained custody, and no replay even after
+a later completed turn. A refused command with a useful completed reply remains
+a delivered control; the permission callback must still report cancellation.
+
+This companion checks Tightbeam's side of the ACP boundary. It does not establish
+real provider permission behavior or reproduce an incident on a live host. Run
+it with `scripts/verify_mix.sh test/antigravity_quota_fence_e2e_test.exs` inside the
+approved disposable runner with the suite's release CLI prerequisites. It
+complements the packaged restart-recovery journey in `e2e/account_restart_test.exs`.
