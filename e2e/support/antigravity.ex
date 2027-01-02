@@ -104,10 +104,11 @@ defmodule Tightbeam.E2E.Antigravity do
   what Tightbeam and agy say to each other, and returns the gateway environment
   that pins it, as `stand_in_sign_in!/2` does. Nothing is stood in.
 
-  Each start of agy as a session engine is recorded in `path <> ".launches"`
+  Every start of agy is recorded: its home in `path <> ".launches"`
   (`launch_home/2`), the checksums of the sign-in and settings it starts with
-  in `path <> ".profile.<pid>"` (`launch_profile/2`), and its ACP traffic in
-  `path <> ".acp.<pid>.in"` and `".out"` (`acp_messages/1`).
+  in `path <> ".profile.<pid>"` (`launch_profile/2`) and its arguments in
+  `path <> ".argv.<pid>"` (`runs/1`). A start as a session engine also has its
+  ACP traffic in `path <> ".acp.<pid>.in"` and `".out"` (`acp_messages/1`).
   """
   def recording!(path) do
     release = release!()
@@ -118,13 +119,14 @@ defmodule Tightbeam.E2E.Antigravity do
 
     File.write!(path, """
     #!/bin/sh
+    echo "$$ $HOME" >> '#{path}.launches'
+    for file in antigravity-oauth-token settings.json; do
+      sum=$('#{cksum}' 2>/dev/null < "$HOME/.gemini/antigravity-cli/$file") || sum=
+      echo "$file $sum" >> '#{path}.profile.'"$$"
+    done
+    printf '%s\\n' "$@" > '#{path}.argv.'"$$"
     case " $* " in
       " acp "*)
-        echo "$$ $HOME" >> '#{path}.launches'
-        for file in antigravity-oauth-token settings.json; do
-          sum=$('#{cksum}' 2>/dev/null < "$HOME/.gemini/antigravity-cli/$file") || sum=
-          echo "$file $sum" >> '#{path}.profile.'"$$"
-        done
         '#{tee}' -a '#{path}.acp.'"$$"'.in' | '#{agy}' "$@" | '#{tee}' -a '#{path}.acp.'"$$"'.out'
         exit 0
         ;;
@@ -134,6 +136,19 @@ defmodule Tightbeam.E2E.Antigravity do
 
     File.chmod!(path, 0o700)
     pin_env(path, release)
+  end
+
+  @doc """
+  Every start of the `recording!/1` agy at `path`, as `%{pid:, args:}`.
+  """
+  def runs(path) do
+    prefix = Path.basename(path) <> ".argv."
+    dir = Path.dirname(path)
+
+    for file <- Enum.sort(File.ls!(dir)), String.starts_with?(file, prefix) do
+      args = dir |> Path.join(file) |> File.read!() |> String.split("\n") |> Enum.drop(-1)
+      %{pid: String.replace_prefix(file, prefix, ""), args: args}
+    end
   end
 
   @doc """

@@ -472,6 +472,15 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
     agy = Path.expand(Path.join([ctx.sandbox.dir, "agy-recorded", "agy"]))
     pinned = Antigravity.recording!(agy)
+    package = E2E.config().package
+    release = Antigravity.pinned()
+
+    # What this journey tested: the exact package and the pinned agy release.
+    IO.puts(
+      "e2e antigravity recovery: package #{package.source} (#{package.kind} #{package.ref}, " <>
+        "commit #{package.commit}, version #{package.version}, sha256 #{package.sha256}); " <>
+        "agy #{release["version"]} #{release["platform"]} sha256 #{release["sha256"]}"
+    )
     native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-recovery-home"))
     profile = Path.join([native, ".gemini", "antigravity-cli"])
 
@@ -557,6 +566,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       Scripted.script!(ctx.sandbox.scripted, %{"rules" => [], "default" => %{"text" => answer}})
       checked = length(checks(ctx, hold, outcome))
       launched = check_launches(agy)
+      asked = length(Scripted.requests(ctx.sandbox.scripted))
       cli!(ctx, ["harness-health-retry", hold])
 
       assert await(fn -> length(checks(ctx, hold, outcome)) > checked end),
@@ -564,6 +574,13 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
                File.read!(ctx.gateway.log_path)
 
       assert_selected_and_asked!(agy, launched, current, model, login, profile_sums)
+
+      # The turns are held, so every Gemini request since the retry is a check's,
+      # and the provider saw each on the held model.
+      assert [_ | _] = requested = gemini_models(ctx, asked)
+      assert Enum.all?(requested, &(&1 == model)),
+             "a check asked another model: #{inspect(requested)}"
+
       # The check's conversation stayed in its private home.
       assert conversation_store(login) == store_before
 
@@ -602,6 +619,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     })
 
     launched = check_launches(agy)
+    asked = length(Scripted.requests(ctx.sandbox.scripted))
     cli!(ctx, ["harness-health-retry", hold])
 
     assert await(fn -> not held?(ctx, machine) end),
@@ -611,6 +629,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert System.system_time(:millisecond) < reset_at
     assert [_ | _] = checks(ctx, hold, "succeeded")
     assert_selected_and_asked!(agy, launched, current, model, login, profile_sums)
+    assert model in gemini_models(ctx, asked, "recovery-check"), "no check reached #{model}"
 
     assert usage_holds(ctx, machine) == []
     refute Enum.any?(reset_wake_states(ctx, session), &(&1 == "fired"))
@@ -746,6 +765,15 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
         {:error, reason} -> {folder, reason}
       end
     end
+  end
+
+  # The models of the Gemini requests the scripted provider logged after the
+  # first `skip`, optionally only those its rule `rule` answered.
+  defp gemini_models(ctx, skip, rule \\ nil) do
+    for request <- ctx.sandbox.scripted |> Scripted.requests() |> Enum.drop(skip),
+        request["api"] == "gemini",
+        is_nil(rule) or request["rule"] == rule,
+        do: request["model"]
   end
 
   defp usage_holds(ctx, machine) do
