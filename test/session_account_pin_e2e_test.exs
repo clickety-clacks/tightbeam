@@ -2171,9 +2171,16 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       harness_switch_context: Application.fetch_env!(:tightbeam, :harness_switch_context),
       provider_accounts_enabled: true,
       harness_switch_credential_status: fn _, _ -> :onboarded end,
+      # Only the Codex compactor makes the synthetic quota claim; any later
+      # configured compactor the plan fails over to just fails, claiming nothing.
       harness_switch_compactor_call: fn compactor, _input, _instructions ->
         send(owner, {:compactor_called, compactor.model, Map.get(compactor, :account_id)})
-        {:error, {:prompt_failed, %{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}}}
+
+        if compactor.model == "gpt-6-luna" do
+          {:error, {:prompt_failed, %{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}}}
+        else
+          {:error, :synthetic_compactor_unavailable}
+        end
       end
     }
 
@@ -2204,8 +2211,17 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
     assert_received {:compactor_called, "gpt-6-luna", ^account}
     assert result.outcome == "fallback"
-    assert [%{harness: "codex", health: %{incident_id: hold_id}}] =
+    # The Codex refusal opens the incident. The plan then fails over to the
+    # other configured compactors; none of them is Codex or opens an incident.
+    assert [%{harness: "codex", model: "gpt-6-luna", health: %{incident_id: hold_id}} | rest] =
              result.compaction_evidence.attempts
+
+    for attempt <- rest do
+      assert attempt.health == nil
+      refute attempt.harness == "codex"
+    end
+
+    assert [%{id: ^hold_id}] = HarnessHealth.active(ctx.db)
 
     %{"slot" => slot, "rowVersion" => version} = ProviderAccounts.get(ctx.db, account)
 
@@ -2476,6 +2492,27 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     """)
 
     File.chmod!(adapter, 0o755)
+
+    # Launch preflight patches the installed pi-acp bundle, so install the
+    # published 0.0.36 dist/index.js already patched, as a real host has it.
+    bundle = Path.join([ctx.base, "adapters", "node_modules", "pi-acp", "dist", "index.js"])
+    File.mkdir_p!(Path.dirname(bundle))
+    File.write!(bundle, Tightbeam.Harness.Pi.patch_adapter_source(published_pi_acp_bundle()))
+  end
+
+  # pi-acp@0.0.36 dist/index.js exactly as published, from the Pi harness fixture.
+  defp published_pi_acp_bundle do
+    bundle =
+      Path.expand("fixtures/pi_acp/pi-acp-0.0.36-dist-index.js.gz.b64", __DIR__)
+      |> File.read!()
+      |> String.replace(~r/\s+/u, "")
+      |> Base.decode64!()
+      |> :zlib.gunzip()
+
+    assert Base.encode16(:crypto.hash(:sha256, bundle), case: :lower) ==
+             "676fae42140b6e5a420e76a359f46156a9d9431c993570dbdbd7efbddbd2927c"
+
+    bundle
   end
 
   defp hold_open?(ctx), do: HarnessHealth.active(ctx.db) != []
