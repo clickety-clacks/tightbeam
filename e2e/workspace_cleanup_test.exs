@@ -87,10 +87,10 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
       {"art_e2e_z_relative", "relative-kept", "relative-kept", artifact_host, held_workspace},
       {"art_e2e_a_absolute", "absolute-kept", Path.join(held_workspace, "absolute-kept"),
        artifact_host, held_workspace},
-      {"art_e2e_m_legacy", "legacy-kept", artifact_host <> ":" <> Path.join(held_workspace, "legacy-kept"),
-       nil, nil},
-      {"art_e2e_b_duplicate", "absolute-kept", Path.join(held_workspace, "absolute-kept"),
-       nil, nil}
+      {"art_e2e_m_legacy", "legacy-kept",
+       artifact_host <> ":" <> Path.join(held_workspace, "legacy-kept"), nil, nil},
+      {"art_e2e_b_duplicate", "absolute-kept", Path.join(held_workspace, "absolute-kept"), nil,
+       nil}
     ]
 
     for name <- protected |> Enum.map(&elem(&1, 1)) |> Enum.uniq(),
@@ -150,13 +150,11 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
           INSERT INTO artifacts(artifactId,kind,title,createdBySession,workItemId,originPath,state,createdAt,updatedAt,originWorkspace)
           VALUES(#{q(artifact_id)},'report','Evidence',#{q(held)},'wi_e2e_cleanup',#{q(report)},'in-workspace',1,1,#{q(held_workspace)});
           INSERT INTO artifact_version_floors(artifactId,rowVersion) VALUES(#{q(artifact_id)},2);
-          #{Enum.map_join(protected, "\n", fn {id, _name, origin, host, workspace} ->
-            """
+          #{Enum.map_join(protected, "\n", fn {id, _name, origin, host, workspace} -> """
             INSERT INTO artifacts(artifactId,kind,title,createdBySession,workItemId,originPath,originHost,originWorkspace,state,createdAt,updatedAt)
             VALUES(#{q(id)},'data','Protected repository',#{q(held)},'wi_e2e_cleanup',#{q(origin)},#{nullable_q(host)},#{nullable_q(workspace)},'in-workspace',1,1);
             INSERT INTO artifact_version_floors(artifactId,rowVersion) VALUES(#{q(id)},2);
-            """
-          end)}
+            """ end)}
           UPDATE sessions SET state='retired' WHERE sessionKey IN (#{q(legacy_done)},#{q(legacy_bug)},#{q(legacy_held)},#{q(interrupted)},#{q(partial)});
           UPDATE retired_workspace_cleanup SET completed=0, attempts=1, nextAt=1,
             archivePath=#{q(interrupted_archive)}, reason='cleanup_runner_failed',
@@ -279,17 +277,20 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
 
     # Preview uses the same protection lookup, without moving files or custody.
     before_audit = cleanup_audit(ctx, held)
+
     {:ok, preview} =
       cli(ctx, ["retire", "--session", held, "--dry-run", "--as-user", user])
 
     [scan] = preview["would_retire"]
     assert scan["scan"] == "ok", inspect(scan)
     assert Enum.any?(scan["losses"], &(&1["path"] == "main"))
+
     for {id, name, _origin, _host, _workspace} <- protected do
       refute Enum.any?(scan["losses"], &(&1["path"] == name)), inspect(scan)
       assert artifact_home(ctx, id) == {"in-workspace", nil}
       assert File.read!(Path.join([held_workspace, name, "work.txt"])) == "unpushed\n"
     end
+
     assert cleanup_audit(ctx, held) == before_audit
 
     {:ok, _} = cli(ctx, ["retire", "--session", held, "--as-user", user])
@@ -376,7 +377,9 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     File.mkdir_p!(linked_artifact_workspace)
     artifact_repo = unpushed_repo!(linked_artifact_workspace, "kept")
     git!(ctx.sandbox.tmp, ["init", "-q", "--bare", "remote-kept.git"])
+
     git!(artifact_repo, ["remote", "add", "origin", Path.join(ctx.sandbox.tmp, "remote-kept.git")])
+
     git!(artifact_repo, ["push", "-q", "origin", "main"])
     artifact_outside = Path.join(ctx.sandbox.tmp, "outside-kept")
     git!(artifact_repo, ["worktree", "add", "-q", "--detach", artifact_outside])
@@ -440,6 +443,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
       assert File.read!(Path.join([archive, name, "work.txt"])) == "unpushed\n"
       refute Map.has_key?(losses, name)
     end
+
     assert Enum.any?(cleanup_audit(ctx, held), fn row ->
              row["kind"] == "retired_workspace_cleanup_incomplete" and
                JSON.decode!(row["detail"])["held_archive"] == true
@@ -470,6 +474,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
       assert artifact_home(ctx, id) == {"archived", Path.join(archive, name)}
       assert File.read!(Path.join([archive, name, "work.txt"])) == "unpushed\n"
     end
+
     assert Enum.any?(cleanup_audit(ctx, held), fn row ->
              row["kind"] == "retired_workspace_cleanup_completed" and
                JSON.decode!(row["detail"])["blockers"] == []
@@ -548,6 +553,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
 
   defp assert_expected_hold(status) do
     assert status["blockers"] != [], inspect(status)
+
     assert Enum.all?(status["blockers"], &(&1["reason"] == "uncaptured_work")),
            inspect(status)
   end
