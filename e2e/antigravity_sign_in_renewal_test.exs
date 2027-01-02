@@ -453,9 +453,9 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   # in for, by the scripted model server, so this is synthetic verification and
   # not a live canary. The agent holds a Gemini model the pinned agy lists in
   # this sandbox but does not make current in a new conversation. Each check is
-  # one headless `agy -p --model <held> --output-format json` run; the recorded
-  # run and the scripted provider's log show that the request went to the held
-  # model and what agy printed. Each check runs from a private home of its own,
+  # one headless `agy -p --model <held> --output-format stream-json` run. Its
+  # start event's `init.model` must name the held model, and the scripted
+  # provider's log must show the request went to it; what agy printed is kept. Each check runs from a private home of its own,
   # removed afterwards, and leaves the login's conversation store as it was.
   # The held model need not be the Neon model of the incident; the exact Neon
   # route is covered from source in test/antigravity_quota_fence_e2e_test.exs.
@@ -721,7 +721,8 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   end
 
   # Every check run since `before` was one headless request for the held
-  # `model` in agy's JSON output, run from a private home of its own (not the
+  # `model` in agy's streaming JSON output, whose one start event names `model`
+  # as the model in use, run from a private home of its own (not the
   # held login's) that started with a copy of the login's sign-in and settings
   # (`profile_sums`) and is gone afterwards, after agy listed its options from
   # that home. What agy printed matches the check's `outcome`; it is printed as
@@ -754,25 +755,30 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
                "--model",
                model,
                "--output-format",
-               "json",
+               "stream-json",
                "--disable-telemetry"
              ]
 
       %{exit: status, stdout: stdout, stderr: stderr} = run.headless
-      result = headless_result(stdout)
+      events = headless_events(stdout)
+      inits = for %{"event" => "init", "init" => %{} = init} <- events, do: init
+      results = for %{"event" => "result", "result" => %{} = result} <- events, do: result
+      result = List.last(results)
 
       IO.puts(
         "e2e antigravity recovery check (#{outcome}): agy exit #{status}, " <>
-          "result #{inspect(result)}, stderr #{inspect(String.slice(stderr, 0, 400))}"
+          "init #{inspect(inits)}, result #{inspect(result)}, " <>
+          "stderr #{inspect(String.slice(stderr, 0, 400))}"
       )
 
-      if is_map(result) and Map.has_key?(result, "model"),
-        do: assert(result["model"] == model, "agy answered with another model")
+      # The same run that answered reported the held model in use.
+      assert [%{"model" => ^model}] = inits
 
       case outcome do
         "succeeded" ->
           assert status == 0
-          assert %{"status" => "SUCCESS", "response" => response} = result
+          assert [%{"status" => "SUCCESS", "response" => response}] = results
+          refute Enum.any?(events, &match?(%{"step_update" => %{"step_type" => "tool"}}, &1))
           assert JSON.decode(String.trim(response)) == {:ok, %{"ok" => true}}
 
         "failed" ->
@@ -787,23 +793,16 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     end
   end
 
-  # The result object agy printed: the whole output, else its last JSON line.
-  defp headless_result(stdout) do
-    case JSON.decode(String.trim(stdout)) do
-      {:ok, %{} = result} ->
-        result
-
-      _ ->
-        stdout
-        |> String.split("\n")
-        |> Enum.reverse()
-        |> Enum.find_value(fn line ->
-          case JSON.decode(String.trim(line)) do
-            {:ok, %{} = result} -> result
-            _ -> nil
-          end
-        end)
-    end
+  # The JSON events agy printed, one per line.
+  defp headless_events(stdout) do
+    stdout
+    |> String.split("\n")
+    |> Enum.flat_map(fn line ->
+      case JSON.decode(String.trim(line)) do
+        {:ok, %{} = event} -> [event]
+        _ -> []
+      end
+    end)
   end
 
   # How many entries the two folders agy keeps conversations in hold.
