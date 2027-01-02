@@ -1816,6 +1816,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     # the shared login's route and parks no added account's engine. The session
     # pinned to the added account keeps running there; the shared login's
     # session waits.
+    assert fenced?(ctx, "codex")
+    added_key = {@harnesses["codex"].atom, route["sharedAccount"], @host}
+    refute HarnessProcess.fenced?(ctx.db, added_key)
     ran_pinned = send_message(ctx, "cx-pinned", "PINNED_DURING_HOLD")
     assert_receive {:turn_terminal, "cx-pinned", ^ran_pinned}, 10_000
     assert turn(ctx.db, ran_pinned) == ["delivered", nil, second]
@@ -2006,14 +2009,14 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     # Still out at the assumed reset: the hold is not lifted by the reset alone,
     # and Pi's recovery check meets the same refusal.
     assert hold_open?(ctx)
-    assert "failed" in scheduled_pi_check!(ctx, hold_id, shared)
+    scheduled_pi_check!(ctx, hold_id, shared, "failed")
     assert hold_open?(ctx)
 
     # Room again, but the engine answers something other than the requested
     # reply: inconclusive, and the hold stays.
     has_room!(ctx, "pi", shared)
     File.write!(Path.join(ctx.store_dir, "recovery-reply"), "maybe")
-    assert "inconclusive" in scheduled_pi_check!(ctx, hold_id, shared)
+    scheduled_pi_check!(ctx, hold_id, shared, "inconclusive")
     assert hold_open?(ctx)
     assert latest_turn(ctx, two, "HELD") |> hd() != "delivered"
 
@@ -2021,7 +2024,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     # message runs through ordinary admission on the account.
     File.rm!(Path.join(ctx.store_dir, "recovery-reply"))
     assert fence_owner(ctx, pi_fence_key()) == [0]
-    assert "succeeded" in scheduled_pi_check!(ctx, hold_id, shared)
+    scheduled_pi_check!(ctx, hold_id, shared, "succeeded")
     wait_until(fn -> not hold_open?(ctx) end)
     :ok = LaneManager.ensure_lane(ctx.lane_manager, two)
 
@@ -2599,24 +2602,30 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     row
   end
 
-  defp pi_check_outcomes(ctx, hold_id) do
+  # Finished Pi checks on the hold, by their event id.
+  defp finished_pi_checks(ctx, hold_id) do
     {:ok, rows} =
       DB.query(
         ctx.db,
-        "SELECT outcome FROM harness_health_recovery_checks WHERE holdId=?1 AND harness='pi' AND outcome!='running'",
+        "SELECT eventId, outcome, routeJson, errorExcerpt FROM harness_health_recovery_checks " <>
+          "WHERE holdId=?1 AND harness='pi' AND outcome!='running' ORDER BY finishedAt, eventId",
         [hold_id]
       )
 
-    List.flatten(rows)
+    for [id, outcome, route, excerpt] <- rows,
+        do: %{id: id, outcome: outcome, route: JSON.decode!(route), excerpt: excerpt}
   end
 
   # Asks for a probe of `account` and runs due cycles with the real scheduler
-  # and Pi's recovery launch. Returns the outcomes of the checks it added.
-  defp scheduled_pi_check!(ctx, hold_id, account) do
+  # and Pi's recovery launch. The checks this request finished are on the held
+  # Pi model and the account's route, and one has the `expected` outcome; a
+  # failure prints those checks' routes and error excerpts.
+  defp scheduled_pi_check!(ctx, hold_id, account, expected) do
     # A check already running (the reset's, or an earlier request's) finishes
     # first, so its outcome is not read as this one's.
     wait_until(fn -> not pi_check_running?(ctx, hold_id) end, 1_500)
-    before = length(pi_check_outcomes(ctx, hold_id))
+    seen = MapSet.new(finished_pi_checks(ctx, hold_id), & &1.id)
+    added = fn -> Enum.reject(finished_pi_checks(ctx, hold_id), &MapSet.member?(seen, &1.id)) end
 
     now = System.system_time(:millisecond)
 
@@ -2624,14 +2633,15 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       DB.transaction(ctx.db, &Tightbeam.AccountSelection.request_probe_in_txn(&1, account, now))
 
     :ok = RecoveryCheck.resume_due(ctx.db, ctx.base, Tightbeam.TurnTaskSupervisor)
-    wait_until(
-      fn ->
-        length(pi_check_outcomes(ctx, hold_id)) > before and not pi_check_running?(ctx, hold_id)
-      end,
-      1_500
-    )
+    wait_until(fn -> added.() != [] and not pi_check_running?(ctx, hold_id) end, 1_500)
+    checks = added.()
 
-    Enum.drop(pi_check_outcomes(ctx, hold_id), before)
+    for check <- checks do
+      assert check.route["model"] == @harnesses["pi"].model, inspect(checks)
+      assert check.route["accountId"] in [nil, account], inspect(checks)
+    end
+
+    assert expected in Enum.map(checks, & &1.outcome), inspect(checks)
   end
 
   defp pi_check_running?(ctx, hold_id) do
