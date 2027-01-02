@@ -257,7 +257,8 @@ defmodule Tightbeam.Schema.UpgradePlan do
           provider_accounts_step(snapshot.provider_accounts) ++
           List.wrap(stored_shape_step(snapshot, :work_item_close_reason, :current)) ++
           List.wrap(stored_shape_step(snapshot, :turn_event_activity, :current)) ++
-          List.wrap(stored_shape_step(snapshot, :turn_provider, :current))
+          List.wrap(stored_shape_step(snapshot, :turn_provider, :current)) ++
+          List.wrap(stored_shape_step(snapshot, :turn_tool_coverage, :current))
 
       {:ok, selected ++ last}
     else
@@ -317,6 +318,16 @@ defmodule Tightbeam.Schema.UpgradePlan do
     # Boot first creates the turn-event table. The late activity migration
     # then sees that table without its activity column.
     step(name, {:stored_shape, name}, {:missing_columns, ["activity"]}, target)
+  end
+
+  defp stored_shape_step(
+         %{stored_shapes: %{turn_tool_coverage: :absent}},
+         :turn_tool_coverage = name,
+         target
+       ) do
+    # Boot first creates the turns table. The late coverage column is then
+    # added to that table.
+    step(name, {:stored_shape, name}, {:missing_columns, ["toolCoverage"]}, target)
   end
 
   defp stored_shape_step(snapshot, :toplines_bootstrap, target) do

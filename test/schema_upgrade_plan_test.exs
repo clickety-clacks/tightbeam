@@ -805,7 +805,8 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
              :decision_request_concise_ask,
              :command_execution_storage,
              :turn_event_activity,
-             :turn_provider
+             :turn_provider,
+             :turn_tool_coverage
            ] = Enum.map(steps, & &1.name)
 
     assert :ok = Schema.ensure_all(db)
@@ -1270,6 +1271,9 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
   defp observe_query("ALTER TABLE turns ADD COLUMN provider TEXT", [], stamp, steps),
     do: {stamp, [column_step(:turn_provider, ["provider"]) | steps]}
+
+  defp observe_query("ALTER TABLE turns ADD COLUMN toolCoverage TEXT", [], stamp, steps),
+    do: {stamp, [column_step(:turn_tool_coverage, ["toolCoverage"]) | steps]}
 
   defp observe_query("ALTER TABLE messages ADD COLUMN submitter TEXT", [], stamp, steps),
     do: {stamp, [column_step(:message_submitter, ["submitter"]) | steps]}
