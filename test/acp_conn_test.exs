@@ -42,8 +42,12 @@ defmodule Tightbeam.Acp.ConnTest do
       const requests = m.params.permissionFixtures;
       const answers = [];
       const next = (index) => {
-        if (index === requests.length) return send({id: m.id, result: {answers}});
+        if (index === requests.length) {
+          if (m.params.finishBeforePermission) return;
+          return setTimeout(() => send({id: m.id, result: {answers}}), m.params.completionDelayMs || 0);
+        }
         send({id: 900 + index, method: "session/request_permission", params: requests[index]});
+        if (m.params.finishBeforePermission) send({id: m.id, result: {answers: []}});
         const onReply = (line) => {
           const response = JSON.parse(line);
           if (response.id !== 900 + index || !response.result?.outcome) return;
@@ -273,9 +277,15 @@ defmodule Tightbeam.Acp.ConnTest do
            ]
 
     assert {:ok, result} =
-             Conn.request(conn, "session/prompt",
+             Conn.request(
+               conn,
+               "session/prompt",
                %{sessionId: "resident", prompt: [], permissionFixtures: [fixture.("true")]},
-               owner: self(), prompt_deadline: :infinity, permission_workspace: root)
+               owner: self(),
+               prompt_deadline: :infinity,
+               permission_workspace: root
+             )
+
     assert result["answers"] == ["allow-once"]
     refute Map.has_key?(result, :permission_refused)
 
@@ -384,7 +394,7 @@ defmodule Tightbeam.Acp.ConnTest do
       "options" => [%{"optionId" => "allow-once", "kind" => "allow_once"}]
     }
 
-    for cause <- [:prompt_canceled, :prompt_timeout] do
+    for cause <- [:prompt_canceled, :prompt_timeout, :prompt_completed] do
       File.rm(Path.join(root, "gate-started"))
       File.rm(Path.join(root, "gate-release"))
 
@@ -411,7 +421,8 @@ defmodule Tightbeam.Acp.ConnTest do
               sessionId: "resident",
               prompt: [],
               permissionFixtures: [fixture],
-              reportPermissionFixture: true
+              reportPermissionFixture: true,
+              finishBeforePermission: cause == :prompt_completed
             },
             owner: owner,
             prompt_deadline: deadline,
@@ -421,20 +432,50 @@ defmodule Tightbeam.Acp.ConnTest do
         end)
 
       assert gate_started?(Path.join(root, "gate-started"), 75)
-      if cause == :prompt_canceled, do: send(owner, :stop)
-      assert_receive {:acp_prompt_cancelling, _, "resident", ^cause}, 1_500
+
+      successor =
+        if cause == :prompt_completed do
+          assert {:ok, %{"answers" => []}} = Task.await(prompt)
+
+          Task.async(fn ->
+            Conn.request(
+              conn,
+              "session/prompt",
+              %{sessionId: "resident", prompt: [], permissionFixtures: [], completionDelayMs: 1_000},
+              owner: self(),
+              prompt_deadline: :infinity,
+              permission_workspace: root
+            )
+          end)
+        else
+          if cause == :prompt_canceled, do: send(owner, :stop)
+          assert_receive {:acp_prompt_cancelling, _, "resident", ^cause}, 1_500
+          nil
+        end
+
       File.touch!(Path.join(root, "gate-release"))
 
       assert_receive {:acp_notification, "fixture/permission", %{"answer" => "cancelled"}},
                      1_000
 
-      assert {:error, ^cause} = Task.await(prompt)
+      if successor do
+        assert {:ok, result} = Task.await(successor)
+        refute Map.has_key?(result, :permission_refused)
+      else
+        assert {:error, ^cause} = Task.await(prompt)
+      end
       send(owner, :stop)
 
       assert {:ok, result} =
-               Conn.request(conn, "session/prompt",
+               Conn.request(
+                 conn,
+                 "session/prompt",
                  %{sessionId: "resident", prompt: [], permissionFixtures: []},
-                 owner: self(), prompt_deadline: :infinity, permission_workspace: root)
+                 owner: self(),
+                 prompt_deadline: :infinity,
+                 permission_workspace: root
+               )
+
       refute Map.has_key?(result, :permission_refused)
     end
   end

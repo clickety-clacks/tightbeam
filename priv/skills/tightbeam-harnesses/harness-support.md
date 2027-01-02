@@ -55,7 +55,7 @@ The behavior below is documented for OpenCode 1.19.6; other versions may behave 
 
 All Cursor support above is local-only and subject to the Cursor adapter.
 
-## Interrupted prompts during gateway shutdown
+## Interrupted prompts
 
 Outside shutdown, an Antigravity prompt returning `cancelled` also records
 `failed_unknown`: cancellation does not undo earlier tool effects. A locally
