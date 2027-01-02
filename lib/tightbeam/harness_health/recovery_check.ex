@@ -465,7 +465,9 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
       if ordinary != [] and Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) do
         primary = hd(ordinary)
         route_parked? = route_parked?(txn, hold)
-        switching? = Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"])
+
+        switching? =
+          Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"])
 
         retry_all? =
           switching? and RecoverySchedule.operator_requested_in_txn?(txn, hold["id"], cycle_id)
@@ -634,8 +636,13 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
     cond do
       hold["boundCompactionOnly"] == true and not route_parked?(txn, hold) ->
         current = cycle_routes_in_txn(txn, hold, cycle_id)
+
         if Enum.all?(current, &exact_bound_success_in_txn?(txn, hold["id"], cycle_id, &1)) and
-             Tightbeam.HarnessRouteCustody.shared_settled_in_txn?(txn, hold["harness"], hold["host"]) do
+             Tightbeam.HarnessRouteCustody.shared_settled_in_txn?(
+               txn,
+               hold["harness"],
+               hold["host"]
+             ) do
           :bound_compaction
         end
 
@@ -651,7 +658,8 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
 
   defp exact_bound_success_in_txn?(txn, hold_id, cycle_id, route) do
     bound_route_current_in_txn?(txn, route) and
-      Txn.q(txn,
+      Txn.q(
+        txn,
         """
         SELECT 1 FROM harness_health_recovery_checks check_row
         WHERE holdId=?1 AND cycleId=?2 AND routeKey=?3 AND outcome='succeeded'
@@ -661,7 +669,8 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
               AND standing.lastObservedAt>=check_row.startedAt
           )
         """,
-        [hold_id, cycle_id, route_key(route), route["accountId"]]) == [[1]]
+        [hold_id, cycle_id, route_key(route), route["accountId"]]
+      ) == [[1]]
   end
 
   defp bound_route_current_in_txn?(txn, route) do
@@ -676,8 +685,14 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         AND account.enabled=1 AND account.loginState='signed_in'
         AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
       """,
-      [route["accountId"], route["harness"], route["host"], route["sharedAccount"],
-       route["accountVersion"], route["servingRevision"]]
+      [
+        route["accountId"],
+        route["harness"],
+        route["host"],
+        route["sharedAccount"],
+        route["accountVersion"],
+        route["servingRevision"]
+      ]
     ) == [[1]]
   end
 
@@ -708,7 +723,8 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
           detail = JSON.decode!(encoded)
           route = detail["recoveryRoute"]
 
-          if is_binary(route["accountId"]) and (is_nil(account_id) or account_id == route["accountId"]) do
+          if is_binary(route["accountId"]) and
+               (is_nil(account_id) or account_id == route["accountId"]) do
             case Txn.q(
                    txn,
                    """
@@ -725,7 +741,9 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
               [[version, revision]] ->
                 if version != route["accountVersion"] do
                   renewed =
-                    route |> Map.put("accountVersion", version) |> Map.put("servingRevision", revision)
+                    route
+                    |> Map.put("accountVersion", version)
+                    |> Map.put("servingRevision", revision)
 
                   EventLog.lifecycle_in_txn(
                     txn,
@@ -739,7 +757,8 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
                   false
                 end
 
-              _ -> false
+              _ ->
+                false
             end
           else
             false

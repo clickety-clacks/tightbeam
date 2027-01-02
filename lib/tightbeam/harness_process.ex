@@ -200,7 +200,8 @@ defmodule Tightbeam.HarnessProcess do
           false
         end
 
-      _ -> false
+      _ ->
+        false
     end
   end
 
@@ -250,6 +251,7 @@ defmodule Tightbeam.HarnessProcess do
 
     admit = fn txn ->
       recovery? = recovery_admitted_in_txn?(txn, key, opts[:harness_recovery_route])
+
       recovery_account_key =
         if recovery?,
           do: key_name({harness, opts[:harness_recovery_route]["sharedAccount"], host}),
@@ -265,76 +267,76 @@ defmodule Tightbeam.HarnessProcess do
 
         true ->
           case DB.Txn.q(
-               txn,
-               """
-               SELECT 1 FROM harness_processes
-                WHERE adapterKey = ?1
-                  AND state IN ('launching','running','park_requested','kill_failed')
-                  AND resolvedAt IS NULL
-               UNION ALL
-               SELECT 1 FROM harness_park_fences
-               WHERE (adapterKey=?1 OR (adapterKey=?2 AND ?3=1) OR (?4=1 AND adapterKey=?5))
-                 AND (?4=0 OR EXISTS (
-                   SELECT 1 FROM harness_park_fence_owners owner
-                   WHERE owner.adapterKey=harness_park_fences.adapterKey AND owner.closePending=1
-                 ) OR EXISTS (
-                   SELECT 1 FROM harness_processes process
-                   WHERE process.adapterKey=harness_park_fences.adapterKey
-                     AND process.resolvedAt IS NULL
-                     AND process.state IN ('park_requested','kill_failed')
-                 ))
-               LIMIT 1
-               """,
-               [
-                 key_name(key),
-                 shared_key,
-                 if(shared_writer_launch? or route_parked_in_txn?(txn, key) or recovery?,
-                   do: 1,
-                   else: 0
-                 ),
-                 if(recovery?, do: 1, else: 0),
-                 recovery_account_key
-               ]
-             ) do
-          [] ->
-            [[launch_sequence]] =
+                 txn,
+                 """
+                 SELECT 1 FROM harness_processes
+                  WHERE adapterKey = ?1
+                    AND state IN ('launching','running','park_requested','kill_failed')
+                    AND resolvedAt IS NULL
+                 UNION ALL
+                 SELECT 1 FROM harness_park_fences
+                 WHERE (adapterKey=?1 OR (adapterKey=?2 AND ?3=1) OR (?4=1 AND adapterKey=?5))
+                   AND (?4=0 OR EXISTS (
+                     SELECT 1 FROM harness_park_fence_owners owner
+                     WHERE owner.adapterKey=harness_park_fences.adapterKey AND owner.closePending=1
+                   ) OR EXISTS (
+                     SELECT 1 FROM harness_processes process
+                     WHERE process.adapterKey=harness_park_fences.adapterKey
+                       AND process.resolvedAt IS NULL
+                       AND process.state IN ('park_requested','kill_failed')
+                   ))
+                 LIMIT 1
+                 """,
+                 [
+                   key_name(key),
+                   shared_key,
+                   if(shared_writer_launch? or route_parked_in_txn?(txn, key) or recovery?,
+                     do: 1,
+                     else: 0
+                   ),
+                   if(recovery?, do: 1, else: 0),
+                   recovery_account_key
+                 ]
+               ) do
+            [] ->
+              [[launch_sequence]] =
+                DB.Txn.q(
+                  txn,
+                  "SELECT COALESCE(MAX(launchSequence), 0) + 1 FROM harness_processes"
+                )
+
               DB.Txn.q(
                 txn,
-                "SELECT COALESCE(MAX(launchSequence), 0) + 1 FROM harness_processes"
+                """
+                INSERT INTO harness_processes
+                  (launchId, adapterKey, harness, preset, host, ssh, helperPath,
+                   identityPath, launchSequence, state, createdAt, preparationBootIdentity)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'launching', ?10, ?11)
+                """,
+                [
+                  launch_id,
+                  key_name(key),
+                  to_string(harness),
+                  preset,
+                  host,
+                  ssh,
+                  helper_path,
+                  identity_path,
+                  launch_sequence,
+                  now(),
+                  preparation_boot
+                ]
               )
 
-            DB.Txn.q(
-              txn,
-              """
-              INSERT INTO harness_processes
-                (launchId, adapterKey, harness, preset, host, ssh, helperPath,
-                 identityPath, launchSequence, state, createdAt, preparationBootIdentity)
-              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'launching', ?10, ?11)
-              """,
-              [
-                launch_id,
-                key_name(key),
-                to_string(harness),
-                preset,
-                host,
-                ssh,
-                helper_path,
-                identity_path,
-                launch_sequence,
-                now(),
-                preparation_boot
-              ]
-            )
+              if writer_launch? do
+                Tightbeam.AccountWriter.track_launch(txn, launch_id)
+              end
 
-            if writer_launch? do
-              Tightbeam.AccountWriter.track_launch(txn, launch_id)
-            end
+              :ok
 
-            :ok
-
-          [[1]] ->
-            :fenced
-        end
+            [[1]] ->
+              :fenced
+          end
       end
     end
 

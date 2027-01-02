@@ -161,9 +161,11 @@ defmodule Tightbeam.RowReactions.Snapshot do
           "routes" => routes,
           "boundCompactionOnly" =>
             routes != [] and Enum.all?(routes, &is_binary(&1["accountId"])) and
-              Txn.q(txn,
+              Txn.q(
+                txn,
                 "SELECT COUNT(*) FROM harness_health_observations WHERE incidentId=?1 AND evidenceKind IN ('authoritative-provider','terminal-failure')",
-                [incident_id]) == [[length(compactor_routes)]] and
+                [incident_id]
+              ) == [[length(compactor_routes)]] and
               Txn.q(
                 txn,
                 """

@@ -625,8 +625,8 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
   end
 
   for {scenario, harness, host, options, explanation} <- [
-        {"a registered fixture with a required recovery probe", "fixture", "build-host", [@wait, @retry],
-         "Retry now can check these holds."},
+        {"a registered fixture with a required recovery probe", "fixture", "build-host",
+         [@wait, @retry], "Retry now can check these holds."},
         {"a supported harness on an unregistered host", "claude", "unregistered-host", [@wait],
          "These holds cannot be retried here."}
       ] do
