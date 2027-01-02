@@ -203,6 +203,14 @@ a fresh reading, the linked verdict must cover that exact repository and
 full head commit in `--commit-refs`. A new head can make the approval stale.
 Lost coverage leaves the result unknown until a fresh reading arrives.
 
+Use `adapter.tool` in occurrence mode for one call on a turn assigned to
+this work item. The subject names the session key, integer turn sequence
+and exact harness call ID. Check `want.reportedStatus` (`completed` or
+`failed`) and optionally an integer `want.exitCode`. Only the adapter's
+structured report counts. A call left open at turn end is incomplete.
+Missing coverage leaves the result unavailable. A late report for the
+same call can resolve either gap. The CLI skill shows the entry.
+
 For a file, `artifact.digest` in current mode names the artifact and its
 producing assignment on this work item. Set `want.sha256` to the expected
 digest. After declaring it, `tightbeam artifact-content-fetch <artifactId>`

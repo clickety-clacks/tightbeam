@@ -479,6 +479,18 @@ The linked reviewer uses the command above with one `--commit-refs` entry
 for the identical repository string and full head commit they reviewed.
 A fresh reading selects the head. A change can make the review stale.
 
+For one tool report, copy `sessionKey`, `turnSeq` and
+`toolCall.harnessToolCallId` from a turn event on this work item.
+Add this entry to the step's `expects` in the plan file.
+
+```json
+{"id":"check","v":1,"kind":"adapter.tool","mode":"occurrence","subject":{"sessionKey":"example-session","turnSeq":12,"harnessToolCallId":"call-A"},"want":{"reportedStatus":"completed"}}
+```
+
+Use `completed` or `failed`. Add an integer `exitCode` to `want` only when
+you need the adapter to report it. A missing requested field leaves the
+result unknown. This checks only the report, even when it includes an exit code.
+
 For a file, include an entry like this in `expects`. Substitute the artifact
 ID, its `--produced-by-assignment` value and the expected SHA-256.
 

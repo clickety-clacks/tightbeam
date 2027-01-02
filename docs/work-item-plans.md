@@ -126,6 +126,42 @@ stays unknown with `asOf` set to the last confirmed head reading, if any.
 The pull request selection requires access to the condition fact, and the
 verdict has its own access check.
 
+## Check what a tool reported
+
+Use `adapter.tool` in occurrence mode for a turn assigned to this work item.
+Copy `sessionKey`, the integer `turnSeq` and `toolCall.harnessToolCallId`
+from the tool's [turn event](tool-activity.md). Keep the exact case of the
+harness ID. The top-level `toolCallId` is the gateway's separate record ID.
+
+```json
+{
+  "id": "check", "v": 1, "kind": "adapter.tool", "mode": "occurrence",
+  "subject": {
+    "sessionKey": "example-session",
+    "turnSeq": 12,
+    "harnessToolCallId": "call-A"
+  },
+  "want": {"reportedStatus": "completed", "exitCode": 0}
+}
+```
+
+Set `reportedStatus` to `completed` or `failed`. Omit `exitCode` to check
+just the status. If present, it must be an integer. A match proves only
+what the adapter reported. A comparable difference contradicts the entry.
+The gateway never infers process execution from tool text or timing.
+
+A live turn can stay `awaiting`. A missing requested field or a call left
+open at turn end gives `unknown` with reason `incomplete`. An unmapped
+event or a terminal gap without a recorded open call gives `unknown` with
+reason `unavailable`. An exact late report updates the current result and
+preserves the earlier gap in history.
+
+The declaration and report require transcript access to that session.
+Scoped history identifies a mapped report by `eventId`, authority `adapter`
+and observation time `at`. It includes the mapping, reported status,
+termination, covered and omitted fields. Tool text and output stay out of
+the plan.
+
 ## Check a delivered file
 
 For a file recorded with `--produced-by-assignment` on this work item, add

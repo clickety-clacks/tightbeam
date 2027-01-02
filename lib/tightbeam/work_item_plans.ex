@@ -304,6 +304,9 @@ defmodule Tightbeam.WorkItemPlans do
 
         witness =
           Witness.reconcile(old["witness"], declarations, fn
+            %{"kind" => "adapter.tool"} = entry ->
+              Sources.resolve(txn, item_id, entry, prior[entry["id"]], actors)
+
             %{"kind" => "decision.choice"} = entry ->
               DecisionChoice.resolve_in_txn(txn, item_id, entry)
 
@@ -360,12 +363,15 @@ defmodule Tightbeam.WorkItemPlans do
     else
       _ ->
         invalid(
-          "expects requires review.verdict, review.pull, artifact.digest or decision.choice entries on this work item"
+          "expects requires review.verdict, review.pull, artifact.digest, decision.choice or adapter.tool entries on this work item"
         )
     end
   end
 
   defp declarations(_, _, old, _), do: {:ok, entries(old["witness"])}
+
+  defp linked_entry?(txn, id, %{"kind" => "adapter.tool"} = entry),
+    do: Sources.tool_linked?(txn, id, entry)
 
   defp linked_entry?(txn, id, %{"kind" => "decision.choice"} = entry),
     do: DecisionChoice.linked?(txn, id, entry)
