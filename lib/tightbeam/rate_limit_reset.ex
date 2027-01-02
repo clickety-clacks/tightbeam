@@ -198,7 +198,7 @@ defmodule Tightbeam.RateLimitReset do
   # A route with no recovery check lifts only at a reset, so the accounts that
   # readings show to be out need theirs scheduled too.
   def schedule_read_accounts_in_txn(%Txn{} = txn, session, harness, observed_at, turn_seq) do
-    unless AccountSelection.recovery_check?(harness) do
+    if AccountSelection.reset_lifts?(harness) do
       txn
       |> AccountSelection.record_read_exhaustion_in_txn(
         harness,
@@ -310,7 +310,7 @@ defmodule Tightbeam.RateLimitReset do
   # its own timer.
   defp only_reset_lifts?(txn, harness, host) do
     key = {Tightbeam.Harness.parse!(harness).id(), "shared", host}
-    not AccountSelection.recovery_check?(harness) and HarnessProcess.route_parked_in_txn?(txn, key)
+    AccountSelection.reset_lifts?(harness) and HarnessProcess.route_parked_in_txn?(txn, key)
   end
 
   # Normally only the serving account is tried at its reset. `any_account?` is
@@ -410,7 +410,7 @@ defmodule Tightbeam.RateLimitReset do
         # Without a recovery check a hold opened here could never lift, whatever the
         # switching setting. A usage limit opens its own hold, and any other failure
         # is that turn's alone.
-        if succeeded? or not AccountSelection.recovery_check?(harness) or
+        if succeeded? or AccountSelection.reset_lifts?(harness) or
              Tightbeam.HarnessHealth.RecoveryCheck.wait_for_reset_in_txn?(txn, account_id) do
           HarnessProcess.resume_queued_in_txn(txn, harness, host)
         else

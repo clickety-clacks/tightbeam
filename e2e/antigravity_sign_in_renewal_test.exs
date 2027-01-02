@@ -446,6 +446,409 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     end
   end
 
+  # Incident regression (wi_4286991d): an Antigravity usage hold ends when a
+  # recovery check reaches the provider and finds room, before the reset the
+  # provider gave, as a Codex or Claude hold does. The packaged gateway runs the
+  # real pinned agy for both the turns and the check; only Gemini's API is stood
+  # in for, by the scripted model server, so this is synthetic verification and
+  # not a live canary. The agent holds a Gemini model the pinned agy lists in
+  # this sandbox but does not make current in a new conversation. Each check is
+  # one headless `agy -p --model <held> --output-format stream-json` run. Its
+  # start event's `init.model` must name the held model, and the scripted
+  # provider's log must show the request went to it; what agy printed is kept. Each check runs from a private home of its own,
+  # removed afterwards, and leaves the login's conversation store as it was.
+  # The held model need not be the Neon model of the incident; the exact Neon
+  # route is covered from source in test/antigravity_quota_fence_e2e_test.exs.
+  # The operator's retry first meets a provider still out and then an unclear
+  # answer: the hold and its reset stay. Then the provider answers the check,
+  # the hold lifts, the message that waited is answered and a new one runs.
+  @tag stands_in:
+         "Gemini's API, by the scripted model server; a turn here needs no Google sign-in. " <>
+           "agy is the real pinned release, run through a wrapper that records each run"
+  test "an Antigravity usage hold lifts before its reset once a recovery check finds the provider has room",
+       context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    machine = E2E.machine()
+
+    agy = Path.expand(Path.join([ctx.sandbox.dir, "agy-recorded", "agy"]))
+    pinned = Antigravity.recording!(agy)
+    package = E2E.config().package
+    release = Antigravity.pinned()
+
+    # What this journey tested: the exact package and the pinned agy release.
+    IO.puts(
+      "e2e antigravity recovery: package #{package.source} (#{package.kind} #{package.ref}, " <>
+        "commit #{package.commit}, version #{package.version}, sha256 #{package.sha256}); " <>
+        "agy #{release["version"]} #{release["platform"]} sha256 #{release["sha256"]}"
+    )
+    native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-recovery-home"))
+    profile = Path.join([native, ".gemini", "antigravity-cli"])
+
+    for dir <- [native, Path.join(native, ".gemini"), profile] do
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o700)
+    end
+
+    token = Path.join(profile, "antigravity-oauth-token")
+    File.write!(token, @placeholder)
+    File.chmod!(token, 0o600)
+
+    # Test only: the vendor's documented way to point agy's headless mode at a
+    # Gemini endpoint with an API key (with the GEMINI_API_KEY and
+    # GOOGLE_GEMINI_BASE_URL the gateway passes in a test-provider run). The
+    # rest are the settings Tightbeam requires.
+    settings = Path.join(profile, "settings.json")
+
+    File.write!(
+      settings,
+      JSON.encode!(%{
+        "agentMode" => "",
+        "allowNonWorkspaceAccess" => false,
+        "enableTerminalSandbox" => false,
+        "toolPermission" => "strict",
+        "modelProvider" => "gemini"
+      })
+    )
+
+    File.chmod!(settings, 0o600)
+
+    quota =
+      "⚠ Individual quota reached. Please upgrade your subscription to increase your " <>
+        "limits. Resets in 45m0s."
+
+    Scripted.script!(ctx.sandbox.scripted, %{"rules" => [], "default" => %{"text" => quota}})
+
+    {:ok, sandbox} =
+      Sandbox.restart(
+        ctx.sandbox,
+        fn -> :ok end,
+        [
+          {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
+          {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
+          {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
+          {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+        ] ++ pinned
+      )
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    spawn = ["spawn", "--display", "Antigravity recovery", "--name", "e2e:antigravity-recovery"]
+    listed = Antigravity.models(&cli!(ctx, &1))
+
+    # The model list is read from a new agy conversation, so the recording
+    # already shows the model agy makes current in one.
+    current =
+      new_conversation_model(agy) ||
+        flunk("agy reported no current model for a new conversation: #{inspect(listed)}")
+
+    model =
+      Enum.find(listed, &(&1 != current)) ||
+        flunk(
+          "fixture blocker: agy lists only #{current}, the model a new conversation already " <>
+            "has, so no held model needs selecting: #{inspect(listed)}"
+        )
+
+    agy_args = ["--harness", "antigravity", "--model", model, "--key", "agy-recovery"]
+    spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
+    session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+    # The provider's reset is 45 minutes after the limit is met, which is after
+    # this message is sent, so the reset Tightbeam records is no earlier.
+    reset_floor = System.system_time(:millisecond) + 45 * 60_000
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer HELD-BY-LIMIT"])
+
+    assert await(fn -> held?(ctx, machine) end),
+           "the usage limit did not hold Antigravity: #{inspect(turns(ctx, session))}\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    assert [%{"dueAt" => reset_at}] = reset_wakes(ctx, session)
+    assert reset_at >= reset_floor, "the recorded reset is earlier than the provider's"
+    assert [%{"id" => hold}] = usage_holds(ctx, machine)
+    # The login the agent's turns ran on: the home of the engine that was asked.
+    engine = prompted_launch(agy, "HELD-BY-LIMIT")
+    login = engine && Antigravity.launch_home(agy, engine)
+    assert is_binary(login), "the engine's home was not recorded"
+    profile_sums = Antigravity.launch_profile(agy, engine)
+
+    assert is_binary(profile_sums["antigravity-oauth-token"]),
+           "the engine started without its sign-in: #{inspect(profile_sums)}"
+    store_before = conversation_store(login)
+
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer QUEUED-DURING-HOLD"])
+    assert await(fn -> match?([_], asked(ctx, session, "QUEUED-DURING-HOLD")) end)
+    assert [queued] = asked(ctx, session, "QUEUED-DURING-HOLD")
+    assert turn_status(ctx, session, "QUEUED-DURING-HOLD") == ["queued"]
+
+    # The provider is still out, then answers unclearly: each retry's check
+    # reaches it through agy, and the hold and its reset stay as they were.
+    unclear = "I cannot do that right now."
+
+    for {answer, outcome} <- [{quota, "failed"}, {unclear, "inconclusive"}] do
+      Scripted.script!(ctx.sandbox.scripted, %{"rules" => [], "default" => %{"text" => answer}})
+      checked = length(checks(ctx, hold, outcome))
+      launched = check_runs(agy)
+      asked = length(Scripted.requests(ctx.sandbox.scripted))
+      cli!(ctx, ["harness-health-retry", hold])
+
+      assert await(fn -> length(checks(ctx, hold, outcome)) > checked end),
+             "the retry did not record a #{outcome} check: #{inspect(checks(ctx, hold))}\n" <>
+               File.read!(ctx.gateway.log_path)
+
+      assert_checked!(agy, launched, model, login, profile_sums, outcome)
+
+      # The turns are held, so every Gemini request since the retry is a check's,
+      # and the provider saw each on the held model.
+      assert [_ | _] = requested = gemini_models(ctx, asked)
+      assert Enum.all?(requested, &(&1 == model)),
+             "a check asked another model: #{inspect(requested)}"
+
+      # The check's conversation stayed in its private home.
+      assert conversation_store(login) == store_before
+
+      assert [%{"routeJson" => route} | _] = checks(ctx, hold, outcome)
+
+      assert %{"harness" => "antigravity", "host" => ^machine, "model" => ^model} =
+               JSON.decode!(route)
+
+      assert held?(ctx, machine), "a #{outcome} check lifted the hold"
+      assert [%{"id" => ^hold}] = usage_holds(ctx, machine)
+      assert [%{"dueAt" => ^reset_at}] = reset_wakes(ctx, session)
+      assert turn_status(ctx, session, "QUEUED-DURING-HOLD") == ["queued"]
+      assert replies(ctx, session, queued) == []
+    end
+
+    # The provider has room again: the check gets exactly {"ok":true}.
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "rules" => [
+        %{
+          "id" => "recovery-check",
+          "when" => %{"text" => "Reply with exactly"},
+          "reply" => %{"text" => ~s({"ok":true})}
+        },
+        %{
+          "id" => "queued",
+          "when" => %{"text" => "QUEUED-DURING-HOLD"},
+          "reply" => %{"text" => "ANSWERED-QUEUED"}
+        },
+        %{
+          "id" => "new",
+          "when" => %{"text" => "NEW-AFTER-RECOVERY"},
+          "reply" => %{"text" => "ANSWERED-NEW"}
+        }
+      ],
+      "default" => %{"text" => "ANSWERED-AFTER-RECOVERY"}
+    })
+
+    launched = check_runs(agy)
+    asked = length(Scripted.requests(ctx.sandbox.scripted))
+    cli!(ctx, ["harness-health-retry", hold])
+
+    assert await(fn -> not held?(ctx, machine) end),
+           "a check that found room did not lift the hold: #{inspect(checks(ctx, hold))}\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    assert System.system_time(:millisecond) < reset_at
+    assert [_ | _] = checks(ctx, hold, "succeeded")
+    assert_checked!(agy, launched, model, login, profile_sums, "succeeded")
+    assert model in gemini_models(ctx, asked, "recovery-check"), "no check reached #{model}"
+
+    assert usage_holds(ctx, machine) == []
+    refute Enum.any?(reset_wake_states(ctx, session), &(&1 == "fired"))
+
+    assert await(fn -> replies(ctx, session, queued) != [] end),
+           "the message queued during the hold was not answered: " <>
+             "#{inspect(turns(ctx, session))}\n" <> File.read!(ctx.gateway.log_path)
+
+    assert [reply | _] = replies(ctx, session, queued)
+    assert to_string(reply["content"]) =~ "ANSWERED-QUEUED"
+
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer NEW-AFTER-RECOVERY"])
+
+    assert await(fn -> answered(ctx, session, "ANSWERED-NEW") != [] end),
+           "a new message after recovery was not answered: #{inspect(turns(ctx, session))}\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    # The agent's own turns still run on its login, not on a check's copy.
+    assert Antigravity.launch_home(agy, prompted_launch(agy, "NEW-AFTER-RECOVERY")) == login
+
+    refute held?(ctx, machine)
+    assert_rows(ctx, rows)
+  end
+
+  @check_request ~s(Reply with exactly {"ok":true}.)
+
+  # The model agy made current in the first new conversation it opened.
+  defp new_conversation_model(agy) do
+    Enum.find_value(Antigravity.acp_messages(agy), fn
+      %{direction: "out", message: %{"result" => %{"sessionId" => _} = result}} ->
+        current_model(result)
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp current_model(%{"configOptions" => options}) when is_list(options) do
+    Enum.find_value(options, fn option ->
+      if (option["id"] || option["configId"]) == "model", do: option["currentValue"]
+    end)
+  end
+
+  defp current_model(_result), do: nil
+
+  # The agy launch that was sent the latest prompt carrying `marker`.
+  defp prompted_launch(agy, marker) do
+    agy
+    |> Antigravity.acp_messages()
+    |> Enum.filter(&(&1.direction == "in" and prompt_text(&1.message) =~ marker))
+    |> List.last()
+    |> case do
+      %{pid: pid} -> pid
+      nil -> nil
+    end
+  end
+
+  # The text of a session/prompt request, or "" for any other message.
+  defp prompt_text(%{"method" => "session/prompt", "params" => %{"prompt" => prompt}}),
+    do: prompt |> List.wrap() |> Enum.map_join("\n", &to_string(&1["text"]))
+
+  defp prompt_text(_message), do: ""
+
+  # The headless agy runs that sent the recovery check's request, by launch.
+  defp check_runs(agy) do
+    for %{pid: pid, args: ["-p", @check_request | _]} = run <- Antigravity.runs(agy),
+        into: %{},
+        do: {pid, run}
+  end
+
+  # Every check run since `before` was one headless request for the held
+  # `model` in agy's streaming JSON output, whose one start event names `model`
+  # as the model in use, run from a private home of its own (not the
+  # held login's) that started with a copy of the login's sign-in and settings
+  # (`profile_sums`) and is gone afterwards, after agy listed its options from
+  # that home. What agy printed matches the check's `outcome`; it is printed as
+  # evidence of the pinned binary's answers.
+  defp assert_checked!(agy, before, model, login, profile_sums, outcome) do
+    new = Map.drop(check_runs(agy), Map.keys(before))
+    assert map_size(new) > 0, "no agy run sent the check request"
+    help = for %{args: ["--help"], pid: pid} <- Antigravity.runs(agy), do: pid
+
+    for {pid, run} <- new do
+      home = Antigravity.launch_home(agy, pid)
+      launched = inspect(File.read(agy <> ".launches"))
+      assert is_binary(home) and home != login, "the check ran on the login: #{launched}"
+
+      assert ["antigravity", "home", _digest, "sandboxes" | _] = Enum.reverse(Path.split(home)),
+             "the check did not run from a private home: #{launched}"
+
+      refute File.exists?(home |> Path.dirname() |> Path.dirname()),
+             "the check's private home was left behind"
+
+      assert Antigravity.launch_profile(agy, pid) == profile_sums,
+             "the check's home did not start with the login's sign-in and settings"
+
+      assert Enum.any?(help, &(Antigravity.launch_home(agy, &1) == home)),
+             "agy did not list its options from the check's home"
+
+      assert run.args == [
+               "-p",
+               @check_request,
+               "--model",
+               model,
+               "--output-format",
+               "stream-json",
+               "--disable-telemetry"
+             ]
+
+      %{exit: status, stdout: stdout, stderr: stderr} = run.headless
+      events = headless_events(stdout)
+      inits = for %{"event" => "init", "init" => %{} = init} <- events, do: init
+      results = for %{"event" => "result", "result" => %{} = result} <- events, do: result
+      result = List.last(results)
+
+      IO.puts(
+        "e2e antigravity recovery check (#{outcome}): agy exit #{status}, " <>
+          "init #{inspect(inits)}, result #{inspect(result)}, " <>
+          "stderr #{inspect(String.slice(stderr, 0, 400))}"
+      )
+
+      # The same run that answered reported the held model in use.
+      assert [%{"model" => ^model}] = inits
+
+      case outcome do
+        "succeeded" ->
+          assert status == 0
+          assert [%{"status" => "SUCCESS", "response" => response}] = results
+          refute Enum.any?(events, &match?(%{"step_update" => %{"step_type" => "tool"}}, &1))
+          assert JSON.decode(String.trim(response)) == {:ok, %{"ok" => true}}
+
+        "failed" ->
+          assert String.contains?(stdout <> stderr, "Individual quota reached")
+
+        "inconclusive" ->
+          assert status == 0
+          assert %{"response" => response} = result
+          refute response =~ "Individual quota reached"
+          refute JSON.decode(String.trim(response)) == {:ok, %{"ok" => true}}
+      end
+    end
+  end
+
+  # The JSON events agy printed, one per line.
+  defp headless_events(stdout) do
+    stdout
+    |> String.split("\n")
+    |> Enum.flat_map(fn line ->
+      case JSON.decode(String.trim(line)) do
+        {:ok, %{} = event} -> [event]
+        _ -> []
+      end
+    end)
+  end
+
+  # How many entries the two folders agy keeps conversations in hold.
+  defp conversation_store(home) do
+    for folder <- ["conversations", "brain"], into: %{} do
+      case File.ls(Path.join([home, ".gemini", "antigravity-cli", folder])) do
+        {:ok, entries} -> {folder, length(entries)}
+        {:error, reason} -> {folder, reason}
+      end
+    end
+  end
+
+  # The models of the Gemini requests the scripted provider logged after the
+  # first `skip`, optionally only those its rule `rule` answered.
+  defp gemini_models(ctx, skip, rule \\ nil) do
+    for request <- ctx.sandbox.scripted |> Scripted.requests() |> Enum.drop(skip),
+        request["api"] == "gemini",
+        is_nil(rule) or request["rule"] == rule,
+        do: request["model"]
+  end
+
+  defp usage_holds(ctx, machine) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT id FROM harness_health_incidents WHERE harness='antigravity' " <>
+        "AND host='#{machine}' AND failureClass='rate-limit-dead' AND state='open'"
+    )
+  end
+
+  defp checks(ctx, hold, outcome \\ nil) do
+    ctx.base_dir
+    |> Substrate.query(
+      "SELECT outcome, routeJson, errorExcerpt FROM harness_health_recovery_checks " <>
+        "WHERE holdId='#{hold}' ORDER BY finishedAt DESC"
+    )
+    |> Enum.filter(&(is_nil(outcome) or &1["outcome"] == outcome))
+  end
+
+  defp reset_wake_states(ctx, session) do
+    ctx.base_dir
+    |> Substrate.query(
+      "SELECT state FROM wakes WHERE consumer='rate_limit_reset' AND sessionKey='#{session}'"
+    )
+    |> Enum.map(& &1["state"])
+  end
+
   defp messages(ctx, session), do: Substrate.messages(ctx.base_dir, session)
 
   # The agent's messages that ask `marker`.
