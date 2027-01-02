@@ -160,8 +160,29 @@ and signed in. A row in `priv/harness_registry.json` may say:
   goes to the owner. A host without its program shows no readiness row or warning.
 - `"spawn_probe_rails": true`: it runs rails whose check is `spawn-probe`.
 
-`recovery_check/4` is optional. A harness that has it runs its own check when a
-usage-limit hold is retried, instead of the shared Claude and Codex check.
+`recovery_check(target, home, model, timeout_ms)` is required for every registered
+adapter, including dormant entries. The common recovery dispatcher resolves the
+held login, validates account identity and version, then calls the adapter. The
+result is `{:succeeded, nil}` or `{:failed | :inconclusive | :uncheckable, reason}`.
+Only a fresh successful provider request can establish recovery. Cached usage is
+never positive recovery evidence. A negative, unavailable or inconclusive check
+retains the hold; the existing reset path remains available.
+
+Claude and Codex delegate to the existing CLI transport, retaining their capability
+inspection, authentication preflight and supported model fallback. OpenCode uses
+its launcher check. Antigravity uses its ACP recovery conversation. Pi and Cursor
+use ordinary placement, credential preflight, home projection and ACP model
+selection in a separate recovery conversation and workspace; permission callbacks
+are refused. Cursor's local-only execution identity applies to checks as to turns.
+The conditional fixture adapter exercises the same ACP transport with synthetic
+input; fixture replies are not evidence about a real provider.
+
+A capability-specific exception must be explicit, give its concrete reason and
+actual return-to-service path, and exercise that path in conformance. The existing
+Claude Keychain-only case cannot authenticate the scratch CLI probe: it returns
+uncheckable and a queued ordinary turn trials the login at its recorded reset.
+No adapter-wide schedule-only exception is declared here. Being dormant, optional,
+or lacking a quota usage API does not imply that an adapter cannot enter a hold.
 
 ## Findings
 

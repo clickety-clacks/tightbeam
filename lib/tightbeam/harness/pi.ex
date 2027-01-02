@@ -2,6 +2,11 @@ defmodule Tightbeam.Harness.Pi do
   @moduledoc false
   @behaviour Tightbeam.Harness
 
+  @impl true
+  def recovery_check(target, home, model, timeout_ms),
+    do: Tightbeam.Harness.AcpRecovery.check(__MODULE__, target, home, model, timeout_ms)
+
+
   require Logger
 
   alias Tightbeam.ErrorDiagnostic

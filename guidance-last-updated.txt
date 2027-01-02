@@ -2,7 +2,7 @@
 # kungfu guidance) was last updated for a change in agent-facing behavior.
 # The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
 # as a guidance change. Bump it when you have checked the guidance.
-2027-01-01
+2027-01-02
 # 2027-01-01: Document exact choices on published operator questions.
 # 2027-01-01: Bundled Harklight Agent 0.2.61 ships its inline HTML skill guidance.
 # 2026-12-31: Documented satellite placement for tightbeam run --witness.
@@ -89,3 +89,5 @@
 # 2027-01-01: Documented server-side allowance revisions and native cache/watch sample eligibility.
 
 # 2027-01-01: Documented typed shutdown and Claude SDK EOF unknown outcomes in harness support.
+
+# 2027-01-02: Documented required adapter recovery and positive probe evidence.

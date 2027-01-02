@@ -2,6 +2,11 @@ defmodule Tightbeam.Harness.Fixture do
   @moduledoc false
   @behaviour Tightbeam.Harness
 
+  @impl true
+  def recovery_check(target, home, model, timeout_ms),
+    do: Tightbeam.Harness.AcpRecovery.check(__MODULE__, target, home, model, timeout_ms)
+
+
   alias Tightbeam.Harness.Support
 
   @adapter_version "1.0.0"
