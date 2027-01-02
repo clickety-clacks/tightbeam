@@ -255,11 +255,16 @@ defmodule Tightbeam.HarnessProcess do
           do: key_name({harness, opts[:harness_recovery_route]["sharedAccount"], host}),
           else: key_name(key)
 
-      if Tightbeam.AccountWriter.replacing?(txn, writer_key) or
-           (writer_launch? and Tightbeam.AccountWriter.reserved?(txn, writer_key)) do
-        :writer_active
-      else
-        case DB.Txn.q(
+      cond do
+        opts[:harness_recovery_route] != nil and not recovery? ->
+          :fenced
+
+        Tightbeam.AccountWriter.replacing?(txn, writer_key) or
+            (writer_launch? and Tightbeam.AccountWriter.reserved?(txn, writer_key)) ->
+          :writer_active
+
+        true ->
+          case DB.Txn.q(
                txn,
                """
                SELECT 1 FROM harness_processes
