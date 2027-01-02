@@ -1,4 +1,5 @@
-# Check A runs against the built package and a copy with planted defects.
+# Check A runs against the built package and a copy with planted defects,
+# including a private host name that only a synthetic inventory entry names.
 # Promotion keeps installer verification and exact approval/soak without Check B.
 
 defmodule Tightbeam.E2E.CustomerBoundaryTest do
@@ -17,8 +18,17 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
   @record_id "wi_5a5a5a5a"
   @team_sentence "kept by the Plover team"
   @record_passage "History for this rule is in #{@record_id}, #{@team_sentence}."
+  # A made-up machine name, added to a scratch copy of Check A's host inventory.
+  # No real host name appears here; the real inventory holds only digests.
+  @host "zephyrquartz"
+  @host_passage "Deploy from #{@host} after review."
+  # A missing path naming the host is also a path finding; its quote is redacted.
+  @host_path "Setup notes are in `./#{@host}/readme.md`."
+  @host_upper "Staging lives on #{String.upcase(@host)} for now."
+  # Longer words that merely contain the name stay valid.
+  @host_substrings "The #{@host}es, pre#{@host} and #{@host}7 builds are examples."
 
-  test "an organization passage stops the package; a rewrite or exact approval clears it" do
+  test "an organization passage or host name stops the package; rewrite or approval clears it" do
     config = E2E.config()
     package = config.package
     work = scratch()
@@ -82,6 +92,75 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
 
     assert [%{"allowlisted" => true, "approval" => %{"approved_by" => _}}] =
              Enum.filter(a.report["findings"], &(&1["file"] == s))
+
+    # A private machine name in shipped prose stops the package. The checker
+    # runs from a scratch copy whose inventory also holds the synthetic name.
+    checker = synthetic_host_checker!(work, @host)
+    others = shipped_all!(copy, "**/lib/tightbeam-*/priv/skills/*/SKILL.md") -- [skill]
+    substrings = List.last(others) || flunk("the package ships only one skill")
+    append!(guidance, @host_passage)
+    append!(guidance, @host_path)
+    append!(skill, @host_upper)
+    append!(substrings, @host_substrings)
+    u = Path.relative_to(substrings, copy)
+
+    # Naming the host itself, rather than the reported quote, must not clear.
+    host_misses =
+      allowlist!(work, "host-near-misses", [
+        entry(s, record["quote"]),
+        entry(g, @host),
+        entry(s, String.upcase(@host))
+      ])
+
+    a = check_a!(work, "host-A", copy, host_misses, checker)
+    assert a.code == 1, "Check A did not stop a private host name:\n#{a.out}"
+    assert a.report["clean"] == false
+    host_quote? = &String.starts_with?(&1, "private host name (")
+    lower = blocking!(a.report, g, host_quote?)
+    upper = blocking!(a.report, s, host_quote?)
+    assert lower["quote"] == upper["quote"], "case changed the host finding"
+    path = blocking!(a.report, g, &String.ends_with?(&1, "/readme.md"))
+    assert path["quote"] =~ "<private host ", "the path finding kept the host name"
+
+    refute Enum.any?(a.report["findings"], &(&1["file"] == u)),
+           "a word containing the host name was reported:\n#{findings(a.report)}"
+
+    # The report and the check's output name a digest prefix, never the host.
+    refute String.contains?(String.downcase(File.read!(a.output) <> a.out), @host),
+           "Check A printed the private host name"
+
+    # An exact file+quote approval clears each finding.
+    host_approved =
+      allowlist!(work, "host-approved", [
+        entry(s, record["quote"]),
+        entry(g, lower["quote"]),
+        entry(g, path["quote"], "approved for #{@host} staging notes"),
+        entry(s, upper["quote"])
+      ])
+
+    a = check_a!(work, "host-cleared-A", copy, host_approved, checker)
+
+    assert a.code == 0,
+           "Check A still blocks after the host approvals:\n#{findings(a.report)}#{a.out}"
+
+    assert a.report["clean"] == true
+
+    # An approval's own text naming the host is redacted in the final report.
+    refute String.contains?(String.downcase(File.read!(a.output) <> a.out), @host),
+           "Check A printed the private host name from an approval"
+
+    assert Enum.any?(
+             a.report["findings"],
+             &(&1["file"] == g and &1["quote"] == path["quote"] and
+                 &1["approval"]["reason"] =~ "<private host ")
+           )
+
+    for file <- [g, s] do
+      assert Enum.any?(
+               a.report["findings"],
+               &(&1["file"] == file and host_quote?.(&1["quote"]) and &1["allowlisted"] == true)
+             )
+    end
   end
 
   test "promotion needs no reader input and retains exact install approval and healthy soak" do
@@ -133,12 +212,12 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
     end
   end
 
-  defp check_a!(work, name, package, allowlist) do
+  defp check_a!(work, name, package, allowlist, checker \\ nil) do
     output = Path.join(work, name <> ".json")
 
     args =
       [
-        Path.join(@repo_root, "scripts/check_customer_references.py"),
+        checker || Path.join(@repo_root, "scripts/check_customer_references.py"),
         package,
         "--output",
         output,
@@ -192,11 +271,11 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
 
   defp findings(_), do: ""
 
-  defp entry(file, quote) do
+  defp entry(file, quote, reason \\ "journey approval") do
     %{
       "file" => file,
       "quote" => quote,
-      "reason" => "journey approval",
+      "reason" => reason,
       "approved_by" => "release owner"
     }
   end
@@ -213,6 +292,31 @@ defmodule Tightbeam.E2E.CustomerBoundaryTest do
       [] -> flunk("the package ships no #{pattern}")
     end
   end
+
+  # Copy Check A and the modules it imports, adding one synthetic host digest.
+  defp synthetic_host_checker!(work, host) do
+    dir = Path.join(work, "checker/scripts")
+    File.mkdir_p!(dir)
+
+    for file <- [
+          "check_customer_references.py",
+          "customer_boundary.py",
+          "verify_shipped_privacy.py"
+        ] do
+      File.cp!(Path.join(@repo_root, "scripts/" <> file), Path.join(dir, file))
+    end
+
+    checker = Path.join(dir, "check_customer_references.py")
+    hash = :crypto.hash(:sha256, String.downcase(host)) |> Base.encode16(case: :lower)
+    source = File.read!(checker)
+    patched =
+      String.replace(source, "PRIVATE_HOSTS = {\n", "PRIVATE_HOSTS = {\n    '#{hash}',\n")
+    assert patched != source, "Check A no longer keeps a PRIVATE_HOSTS inventory"
+    File.write!(checker, patched)
+    checker
+  end
+
+  defp shipped_all!(root, pattern), do: Path.wildcard(Path.join(root, pattern)) |> Enum.sort()
 
   defp append!(path, passage), do: File.write!(path, File.read!(path) <> "\n" <> passage <> "\n")
 

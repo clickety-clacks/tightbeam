@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 
 from customer_boundary import finish, package, source_commit, texts
+from verify_shipped_privacy import WORD, digest
 
 RECORD = re.compile(r'\b(?:wi|asg|att|art|dr|s)_[0-9a-f]{8}(?:-[0-9a-f-]{27,})?\b')
 FLAGS = re.compile(r'(?<![\w-])--[a-z][a-z0-9-]*')
@@ -23,6 +24,34 @@ PATH = re.compile(r'`((?:~/|/|\./|\.\./|priv/|docs/|skills/|guidance/|kungfu/)[^
 LINK = re.compile(r'\[[^\]]*\]\(([^\s)]+)\)')
 NAME = re.compile(r'--(archetype|role|bundle|skill|rule)\s+["\']?([a-z][\w.:-]*)')
 PROSE_NAME = re.compile(r'\b(archetype|role|bundle|skill|rule)\s+[`"]([a-z][\w.:-]*)[`"]')
+# SHA-256 of case-folded private host names, the inventory Harklight's Check A
+# also uses, so both products refuse the same names. Hashes keep names private.
+PRIVATE_HOSTS = {
+    '2c8c4f00dee0bb25cb5cda2ef243456e7fa9a11dbb37a24b159d3c35177a0393',
+    '34831eccb70007e3ed06bb8ba0e2c80e661c440d09fb6513c96cd1fdeb5c57cc',
+    '425f582e5c8a6b5a980f2cfe36b5f057b8052c7ba70ff2c9802c8f5ccf2178af',
+    '833dc869548f1c4cf789a9fed733def2aae92697070cb31066b883ea6f91d4aa',
+    '8b3d8d8d557b66d3a2524117171e1ad4cb6affb18b29f5ef2196755736d649ef',
+    'b6ff9914366deb5d4d4a43d7d44c85ec462977d28600694816168ff707ade897',
+    'c0d93ea09e20eb4c5ca5b8f26dead01bd67c5599fadc8ceb44ba7e24d48722fc',
+    'c6c2307ac025abfed680cb646bc38ca3c3d6e02662a0f2faa143dcff22268a49',
+    'c9bc5884fe86a6255d97633cb65e61d4a73f7eca69206fdfdc692d5bc6c6ec67',
+    'd2f447346a412ee95872a46a3e2fa1348d08af52ff6ab3edd4dc48ed30c8660a',
+    'e5f3fb38acf855bcada5710aad0bb6ef29e18a4a71e646df138d4e0fa88c66c2',
+    'fe05771a3d1c86c1f2849cb099d8f5377f65e461ba999dbacf8337cdd501743e',
+}
+
+
+def redact(value):
+    """Replace private host tokens in report values, so no field discloses one."""
+    if isinstance(value, str):
+        return WORD.sub(lambda match: f'<private host {digest(match.group())[:12]}>'
+                        if digest(match.group()) in PRIVATE_HOSTS else match.group(), value)
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    if isinstance(value, dict):
+        return {key: redact(item) for key, item in value.items()}
+    return value
 
 
 def placeholder(value, line=''):
@@ -156,6 +185,12 @@ def check(args, root, report, env, room):
         for line in content.splitlines():
             for match in RECORD.finditer(line):
                 finding(name, match.group(), 'Internal record identifier in shipped text')
+            # Whole tokens only, so a longer word containing a name stays valid.
+            # The quote names the digest, not the name, so reports stay private.
+            for match in WORD.finditer(line):
+                token_hash = digest(match.group())
+                if token_hash in PRIVATE_HOSTS:
+                    finding(name, f'private host name ({token_hash[:12]})', 'Internal host name in shipped text')
         for line in reference_lines(name, content):
             if line.lstrip().startswith('```'):
                 code_fence = not code_fence
@@ -260,7 +295,9 @@ def main():
             check(args, root, report, env, room)
         except (OSError, ValueError) as error:
             report['errors'].append(str(error))
-    return finish(report, args.allowlist, args.output)
+    # Redact before allowlist matching, so an entry quotes the report's text;
+    # the approval attached to a finding is redacted too.
+    return finish(redact(report), args.allowlist, args.output, redact)
 
 
 if __name__ == '__main__':
