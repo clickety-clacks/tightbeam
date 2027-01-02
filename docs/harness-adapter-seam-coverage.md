@@ -198,6 +198,19 @@ adapter-specific evidence can refine its classification and scope.
 | Provider sign-in invalidation and confirmed unusable logins | These explicitly produce `auth-dead`, not quota holds. | Existing authentication restoration behavior; they do not enter the quota recovery scheduler. |
 | Model-specific compactor limits | `ModelRateLimit.record_compactor_attempt/2` retains model and account evidence. | These steer the affected model; they do not create a harness-wide quota hold. |
 
+A shared-only hold attributable entirely to bound compaction observations can
+resolve after every exact bound route succeeds at the current login and serving
+versions. This does not select a new serving account or release an aggregate
+account-route park. Ordinary and mixed holds retain their existing witness rules.
+
+A re-sign-in or verified credential-renewal notification validates the same
+account ID, slot, harness and host and records a renewed structured recovery
+route with its current login version. The model remains unchanged. A fresh probe
+is scheduled; results from the old login version cannot resolve the hold. A
+version change without that notification remains uncheckable until the supported
+credential-change/renewal path runs. Disabled, removed or moved accounts are not
+substituted with another login.
+
 Historical compactor incidents without structured route evidence remain
 uncheckable unless another exact constituent route exists; the model is never
 reconstructed from their human-readable cause. Normal scheduled-reset behavior

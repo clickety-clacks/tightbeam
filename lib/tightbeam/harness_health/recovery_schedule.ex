@@ -293,6 +293,21 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
 
     {:ok, restarted?} =
       DB.transaction(db, fn txn ->
+        bound_restarted? =
+          Txn.q(txn,
+            "SELECT id FROM harness_health_incidents WHERE harness=?1 AND host=?2 AND state='open' AND failureClass='rate-limit-dead'",
+            [harness, host])
+          |> Enum.map(fn [hold_id] ->
+            if Tightbeam.HarnessHealth.RecoveryCheck.renew_compactor_routes_in_txn(
+                 txn, hold_id, sign_in["id"]
+               ) do
+              match?({:ok, _}, retry_now_in_txn(txn, hold_id, now, :sign_in_renewed))
+            else
+              false
+            end
+          end)
+          |> Enum.any?()
+
         Txn.q(
           txn,
           """
@@ -316,6 +331,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
           end
         end)
         |> Enum.any?()
+        |> then(&(&1 or bound_restarted?))
       end)
 
     if restarted?, do: RecoveryScheduler.refresh()

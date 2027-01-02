@@ -115,7 +115,14 @@ defmodule Tightbeam.RowReactions.Snapshot do
               ON observation.id=json_extract(event.detail,'$.observationId')
              AND observation.incidentId=event.subject
             WHERE event.subject=?1
-              AND event.kind IN ('harness_health_incident_opened','harness_health_evidence_attached')
+              AND event.kind IN ('harness_health_incident_opened','harness_health_evidence_attached',
+                                 'harness_health_recovery_route_renewed')
+              AND event.id=(
+                SELECT MAX(latest.id) FROM lifecycle_events latest
+                WHERE latest.subject=event.subject
+                  AND json_extract(latest.detail,'$.observationId')=observation.id
+                  AND json_type(latest.detail,'$.recoveryRoute')='object'
+              )
               AND observation.evidenceKind='authoritative-provider'
               AND observation.correlationId LIKE 'switch-compaction:%'
               AND json_type(event.detail,'$.recoveryRoute')='object'
@@ -152,6 +159,21 @@ defmodule Tightbeam.RowReactions.Snapshot do
           "resolutionCorrelation" => correlation,
           "ownerUserId" => owner,
           "routes" => routes,
+          "boundCompactionOnly" =>
+            routes != [] and Enum.all?(routes, &is_binary(&1["accountId"])) and
+              Txn.q(txn,
+                "SELECT COUNT(*) FROM harness_health_observations WHERE incidentId=?1 AND evidenceKind IN ('authoritative-provider','terminal-failure')",
+                [incident_id]) == [[length(compactor_routes)]] and
+              Txn.q(
+                txn,
+                """
+                SELECT 1 FROM harness_health_observations
+                WHERE incidentId=?1 AND evidenceKind IN ('authoritative-provider','terminal-failure')
+                  AND correlationId NOT LIKE 'switch-compaction:%'
+                LIMIT 1
+                """,
+                [incident_id]
+              ) == [],
           "routesComplete" =>
             routes != [] and
               Enum.all?(routes, fn route ->

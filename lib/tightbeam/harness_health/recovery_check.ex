@@ -631,14 +631,126 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         %{"state" => "open", "routesComplete" => true} = hold,
         cycle_id
       ) do
-    if Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) do
-      account_witness_in_txn(txn, hold, cycle_id)
-    else
-      if all_current_routes_succeeded?(txn, hold["id"], hold, cycle_id), do: :legacy
+    cond do
+      hold["boundCompactionOnly"] == true and not route_parked?(txn, hold) ->
+        current = cycle_routes_in_txn(txn, hold, cycle_id)
+        if Enum.all?(current, &exact_bound_success_in_txn?(txn, hold["id"], cycle_id, &1)) and
+             Tightbeam.HarnessRouteCustody.shared_settled_in_txn?(txn, hold["harness"], hold["host"]) do
+          :bound_compaction
+        end
+
+      Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) ->
+        account_witness_in_txn(txn, hold, cycle_id)
+
+      true ->
+        if all_current_routes_succeeded?(txn, hold["id"], hold, cycle_id), do: :legacy
     end
   end
 
   def recovery_witness_in_txn(_txn, _hold, _cycle_id), do: nil
+
+  defp exact_bound_success_in_txn?(txn, hold_id, cycle_id, route) do
+    bound_route_current_in_txn?(txn, route) and
+      Txn.q(txn,
+        """
+        SELECT 1 FROM harness_health_recovery_checks check_row
+        WHERE holdId=?1 AND cycleId=?2 AND routeKey=?3 AND outcome='succeeded'
+          AND NOT EXISTS (
+            SELECT 1 FROM account_limits standing
+            WHERE standing.accountId=?4 AND standing.scope='account'
+              AND standing.lastObservedAt>=check_row.startedAt
+          )
+        """,
+        [hold_id, cycle_id, route_key(route), route["accountId"]]) == [[1]]
+  end
+
+  defp bound_route_current_in_txn?(txn, route) do
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM provider_accounts account
+      LEFT JOIN account_serving serving
+        ON serving.harness=account.harness AND serving.host=account.host
+      WHERE account.id=?1 AND account.harness=?2 AND account.host=?3 AND account.slot=?4
+        AND account.rowVersion=?5 AND COALESCE(serving.revision,0)=?6
+        AND account.enabled=1 AND account.loginState='signed_in'
+        AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
+      """,
+      [route["accountId"], route["harness"], route["host"], route["sharedAccount"],
+       route["accountVersion"], route["servingRevision"]]
+    ) == [[1]]
+  end
+
+  @doc false
+  def renew_compactor_routes_in_txn(txn, hold_id, account_id \\ nil) do
+    hold = Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, hold_id)
+
+    renewed =
+      if hold && hold["state"] == "open" do
+        Txn.q(
+          txn,
+          """
+          SELECT event.detail FROM lifecycle_events event
+          JOIN harness_health_observations observation
+            ON observation.id=json_extract(event.detail,'$.observationId')
+           AND observation.incidentId=event.subject
+          WHERE event.subject=?1 AND observation.correlationId LIKE 'switch-compaction:%'
+            AND observation.evidenceKind='authoritative-provider'
+            AND json_type(event.detail,'$.recoveryRoute')='object'
+            AND event.id=(SELECT MAX(latest.id) FROM lifecycle_events latest
+                          WHERE latest.subject=event.subject
+                            AND json_extract(latest.detail,'$.observationId')=observation.id
+                            AND json_type(latest.detail,'$.recoveryRoute')='object')
+          """,
+          [hold_id]
+        )
+        |> Enum.map(fn [encoded] ->
+          detail = JSON.decode!(encoded)
+          route = detail["recoveryRoute"]
+
+          if is_binary(route["accountId"]) and (is_nil(account_id) or account_id == route["accountId"]) do
+            case Txn.q(
+                   txn,
+                   """
+                   SELECT account.rowVersion,COALESCE(serving.revision,0)
+                   FROM provider_accounts account
+                   LEFT JOIN account_serving serving
+                     ON serving.harness=account.harness AND serving.host=account.host
+                   WHERE account.id=?1 AND account.harness=?2 AND account.host=?3 AND account.slot=?4
+                     AND account.enabled=1 AND account.loginState='signed_in'
+                     AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
+                   """,
+                   [route["accountId"], route["harness"], route["host"], route["sharedAccount"]]
+                 ) do
+              [[version, revision]] ->
+                if version != route["accountVersion"] do
+                  renewed =
+                    route |> Map.put("accountVersion", version) |> Map.put("servingRevision", revision)
+
+                  EventLog.lifecycle_in_txn(
+                    txn,
+                    "harness_health_recovery_route_renewed",
+                    hold_id,
+                    JSON.encode!(Map.put(detail, "recoveryRoute", renewed))
+                  )
+
+                  true
+                else
+                  false
+                end
+
+              _ -> false
+            end
+          else
+            false
+          end
+        end)
+      else
+        []
+      end
+
+    Enum.any?(renewed)
+  end
 
   defp account_witness_in_txn(txn, hold, cycle_id) do
     route_parked? = route_parked?(txn, hold)

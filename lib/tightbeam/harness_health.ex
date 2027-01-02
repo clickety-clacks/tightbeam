@@ -1860,6 +1860,10 @@ defmodule Tightbeam.HarnessHealth do
               :legacy ->
                 {input, "shared"}
 
+              :bound_compaction ->
+                {%{input | cause: "exact bound compaction routes succeeded in recovery cycle #{cycle_id}"},
+                 "shared"}
+
               {:account, account_id, slot, true} ->
                 :ok =
                   Tightbeam.AccountSelection.accept_recovery_in_txn(
