@@ -624,11 +624,13 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     assert_no_notifications(ctx)
   end
 
-  for {scenario, harness, host} <- [
-        {"a harness without a recovery probe", "fixture", "build-host"},
-        {"a supported harness on an unregistered host", "claude", "unregistered-host"}
+  for {scenario, harness, host, options, explanation} <- [
+        {"a registered fixture with a required recovery probe", "fixture", "build-host",
+         [@wait, @retry], "Retry now can check these holds."},
+        {"a supported harness on an unregistered host", "claude", "unregistered-host", [@wait],
+         "These holds cannot be retried here."}
       ] do
-    test "#{scenario} offers only Wait", ctx do
+    test "#{scenario} offers its available recovery choices", ctx do
       load_recovery_policy(ctx)
       harness = unquote(harness)
       host = unquote(host)
@@ -639,8 +641,9 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
                DB.transaction(ctx.db, &Snapshot.harness_health_hold(&1, incident))
 
       assert reconcile(ctx) == nil
-      assert [%{question: question, options: [@wait]}] = requests(ctx)
-      assert question =~ "These holds cannot be retried here."
+      assert [%{question: question, options: options}] = requests(ctx)
+      assert options == unquote(Macro.escape(options))
+      assert question =~ unquote(explanation)
       refute question =~ "unregistered-host"
       assert_no_notifications(ctx)
     end

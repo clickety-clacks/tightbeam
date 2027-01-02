@@ -85,6 +85,28 @@ paths = [
   "e2e/keychain_free_recovery_test.exs",
 ]
 
+[area.harness-recovery-contract]
+# A usage-limit hold through ordinary admission, checked by the real scheduler
+# and dispatcher through each adapter's required recovery_check: exact route,
+# refused and unanswered checks keep the hold despite room in cached usage, a
+# fresh answer or the scheduled recovery returns turns
+# (e2e/harness_recovery_contract_test.exs); a hold opened only by a switch
+# compactor's quota refusal, bound to that account and model
+# (e2e/switch_compaction_recovery_test.exs); and the package check that every
+# known harness ships the operation with dormant Cursor still dormant.
+paths = [
+  "lib/tightbeam/harness.ex",
+  "lib/tightbeam/harness/recovery_probe.ex",
+  "lib/tightbeam/harness/acp_recovery.ex",
+  "lib/tightbeam/harness_health/recovery_check.ex",
+  "lib/tightbeam/harness_health/recovery_schedule.ex",
+  "lib/tightbeam/harness_switch_context.ex",
+  "lib/tightbeam/row_reactions/snapshot.ex",
+  "e2e/harness_recovery_contract_test.exs",
+  "e2e/switch_compaction_recovery_test.exs",
+  "e2e/support/recovery_contract_fixture.exs",
+]
+
 [area.cancel]
 paths = [
   "lib/tightbeam/harness/**",
@@ -270,9 +292,11 @@ paths = [
 # A Pi agent starts and answers a turn when the gateway's base directory is
 # under a package.json that says "type": "module" (e2e/pi_launch_test.exs).
 # It brings its own fake model on the local-model provider, so it runs
-# without a harness leg or credential. It also runs Pi on a satellite over ssh.
+# without a harness leg or credential. It also runs Pi on a satellite over ssh,
+# and Pi's recovery check lifts a hold with every account out.
 paths = [
   "lib/tightbeam/harness/pi.ex",
+  "lib/tightbeam/harness/acp_recovery.ex",
   "lib/tightbeam/harness_process.ex",
   "lib/tightbeam/account_writer.ex",
   "priv/pi-launcher.cjs",
@@ -477,6 +501,7 @@ manual = true
 registry_entry = "pi"
 paths = [
   "lib/tightbeam/harness/pi.ex",
+  "lib/tightbeam/harness/acp_recovery.ex",
   "lib/tightbeam/pi_provider.ex",
   "lib/tightbeam/pi_provider/**",
   "priv/pi-launcher.cjs",
@@ -488,6 +513,7 @@ manual = true
 registry_entry = "cursor"
 paths = [
   "lib/tightbeam/harness/cursor.ex",
+  "lib/tightbeam/harness/acp_recovery.ex",
   "lib/tightbeam/harness/cursor_rails.ex",
   "cli/src/cursor_*.rs",
   "priv/harness_registry.json",
