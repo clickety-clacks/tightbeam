@@ -452,18 +452,19 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   # real pinned agy for both the turns and the check; only Gemini's API is stood
   # in for, by the scripted model server, so this is synthetic verification and
   # not a live canary. The agent holds a Gemini model the pinned agy lists in
-  # this sandbox but does not make current in a new conversation, so every check
-  # must select it and have agy read it back before its request; the recorded
-  # ACP traffic shows that it did. Each check runs from a private home of its
-  # own, removed afterwards, and leaves the login's conversation store as it
-  # was. The held model need not be the Neon model of the incident; the exact
-  # Neon route is covered from source in test/antigravity_quota_fence_e2e_test.exs.
+  # this sandbox but does not make current in a new conversation. Each check is
+  # one headless `agy -p --model <held> --output-format json` run; the recorded
+  # run and the scripted provider's log show that the request went to the held
+  # model and what agy printed. Each check runs from a private home of its own,
+  # removed afterwards, and leaves the login's conversation store as it was.
+  # The held model need not be the Neon model of the incident; the exact Neon
+  # route is covered from source in test/antigravity_quota_fence_e2e_test.exs.
   # The operator's retry first meets a provider still out and then an unclear
   # answer: the hold and its reset stay. Then the provider answers the check,
   # the hold lifts, the message that waited is answered and a new one runs.
   @tag stands_in:
          "Gemini's API, by the scripted model server; a turn here needs no Google sign-in. " <>
-           "agy is the real pinned release, run through a wrapper that records its ACP traffic"
+           "agy is the real pinned release, run through a wrapper that records each run"
   test "an Antigravity usage hold lifts before its reset once a recovery check finds the provider has room",
        context do
     ctx = journey_ctx(context)
@@ -492,6 +493,25 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     token = Path.join(profile, "antigravity-oauth-token")
     File.write!(token, @placeholder)
     File.chmod!(token, 0o600)
+
+    # Test only: the vendor's documented way to point agy's headless mode at a
+    # Gemini endpoint with an API key (with the GEMINI_API_KEY and
+    # GOOGLE_GEMINI_BASE_URL the gateway passes in a test-provider run). The
+    # rest are the settings Tightbeam requires.
+    settings = Path.join(profile, "settings.json")
+
+    File.write!(
+      settings,
+      JSON.encode!(%{
+        "agentMode" => "",
+        "allowNonWorkspaceAccess" => false,
+        "enableTerminalSandbox" => false,
+        "toolPermission" => "strict",
+        "modelProvider" => "gemini"
+      })
+    )
+
+    File.chmod!(settings, 0o600)
 
     quota =
       "⚠ Individual quota reached. Please upgrade your subscription to increase your " <>
@@ -565,7 +585,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     for {answer, outcome} <- [{quota, "failed"}, {unclear, "inconclusive"}] do
       Scripted.script!(ctx.sandbox.scripted, %{"rules" => [], "default" => %{"text" => answer}})
       checked = length(checks(ctx, hold, outcome))
-      launched = check_launches(agy)
+      launched = check_runs(agy)
       asked = length(Scripted.requests(ctx.sandbox.scripted))
       cli!(ctx, ["harness-health-retry", hold])
 
@@ -573,7 +593,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
              "the retry did not record a #{outcome} check: #{inspect(checks(ctx, hold))}\n" <>
                File.read!(ctx.gateway.log_path)
 
-      assert_selected_and_asked!(agy, launched, current, model, login, profile_sums)
+      assert_checked!(agy, launched, model, login, profile_sums, outcome)
 
       # The turns are held, so every Gemini request since the retry is a check's,
       # and the provider saw each on the held model.
@@ -618,7 +638,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       "default" => %{"text" => "ANSWERED-AFTER-RECOVERY"}
     })
 
-    launched = check_launches(agy)
+    launched = check_runs(agy)
     asked = length(Scripted.requests(ctx.sandbox.scripted))
     cli!(ctx, ["harness-health-retry", hold])
 
@@ -628,7 +648,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
     assert System.system_time(:millisecond) < reset_at
     assert [_ | _] = checks(ctx, hold, "succeeded")
-    assert_selected_and_asked!(agy, launched, current, model, login, profile_sums)
+    assert_checked!(agy, launched, model, login, profile_sums, "succeeded")
     assert model in gemini_models(ctx, asked, "recovery-check"), "no check reached #{model}"
 
     assert usage_holds(ctx, machine) == []
@@ -693,26 +713,25 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
   defp prompt_text(_message), do: ""
 
-  # The agy launches that sent the recovery check's request, by launch.
-  defp check_launches(agy) do
-    agy
-    |> Antigravity.acp_messages()
-    |> Enum.group_by(& &1.pid)
-    |> Map.filter(fn {_pid, messages} ->
-      Enum.any?(messages, &(&1.direction == "in" and prompt_text(&1.message) == @check_request))
-    end)
+  # The headless agy runs that sent the recovery check's request, by launch.
+  defp check_runs(agy) do
+    for %{pid: pid, args: ["-p", @check_request | _]} = run <- Antigravity.runs(agy),
+        into: %{},
+        do: {pid, run}
   end
 
-  # Every check launched since `before` ran from a private home of its own, not
-  # the held login's, started with a copy of the login's sign-in and settings
-  # (`profile_sums`), and is gone afterwards. In a new conversation whose current
-  # model was `current`, it selected `model` and had agy read it back before it
-  # sent its request.
-  defp assert_selected_and_asked!(agy, before, current, model, login, profile_sums) do
-    new = Map.drop(check_launches(agy), Map.keys(before))
-    assert map_size(new) > 0, "no agy launch sent the check request"
+  # Every check run since `before` was one headless request for the held
+  # `model` in agy's JSON output, run from a private home of its own (not the
+  # held login's) that started with a copy of the login's sign-in and settings
+  # (`profile_sums`) and is gone afterwards, after agy listed its options from
+  # that home. What agy printed matches the check's `outcome`; it is printed as
+  # evidence of the pinned binary's answers.
+  defp assert_checked!(agy, before, model, login, profile_sums, outcome) do
+    new = Map.drop(check_runs(agy), Map.keys(before))
+    assert map_size(new) > 0, "no agy run sent the check request"
+    help = for %{args: ["--help"], pid: pid} <- Antigravity.runs(agy), do: pid
 
-    for {pid, messages} <- new do
+    for {pid, run} <- new do
       home = Antigravity.launch_home(agy, pid)
       launched = inspect(File.read(agy <> ".launches"))
       assert is_binary(home) and home != login, "the check ran on the login: #{launched}"
@@ -726,34 +745,64 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       assert Antigravity.launch_profile(agy, pid) == profile_sums,
              "the check's home did not start with the login's sign-in and settings"
 
-      sent = for %{direction: "in", message: message} <- messages, do: message
-      answers = for %{direction: "out", message: message} <- messages, do: message
-      reply? = fn id -> &(&1["id"] == id and not Map.has_key?(&1, "method")) end
-      reply = fn id -> Enum.find(answers, reply?.(id)) end
+      assert Enum.any?(help, &(Antigravity.launch_home(agy, &1) == home)),
+             "agy did not list its options from the check's home"
 
-      assert [%{"id" => new_id}] = Enum.filter(sent, &(&1["method"] == "session/new"))
-      assert current_model(reply.(new_id)["result"]) == current
+      assert run.args == [
+               "-p",
+               @check_request,
+               "--model",
+               model,
+               "--output-format",
+               "json",
+               "--disable-telemetry"
+             ]
 
-      assert [%{"id" => set_id}] =
-               Enum.filter(
-                 sent,
-                 &(&1["method"] == "session/set_config_option" and
-                     &1["params"]["configId"] == "model" and &1["params"]["value"] == model)
-               ),
-             "the check did not select #{model}: #{inspect(sent)}"
+      %{exit: status, stdout: stdout, stderr: stderr} = run.headless
+      result = headless_result(stdout)
 
-      # The readback: in the selection's reply, or in a config update sent
-      # before it.
-      {earlier, _} = Enum.split_while(answers, &(not reply?.(set_id).(&1)))
+      IO.puts(
+        "e2e antigravity recovery check (#{outcome}): agy exit #{status}, " <>
+          "result #{inspect(result)}, stderr #{inspect(String.slice(stderr, 0, 400))}"
+      )
 
-      updated =
-        for %{"method" => "session/update", "params" => %{"update" => update}} <- earlier,
-            update["sessionUpdate"] == "config_option_update",
-            value = current_model(update),
-            do: value
+      if is_map(result) and Map.has_key?(result, "model"),
+        do: assert(result["model"] == model, "agy answered with another model")
 
-      readback = current_model(reply.(set_id)["result"]) || List.last(updated)
-      assert readback == model, "agy did not read back #{model}: #{inspect(answers)}"
+      case outcome do
+        "succeeded" ->
+          assert status == 0
+          assert %{"status" => "SUCCESS", "response" => response} = result
+          assert JSON.decode(String.trim(response)) == {:ok, %{"ok" => true}}
+
+        "failed" ->
+          assert String.contains?(stdout <> stderr, "Individual quota reached")
+
+        "inconclusive" ->
+          assert status == 0
+          assert %{"response" => response} = result
+          refute response =~ "Individual quota reached"
+          refute JSON.decode(String.trim(response)) == {:ok, %{"ok" => true}}
+      end
+    end
+  end
+
+  # The result object agy printed: the whole output, else its last JSON line.
+  defp headless_result(stdout) do
+    case JSON.decode(String.trim(stdout)) do
+      {:ok, %{} = result} ->
+        result
+
+      _ ->
+        stdout
+        |> String.split("\n")
+        |> Enum.reverse()
+        |> Enum.find_value(fn line ->
+          case JSON.decode(String.trim(line)) do
+            {:ok, %{} = result} -> result
+            _ -> nil
+          end
+        end)
     end
   end
 

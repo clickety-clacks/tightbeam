@@ -320,125 +320,69 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
   });
   """
 
-  # The Antigravity CLI the recovery check launches, standing in for the pinned
-  # `agy acp` on the same provider account as the adapter above, with the
-  # initialize, session/new, session/set_config_option (reading the selected
-  # model back), session/prompt and session/close shapes of
-  # test/antigravity_recovery_check_test.exs. It records every request with the
-  # HOME it was started in and the sign-in token and settings it found there,
-  # and answers the
-  # check from the shared provider state: `exhausted` gives the quota notice,
-  # `unclear` gives a reply that is not the requested answer, and `recovered`
-  # gives exactly {"ok":true}.
-  @recovery_acp ~S"""
+  # The Antigravity CLI the recovery check runs, standing in for the pinned agy
+  # on the same provider account as the adapter above. The check runs it twice
+  # through the runtime helper: `--help`, which lists the options the check
+  # needs, then one headless request (`-p PROMPT --model M --output-format json
+  # --disable-telemetry`), answered with agy's print-mode result object
+  # (`status`, `response`, `session_id`) as test/antigravity_recovery_check_test.exs
+  # describes it. Each run is recorded with its arguments, working directory,
+  # the HOME it was started in and the sign-in token and settings it found
+  # there. The answer comes from the shared provider state: `exhausted` gives
+  # the quota notice, `unclear` a reply that is not the requested answer, and
+  # `recovered` exactly {"ok":true}.
+  @recovery_agy ~S"""
   const fs = require("node:fs");
-  const [capturePath, statePath, heldModel] = process.argv.slice(2);
-  const tokenPath = require("node:path").join(
-    process.env.HOME,
-    ".gemini",
-    "antigravity-cli",
-    "antigravity-oauth-token"
-  );
-  const token = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, "utf8") : null;
-  const settingsPath = require("node:path").join(
-    process.env.HOME,
-    ".gemini",
-    "antigravity-cli",
-    "settings.json"
-  );
-  const settings = fs.existsSync(settingsPath) ? fs.readFileSync(settingsPath, "utf8") : null;
-  const rl = require("node:readline").createInterface({ input: process.stdin });
+  const path = require("node:path");
+  const [capturePath, statePath] = process.argv.slice(2);
+  const args = process.argv.slice(4);
+  const profile = path.join(process.env.HOME, ".gemini", "antigravity-cli");
+  const read = (name) => {
+    const file = path.join(profile, name);
+    return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+  };
   const quotaNotice =
-    "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s.\n";
-  const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\n");
-  const record = (msg) =>
-    fs.appendFileSync(
-      capturePath,
-      JSON.stringify({
-        method: msg.method,
-        params: msg.params,
-        home: process.env.HOME,
-        token,
-        settings,
-        args: process.argv.slice(5)
-      }) + "\n"
+    "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s.";
+
+  fs.appendFileSync(
+    capturePath,
+    JSON.stringify({
+      args,
+      cwd: process.cwd(),
+      home: process.env.HOME,
+      token: read("antigravity-oauth-token"),
+      settings: read("settings.json")
+    }) + "\n"
+  );
+
+  if (args[0] === "--help") {
+    process.stdout.write(
+      "Usage: agy [options]\n" +
+        "  -p, --print <prompt>      Run one prompt headlessly and exit\n" +
+        "  --model <model>           Model to use\n" +
+        "  --output-format <format>  text or json\n" +
+        "  --disable-telemetry       Send no telemetry\n"
     );
-  const chunk = (sessionId, text) =>
-    send({
-      method: "session/update",
-      params: {
-        sessionId,
-        update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text } }
-      }
-    });
+    process.exit(0);
+  }
 
-  rl.on("line", (line) => {
-    if (!line.trim()) return;
-    const msg = JSON.parse(line);
-    if (msg.id === undefined) return;
-    record(msg);
+  if (args[0] === "-p") {
+    const state = fs.readFileSync(statePath, "utf8").trim();
+    const response =
+      state === "recovered"
+        ? '{"ok":true}'
+        : state === "unclear"
+          ? "I cannot do that right now."
+          : quotaNotice;
+    process.stdout.write(
+      JSON.stringify({ status: "SUCCESS", response, session_id: "agy-recovery-" + process.pid }) +
+        "\n"
+    );
+    process.exit(0);
+  }
 
-    if (msg.method === "initialize") {
-      send({
-        id: msg.id,
-        result: {
-          protocolVersion: 1,
-          agentCapabilities: {
-            loadSession: true,
-            sessionCapabilities: { close: {} },
-            _meta: { antigravity: { systemPrompt: { append: true } } }
-          }
-        }
-      });
-    } else if (msg.method === "authenticate") {
-      send({ id: msg.id, result: {} });
-    } else if (msg.method === "session/new") {
-      send({
-        id: msg.id,
-        result: {
-          sessionId: "agy-recovery-" + process.pid,
-          configOptions: [
-            {
-              id: "model",
-              currentValue: "gemini-default",
-              options: [
-                { value: "gemini-default", name: "Gemini Default" },
-                { value: heldModel, name: heldModel }
-              ]
-            }
-          ]
-        }
-      });
-    } else if (msg.method === "session/set_config_option") {
-      // ACP answers with the session's config options, the model now current.
-      send({
-        id: msg.id,
-        result: {
-          configOptions: [
-            {
-              id: "model",
-              currentValue: msg.params.value,
-              options: [
-                { value: "gemini-default", name: "Gemini Default" },
-                { value: heldModel, name: heldModel }
-              ]
-            }
-          ]
-        }
-      });
-    } else if (msg.method === "session/close") {
-      send({ id: msg.id, result: {} });
-    } else if (msg.method === "session/prompt") {
-      const sid = msg.params.sessionId;
-      const state = fs.readFileSync(statePath, "utf8").trim();
-      if (state === "recovered") chunk(sid, '{"ok":true}');
-      else if (state === "unclear") chunk(sid, "I cannot do that right now.");
-      else chunk(sid, quotaNotice);
-      send({ id: msg.id, result: { stopReason: "end_turn" } });
-    } else {
-      send({ id: msg.id, error: { code: -32601, message: "Method not found" } });
-    }
-  });
+  process.stderr.write("unexpected arguments: " + JSON.stringify(args) + "\n");
+  process.exit(2);
   """
 
   defmodule CatalogStub do
@@ -948,54 +892,41 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [queued_seq])
   end
 
-  # The `count`th check really reached the provider: the pinned CLI started in a
-  # private home of its own holding the held login's sign-in, not in the login's
-  # profile, opened a conversation in a throwaway workspace there, selected the
-  # held model, sent the check's request and closed the conversation. The
+  # The `count`th check really reached the provider: the pinned CLI ran from a
+  # private home of its own holding copies of the held login's sign-in and
+  # settings, not from the login's profile. It listed its options, then sent one
+  # headless request for the held model from a throwaway workspace there. The
   # private home is gone afterwards, and every check had a fresh one.
   defp assert_checked_provider(recovery, count) do
-    requests = recovery_requests(recovery.capture)
-    assert Enum.all?(requests, &(&1["args"] == ["--disable-telemetry"]))
-    assert Enum.all?(requests, &(&1["token"] == recovery.token))
-    assert Enum.all?(requests, &(&1["settings"] == recovery.settings))
+    runs = recovery_requests(recovery.capture)
+    assert Enum.all?(runs, &(&1["token"] == recovery.token))
+    assert Enum.all?(runs, &(&1["settings"] == recovery.settings))
 
-    launched = launches(requests)
-    assert length(launched) == count
-    homes = Enum.map(launched, fn [%{"home" => home} | _] -> home end)
+    requests = Enum.filter(runs, &(List.first(&1["args"]) == "-p"))
+    assert length(requests) == count
+    homes = Enum.map(requests, & &1["home"])
     assert length(Enum.uniq(homes)) == count
-    check = List.last(launched)
-    home = List.last(homes)
-    assert Enum.all?(check, &(&1["home"] == home))
+
+    %{"args" => args, "home" => home, "cwd" => workspace} = List.last(requests)
+
+    assert args == [
+             "-p",
+             ~s(Reply with exactly {"ok":true}.),
+             "--model",
+             @model,
+             "--output-format",
+             "json",
+             "--disable-telemetry"
+           ]
+
+    # It read the options first, from the same private home.
+    assert Enum.any?(runs, &(&1["args"] == ["--help"] and &1["home"] == home))
+
     assert ["antigravity", "home", _digest, "sandboxes" | _] = Enum.reverse(Path.split(home))
     refute home == recovery.native
-    refute File.exists?(home |> Path.dirname() |> Path.dirname())
-    steps = ~w(session/new session/set_config_option session/prompt session/close)
-    assert check |> Enum.map(& &1["method"]) |> Enum.filter(&(&1 in steps)) == steps
-
-    assert [%{"params" => %{"cwd" => workspace}}] =
-             Enum.filter(check, &(&1["method"] == "session/new"))
-
     assert Path.dirname(workspace) == home
     assert Path.basename(workspace) =~ ~r/\Acatalog-recovery-/
-
-    assert [%{"params" => %{"configId" => "model", "value" => @model}}] =
-             Enum.filter(check, &(&1["method"] == "session/set_config_option"))
-
-    assert [%{"params" => %{"prompt" => [%{"type" => "text", "text" => text}]}}] =
-             Enum.filter(check, &(&1["method"] == "session/prompt"))
-
-    assert text == ~s(Reply with exactly {"ok":true}.)
-  end
-
-  # The recorded requests of each CLI launch, in order: a launch starts with
-  # initialize.
-  defp launches(requests) do
-    requests
-    |> Enum.reduce([], fn
-      %{"method" => "initialize"} = request, acc -> [[request] | acc]
-      request, [launch | acc] -> [launch ++ [request] | acc]
-    end)
-    |> Enum.reverse()
+    refute File.exists?(home |> Path.dirname() |> Path.dirname())
   end
 
   # Pins a stand-in `agy` for the recovery check, as the verified release the
@@ -1013,16 +944,16 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     :ok = Antigravity.prepare_cli_home(native)
     settings = File.read!(Path.join(profile, "settings.json"))
 
-    script = Path.join(base, "recovery_acp.js")
+    script = Path.join(base, "recovery_agy.js")
     capture = Path.join(base, "recovery_requests.jsonl")
-    File.write!(script, @recovery_acp)
+    File.write!(script, @recovery_agy)
 
     agy = Path.join(base, "agy")
 
     # The launch clears the environment, so the stand-in names everything itself.
     File.write!(agy, """
     #!/bin/sh
-    exec '#{System.find_executable("node")}' '#{script}' '#{capture}' '#{Path.join(base, "provider_state")}' '#{@model}' "$@"
+    exec '#{System.find_executable("node")}' '#{script}' '#{capture}' '#{Path.join(base, "provider_state")}' "$@"
     """)
 
     File.chmod!(agy, 0o755)
