@@ -114,6 +114,11 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
         .join("\n");
       record({ method: "session/prompt", sessionId: sid, prompt: promptText });
 
+      if (promptText.includes("TRIGGER_ORDINARY_CANCEL")) {
+        send({ id: msg.id, result: { stopReason: "cancelled" } });
+        return;
+      }
+
       if (promptText.includes("TRIGGER_TOOL_THEN_QUOTA")) {
         send({
           method: "session/update",
@@ -479,6 +484,20 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
       capture_path: capture_path,
       lane_manager: lane_manager
     }
+  end
+
+  test "ordinary Antigravity cancellation cannot settle as an empty delivered turn", ctx do
+    seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "TRIGGER_ORDINARY_CANCEL")
+    assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+
+    assert {:ok, [["failed_unknown", error]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [seq])
+
+    assert is_binary(error)
+    assert error =~ "cancel"
+    messages = Projection.list_after(ctx.db, "agy-1", nil, 50)
+    refute Enum.any?(messages, &(&1.role == "assistant" and &1.content == ""))
+    assert Enum.any?(messages, &String.starts_with?(&1.content, "[turn failed]"))
   end
 
   test "quota warning chunk fails the turn, fences Antigravity until reset, and normal prose mentioning quota delivers without fencing",
