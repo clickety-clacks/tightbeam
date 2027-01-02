@@ -21,7 +21,7 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
   @required_options ["-p", "--model", "--output-format"]
   # agy's refusals of a model it does not know. It fails rather than running
   # another model.
-  @model_refused ~r/\b(?:unknown model|invalid model|no model named|unknown model id|unrecognized model string)\b/i
+  @model_refused ~r/\b(?:unknown model|invalid model|no model named|unknown model id|unrecognized model string|not recognized as a known model)\b/i
 
   @doc false
   def check(target, home, model, timeout_ms) do
@@ -117,19 +117,25 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
   defp helper_result({:error, reason}), do: {:inconclusive, describe(reason)}
 
   @doc false
-  # `agy -p --output-format json` prints one result object: `status`
-  # (`SUCCESS` or `ERROR`), the reply in `response`, `finished_reason` when the
-  # turn ended early and `denied_actions` when it tried to use a tool it may
-  # not. A model or agent failure exits 3 with an `AGY_ERROR: {...}` line on
-  # stderr.
+  # `agy -p --output-format stream-json` prints one JSON event per line: an
+  # `init` event whose `init.model` names the model in use when the run is
+  # given `--model`, `step_update` events, and a closing `result` event with
+  # `status`, `response` and, on failure, `error`. An unknown `--model` ends
+  # the run with an `ERROR` result and no fallback. A model or agent failure
+  # exits 3 with an `AGY_ERROR: {...}` line on stderr.
   #
-  # Only the requested answer from a run that ended normally counts as room.
-  # Antigravity can report an exhausted quota as an ordinary reply, so any
-  # quota notice, in the reply or on stderr, fails the check.
+  # Only the requested answer counts as room, from a run that reported exactly
+  # one start naming the held model, ran no tool, and ended with one
+  # `SUCCESS` result. Antigravity can report an exhausted quota as an ordinary
+  # reply, and a soft-denied tool still exits 0, so neither exit 0 nor
+  # `SUCCESS` is enough, and any quota notice, in the output or on stderr,
+  # fails the check.
   def outcome(status, output, error, model) do
-    result = decode_result(output)
+    events = events(output)
+    inits = for %{"event" => "init", "init" => %{} = init} <- events, do: init
+    results = for %{"event" => "result", "result" => %{} = result} <- events, do: result
     agy_error = agy_error(error)
-    excerpt = fn -> excerpt(result, agy_error, output, error) end
+    excerpt = fn -> excerpt(List.last(results), agy_error, output, error) end
 
     cond do
       quota?(output) or quota?(error) ->
@@ -138,14 +144,14 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
       Regex.match?(@model_refused, error) or Regex.match?(@model_refused, output) ->
         {:uncheckable, excerpt.()}
 
-      is_map(result) and is_binary(result["model"]) and result["model"] != model ->
-        {:uncheckable, "Antigravity answered with #{result["model"]}, not #{model}"}
-
-      status == 0 and is_nil(agy_error) and answered?(result) ->
-        {:succeeded, nil}
+      other = other_model(inits, model) ->
+        {:uncheckable, "Antigravity ran #{other}, not #{model}"}
 
       status == 0 and is_nil(agy_error) ->
-        {:inconclusive, "the recovery reply was not the requested answer"}
+        case unanswered(inits, results, events, model) do
+          nil -> {:succeeded, nil}
+          reason -> {:inconclusive, reason}
+        end
 
       status == 3 ->
         {:failed, excerpt.()}
@@ -155,32 +161,47 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
     end
   end
 
+  defp other_model(inits, model) do
+    Enum.find_value(inits, fn
+      %{"model" => other} when is_binary(other) and other != model -> other
+      _init -> nil
+    end)
+  end
+
+  # Why a run that exited 0 does not show room, or nil when it does.
+  defp unanswered(inits, results, events, model) do
+    cond do
+      length(inits) != 1 -> "Antigravity did not report exactly one start"
+      hd(inits)["model"] != model -> "Antigravity did not report #{model} as the model in use"
+      Enum.any?(events, &tool_step?/1) -> "the recovery request ran or asked for a tool"
+      length(results) != 1 -> "Antigravity did not report exactly one result"
+      not answered?(hd(results)) -> "the recovery reply was not the requested answer"
+      true -> nil
+    end
+  end
+
+  defp tool_step?(%{"event" => "step_update", "step_update" => %{"step_type" => "tool"}}),
+    do: true
+
+  defp tool_step?(_event), do: false
+
   defp answered?(%{"status" => "SUCCESS", "response" => response} = result)
        when is_binary(response) do
-    not Map.has_key?(result, "finished_reason") and
-      Map.get(result, "denied_actions") in [nil, []] and
-      ok_reply?(response)
+    not Map.has_key?(result, "error") and not Map.has_key?(result, "finished_reason") and
+      Map.get(result, "denied_actions") in [nil, []] and ok_reply?(response)
   end
 
   defp answered?(_result), do: false
 
-  # The result object: the whole output, else its last line that is one.
-  defp decode_result(output) do
-    case JSON.decode(String.trim(output)) do
-      {:ok, %{} = result} ->
-        result
-
-      _ ->
-        output
-        |> String.split("\n")
-        |> Enum.reverse()
-        |> Enum.find_value(fn line ->
-          case JSON.decode(String.trim(line)) do
-            {:ok, %{} = result} -> result
-            _ -> nil
-          end
-        end)
-    end
+  defp events(output) do
+    output
+    |> String.split("\n")
+    |> Enum.flat_map(fn line ->
+      case JSON.decode(String.trim(line)) do
+        {:ok, %{} = event} -> [event]
+        _ -> []
+      end
+    end)
   end
 
   defp agy_error(error) do
@@ -191,7 +212,7 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
   end
 
   defp excerpt(result, agy_error, output, error) do
-    reply = if is_map(result), do: result["response"] || result["error"]
+    reply = if is_map(result), do: result["error"] || result["response"]
 
     text =
       cond do
