@@ -70,6 +70,12 @@ defmodule Tightbeam.GatewayTurnFixture do
       {:reply, [%{launch_id: "launch-1", state: "kill_failed"}], state}
     end
 
+    # A recovery cycle that lifted a hold closes its circuit, as the real coordinator does.
+    def handle_call({:release_recovered_circuit, key}, _from, {_adapter, parent} = state) do
+      if is_pid(parent), do: send(parent, {:release_recovered_circuit, key})
+      {:reply, :ok, state}
+    end
+
     def handle_cast({:release_load_slot, _machine, _slot}, state), do: {:noreply, state}
 
     def handle_cast({:park_account_route, harness, host}, {adapter, parent} = state)

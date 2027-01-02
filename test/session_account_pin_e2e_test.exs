@@ -32,8 +32,13 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     Org,
     Projection,
     ProviderAccounts,
-    Schema
+    Schema,
+    Wakes
   }
+
+  alias Tightbeam.HarnessSwitchContext
+  alias Tightbeam.HarnessHealth.{RecoveryCheck, RecoverySchedule}
+  alias Tightbeam.RowReactions.Snapshot
 
   alias Tightbeam.Acp.Adapter
   alias Tightbeam.GatewayTurnFixture.CoordinatorStub
@@ -135,6 +140,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     }
 
     if (msg.method === "session/set_config_option") {
+      record({ method: msg.method, sessionId: msg.params.sessionId, configId: msg.params.configId, value: msg.params.value });
+      // Recovery engines (STRICT_MODELS) refuse a model they do not offer.
+      if (process.env.STRICT_MODELS && msg.params.configId === "model" && !models.includes(msg.params.value)) {
+        return send({ id: msg.id, error: { code: -32602, message: "Invalid params: unknown model" } });
+      }
       if (msg.params.configId === "model") current[msg.params.sessionId] = msg.params.value;
       send({ id: msg.id, result: { configOptions: options(msg.params.sessionId) } });
       return;
@@ -178,11 +188,19 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         }, 20);
         return;
       }
+      // A recovery check: the requested answer, unless a test makes this
+      // engine stall or answer something else.
+      let reply = "done on " + login;
+      if (text.includes('Reply with exactly {"ok":true}.')) {
+        if (fs.existsSync(process.env.STORE_DIR + "/recovery-hang")) return;
+        const other = process.env.STORE_DIR + "/recovery-reply";
+        reply = fs.existsSync(other) ? fs.readFileSync(other, "utf8") : '{"ok":true}';
+      }
       send({
         method: "session/update",
         params: {
           sessionId: sid,
-          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done on " + login } }
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } }
         }
       });
       send({ id: msg.id, result: { stopReason: "end_turn" } });
@@ -203,6 +221,17 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       do: {:reply, {:ok, Map.get(entries, {host, harness}, [])}, entries}
 
     def handle_call(_msg, _from, entries), do: {:reply, :ok, entries}
+  end
+
+  # The host catalog the runtime compactor plan reads.
+  defmodule CompactorCatalog do
+    use GenServer
+
+    def start_link(inventories), do: GenServer.start_link(__MODULE__, inventories)
+    def init(inventories), do: {:ok, inventories}
+
+    def handle_call({:get, {_host, harness}}, _from, inventories),
+      do: {:reply, Map.get(inventories, harness, {[], {:unavailable, :missing}}), inventories}
   end
 
   @harnesses %{
@@ -603,6 +632,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
     %{
       db: db,
+      base: base,
+      fake_script: fake_script,
       capture_path: capture_path,
       quota_dir: quota_dir,
       store_dir: store_dir,
@@ -1570,6 +1601,602 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert %{pinned: false} = listed_account(ctx, "cx-pinned")
   end
 
+  # Usage-limit holds opened only by a switch compactor's quota refusal.
+  #
+  # The producer is the real runtime compactor plan and handoff builder, with the
+  # compactor's request answered by the Codex usage-limit error the existing
+  # switch-context tests use. Recovery runs the real scheduler and result path:
+  # cycles are started from the hold's schedule, their routes come from
+  # `cycle_routes_in_txn`, and each outcome is committed through
+  # `record_result_in_txn`. Only the Codex probe transport (its CLI) is replaced
+  # by the recorded outcome; that transport is covered elsewhere.
+  test "a compactor's quota refusal on a pinned added account holds Codex on that exact route; " <>
+         "limited and inconclusive checks keep it despite room, and its own fresh check clears it",
+       ctx do
+    %{shared: shared, second: second} = ctx.accounts["codex"]
+    {hold_id, route} = compaction_hold!(ctx, second)
+
+    held_pinned = send_message(ctx, "cx-pinned", "HELD_PINNED")
+    held_free = send_message(ctx, "cx-free", "HELD_FREE")
+    refute_receive {:turn_terminal, "cx-pinned", ^held_pinned}, 500
+    refute_receive {:turn_terminal, "cx-free", ^held_free}, 100
+
+    # A current usage reading says the account has room. It is not evidence.
+    now = System.system_time(:millisecond)
+
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        "INSERT INTO capacity_windows (accountId, windowId, windowScope, usedPercent, resetAt, " <>
+          "observedAt, readAttemptAt, freshness) VALUES (?1,'primary','account',1,?2,?3,?3,'current')",
+        [second, now + 3_600_000, now]
+      )
+
+    for outcome <- ["failed", "inconclusive"] do
+      assert :ok =
+               run_cycle!(ctx, hold_id, second, fn checked ->
+                 assert checked == route
+                 outcome
+               end)
+
+      assert hold_state(ctx, hold_id) == "open"
+      assert fenced?(ctx, "codex")
+      assert recovery_due(ctx, second) == []
+    end
+
+    assert prompts(ctx, "HELD_") == []
+
+    # The account's own fresh check clears its hold, and the due row the probe
+    # request stored for it.
+    assert {:released, %{harness: "codex", host: @host}} =
+             run_cycle!(ctx, hold_id, second, fn checked ->
+               assert recovery_due(ctx, second) != []
+               assert checked == route
+               "succeeded"
+             end)
+
+    assert hold_state(ctx, hold_id) == "resolved"
+    assert recovery_due(ctx, second) == []
+    refute fenced?(ctx, "codex")
+
+    # No other account proved recovery, and both sessions run through ordinary
+    # admission on their own accounts.
+    assert checked_accounts(ctx, hold_id) == [second]
+
+    for key <- ["cx-pinned", "cx-free"], do: :ok = LaneManager.ensure_lane(ctx.lane_manager, key)
+    assert_receive {:turn_terminal, "cx-pinned", ^held_pinned}, 10_000
+    assert turn(ctx.db, held_pinned) == ["delivered", nil, second]
+    assert_receive {:turn_terminal, "cx-free", ^held_free}, 10_000
+    assert turn(ctx.db, held_free) == ["delivered", nil, shared]
+    assert HarnessHealth.active(ctx.db) == []
+  end
+
+  test "a compaction hold whose login is signed in again is never cleared by the old login's " <>
+         "check; the sign-in renewal's fresh check clears it",
+       ctx do
+    %{second: second} = ctx.accounts["codex"]
+    {hold_id, route} = compaction_hold!(ctx, second)
+    held = send_message(ctx, "cx-pinned", "HELD_PINNED")
+    refute_receive {:turn_terminal, "cx-pinned", ^held}, 500
+
+    # A check starts on the recorded login version; the login is signed in again
+    # before it finishes, and that old check then succeeds.
+    cycle = due_cycle!(ctx, hold_id, second)
+    checks = start_checks!(ctx, hold_id, cycle)
+    assert Enum.map(checks, &elem(&1, 1)) == [route]
+    {:ok, :ok} = ProviderAccounts.mark_signed_in(ctx.db, second, %{"identityReason" => "not_checked"})
+    %{"rowVersion" => renewed_version} = ProviderAccounts.get(ctx.db, second)
+    assert renewed_version > route["accountVersion"]
+
+    assert :ok = finish_checks!(ctx, hold_id, cycle, checks, fn _ -> "succeeded" end)
+    assert hold_state(ctx, hold_id) == "open"
+    assert fenced?(ctx, "codex")
+    refute_receive {:turn_terminal, "cx-pinned", ^held}, 200
+
+    # The supported return path is the sign-in renewal notification (sent in
+    # production by the capacity service and model catalog). It renews the same
+    # account's route at its new version, model unchanged, and asks for a check.
+    :ok = RecoverySchedule.sign_in_renewed(ctx.db, ProviderAccounts.get(ctx.db, second))
+
+    {:ok, %{"routes" => [renewed]}} =
+      DB.transaction(ctx.db, &Snapshot.harness_health_hold(&1, hold_id))
+
+    assert %{"accountId" => ^second, "model" => "gpt-6-luna", "accountVersion" => ^renewed_version} =
+             renewed
+
+    assert renewed["sharedAccount"] == route["sharedAccount"]
+
+    assert {:ok, [_ | _]} =
+             DB.query(
+               ctx.db,
+               "SELECT id FROM lifecycle_events WHERE kind='harness_health_recovery_route_renewed' AND subject=?1",
+               [hold_id]
+             )
+
+    assert {:released, _} =
+             run_cycle!(ctx, hold_id, nil, fn checked ->
+               assert checked["accountVersion"] == renewed_version
+               "succeeded"
+             end)
+
+    assert hold_state(ctx, hold_id) == "resolved"
+    :ok = LaneManager.ensure_lane(ctx.lane_manager, "cx-pinned")
+    assert_receive {:turn_terminal, "cx-pinned", ^held}, 10_000
+    assert turn(ctx.db, held) == ["delivered", nil, second]
+  end
+
+  # Pi now has a recovery check, so its assumed reset admits one trial and a
+  # refused trial asks for a check instead of lifting. The check below is the
+  # real scheduler launching Pi's recovery adapter through ordinary placement
+  # (AcpRecovery); the adapter is this file's scripted ACP engine, run as the
+  # installed pi-acp with the login home Placement gives it.
+  test "at a Pi hold's assumed reset a refused trial asks for Pi's own check; quota and " <>
+         "unknown answers keep the hold and a fresh answer admits the held message",
+       ctx do
+    %{shared: shared, second: second} = ctx.accounts["pi"]
+    login = login_of(ctx, "pi", shared)
+    pi_recovery_adapter!(ctx)
+    [one, two] = sessions!(ctx, "pi", 2)
+    assert %{value: %{"pi" => "on"}} = set_switching(ctx, "pi", "on")
+    {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+    run_out!(ctx, login, account_out("pi", nil, nil))
+    held = hold!(ctx, "pi", one, two)
+    [%{id: hold_id}] = HarnessHealth.active(ctx.db)
+
+    assert %{"resetSource" => "assumed"} = limit = standing_limit(ctx, shared)
+    reach_reset!(ctx, limit, :any)
+    :ok = LaneManager.ensure_lane(ctx.lane_manager, two)
+
+    # Still out at the assumed reset: the hold is not lifted by the reset alone,
+    # and Pi's recovery check meets the same refusal.
+    assert hold_open?(ctx)
+    assert "failed" in scheduled_pi_check!(ctx, hold_id, shared)
+    assert hold_open?(ctx)
+
+    # Room again, but the engine answers something other than the requested
+    # reply: inconclusive, and the hold stays.
+    has_room!(ctx, "pi", shared)
+    File.write!(Path.join(ctx.store_dir, "recovery-reply"), "maybe")
+    assert "inconclusive" in scheduled_pi_check!(ctx, hold_id, shared)
+    assert hold_open?(ctx)
+    assert latest_turn(ctx, two, "HELD") |> hd() != "delivered"
+
+    # A fresh requested answer on the held model lifts the hold, and the held
+    # message runs through ordinary admission on the account.
+    File.rm!(Path.join(ctx.store_dir, "recovery-reply"))
+    assert "succeeded" in scheduled_pi_check!(ctx, hold_id, shared)
+    wait_until(fn -> not hold_open?(ctx) end)
+    :ok = LaneManager.ensure_lane(ctx.lane_manager, two)
+
+    # The held message (or, if the reset's trial was refused, its redelivery)
+    # is delivered on the account.
+    wait_until(fn -> hd(latest_turn(ctx, two, "HELD")) == "delivered" end)
+    assert latest_turn(ctx, two, "HELD") == ["delivered", nil, shared]
+    assert prompted_by(ctx, "HELD") |> List.last() == login
+    _ = held
+
+    model = @harnesses["pi"].model
+    recovery_prompts = Enum.filter(prompts(ctx, ~s(Reply with exactly {"ok":true}.)), &(&1["login"] == login))
+    assert recovery_prompts != []
+
+    # The recovery conversation is its own and selects only the held model.
+    refute Enum.any?(recovery_prompts, &(&1["sessionId"] in pointer_conversations(ctx, two)))
+
+    for call <- calls(ctx, "session/set_config_option", login), call["configId"] == "model",
+        do: assert(call["value"] == model)
+
+    assert_recovery_cleaned!(ctx)
+  end
+
+  test "Pi's recovery launch refuses a model it does not offer, and a stalled check times out " <>
+         "with its owned process and workspace cleaned up",
+       ctx do
+    %{shared: shared} = ctx.accounts["pi"]
+    login = login_of(ctx, "pi", shared)
+    pi_recovery_adapter!(ctx)
+    %{"rowVersion" => version} = ProviderAccounts.get(ctx.db, shared)
+    %{"revision" => revision} = ProviderAccounts.serving(ctx.db, "pi", @host)
+
+    route = %{
+      "harness" => "pi",
+      "host" => @host,
+      "sharedAccount" => "shared",
+      "model" => @harnesses["pi"].model,
+      "accountId" => shared,
+      "accountVersion" => version,
+      "servingRevision" => revision
+    }
+
+    # The requested answer on the offered model succeeds.
+    assert {:succeeded, nil} = Tightbeam.Harness.RecoveryProbe.run_route(ctx.base, ctx.db, route, 15_000)
+    assert_recovery_cleaned!(ctx)
+
+    # A model the engine does not offer is never prompted.
+    before = length(prompts(ctx, ~s(Reply with exactly {"ok":true}.)))
+    unoffered = Map.put(route, "model", "opencode-go/not-offered")
+
+    assert {outcome, _} =
+             Tightbeam.Harness.RecoveryProbe.run_route(ctx.base, ctx.db, unoffered, 15_000)
+
+    assert outcome in [:inconclusive, :failed]
+    assert length(prompts(ctx, ~s(Reply with exactly {"ok":true}.))) == before
+    assert_recovery_cleaned!(ctx)
+
+    # A stalled engine: the check ends at its deadline, inconclusive.
+    File.write!(Path.join(ctx.store_dir, "recovery-hang"), "")
+    started = System.monotonic_time(:millisecond)
+
+    assert {:inconclusive, _} =
+             Tightbeam.Harness.RecoveryProbe.run_route(ctx.base, ctx.db, route, 3_000)
+
+    assert System.monotonic_time(:millisecond) - started < 15_000
+    assert length(prompts(ctx, ~s(Reply with exactly {"ok":true}.))) == before + 1
+    assert Enum.any?(calls(ctx, "session/prompt", login))
+    assert_recovery_cleaned!(ctx)
+  end
+
+  @route_fields ~w(harness host sharedAccount model accountId accountVersion servingRevision)
+
+  # Pins cx-pinned to `account` (when it is not the shared login), runs one turn
+  # there, then has the runtime compactor plan compact a Sol handoff for that
+  # session with its Codex compactor refused as out of usage. Returns the hold
+  # and its one route.
+  defp compaction_hold!(ctx, account) do
+    if account != ctx.accounts["codex"].shared,
+      do: assert(%{ok: true} = tune_account(ctx, "cx-pinned", account))
+
+    first = send_message(ctx, "cx-pinned", "BEFORE_COMPACTION")
+    assert_receive {:turn_terminal, "cx-pinned", ^first}, 10_000
+    assert turn(ctx.db, first) == ["delivered", nil, account]
+
+    # Nothing else is holding Codex: no incident, route park or account limit.
+    assert HarnessHealth.active(ctx.db) == []
+    assert route_parks(ctx) == []
+    assert Enum.filter(ProviderAccounts.limits(ctx.db, account), &is_nil(&1["clearedAt"])) == []
+
+    owner = self()
+
+    catalog =
+      start_supervised!(
+        {CompactorCatalog,
+         %{
+           "codex" =>
+             {[
+                %{
+                  family: "gpt-6-luna",
+                  context: nil,
+                  efforts: ["low"],
+                  provider: :openai,
+                  max_input_tokens: 272_000
+                }
+              ], :fresh}
+         }}
+      )
+
+    config = %{
+      base_dir: ctx.base,
+      model_catalog: catalog,
+      harness_switch_context: Application.fetch_env!(:tightbeam, :harness_switch_context),
+      provider_accounts_enabled: true,
+      harness_switch_credential_status: fn _, _ -> :onboarded end,
+      harness_switch_compactor_call: fn compactor, _input, _instructions ->
+        send(owner, {:compactor_called, compactor.model, Map.get(compactor, :account_id)})
+        {:error, {:prompt_failed, %{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}}}
+      end
+    }
+
+    plan =
+      HarnessSwitchContext.compactor_plan(ctx.db, config, %{host: @host, session_key: "cx-pinned"})
+
+    result =
+      HarnessSwitchContext.build_handoff(
+        compaction_snapshot(),
+        [
+          %{
+            id: "compaction-message-1",
+            seq: 1,
+            role: "user",
+            sender: "User",
+            content: String.duplicate("historical source detail ", 180),
+            status: "delivered"
+          }
+        ],
+        "current input marker",
+        [],
+        compaction_budget(2_500),
+        plan
+      )
+
+    assert_received {:compactor_called, "gpt-6-luna", ^account}
+    assert result.outcome == "fallback"
+    assert [%{harness: "codex", health: %{incident_id: hold_id}}] = result.compaction_evidence.attempts
+
+    %{"slot" => slot, "rowVersion" => version} = ProviderAccounts.get(ctx.db, account)
+
+    {:ok, hold} = DB.transaction(ctx.db, &Snapshot.harness_health_hold(&1, hold_id))
+
+    assert %{"boundCompactionOnly" => true, "routesComplete" => true, "routes" => [route]} = hold
+
+    assert %{
+             "harness" => "codex",
+             "host" => @host,
+             "model" => "gpt-6-luna",
+             "accountId" => ^account,
+             "sharedAccount" => ^slot,
+             "accountVersion" => ^version
+           } = route
+
+    assert is_integer(route["servingRevision"])
+
+    # A shared-only park: the harness is fenced, no account route is parked.
+    assert fenced?(ctx, "codex")
+    assert route_parks(ctx) == []
+    {hold_id, route}
+  end
+
+  defp compaction_snapshot do
+    %{
+      context_id: "compaction-context",
+      session_key: "cx-pinned",
+      source_harness: "codex",
+      source_model: "gpt-6-sol",
+      source_model_context: nil,
+      source_pointer_id: 1,
+      source_native_session_id: "compaction-native-session",
+      source_cleared_through_seq: 0,
+      processed_message_ids: ["compaction-message-1"],
+      processed_window_count: 1,
+      processed_window_truncated?: false,
+      processed_window_starts_at_seq: nil,
+      pending_message_ids: [],
+      excluded_message_ids: [],
+      excluded_window_count: 0,
+      excluded_window_truncated?: false,
+      excluded_window_starts_at_seq: nil,
+      summary_reason: "no supported source summary content and durable coverage event"
+    }
+  end
+
+  # The same synthetic destination allowance the switch-context tests use.
+  defp compaction_budget(context_tokens) do
+    reserve = 16_384
+    limit = context_tokens + 80 + 40 + 75 + reserve
+
+    %{
+      catalog_input_limit_tokens: limit,
+      selected_context_limit_tokens: limit,
+      context_tokens: limit,
+      identity_tokens_upper: 80,
+      tool_definition_tokens_upper: 40,
+      pending_input_tokens_upper: 75,
+      reserve_tokens: reserve,
+      catalog_key: "#{@host}|codex|gpt-6-sol",
+      selected_context: "default",
+      evidence: "synthetic exact catalog and serialized payload fixture",
+      component_sources: %{
+        catalog_input_limit_tokens: "synthetic exact catalog row",
+        selected_context_limit_tokens: "synthetic context-cap catalog row",
+        identity_tokens_upper: "synthetic serialized identity payload bytes",
+        tool_definition_tokens_upper: "synthetic serialized tool payload bytes",
+        pending_input_tokens_upper: "synthetic serialized current prompt and input frame",
+        reserve_tokens: "v7 C4 shared output/protocol reserve"
+      }
+    }
+  end
+
+  # Asks for a probe of `account` (nil: a cycle is already scheduled), fires due
+  # schedules and returns the hold's due cycle.
+  defp due_cycle!(ctx, hold_id, account) do
+    now = System.system_time(:millisecond)
+
+    if account do
+      {:ok, :ok} =
+        DB.transaction(ctx.db, &Tightbeam.AccountSelection.request_probe_in_txn(&1, account, now))
+    end
+
+    RecoverySchedule.fire_due(ctx.db, now)
+
+    assert {:ok, [[cycle_id]]} =
+             DB.query(
+               ctx.db,
+               "SELECT cycleId FROM harness_health_recovery_schedules WHERE holdId=?1 AND status='due'",
+               [hold_id]
+             )
+
+    cycle_id
+  end
+
+  # Starts the cycle's checks as the scheduler does: its routes and running rows.
+  defp start_checks!(ctx, hold_id, cycle_id) do
+    {:ok, checks} =
+      DB.transaction(ctx.db, fn txn ->
+        {:ok, schedule, hold} =
+          RecoverySchedule.due_cycle_for_delivery_in_txn(
+            txn,
+            hold_id,
+            cycle_id,
+            System.system_time(:millisecond)
+          )
+
+        for route <- RecoveryCheck.cycle_routes_in_txn(txn, hold, cycle_id) do
+          key = RecoveryCheck.route_key(route)
+
+          DB.Txn.q(
+            txn,
+            """
+            INSERT INTO harness_health_recovery_checks
+              (holdId,cycleId,routeKey,routeJson,harness,host,sharedAccount,model,startedAt,
+               finishedAt,outcome,errorExcerpt,eventId,org)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,'running',NULL,?10,?11)
+            """,
+            [
+              hold_id,
+              cycle_id,
+              key,
+              JSON.encode!(Map.take(route, @route_fields)),
+              route["harness"],
+              route["host"],
+              route["sharedAccount"],
+              route["model"],
+              schedule.started_at,
+              "fixture-check:#{cycle_id}:#{key}",
+              hold["ownerUserId"] || "system"
+            ]
+          )
+
+          {key, Map.take(route, @route_fields)}
+        end
+      end)
+
+    assert checks != []
+    checks
+  end
+
+  # Commits each check's outcome through the real result path, and delivers a
+  # release as the scheduler does. Returns the last result.
+  defp finish_checks!(ctx, hold_id, cycle_id, checks, outcome_for) do
+    checks
+    |> Enum.map(fn {key, route} ->
+      outcome = outcome_for.(route)
+
+      {:ok, result} =
+        DB.transaction(
+          ctx.db,
+          &RecoveryCheck.record_result_in_txn(
+            &1,
+            hold_id,
+            cycle_id,
+            key,
+            outcome,
+            "fixture #{outcome}",
+            System.system_time(:millisecond)
+          )
+        )
+
+      with {:released, release} <- result,
+           do: Wakes.redeliver_cycle_release(ctx.db, release.correlation, release.harness, release.host)
+
+      result
+    end)
+    |> List.last()
+  end
+
+  defp run_cycle!(ctx, hold_id, account, outcome_for) do
+    cycle_id = due_cycle!(ctx, hold_id, account)
+    finish_checks!(ctx, hold_id, cycle_id, start_checks!(ctx, hold_id, cycle_id), outcome_for)
+  end
+
+  defp hold_state(ctx, hold_id) do
+    {:ok, [[state]]} =
+      DB.query(ctx.db, "SELECT state FROM harness_health_incidents WHERE id=?1", [hold_id])
+
+    state
+  end
+
+  defp recovery_due(ctx, account) do
+    {:ok, rows} =
+      DB.query(ctx.db, "SELECT accountId FROM account_recovery_due WHERE accountId=?1", [account])
+
+    rows
+  end
+
+  defp route_parks(ctx) do
+    {:ok, rows} = DB.query(ctx.db, "SELECT adapterKey FROM account_route_parks", [])
+    rows
+  end
+
+  defp checked_accounts(ctx, hold_id) do
+    {:ok, rows} =
+      DB.query(
+        ctx.db,
+        "SELECT DISTINCT json_extract(routeJson,'$.accountId') FROM harness_health_recovery_checks WHERE holdId=?1",
+        [hold_id]
+      )
+
+    List.flatten(rows)
+  end
+
+  # Installs this file's scripted engine as the pi-acp program Placement
+  # launches, naming its login by the login home Placement gives it.
+  defp pi_recovery_adapter!(ctx) do
+    adapter = Path.join([ctx.base, "adapters", "node_modules", ".bin", "pi-acp"])
+    sq = &("'" <> String.replace(&1, "'", "'\\''") <> "'")
+
+    File.write!(adapter, """
+    #!/bin/sh
+    export CAPTURE_PATH=#{sq.(ctx.capture_path)}
+    export QUOTA_DIR=#{sq.(ctx.quota_dir)}
+    export STORE_DIR=#{sq.(ctx.store_dir)}
+    export MISSING=#{sq.(JSON.encode!(@conversation_missing["pi"]))}
+    export MODELS=#{sq.(JSON.encode!([@harnesses["pi"].model]))}
+    export STRICT_MODELS=1
+    export LOGIN="$PI_CODING_AGENT_DIR"
+    exec #{sq.(System.find_executable("node"))} #{sq.(ctx.fake_script)}
+    """)
+
+    File.chmod!(adapter, 0o755)
+  end
+
+  defp hold_open?(ctx), do: HarnessHealth.active(ctx.db) != []
+
+  defp latest_turn(ctx, key, prompt) do
+    {:ok, [row]} =
+      DB.query(
+        ctx.db,
+        "SELECT status, error, accountId FROM turns WHERE sessionKey=?1 AND prompt=?2 ORDER BY seq DESC LIMIT 1",
+        [key, prompt]
+      )
+
+    row
+  end
+
+  defp pi_check_outcomes(ctx, hold_id) do
+    {:ok, rows} =
+      DB.query(
+        ctx.db,
+        "SELECT outcome FROM harness_health_recovery_checks WHERE holdId=?1 AND harness='pi' AND outcome!='running'",
+        [hold_id]
+      )
+
+    List.flatten(rows)
+  end
+
+  # Asks for a probe of `account` and runs due cycles with the real scheduler
+  # and Pi's recovery launch. Returns the outcomes of the checks it added.
+  defp scheduled_pi_check!(ctx, hold_id, account) do
+    before = length(pi_check_outcomes(ctx, hold_id))
+
+    {:ok, :ok} =
+      DB.transaction(
+        ctx.db,
+        &Tightbeam.AccountSelection.request_probe_in_txn(&1, account, System.system_time(:millisecond))
+      )
+
+    :ok = RecoveryCheck.resume_due(ctx.db, ctx.base, Tightbeam.TurnTaskSupervisor)
+    wait_until(fn -> length(pi_check_outcomes(ctx, hold_id)) > before end, 1_500)
+    Enum.drop(pi_check_outcomes(ctx, hold_id), before)
+  end
+
+  defp pointer_conversations(ctx, key) do
+    {:ok, rows} =
+      DB.query(ctx.db, "SELECT harnessSessionId FROM harness_pointers WHERE sessionKey=?1", [key])
+
+    List.flatten(rows)
+  end
+
+  # Every recovery launch is resolved and its workspace removed.
+  defp assert_recovery_cleaned!(ctx) do
+    {:ok, open} =
+      DB.query(
+        ctx.db,
+        "SELECT adapterKey FROM harness_processes WHERE adapterKey LIKE '%recovery:%' AND resolvedAt IS NULL",
+        []
+      )
+
+    assert open == []
+    assert Path.wildcard(Path.join(ctx.base, "work/recovery-*")) == []
+  end
+
   defp configure_antigravity!(base, agy) do
     native = Path.join(base, "antigravity-native")
     File.mkdir_p!(Path.join([native, ".gemini", "antigravity-cli"]))
@@ -1892,7 +2519,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       DB.query(ctx.db, "UPDATE wakes SET wakeId=?2,dueAt=?3 WHERE wakeId=?1", [wake_id, due_wake_id, due_at])
 
     {:ok, []} = DB.query(ctx.db, "UPDATE account_limits SET resetAt=?2 WHERE id=?1", [id, due_at])
-    assert {:ok, ^outcome} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: due_wake_id})
+    assert {:ok, released} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: due_wake_id})
+    if outcome != :any, do: assert(released == outcome)
     due_wake_id
   end
 
