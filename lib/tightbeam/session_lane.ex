@@ -1181,7 +1181,8 @@ defmodule Tightbeam.SessionLane do
     # up the side records that fail, not the answer; if the answer itself cannot
     # be saved, the turn stays running and recovery ends it as interrupted.
     delivered? = terminal == "delivered"
-    required_record? = delivered? or refused? or not is_nil(prewrite_evidence)
+    required_reply? = match?({:error, %{record_required: true}}, outcome)
+    required_record? = delivered? or refused? or required_reply? or not is_nil(prewrite_evidence)
 
     case finish.(in_txn, false) do
       {:ok, {won, recorded}} ->
@@ -1195,7 +1196,7 @@ defmodule Tightbeam.SessionLane do
           inspect(reason, limit: 20)
         )
 
-        case finish.(if(required_record?, do: in_txn), delivered?) do
+        case finish.(if(required_record?, do: in_txn), delivered? or required_reply?) do
           {:ok, {won, recorded}} ->
             finish_result(
               state,

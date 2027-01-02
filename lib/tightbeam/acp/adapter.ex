@@ -2083,7 +2083,9 @@ defmodule Tightbeam.Acp.Adapter do
           error =
             cond do
               stop_reason == "cancelled" and Tightbeam.Application.draining?() ->
-                {:error, {:interrupted_outcome_unknown, :shutdown_cancelled}}
+                if state.harness == :antigravity,
+                  do: incomplete_prompt(:shutdown_cancelled, reply),
+                  else: {:error, {:interrupted_outcome_unknown, :shutdown_cancelled}}
 
               state.harness == :antigravity and stop_reason == "cancelled" ->
                 incomplete_prompt(:antigravity_prompt_cancelled, reply)

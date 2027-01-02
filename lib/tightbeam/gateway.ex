@@ -5006,6 +5006,7 @@ defmodule Tightbeam.Gateway do
                  ),
                terminal_publish: failure_publish,
                record_in_txn: record_in_txn,
+               record_required: not is_nil(partial_reply),
                prewrite_evidence: prewrite_evidence
              }}
         end

@@ -2467,6 +2467,30 @@ defmodule Tightbeam.Acp.AdapterTest do
   end
 
   @tag :shutdown_close
+  test "Antigravity draining cancellation retains ordered useful messages and shutdown cause" do
+    :persistent_term.put({Tightbeam.Application, :draining}, true)
+    on_exit(fn -> :persistent_term.erase({Tightbeam.Application, :draining}) end)
+    {adapter, _} = start_adapter(harness: :antigravity, gate_mode: "stall-turn", probe: false)
+    caller = Task.async(fn -> Adapter.prompt(adapter, "draining", "stall") end)
+    assert pending_count?(Adapter.conn(adapter), 1)
+
+    for {id, text} <- [{"first", "First useful reply."}, {"second", "Second useful reply."}] do
+      send(adapter, {:acp_notification, "session/update", %{
+        "sessionId" => "draining",
+        "update" => %{"sessionUpdate" => "agent_message_chunk", "messageId" => id,
+          "content" => %{"type" => "text", "text" => text}}
+      }})
+    end
+
+    from = :sys.get_state(adapter).prompts["draining"].from
+    send(adapter, {:prompt_done, "draining", from, {:ok, %{"stopReason" => "cancelled"}}})
+
+    assert {:error, {:prompt_incomplete,
+      {:interrupted_outcome_unknown, :shutdown_cancelled}, reply}} = Task.await(caller)
+    assert Enum.map(reply.messages, & &1.text) == ["First useful reply.", "Second useful reply."]
+  end
+
+  @tag :shutdown_close
   test "planned adapter close during drain preserves the in-flight outcome uncertainty" do
     :persistent_term.put({Tightbeam.Application, :draining}, true)
     on_exit(fn -> :persistent_term.erase({Tightbeam.Application, :draining}) end)
