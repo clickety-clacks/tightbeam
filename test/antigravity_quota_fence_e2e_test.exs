@@ -361,7 +361,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
   # The Antigravity CLI the recovery check runs, standing in for the pinned agy
   # on the same provider account as the adapter above. The check runs it twice
   # through the runtime helper: `--help`, which lists the options the check
-  # needs, then one headless request (`-p PROMPT --model M --output-format
+  # needs as the pinned agy does (on standard error, each with one dash), then one headless request (`-p PROMPT --model M --output-format
   # stream-json --disable-telemetry`), answered in one invocation with agy's
   # documented streaming events as test/antigravity_recovery_check_test.exs
   # describes them: an `init` event whose `init.model` names the model in use,
@@ -400,13 +400,19 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     }) + "\n"
   );
 
+  // The pinned agy's help comes from Go's standard flag package: written to
+  // standard error, nothing on standard output, each option with one dash.
   if (args[0] === "--help") {
-    process.stdout.write(
-      "Usage: agy [options]\n" +
-        "  -p, --print <prompt>      Run one prompt headlessly and exit\n" +
-        "  --model <model>           Model to use\n" +
-        "  --output-format <format>  text, json or stream-json\n" +
-        "  --disable-telemetry       Send no telemetry\n"
+    process.stderr.write(
+      "Usage of agy:\n" +
+        "  -disable-telemetry\n" +
+        "    \tSend no telemetry\n" +
+        "  -model string\n" +
+        "    \tModel to use\n" +
+        "  -output-format string\n" +
+        "    \ttext, json or stream-json\n" +
+        "  -p string\n" +
+        "    \tRun one prompt headlessly and exit\n"
     );
     process.exit(0);
   }

@@ -107,8 +107,9 @@ defmodule Tightbeam.E2E.Antigravity do
   Every start of agy is recorded: its home in `path <> ".launches"`
   (`launch_home/2`), the checksums of the sign-in and settings it starts with
   in `path <> ".profile.<pid>"` (`launch_profile/2`) and its arguments in
-  `path <> ".argv.<pid>"` (`runs/1`). A headless (`-p`) run also has its exit
-  status, standard output and standard error kept (`runs/1`). A start as a
+  `path <> ".argv.<pid>"` (`runs/1`). A headless (`-p`) run and an `agy --help`
+  run also have their exit status, standard output and standard error kept
+  (`runs/1`, as `headless`). A start as a
   session engine also has its ACP traffic in `path <> ".acp.<pid>.in"` and
   `".out"` (`acp_messages/1`).
   """
@@ -132,8 +133,9 @@ defmodule Tightbeam.E2E.Antigravity do
         '#{tee}' -a '#{path}.acp.'"$$"'.in' | '#{agy}' "$@" | '#{tee}' -a '#{path}.acp.'"$$"'.out'
         exit 0
         ;;
-      *" -p "*)
-        # A headless run: keep what it printed and how it exited.
+      " --help "|*" -p "*)
+        # A headless run, or the option listing a recovery check reads first:
+        # keep what it printed and how it exited.
         '#{agy}' "$@" > '#{path}.stdout.'"$$" 2> '#{path}.stderr.'"$$"
         status=$?
         echo "$status" > '#{path}.exit.'"$$"

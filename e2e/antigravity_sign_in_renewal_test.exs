@@ -591,6 +591,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
       assert await(fn -> length(checks(ctx, hold, outcome)) > checked end),
              "the retry did not record a #{outcome} check: #{inspect(checks(ctx, hold))}\n" <>
+               "agy --help as the checks read it: #{inspect(help_runs(agy))}\n" <>
                File.read!(ctx.gateway.log_path)
 
       assert_checked!(agy, launched, model, login, profile_sums, outcome)
@@ -718,6 +719,12 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     for %{pid: pid, args: ["-p", @check_request | _]} = run <- Antigravity.runs(agy),
         into: %{},
         do: {pid, run}
+  end
+
+  # What each `agy --help` a check read printed and how it exited, so a check
+  # refused for missing options shows the pinned agy's own listing.
+  defp help_runs(agy) do
+    for %{args: ["--help"], headless: run} <- Antigravity.runs(agy), do: run
   end
 
   # Every check run since `before` was one headless request for the held
