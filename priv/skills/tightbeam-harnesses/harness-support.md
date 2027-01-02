@@ -73,7 +73,17 @@ reset-trial behavior, including Claude's Keychain-only scratch-probe limitation,
 remains available. A check names its held model and login; it must not silently
 use another login or reconstruct a model from diagnostic text.
 
-## Interrupted prompts during gateway shutdown
+## Interrupted prompts
+
+Outside shutdown, an Antigravity prompt returning `cancelled` also records
+`failed_unknown`: cancellation does not undo earlier tool effects. A locally
+refused permission followed by an empty prompt result uses the same existing
+unknown-outcome recovery route. Useful partial replies remain visible alongside
+the failure, including during drain and terminal-transaction retry; a completed
+reply after a refused command still delivers normally.
+The existing dispatcher/parent recovery decision retains control over replay and
+assignment custody. These outcomes do not change tool permission policy or host
+sandbox restrictions.
 
 A typed prompt shutdown or shutdown cancellation is recorded as `failed_unknown`.
 The pinned Claude adapter also reports an SDK stream ending before the active

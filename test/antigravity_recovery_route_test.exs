@@ -1,9 +1,12 @@
 defmodule Tightbeam.AntigravityRecoveryRouteTest do
   # An account's Antigravity route reaches the harness's own recovery check only
   # while the route still names that account as it is: enabled, signed in, and
-  # at the slot and version the route recorded. The check itself is refused
-  # here by the Antigravity launch (its feature flag is off), which shows the
-  # route got through to the adapter without running any CLI.
+  # at the slot and version the route recorded. Antigravity is enabled with
+  # absolute CLI and native-home paths, so its adapter and own check are
+  # registered, but no CLI exists at that path: the launch's runtime
+  # verification refuses it. The check therefore ends in the launch's refusal,
+  # which shows the route got through to the adapter without running,
+  # provisioning or downloading any CLI or contacting a provider.
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{DB, Homes, Placement, ProviderAccounts, Schema}
@@ -14,7 +17,12 @@ defmodule Tightbeam.AntigravityRecoveryRouteTest do
   setup do
     db = start_supervised!({DB, path: ":memory:", name: :antigravity_recovery_route_fixture})
 
-    for {key, value} <- [provider_accounts_enabled: true, antigravity_interactive: false] do
+    for {key, value} <- [
+          provider_accounts_enabled: true,
+          antigravity_interactive: true,
+          antigravity_cli: "/nonexistent/tightbeam-route-fixture/agy",
+          antigravity_native_home: "/nonexistent/tightbeam-route-fixture/home"
+        ] do
       previous = Application.fetch_env(:tightbeam, key)
       Application.put_env(:tightbeam, key, value)
 
@@ -65,7 +73,7 @@ defmodule Tightbeam.AntigravityRecoveryRouteTest do
 
     assert {:uncheckable, reached} = RecoveryProbe.run_route(base, db, route, 5_000)
     refute {:uncheckable, reached} == @unresolved
-    assert reached =~ "Antigravity"
+    assert reached == "Antigravity cannot launch on this placement."
 
     assert RecoveryProbe.run_route(base, db, %{route | "accountVersion" => version + 1}, 5_000) ==
              @unresolved
