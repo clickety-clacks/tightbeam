@@ -101,24 +101,30 @@ defmodule Tightbeam.E2E.SwitchCompactionRecoveryTest do
     assert newer > version, "signing in again did not change the login version"
 
     renewed? = &(JSON.decode!(&1["routeJson"])["accountVersion"] == newer)
-    check!(ctx, incident, since, renewed?)
+
+    # The renewed route's check meets the still-limited answer: failed, and
+    # the hold stays.
+    check!(ctx, incident, since, fn check ->
+      renewed?.(check) and check["outcome"] == "failed" and
+        recovery_request?(ctx, "recovery-still-limited")
+    end)
 
     for check <- checks_since(ctx, since),
         JSON.decode!(check["routeJson"])["accountVersion"] == version,
         do: refute(check["outcome"] == "succeeded", "old login proof was accepted")
 
+    assert holds(ctx) == ["open"], failure(ctx, "lifted without a fresh answer")
+    assert answers(ctx, other, "K") == []
+
     # A fresh answer on the renewed route lifts the hold.
-    if holds(ctx) == ["open"] do
-      assert answers(ctx, other, "K") == []
-      answered_since = now_ms()
-      cscript!(ctx, [], [rule("recovery-answered", %{"text" => ~s({"ok":true})})])
-      check!(ctx, incident, answered_since, &(renewed?.(&1) and &1["outcome"] == "succeeded"))
-    end
+    answered_since = now_ms()
+    cscript!(ctx, [], [rule("recovery-answered", %{"text" => ~s({"ok":true})})])
+    check!(ctx, incident, answered_since, &(renewed?.(&1) and &1["outcome"] == "succeeded"))
 
     assert await(fn -> holds(ctx) == ["resolved"] end), failure(ctx, "still on hold")
 
     [lifted | _] =
-      for %{"outcome" => "succeeded"} = check <- checks_since(ctx, since), do: check
+      for %{"outcome" => "succeeded"} = check <- checks_since(ctx, answered_since), do: check
 
     assert %{"accountId" => ^shared_id, "accountVersion" => ^newer, "model" => @compactor} =
              JSON.decode!(lifted["routeJson"])
