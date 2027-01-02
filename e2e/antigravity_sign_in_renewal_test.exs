@@ -535,8 +535,13 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert reset_at >= reset_floor, "the recorded reset is earlier than the provider's"
     assert [%{"id" => hold}] = usage_holds(ctx, machine)
     # The login the agent's turns ran on: the home of the engine that was asked.
-    login = prompted_home(agy, "HELD-BY-LIMIT")
+    engine = prompted_launch(agy, "HELD-BY-LIMIT")
+    login = engine && Antigravity.launch_home(agy, engine)
     assert is_binary(login), "the engine's home was not recorded"
+    profile_sums = Antigravity.launch_profile(agy, engine)
+
+    assert is_binary(profile_sums["antigravity-oauth-token"]),
+           "the engine started without its sign-in: #{inspect(profile_sums)}"
     store_before = conversation_store(login)
 
     cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer QUEUED-DURING-HOLD"])
@@ -558,7 +563,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
              "the retry did not record a #{outcome} check: #{inspect(checks(ctx, hold))}\n" <>
                File.read!(ctx.gateway.log_path)
 
-      assert_selected_and_asked!(agy, launched, current, model, login)
+      assert_selected_and_asked!(agy, launched, current, model, login, profile_sums)
       # The check's conversation stayed in its private home.
       assert conversation_store(login) == store_before
 
@@ -605,7 +610,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
     assert System.system_time(:millisecond) < reset_at
     assert [_ | _] = checks(ctx, hold, "succeeded")
-    assert_selected_and_asked!(agy, launched, current, model, login)
+    assert_selected_and_asked!(agy, launched, current, model, login, profile_sums)
 
     assert usage_holds(ctx, machine) == []
     refute Enum.any?(reset_wake_states(ctx, session), &(&1 == "fired"))
@@ -622,6 +627,9 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert await(fn -> answered(ctx, session, "ANSWERED-NEW") != [] end),
            "a new message after recovery was not answered: #{inspect(turns(ctx, session))}\n" <>
              File.read!(ctx.gateway.log_path)
+
+    # The agent's own turns still run on its login, not on a check's copy.
+    assert Antigravity.launch_home(agy, prompted_launch(agy, "NEW-AFTER-RECOVERY")) == login
 
     refute held?(ctx, machine)
     assert_rows(ctx, rows)
@@ -648,12 +656,14 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
   defp current_model(_result), do: nil
 
-  defp prompted_home(agy, marker) do
+  # The agy launch that was sent the latest prompt carrying `marker`.
+  defp prompted_launch(agy, marker) do
     agy
     |> Antigravity.acp_messages()
-    |> Enum.find(&(&1.direction == "in" and prompt_text(&1.message) =~ marker))
+    |> Enum.filter(&(&1.direction == "in" and prompt_text(&1.message) =~ marker))
+    |> List.last()
     |> case do
-      %{pid: pid} -> Antigravity.launch_home(agy, pid)
+      %{pid: pid} -> pid
       nil -> nil
     end
   end
@@ -675,10 +685,11 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   end
 
   # Every check launched since `before` ran from a private home of its own, not
-  # the held login's, which is gone afterwards, and, in a new conversation whose
-  # current model was `current`, selected `model` and had agy read it back
-  # before it sent its request.
-  defp assert_selected_and_asked!(agy, before, current, model, login) do
+  # the held login's, started with a copy of the login's sign-in and settings
+  # (`profile_sums`), and is gone afterwards. In a new conversation whose current
+  # model was `current`, it selected `model` and had agy read it back before it
+  # sent its request.
+  defp assert_selected_and_asked!(agy, before, current, model, login, profile_sums) do
     new = Map.drop(check_launches(agy), Map.keys(before))
     assert map_size(new) > 0, "no agy launch sent the check request"
 
@@ -692,6 +703,9 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
       refute File.exists?(home |> Path.dirname() |> Path.dirname()),
              "the check's private home was left behind"
+
+      assert Antigravity.launch_profile(agy, pid) == profile_sums,
+             "the check's home did not start with the login's sign-in and settings"
 
       sent = for %{direction: "in", message: message} <- messages, do: message
       answers = for %{direction: "out", message: message} <- messages, do: message

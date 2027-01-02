@@ -105,13 +105,15 @@ defmodule Tightbeam.E2E.Antigravity do
   that pins it, as `stand_in_sign_in!/2` does. Nothing is stood in.
 
   Each start of agy as a session engine is recorded in `path <> ".launches"`
-  (`launch_home/2`), and its ACP traffic in `path <> ".acp.<pid>.in"` and
-  `".out"` (`acp_messages/1`).
+  (`launch_home/2`), the checksums of the sign-in and settings it starts with
+  in `path <> ".profile.<pid>"` (`launch_profile/2`), and its ACP traffic in
+  `path <> ".acp.<pid>.in"` and `".out"` (`acp_messages/1`).
   """
   def recording!(path) do
     release = release!()
     File.mkdir_p!(Path.dirname(path))
     tee = System.find_executable("tee") || flunk("no tee on PATH")
+    cksum = System.find_executable("cksum") || flunk("no cksum on PATH")
     agy = install!()
 
     File.write!(path, """
@@ -119,6 +121,10 @@ defmodule Tightbeam.E2E.Antigravity do
     case " $* " in
       " acp "*)
         echo "$$ $HOME" >> '#{path}.launches'
+        for file in antigravity-oauth-token settings.json; do
+          sum=$('#{cksum}' 2>/dev/null < "$HOME/.gemini/antigravity-cli/$file") || sum=
+          echo "$file $sum" >> '#{path}.profile.'"$$"
+        done
         '#{tee}' -a '#{path}.acp.'"$$"'.in' | '#{agy}' "$@" | '#{tee}' -a '#{path}.acp.'"$$"'.out'
         exit 0
         ;;
@@ -128,6 +134,21 @@ defmodule Tightbeam.E2E.Antigravity do
 
     File.chmod!(path, 0o700)
     pin_env(path, release)
+  end
+
+  @doc """
+  The checksums of the sign-in token and settings the `recording!/1` agy at
+  `path` found when launch `pid` started, or nil for a file it did not have.
+  """
+  def launch_profile(path, pid) do
+    lines = File.read!("#{path}.profile.#{pid}") |> String.split("\n", trim: true)
+
+    for line <- lines, into: %{} do
+      case String.split(line, " ", parts: 2) do
+        [file, sum] when sum != "" -> {file, sum}
+        [file | _] -> {file, nil}
+      end
+    end
   end
 
   @doc """

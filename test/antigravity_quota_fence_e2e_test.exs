@@ -325,7 +325,8 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
   # initialize, session/new, session/set_config_option (reading the selected
   # model back), session/prompt and session/close shapes of
   # test/antigravity_recovery_check_test.exs. It records every request with the
-  # HOME it was started in and the sign-in token it found there, and answers the
+  # HOME it was started in and the sign-in token and settings it found there,
+  # and answers the
   # check from the shared provider state: `exhausted` gives the quota notice,
   # `unclear` gives a reply that is not the requested answer, and `recovered`
   # gives exactly {"ok":true}.
@@ -339,6 +340,13 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     "antigravity-oauth-token"
   );
   const token = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, "utf8") : null;
+  const settingsPath = require("node:path").join(
+    process.env.HOME,
+    ".gemini",
+    "antigravity-cli",
+    "settings.json"
+  );
+  const settings = fs.existsSync(settingsPath) ? fs.readFileSync(settingsPath, "utf8") : null;
   const rl = require("node:readline").createInterface({ input: process.stdin });
   const quotaNotice =
     "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s.\n";
@@ -351,6 +359,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
         params: msg.params,
         home: process.env.HOME,
         token,
+        settings,
         args: process.argv.slice(5)
       }) + "\n"
     );
@@ -948,6 +957,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     requests = recovery_requests(recovery.capture)
     assert Enum.all?(requests, &(&1["args"] == ["--disable-telemetry"]))
     assert Enum.all?(requests, &(&1["token"] == recovery.token))
+    assert Enum.all?(requests, &(&1["settings"] == recovery.settings))
 
     launched = launches(requests)
     assert length(launched) == count
@@ -999,6 +1009,9 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     token_path = Path.join(profile, "antigravity-oauth-token")
     File.write!(token_path, token)
     File.chmod!(token_path, 0o600)
+    # The profile's settings, as Tightbeam writes them before a launch.
+    :ok = Antigravity.prepare_cli_home(native)
+    settings = File.read!(Path.join(profile, "settings.json"))
 
     script = Path.join(base, "recovery_acp.js")
     capture = Path.join(base, "recovery_requests.jsonl")
@@ -1029,7 +1042,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
       digest => %{"platform" => Atom.to_string(platform), "version" => "stand-in", "args" => []}
     })
 
-    %{native: native, capture: capture, token: token}
+    %{native: native, capture: capture, token: token, settings: settings}
   end
 
   defp recovery_requests(path) do
