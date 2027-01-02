@@ -1802,9 +1802,21 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     end
 
     assignment =
-      cli!(ctx, ctx.sandbox.dir,
-        ["assign", "--session", session, "--work-item", item,
-         "--subject", "Tool report", "--effect-kind", "evidence"] ++ user)["id"]
+      cli!(
+        ctx,
+        ctx.sandbox.dir,
+        [
+          "assign",
+          "--session",
+          session,
+          "--work-item",
+          item,
+          "--subject",
+          "Tool report",
+          "--effect-kind",
+          "evidence"
+        ] ++ user
+      )["id"]
 
     prior = read_item.(ctx)
     client = SimClient.disconnect(ctx.client)
@@ -1919,12 +1931,18 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     # Public declarations bind the real assignment, turn and case-sensitive
     # harness call ID. The event is a stored adapter report, never an OS receipt.
     entry = fn id, call, want ->
-      %{"id" => id, "v" => 1, "kind" => "adapter.tool", "mode" => "occurrence",
-        "subject" => %{"sessionKey" => session, "turnSeq" => seq,
-                       "harnessToolCallId" => call}, "want" => want}
+      %{
+        "id" => id,
+        "v" => 1,
+        "kind" => "adapter.tool",
+        "mode" => "occurrence",
+        "subject" => %{"sessionKey" => session, "turnSeq" => seq, "harnessToolCallId" => call},
+        "want" => want
+      }
     end
 
     completed = %{"reportedStatus" => "completed"}
+
     entries = [
       entry.("report", "e2e-ended", completed),
       entry.("different", "e2e-ended", %{"reportedStatus" => "failed"}),
@@ -1932,8 +1950,18 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
       entry.("open", "e2e-open", completed),
       entry.("absent", "E2E-ended", completed)
     ]
-    plan = %{"steps" => [%{"id" => "check", "title" => "What did this tool report?",
-                           "status" => "done", "expects" => entries}]}
+
+    plan = %{
+      "steps" => [
+        %{
+          "id" => "check",
+          "title" => "What did this tool report?",
+          "status" => "done",
+          "expects" => entries
+        }
+      ]
+    }
+
     cli!(ctx, ctx.sandbox.dir, ["work-item-plan", item, "--plan", JSON.encode!(plan)] ++ user)
     recovered = read_item.(ctx)
     [step] = recovered["plan"]["steps"]
@@ -1943,10 +1971,12 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert results["report"]["state"] == "satisfied"
     assert results["report"]["authority"] == "adapter"
     assert results["different"]["state"] == "contradicted"
+
     for id <- ~w(exit open) do
       assert results[id]["state"] == "unknown"
       assert results[id]["reason"] == "incomplete"
     end
+
     assert results["absent"]["state"] == "unknown"
     assert results["absent"]["reason"] == "unavailable"
     history_path = "/api/work-items/#{item}/witnesses"
@@ -1959,6 +1989,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert report["observation"]["termination"] == nil
     refute JSON.encode!(history) =~ "exit 99 secret output"
     refute JSON.encode!(history) =~ "executionId"
+
     for id <- ~w(open absent) do
       gap = Enum.find(history["items"], &(&1["expectationId"] == id))
       assert gap["observation"] == nil
