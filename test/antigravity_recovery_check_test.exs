@@ -72,6 +72,20 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
       });
     } else if (msg.method === "session/set_config_option" && scenario === "no_readback") {
       send({ id: msg.id, result: {} });
+    } else if (msg.method === "session/set_config_option" && scenario === "update_readback") {
+      // ACP leaves configOptions optional in the reply; the agent may report
+      // the change as a config_option_update instead.
+      send({
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [{ id: "model", currentValue: msg.params.value, options: [] }]
+          }
+        }
+      });
+      send({ id: msg.id, result: {} });
     } else if (msg.method === "session/set_config_option") {
       // ACP answers with the session's config options, the model now current.
       send({
@@ -93,9 +107,22 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
       send({ id: msg.id, result: {} });
     } else if (msg.method === "session/prompt") {
       const sid = msg.params.sessionId;
-      if (scenario === "recovered") {
+      if (scenario === "recovered" || scenario === "update_readback") {
         chunk(sid, '{"ok":', "m1");
         chunk(sid, "true}", "m1");
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+      } else if (scenario === "switch_during_prompt") {
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: [{ id: "model", currentValue: "gemini-default", options: [] }]
+            }
+          }
+        });
+        chunk(sid, '{"ok":true}', "m1");
         send({ id: msg.id, result: { stopReason: "end_turn" } });
       } else if (scenario === "quota_reply") {
         chunk(sid, quotaNotice);
@@ -249,8 +276,17 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
     refute "session/prompt" in methods(requests)
   end
 
-  test "a selection Antigravity does not read back cannot be checked", ctx do
-    assert {{:uncheckable, reason}, requests} = check(ctx, "no_readback")
+  test "a selection read back in a config update passes", ctx do
+    assert {{:succeeded, nil}, _requests} = check(ctx, "update_readback")
+  end
+
+  test "a model switch reported during the request leaves the hold", ctx do
+    assert {{:inconclusive, reason}, _requests} = check(ctx, "switch_during_prompt")
+    assert reason =~ "gemini-default"
+  end
+
+  test "a selection Antigravity does not read back leaves the hold", ctx do
+    assert {{:inconclusive, reason}, requests} = check(ctx, "no_readback")
     assert reason =~ "gemini-held"
     refute "session/prompt" in methods(requests)
     assert List.last(methods(requests)) == "session/close"
