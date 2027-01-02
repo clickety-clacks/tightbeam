@@ -65,6 +65,11 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
           ]
         }
       });
+    } else if (msg.method === "session/set_config_option" && scenario === "wrong_model") {
+      send({
+        id: msg.id,
+        result: { configOptions: [{ id: "model", currentValue: "gemini-default", options: [] }] }
+      });
     } else if (msg.method === "session/set_config_option" || msg.method === "session/close") {
       send({ id: msg.id, result: {} });
     } else if (msg.method === "session/prompt") {
@@ -217,6 +222,12 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
     assert reason =~ "gemini-retired"
     refute "session/prompt" in methods(requests)
     assert List.last(methods(requests)) == "session/close"
+  end
+
+  test "a selection Antigravity reports as another model cannot be checked", ctx do
+    assert {{:uncheckable, reason}, requests} = check(ctx, "wrong_model")
+    assert reason =~ "gemini-default"
+    refute "session/prompt" in methods(requests)
   end
 
   test "a signed-out login fails the check before any request", ctx do

@@ -117,7 +117,7 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
                %{sessionId: sid, configId: "model", value: model},
                timeout: step(deadline)
              ) do
-          {:ok, _} -> :ok
+          {:ok, result} -> confirm_model(result, model)
           {:error, %{"code" => -32_602}} -> {:uncheckable, not_offered(model)}
           {:error, reason} -> {:inconclusive, "model selection failed: #{describe(reason)}"}
         end
@@ -127,7 +127,16 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
     end
   end
 
-  defp not_offered(model), do: "the held login does not offer #{model}"
+  # A reply that reports the selection must report the held model.
+  defp confirm_model(result, model) do
+    case model_option(result) do
+      %{"currentValue" => ^model} -> :ok
+      %{"currentValue" => other} -> {:uncheckable, "Antigravity selected #{other}, not #{model}"}
+      _ -> :ok
+    end
+  end
+
+  defp not_offered(model), do:"the held login does not offer #{model}"
 
   defp model_option(%{"configOptions" => options}) when is_list(options),
     do: Enum.find(options, &((&1["id"] || &1["configId"]) == "model"))
