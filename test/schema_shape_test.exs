@@ -356,6 +356,18 @@ defmodule Tightbeam.SchemaShapeTest do
 
     assert {:ok, []} = DB.query(db, "PRAGMA foreign_key_check")
     assert :ok = Schema.ensure_all(db)
+
+    assert {:ok,
+            [
+              ["artifacts_cleanup_legacy_suffix"],
+              ["artifacts_cleanup_path"],
+              ["artifacts_cleanup_workspace"]
+            ]} =
+             DB.query(
+               db,
+               "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'artifacts_cleanup_%' ORDER BY name"
+             )
+
     refute table?(db, "schema_bootstrap_origin")
   end
 
@@ -1346,8 +1358,13 @@ defmodule Tightbeam.SchemaShapeTest do
   defp rewind_to_agent_reparent!(db) do
     downgrade_assignment_source_replacement_cancellation!(db)
 
+    # This synthetic predecessor predates the cleanup lookup indexes as well
+    # as the origin columns. Remove all three before restoring that exact shape.
     assert :ok =
              DB.execute(db, """
+             DROP INDEX artifacts_cleanup_workspace;
+             DROP INDEX artifacts_cleanup_path;
+             DROP INDEX artifacts_cleanup_legacy_suffix;
              DROP TRIGGER artifacts_origin_immutable;
              ALTER TABLE artifacts DROP COLUMN originHost;
              ALTER TABLE artifacts DROP COLUMN originWorkspace;

@@ -1629,19 +1629,48 @@ defmodule Tightbeam.WorkspaceCleanup do
     with true <- Path.type(workspace) == :absolute,
          false <- contains_line_break?(workspace) do
       root = Path.expand(workspace)
+      # The final byte of an expanded absolute UTF-8 path is below 255.
+      # BLOB bounds preserve byte ordering for the legacy suffix expression.
+      prefix_size = byte_size(root) - 1
+      <<prefix::binary-size(prefix_size), last>> = root
+      root_successor = prefix <> <<last + 1>>
 
+      # UNION deduplicates IDs, retaining distinct artifacts at the same path.
+      # Repeated delimiters and NUL use the empty-key bucket and old predicate.
       rows =
         Txn.q(
           txn,
           """
-          SELECT artifactId, originPath, originHost, originWorkspace
-          FROM artifacts WHERE state='in-workspace'
-            AND (originWorkspace=?1 OR originPath=?1
-                 OR substr(originPath,1,length(?1)+1)=?1 || '/'
-                 OR instr(originPath,':' || ?1)>0)
-          ORDER BY artifactId
+          SELECT a.artifactId, a.originPath, a.originHost, a.originWorkspace
+          FROM (
+            SELECT artifactId FROM artifacts
+            WHERE state='in-workspace' AND originWorkspace=?1
+            UNION
+            SELECT artifactId FROM artifacts
+            WHERE state='in-workspace' AND originPath=?1
+            UNION
+            SELECT artifactId FROM artifacts
+            WHERE state='in-workspace' AND originPath>=?2 AND originPath<?3
+            UNION
+            SELECT artifactId FROM artifacts
+            WHERE state='in-workspace' AND instr(originPath, ':/') > 0
+              AND (CAST(CASE WHEN instr(originPath, char(0)) > 0
+                   OR instr(substr(originPath, instr(originPath, ':/') + 1), ':/') > 0
+                   THEN '' ELSE substr(originPath, instr(originPath, ':/') + 1) END AS BLOB))>=?4
+              AND (CAST(CASE WHEN instr(originPath, char(0)) > 0
+                   OR instr(substr(originPath, instr(originPath, ':/') + 1), ':/') > 0
+                   THEN '' ELSE substr(originPath, instr(originPath, ':/') + 1) END AS BLOB))<?5
+            UNION
+            SELECT artifactId FROM artifacts
+            WHERE state='in-workspace' AND instr(originPath, ':/') > 0
+              AND (CAST(CASE WHEN instr(originPath, char(0)) > 0
+                   OR instr(substr(originPath, instr(originPath, ':/') + 1), ':/') > 0
+                   THEN '' ELSE substr(originPath, instr(originPath, ':/') + 1) END AS BLOB))=x''
+              AND instr(originPath, ':' || ?1)>0
+          ) AS hits JOIN artifacts a USING (artifactId)
+          ORDER BY a.artifactId
           """,
-          [root]
+          [root, root <> "/", root <> "0", {:blob, root}, {:blob, root_successor}]
         )
         |> Enum.map(fn [artifact_id, origin_path, origin_host, origin_workspace] ->
           %{
