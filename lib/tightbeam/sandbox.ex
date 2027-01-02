@@ -247,6 +247,22 @@ defmodule Tightbeam.Sandbox do
     home
   end
 
+  @doc """
+  Remove a private directory `reset_home/4` made for `session_key`, with
+  everything in it. For a short-lived home that nothing is kept from.
+  """
+  @spec discard(map(), String.t()) :: :ok | {:error, String.t()}
+  def discard(target, session_key) do
+    root = root(target.host_config, session_key)
+    path = shell_quote(root)
+    script = "set -eu\n#{open_folders(root)}\nrm -rf -- #{path}\n"
+
+    case target.sh.(host_script(target, script)) do
+      {_output, 0} -> :ok
+      {output, status} -> {:error, "could not remove #{root} (exit #{status}): #{output}"}
+    end
+  end
+
   @doc "Every file a private home starts with, and where it comes from."
   def copies(contents),
     do:

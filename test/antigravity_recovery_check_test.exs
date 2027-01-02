@@ -65,6 +65,20 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
           ]
         }
       });
+      if (scenario === "announced") {
+        // The conversation announces its settings when it opens, before any
+        // selection or request.
+        send({
+          method: "session/update",
+          params: {
+            sessionId: "agy-sess-1",
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: [{ id: "model", currentValue: "gemini-default", options: [] }]
+            }
+          }
+        });
+      }
     } else if (msg.method === "session/set_config_option" && scenario === "wrong_model") {
       send({
         id: msg.id,
@@ -107,7 +121,7 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
       send({ id: msg.id, result: {} });
     } else if (msg.method === "session/prompt") {
       const sid = msg.params.sessionId;
-      if (scenario === "recovered" || scenario === "update_readback") {
+      if (scenario === "recovered" || scenario === "update_readback" || scenario === "announced") {
         chunk(sid, '{"ok":', "m1");
         chunk(sid, "true}", "m1");
         send({ id: msg.id, result: { stopReason: "end_turn" } });
@@ -278,6 +292,11 @@ defmodule Tightbeam.AntigravityRecoveryCheckTest do
 
   test "a selection read back in a config update passes", ctx do
     assert {{:succeeded, nil}, _requests} = check(ctx, "update_readback")
+  end
+
+  test "settings announced before the request are not read as a switch", ctx do
+    assert {{:succeeded, nil}, requests} = check(ctx, "announced")
+    assert "session/set_config_option" in methods(requests)
   end
 
   test "a model switch reported during the request leaves the hold", ctx do

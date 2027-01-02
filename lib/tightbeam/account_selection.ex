@@ -423,6 +423,9 @@ defmodule Tightbeam.AccountSelection do
   @doc "Whether a check can show that a held route's account has room again."
   def recovery_check?(harness), do: fence_callback(:probe_supported?, [harness])
 
+  @doc "Whether a provider reset lifts a held route as it does without a check."
+  def reset_lifts?(harness), do: fence_callback(:reset_lifts?, [harness])
+
   @doc """
   Every account on a route is out. Switching passed over the ones whose usage
   readings say so without trying them, so each gets a limit with the reset it
@@ -595,7 +598,7 @@ defmodule Tightbeam.AccountSelection do
            [turn_seq, observed_at]
          ) do
       [[harness, account_id]] ->
-        not recovery_check?(harness) or
+        reset_lifts?(harness) or
           Tightbeam.HarnessHealth.RecoveryCheck.wait_for_reset_in_txn?(txn, account_id)
 
       [] -> false

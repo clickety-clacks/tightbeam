@@ -2,12 +2,16 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
   @moduledoc false
 
   # Antigravity's recovery check: one small request to the held model with the
-  # held login, through the same `agy acp` launch the catalog read uses. It
-  # runs in a throwaway workspace that is removed afterwards, refuses every
-  # permission request so no tool runs, and closes its conversation.
+  # held login. It runs from a private home made the way a sandboxed session's
+  # is (`Sandbox.reset_home/4`: the login's sign-in and settings copied in,
+  # nothing copied back), so the check's conversation never reaches the login's
+  # conversation store and a token agy refreshes during the check cannot be
+  # saved over a newer sign-in. The home is removed afterwards. The check uses
+  # the same `agy acp` launch as the model-list read, refuses every permission
+  # request so no tool runs, and closes its conversation.
 
   alias Tightbeam.Acp.Conn
-  alias Tightbeam.ErrorDiagnostic
+  alias Tightbeam.{ErrorDiagnostic, Sandbox}
   alias Tightbeam.Harness.Antigravity
   alias Tightbeam.Harness.Antigravity.Catalog
 
@@ -18,22 +22,37 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
   @doc false
   def check(target, home, model, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
+    owner = "recovery-check:" <> Tightbeam.Id.uuid4()
 
+    try do
+      case private_home(target, home, owner) do
+        {:ok, private} -> launch(target, private, model, deadline)
+        {:error, reason} -> {:inconclusive, reason}
+      end
+    after
+      Sandbox.discard(target, owner)
+    end
+  catch
+    :exit, reason ->
+      {:inconclusive, "the Antigravity adapter exited (#{reason_class(reason)})"}
+  end
+
+  defp private_home(target, home, owner) do
+    {:ok, Sandbox.reset_home(target, Antigravity, home, owner)}
+  rescue
+    error in RuntimeError ->
+      {:error, "the private recovery home could not be made: #{Exception.message(error)}"}
+  end
+
+  defp launch(target, home, model, deadline) do
     case Antigravity.prepare_launch(target, home, []) do
       {:ok, launch} ->
         config = launch[:antigravity_cli]
         workspace = Path.join(config.home, "catalog-recovery-#{Tightbeam.Id.uuid4()}")
 
         case Catalog.workspace(config, workspace, "catalog_create") do
-          :ok ->
-            try do
-              converse(launch[:cmd], workspace, model, deadline)
-            after
-              Catalog.workspace(config, workspace, "catalog_remove")
-            end
-
-          _error ->
-            {:inconclusive, "the recovery workspace could not be created"}
+          :ok -> converse(launch[:cmd], workspace, model, deadline)
+          _error -> {:inconclusive, "the recovery workspace could not be created"}
         end
 
       {:error, %{message: message}} ->
@@ -42,23 +61,29 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
       {:error, reason} ->
         {:uncheckable, inspect(reason)}
     end
-  catch
-    :exit, reason ->
-      {:inconclusive, "the Antigravity adapter exited (#{reason_class(reason)})"}
   end
 
+  # Started unlinked, so a connection that dies ends only this check, as a
+  # result. It is stopped when the check ends.
   defp converse(cmd, workspace, model, deadline) do
-    case Conn.start_link(cmd: cmd, callback_policy: :refuse_unhandled, subscriber: self()) do
+    case GenServer.start(Conn, cmd: cmd, callback_policy: :refuse_unhandled, subscriber: self()) do
       {:ok, conn} ->
         try do
           probe(conn, workspace, model, deadline)
         after
-          Conn.close(conn)
+          stop(conn)
         end
 
       {:error, reason} ->
         {:inconclusive, "the Antigravity adapter did not start (#{reason_class(reason)})"}
     end
+  end
+
+  defp stop(conn) do
+    Conn.close(conn)
+    GenServer.stop(conn, :normal, @close_timeout)
+  catch
+    :exit, _reason -> :ok
   end
 
   @doc false
@@ -87,9 +112,12 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
       {:close_capability, _} ->
         {:uncheckable, "this Antigravity CLI cannot close a conversation"}
 
-      # ACP reserves -32000 for authentication required.
-      {:session_new, {:error, %{"code" => -32_000}}} ->
-        {:failed, "the Antigravity sign-in needs renewal"}
+      # ACP reserves -32000 for authentication required; agy also uses it for
+      # an exhausted quota.
+      {:session_new, {:error, %{"code" => -32_000} = error}} ->
+        if quota?(error),
+          do: {:failed, describe(error)},
+          else: {:failed, "the Antigravity sign-in needs renewal"}
 
       {step, {:error, reason}} ->
         {:inconclusive, "#{step} failed: #{describe(reason)}"}
@@ -179,6 +207,10 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
   defp prompt(conn, sid, model, deadline) do
     case remaining(deadline) do
       timeout when timeout > 0 ->
+        # Judge only what the request itself brings: updates from before it,
+        # such as the conversation announcing its settings, are discarded.
+        _earlier = updates(sid)
+
         result =
           Conn.request(
             conn,

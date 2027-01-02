@@ -2,9 +2,10 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   @moduledoc false
 
   alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Harness, Placement, ProviderAccounts}
-  alias Tightbeam.Harness.{Claude, ClaudeCli, Codex, Support}
+  alias Tightbeam.Harness.{Antigravity, Claude, ClaudeCli, Codex, Support}
 
   @supported_harnesses ~w(claude codex)
+  @reset_lift_harnesses ~w(antigravity)
   @error_limit 512
   @help_output_limit 65_536
   @selection_output_limit 4_096
@@ -94,9 +95,10 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     end
   end
 
-  # An account's route is checked only with that account as the route names it,
-  # under the same rules as the shared check.
-  defp own_check_home(config, _module, %{"accountId" => _id} = route) do
+  # An Antigravity account's route is checked only with that account as the
+  # route names it, under the same rules as the shared Claude and Codex check.
+  # Other harnesses' own checks resolve as they always have.
+  defp own_check_home(config, Antigravity, %{"accountId" => _id} = route) do
     with {:ok, account} <- routed_account(config, route),
          {:ok, %{target: target, home: home}} <-
            Credentials.account_target(Map.put(config, :provider_accounts_enabled, true), account) do
@@ -168,6 +170,16 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         {:uncheckable, reason}
     end
   end
+
+  @doc """
+  Whether a provider reset still lifts this harness's holds the way it lifts a
+  harness with no check: resets scheduled from usage readings, an all-accounts
+  hold lifted at the earliest reset, a failed reset trial resuming the queue.
+  Antigravity keeps these alongside its own check, which can lift a hold
+  earlier.
+  """
+  def reset_lifts?(harness),
+    do: not supported_harness?(harness) or harness in @reset_lift_harnesses
 
   @doc "Whether this harness has a recovery check at all."
   def supported_harness?(harness),
