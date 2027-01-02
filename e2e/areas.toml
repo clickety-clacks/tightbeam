@@ -515,12 +515,14 @@ paths = [
 
 [area.customer-boundary]
 # Check A reads the built package, blocks planted references and record IDs,
-# and accepts rewrites or exact approvals. Promotion requires no reader report
+# and private host names (via a synthetic inventory entry), and accepts
+# rewrites or exact approvals. Promotion requires no reader report
 # while installer verification and exact approval/healthy soak remain.
 # Check A needs the network for public links.
 paths = [
   "scripts/check_customer_references.py",
   "scripts/customer_boundary.py",
+  "scripts/verify_shipped_privacy.py",
   "packaging/customer-boundary-allowlist.json",
   "packaging/extract-payload.py",
   ".github/workflows/release-candidate.yml",
