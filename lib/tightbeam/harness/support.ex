@@ -1202,6 +1202,17 @@ defmodule Tightbeam.Harness.Support do
         File.write!(path, bytes)
       end)
 
+      # A projected auth entry can only be part of the write set when its
+      # declared bank has that entry. Cursor copies its non-secret preferences
+      # from this directory; its API key is delivered separately.
+      auth_dir = module.credential_auth_dir(base, home)
+
+      if is_binary(auth_dir) and auth_dir != home do
+        path = Path.join(auth_dir, profile.credential_file)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, "{}")
+      end
+
       before = leaf_snapshot(home)
 
       target = %{
