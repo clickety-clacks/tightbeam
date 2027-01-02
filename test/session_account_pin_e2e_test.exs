@@ -1024,10 +1024,16 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     end
   end
 
-  # Pi and Antigravity have no recovery check, so only a reset can lift a hold
-  # on them. Claude's and Codex's check does it when the reset is not enough.
+  # Pi and Antigravity now have a recovery check, like every harness. A reset
+  # lifts a hold only through a trial on the serving account at a reset the
+  # provider stated; any other reset asks for the check, and the check's result
+  # lifts the hold. Here the check's transport is replaced by its recorded
+  # outcome, committed through the real scheduler and result path (Pi's real
+  # recovery launch is covered further down).
   for harness <- ["pi", "antigravity"] do
-    test "with every #{harness} account out, the hold lifts at the earliest reset", ctx do
+    test "with every #{harness} account out, the first reset or the recovery check it asks " <>
+           "for puts the held message on the account with room",
+         ctx do
       harness = unquote(harness)
       %{shared: shared, second: second} = ctx.accounts[harness]
       [one, two] = sessions!(ctx, harness, 2)
@@ -1040,35 +1046,49 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       assert [first, later] = Enum.map([shared, second], &standing_limit(ctx, &1))
       assert first["resetAt"] < later["resetAt"]
 
+      # A trial is admitted at the reset only if that account is serving;
+      # otherwise the reset asks for the check.
       has_room!(ctx, harness, shared)
-      reach_reset!(ctx, first)
+      reach_reset!(ctx, first, :any)
+      lift_by_check!(ctx, harness, shared, [one, two], &(&1["accountId"] in [shared, nil]))
       assert_receive {:turn_terminal, ^two, ^held}, 10_000
       assert turn(ctx.db, held) == ["delivered", nil, shared]
       assert_delivered(ctx, one, shared)
       refute fenced?(ctx, harness)
     end
 
-    test "a #{harness} account read as out, and so never tried, lifts the hold at its reset",
+    test "a #{harness} account read as out, and so never tried, gets no reset of its own; the " <>
+           "hold's check finds it fresh and the held message runs there",
          ctx do
       harness = unquote(harness)
       %{shared: shared, second: second} = ctx.accounts[harness]
       [one, two] = sessions!(ctx, harness, 2)
       assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
-      reset_at = System.system_time(:millisecond) + 12 * 60_000
-      read_as_out!(ctx, second, reset_at)
+      read_as_out!(ctx, second, System.system_time(:millisecond) + 12 * 60_000)
       run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "3 days", "72h"))
       held = hold!(ctx, harness, one, two)
       assert prompted_by(ctx, "LIMITED") == [login_of(ctx, harness, shared)]
 
-      assert %{"resetAt" => ^reset_at} = limit = standing_limit(ctx, second)
-      reach_reset!(ctx, limit)
+      # With a recovery check, a reading schedules no reset for the account.
+      assert Enum.filter(ProviderAccounts.limits(ctx.db, second), &is_nil(&1["clearedAt"])) == []
+
+      [%{id: hold_id}] = HarnessHealth.active(ctx.db)
+
+      assert {:released, _} =
+               run_cycle!(ctx, hold_id, second, fn route ->
+                 if route["accountId"] == second, do: "succeeded", else: "failed"
+               end)
+
+      for key <- [one, two], do: :ok = LaneManager.ensure_lane(ctx.lane_manager, key)
       assert_receive {:turn_terminal, ^two, ^held}, 10_000
       assert turn(ctx.db, held) == ["delivered", nil, second]
       assert_delivered(ctx, one, second)
       refute fenced?(ctx, harness)
     end
 
-    test "a #{harness} hold with no stated reset lifts at the one Tightbeam assumed", ctx do
+    test "a #{harness} hold with no stated reset is not lifted at the one Tightbeam assumed; " <>
+           "the check it asks for lifts it",
+         ctx do
       harness = unquote(harness)
       %{shared: shared, second: second} = ctx.accounts[harness]
       [one, two] = sessions!(ctx, harness, 2)
@@ -1080,12 +1100,18 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       assert %{"resetSource" => "assumed"} = limit = standing_limit(ctx, shared)
       has_room!(ctx, harness, shared)
       reach_reset!(ctx, limit)
+      assert fenced?(ctx, harness)
+      assert recovery_due(ctx, shared) != []
+      refute_receive {:turn_terminal, ^two, ^held}, 300
+
+      lift_by_check!(ctx, harness, shared, [two], fn _ -> true end)
       assert_receive {:turn_terminal, ^two, ^held}, 10_000
       assert turn(ctx.db, held) == ["delivered", nil, shared]
       refute fenced?(ctx, harness)
     end
 
-    test "a #{harness} turn that fails for another reason after the reset does not hold the rest",
+    test "a #{harness} reset trial that fails for another reason parks the route for its check, " <>
+           "which then admits the next message",
          ctx do
       harness = unquote(harness)
       %{shared: shared, second: second} = ctx.accounts[harness]
@@ -1099,10 +1125,16 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       reach_reset!(ctx, standing_limit(ctx, shared))
       assert_receive {:turn_terminal, ^two, ^held}, 10_000
       assert ["failed", _error, ^shared] = turn(ctx.db, held)
-      refute fenced?(ctx, harness)
+
+      # The trial's failure is not proof of room: the route is parked again and
+      # the account's check asked for.
+      wait_until(fn -> fenced?(ctx, harness) end)
+      assert recovery_due(ctx, shared) != []
 
       has_room!(ctx, harness, shared)
       next = send_message(ctx, two, "NEXT")
+      refute_receive {:turn_terminal, ^two, ^next}, 300
+      lift_by_check!(ctx, harness, shared, [two], fn _ -> true end)
       assert_receive {:turn_terminal, ^two, ^next}, 10_000
       assert turn(ctx.db, next) == ["delivered", nil, shared]
     end
@@ -1123,12 +1155,13 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       wait_until(fn -> fenced?(ctx, harness) end)
 
       has_room!(ctx, harness, second)
-      reach_reset!(ctx, limit)
+      reach_reset!(ctx, limit, :any)
       assert fenced?(ctx, harness)
       assert %{"accountId" => ^shared} = ProviderAccounts.serving(ctx.db, harness, @host)
     end
 
-    test "a #{harness} hold outlives switching being turned off, until its own account's reset",
+    test "a #{harness} hold outlives switching being turned off; its own account's check, " <>
+           "not another account's reset, lifts it",
          ctx do
       harness = unquote(harness)
       %{shared: shared, second: second} = ctx.accounts[harness]
@@ -1140,15 +1173,19 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       [first, later] = Enum.map([shared, second], &standing_limit(ctx, &1))
       assert %{value: %{^harness => "off"}} = set_switching(ctx, harness, "off")
 
-      reach_reset!(ctx, first)
+      reach_reset!(ctx, first, :any)
       assert fenced?(ctx, harness)
       has_room!(ctx, harness, second)
       reach_reset!(ctx, later)
+      assert fenced?(ctx, harness)
+
+      lift_by_check!(ctx, harness, second, [two], &(&1["accountId"] == second))
       assert_receive {:turn_terminal, ^two, ^held}, 10_000
       assert turn(ctx.db, held) == ["delivered", nil, second]
     end
 
-    test "a #{harness} hold whose engines are still closing at the reset lifts once they have",
+    test "a #{harness} hold whose engines are still closing at the reset is not tried; the " <>
+           "check it asks for lifts it once they have closed",
          ctx do
       harness = unquote(harness)
       %{shared: shared, second: second} = ctx.accounts[harness]
@@ -1170,10 +1207,13 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       end
 
       closing.(1)
-      wake_id = reach_reset!(ctx, standing_limit(ctx, shared), :retry)
+      reach_reset!(ctx, standing_limit(ctx, shared))
       assert fenced?(ctx, harness)
+      assert recovery_due(ctx, shared) != []
+      refute_receive {:turn_terminal, ^two, ^held}, 300
+
       closing.(0)
-      assert {:ok, :ok} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: wake_id})
+      lift_by_check!(ctx, harness, shared, [two], fn _ -> true end)
       assert_receive {:turn_terminal, ^two, ^held}, 10_000
       assert turn(ctx.db, held) == ["delivered", nil, shared]
     end
@@ -1725,12 +1765,12 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert turn(ctx.db, held) == ["delivered", nil, second]
   end
 
-  # Pi now has a recovery check, so its assumed reset admits one trial and a
-  # refused trial asks for a check instead of lifting. The check below is the
-  # real scheduler launching Pi's recovery adapter through ordinary placement
-  # (AcpRecovery); the adapter is this file's scripted ACP engine, run as the
-  # installed pi-acp with the login home Placement gives it.
-  test "at a Pi hold's assumed reset a refused trial asks for Pi's own check; quota and " <>
+  # Pi now has a recovery check, so its assumed reset does not lift the hold; it
+  # asks for the check. The check below is the real scheduler launching Pi's
+  # recovery adapter through ordinary placement (AcpRecovery); the adapter is
+  # this file's scripted ACP engine, run as the installed pi-acp with the login
+  # home Placement gives it.
+  test "at a Pi hold's assumed reset Pi's own check runs; quota and " <>
          "unknown answers keep the hold and a fresh answer admits the held message",
        ctx do
     %{shared: shared, second: second} = ctx.accounts["pi"]
@@ -2219,6 +2259,23 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   end
 
   defp hold_open?(ctx), do: HarnessHealth.active(ctx.db) != []
+
+  # When the hold is still open, the check it asked for runs through the real
+  # scheduler and result path: routes `fresh?` accepts answer, the rest stay
+  # limited. The hold must lift, and the given sessions' lanes resume.
+  defp lift_by_check!(ctx, harness, account, keys, fresh?) do
+    if hold_open?(ctx) do
+      assert fenced?(ctx, harness)
+      [%{id: hold_id}] = HarnessHealth.active(ctx.db)
+
+      assert {:released, %{harness: ^harness}} =
+               run_cycle!(ctx, hold_id, account, fn route ->
+                 if fresh?.(route), do: "succeeded", else: "failed"
+               end)
+    end
+
+    for key <- keys, do: :ok = LaneManager.ensure_lane(ctx.lane_manager, key)
+  end
 
   defp latest_turn(ctx, key, prompt) do
     {:ok, [row]} =
