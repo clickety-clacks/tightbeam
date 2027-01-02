@@ -60,7 +60,7 @@ defmodule Tightbeam.Credentials do
   @doc "Resolve an account's credential home on its owning host."
   def account_target(config, %{"host" => host, "harness" => harness, "slot" => slot}) do
     with {:ok, target} <- Tightbeam.Placement.account_target(config, host) do
-      module = Harness.parse!(harness)
+      module = Harness.known_module(harness) || Harness.parse!(harness)
       slot_home = Homes.home_path(target.host_config.base_dir, host, module.id(), slot)
       home = resolved_home(config, target, module.id(), slot)
       {:ok, %{target: target, home: home, slot_home: slot_home}}

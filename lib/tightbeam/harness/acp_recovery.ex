@@ -53,7 +53,7 @@ defmodule Tightbeam.Harness.AcpRecovery do
           end
         end)
       rescue
-        _error -> {:inconclusive, "the recovery launch could not complete"}
+        error -> {:inconclusive, setup_error(error)}
       end
 
     cleanup = HarnessProcess.reconcile_key(context.db, process_key)
@@ -84,7 +84,7 @@ defmodule Tightbeam.Harness.AcpRecovery do
           try do
             fun.()
           rescue
-            _error -> {:inconclusive, "the recovery adapter could not complete its check"}
+            error -> {:inconclusive, setup_error(error)}
           catch
             :exit, _reason -> {:inconclusive, "the recovery adapter exited"}
           end
@@ -147,6 +147,11 @@ defmodule Tightbeam.Harness.AcpRecovery do
     do: {:inconclusive, describe(reason)}
 
   def outcome({:error, reason}), do: {:failed, describe(reason)}
+
+  defp setup_error(%KeyError{key: key}) when is_atom(key),
+    do: "recovery setup failed: missing #{key}"
+
+  defp setup_error(error), do: "recovery setup failed: #{inspect(error.__struct__)}"
 
   defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
   defp describe(reason),

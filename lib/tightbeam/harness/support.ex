@@ -955,6 +955,25 @@ defmodule Tightbeam.Harness.Support do
     end
   end
 
+  defp observe_adapter(module, %{provisioning: :shim} = profile, locality, presence) do
+    launcher = Path.join("/vector", profile.pinned_cli_path)
+
+    result =
+      Tightbeam.Harness.ensure_adapter(module, %{
+        base_dir: "/vector",
+        host_name: "vector",
+        host_config: %{
+          base_dir: "/vector",
+          ssh: if(locality == :local, do: nil, else: "vector@remote")
+        },
+        find_executable: fn _ -> if presence == :present, do: launcher end,
+        realpath: fn path -> {:ok, path} end,
+        sha256: &cursor_vector_sha256/1
+      })
+
+    %{result: result, install_contribution: ""}
+  end
+
   defp observe_adapter(module, %{path_adapter: _}, locality, presence) do
     Tightbeam.Harness.ensure_adapter(module, %{
       base_dir: "/vector",
@@ -1066,6 +1085,18 @@ defmodule Tightbeam.Harness.Support do
         mode: Bitwise.band(stat.mode, 0o777)
       }
     end)
+  end
+
+  defp expected_adapter(_module, %{provisioning: :shim}, _locality, presence) do
+    result =
+      case presence do
+        :present -> {:ok, "Cursor execution launcher present"}
+        :absent ->
+          {:error,
+           %{code: "cursor_cli_integrity_mismatch", message: "Cursor CLI integrity check failed", reason: :not_found}}
+      end
+
+    %{result: result, install_contribution: ""}
   end
 
   defp expected_adapter(_module, %{native_disabled: true} = profile, _locality, _presence) do
