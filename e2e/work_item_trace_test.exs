@@ -1794,6 +1794,21 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
   # The package itself upgrades the store and settles the abandoned turn.
   defp recover_open_tool_call(ctx) do
     session = spawn!(ctx, "interrupted-tool", ["--as-user", ctx.client.user_id])
+    user = ["--as-user", ctx.client.user_id]
+
+    item =
+      cli!(
+        ctx,
+        ctx.sandbox.dir,
+        ["work-item-create", "--title", "Interrupted command"] ++ user
+      )["id"]
+
+    read_item = fn ctx ->
+      assert {200, %{"item" => value}} = SimClient.get(ctx.client, "/api/work-items/#{item}")
+      value
+    end
+
+    prior = read_item.(ctx)
     client = SimClient.disconnect(ctx.client)
     db = Path.join(ctx.base_dir, "state.db")
 
@@ -1817,9 +1832,9 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
                  (sessionKey,messageId,origin,prompt,status,createdAt,endedAt,publishedAt)
                VALUES ('#{session}','e2e-old-tool-turn','user:#{ctx.client.user_id}','old','canceled',1,1,1);
                INSERT INTO turns
-                 (sessionKey,messageId,origin,prompt,status,createdAt,startedAt,owner,harness)
+                 (sessionKey,messageId,origin,prompt,status,createdAt,startedAt,owner,harness,jobRef)
                VALUES ('#{session}','e2e-open-tool-turn','user:#{ctx.client.user_id}','interrupted','running',2,2,
-                       'e2e-abandoned-owner','claude');
+                       'e2e-abandoned-owner','claude','#{item}');
                INSERT INTO tool_calls
                  (id,sessionKey,turnSeq,afterMessageSeq,harnessToolCallId,title,kind,
                   status,truncated,startedAt,endedAt,rowVersion)
@@ -1877,6 +1892,21 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert {200, events} = SimClient.get(ctx.client, path <> "/turn-events", turnSeq: seq)
     refute Enum.any?(events["items"], &(&1["kind"] == "tool.ended"))
 
+    # Recovery crosses the real terminal publication boundary for the linked
+    # item. Its public running summary changes without inventing a tool result.
+    recovered = read_item.(ctx)
+    assert recovered["running"] == false
+    assert recovered["rowVersion"] > prior["rowVersion"]
+    refute JSON.encode!(recovered) =~ "toolCoverage"
+    refute JSON.encode!(recovered) =~ "openCalls"
+    assert cli!(ctx, ctx.sandbox.dir, ["work-item-get", item] ++ user)["workItem"] == recovered
+
+    assert {200, %{"item" => ended}} =
+             SimClient.get(ctx.client, path <> "/tool-calls/e2e-ended-call")
+
+    assert ended["status"] == "completed"
+    assert ended["endedAt"] == 3
+
     before = coverage.()
     client = SimClient.disconnect(ctx.client)
     assert {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
@@ -1888,11 +1918,20 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
         cli_token: client.cli_token
       )
 
-    # No adapter.tool declaration is admitted here. The reader follow-up must
-    # assert a bound plan result is unwitnessed after this gap, never satisfied
-    # or contradicted merely because the turn ended. Exact later tool.ended
-    # evidence must take precedence over this immutable snapshot.
-    %{ctx | client: client, sandbox: sandbox, gateway: sandbox.gateway}
+    ctx = %{ctx | client: client, sandbox: sandbox, gateway: sandbox.gateway}
+    assert read_item.(ctx) == recovered
+
+    assert {200, %{"item" => ^call}} =
+             SimClient.get(ctx.client, path <> "/tool-calls/e2e-open-call")
+
+    assert {200, events} = SimClient.get(ctx.client, path <> "/turn-events", turnSeq: seq)
+    refute Enum.any?(events["items"], &(&1["kind"] == "tool.ended"))
+
+    # The existing fixed-review journey still refuses adapter.tool admission.
+    # Plan gap states, combined wait/evidence notice deduplication and late
+    # exact tool.ended precedence remain REST integration coverage until a
+    # public writer admits those declarations; do not fabricate one here.
+    ctx
   end
 
   # Short ids resolve against what the caller can already read: a process that

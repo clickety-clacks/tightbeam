@@ -470,16 +470,31 @@ defmodule Tightbeam.Firehose.Publisher do
 
   @doc "Queue the existing turn notice on the transaction that changed its state."
   @spec turn_in_txn(Txn.t(), String.t(), integer()) :: :ok
-  def turn_in_txn(%Txn{} = txn, class, seq) when class in ~w(turn.started turn.ended) do
+  def turn_in_txn(%Txn{} = txn, "turn.ended", seq), do: turns_ended_in_txn(txn, [seq])
+
+  def turn_in_txn(%Txn{} = txn, "turn.started", seq) do
+    if turn = queue_turn_in_txn(txn, "turn.started", seq) do
+      Tightbeam.WaitLinks.publish_source_change_in_txn(txn, turn.job_ref, turn.assignment_id)
+    end
+
+    :ok
+  end
+
+  @doc false
+  def turns_ended_in_txn(%Txn{} = txn, seqs) do
+    turns = for seq <- seqs, turn = queue_turn_in_txn(txn, "turn.ended", seq), do: turn
+    Tightbeam.WaitLinks.publish_turns_ended_in_txn(txn, turns)
+  end
+
+  defp queue_turn_in_txn(txn, class, seq) do
     case StateResources.query_firehose_turn_in_txn(txn, seq) do
       {turn, assignment_item} ->
         committed_in_txn(txn, class, turn, turn_refs(turn, assignment_item))
         breathing_changed_in_txn(txn, turn.assignment_id, assignment_item, turn.session_key)
-
-        Tightbeam.WaitLinks.publish_source_change_in_txn(txn, turn.job_ref, turn.assignment_id)
+        turn
 
       nil ->
-        :ok
+        nil
     end
   end
 

@@ -67,17 +67,21 @@ in the same transaction that commits that call's `tool.ended` event, both when
 the adapter's first notification is already terminal and when a started call
 ends. Started, buffered and repeated notifications do not re-evaluate plans.
 
-When a turn ends, by any path (a normal finish, a cancel, a retirement drain
-or restart recovery), the gateway stores a snapshot of the tool calls that
-turn had started and not yet ended, in the same transaction as the turn's
-terminal status. It is internal turn data, not a wire field, and no reader
-uses it yet. Making work item plans read it, and re-evaluate when a turn
-ends, is follow-up work. Until then a plan step whose call never ended stays
-awaiting. The snapshot is written once and never changed. A `tool.ended`
-that commits after the turn ended is still stored as that call's event, and
-the snapshot stays as written. Turns that ended before this was recorded
-carry no snapshot, and neither does a turn whose snapshot could not be
-written.
+When a turn ends, the gateway records which tool calls were still pending
+or in progress. The internal plan evaluator checks affected calls in the
+same transaction, including during cancellation, retirement and restart
+recovery. A batch of turns ending together produces one update per affected
+work item.
+
+While an assigned turn is queued or running, a call without a `tool.ended`
+event can remain `awaiting`. Once the turn ends, that call's result is
+`unknown`. The reason is `incomplete` if the snapshot lists the call and
+`unavailable` otherwise. Older turns and turns whose snapshot could not be
+written have no snapshot. Neither reason establishes how the tool finished.
+
+A matching `tool.ended` event takes precedence, even if it arrives later.
+The snapshot stays unchanged. It remains internal to the gateway, and
+public plans cannot yet declare `adapter.tool`.
 
 A tool's report and an operating-system receipt for a command are separate
 evidence. They are joined only by an execution identifier both records bind;

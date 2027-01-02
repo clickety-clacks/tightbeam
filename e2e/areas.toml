@@ -389,7 +389,9 @@ paths = [
 # command receipts with their working-tree observations, a bound run left
 # unknown by a gateway restart and the unchanged plan of a receipt no step can
 # declare yet, and a named person's exact choice on a published operator
-# question carried by a fixture people relay (e2e/work_item_trace_test.exs).
+# question carried by a fixture people relay. Interrupted-turn recovery
+# refreshes the linked item without inferring a terminal tool result
+# (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/sentinel_evidence.ex",
   "lib/tightbeam/sentinel_launches.ex",
@@ -398,6 +400,8 @@ paths = [
   "priv/kungfu/uncle-enzo/sentinels/github-watch",
   "e2e/support/github_simulator.ex",
   "lib/tightbeam/job_trace.ex",
+  "lib/tightbeam/ledger.ex",
+  "lib/tightbeam/firehose/publisher.ex",
   "lib/tightbeam/escalation.ex",
   "lib/tightbeam/artifacts.ex",
   "lib/tightbeam/artifact_content.ex",
