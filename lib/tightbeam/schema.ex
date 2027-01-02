@@ -3414,7 +3414,6 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.ConditionFacts.ensure_landing_indexes(db)
     :ok = ensure_lifecycle_runtime_indexes(db)
     :ok = ensure_idle_cleanup_runtime_indexes(db)
-    :ok = ensure_workspace_cleanup_artifact_indexes(db)
     :ok = ensure_rest_collection_indexes(db)
     :ok = ensure_decision_request_collection_indexes(db)
     :ok = ensure_rest_wake_collection_indexes(db)
@@ -3527,6 +3526,8 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.Ledger.ensure_tool_coverage_column(db)
 
     :ok = ensure_wake_cancellation_replacement_index(db)
+    # Artifact predecessor migrations rebuild and strictly validate their table.
+    :ok = ensure_workspace_cleanup_artifact_indexes(db)
 
     case DB.finish_schema(db) do
       :ok -> :ok
@@ -5232,8 +5233,8 @@ defmodule Tightbeam.Schema do
   # These paths make each activity source a keyed lookup instead of a table scan;
   # the assignment work-item path also bounds the cleanup custody check.
   # Additive indexes only: existing artifact rows and historical schema stay intact.
-  defp ensure_workspace_cleanup_artifact_indexes(db) do
-    indexes = [
+  defp workspace_cleanup_artifact_indexes do
+    [
       {"artifacts_cleanup_workspace",
        "CREATE INDEX IF NOT EXISTS artifacts_cleanup_workspace " <>
          "ON artifacts(originWorkspace) WHERE state='in-workspace'"},
@@ -5249,9 +5250,11 @@ defmodule Tightbeam.Schema do
        )) WHERE state='in-workspace' AND instr(originPath, ':/') > 0
        """}
     ]
+  end
 
+  defp ensure_workspace_cleanup_artifact_indexes(db) do
     case DB.migration_transaction(db, :workspace_cleanup_artifact_indexes, [], [], fn txn ->
-           Enum.each(indexes, fn {name, sql} ->
+           Enum.each(workspace_cleanup_artifact_indexes(), fn {name, sql} ->
              started = System.monotonic_time(:millisecond)
              Logger.info("database migration workspace-cleanup index #{name}: begin")
              :ok = Txn.exec(txn, sql)
@@ -9679,6 +9682,19 @@ defmodule Tightbeam.Schema do
         "SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name='artifacts' AND name NOT LIKE 'sqlite_%' ORDER BY name"
       )
       |> Map.new(fn [name, sql] -> {name, sql} end)
+
+    # Only the current table may carry the complete additive cleanup index set.
+    # Keep predecessor validation exact, and validate these definitions on reopen.
+    with_cleanup_indexes =
+      Map.merge(expected_indexes, Map.new(workspace_cleanup_artifact_indexes()))
+
+    expected_indexes =
+      if table_definition == Tightbeam.Artifacts.current_table_definition() and
+           MapSet.new(Map.keys(actual_indexes)) == MapSet.new(Map.keys(with_cleanup_indexes)) do
+        with_cleanup_indexes
+      else
+        expected_indexes
+      end
 
     actual_index_names = actual_indexes |> Map.keys() |> MapSet.new()
     expected_index_names = expected_indexes |> Map.keys() |> MapSet.new()
