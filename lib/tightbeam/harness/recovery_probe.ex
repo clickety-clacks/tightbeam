@@ -40,11 +40,15 @@ defmodule Tightbeam.Harness.RecoveryProbe do
          ) do
       {:ok, rows} ->
         Enum.reduce_while(rows, :ok, fn [id], :ok ->
-          {:ok, _renewed?} = DB.transaction(db, fn txn ->
-            Tightbeam.HarnessHealth.RecoveryCheck.renew_compactor_routes_in_txn(txn, id)
-          end)
+          result =
+            with {:ok, _renewed?} <-
+                   DB.transaction(db, fn txn ->
+                     Tightbeam.HarnessHealth.RecoveryCheck.renew_compactor_routes_in_txn(txn, id)
+                   end) do
+              Tightbeam.HarnessHealth.RecoverySchedule.retry_now(db, id)
+            end
 
-          case Tightbeam.HarnessHealth.RecoverySchedule.retry_now(db, id) do
+          case result do
             {:ok, _} -> {:cont, :ok}
             {:already_running, _} -> {:cont, :ok}
             {:error, reason} -> {:halt, {:error, reason}}

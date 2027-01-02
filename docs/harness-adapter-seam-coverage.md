@@ -203,10 +203,12 @@ resolve after every exact bound route succeeds at the current login and serving
 versions. This does not select a new serving account or release an aggregate
 account-route park. Ordinary and mixed holds retain their existing witness rules.
 
-A re-sign-in or verified credential-renewal notification validates the same
-account ID, slot, harness and host and records a renewed structured recovery
-route with its current login version. The model remains unchanged. A fresh probe
-is scheduled; results from the old login version cannot resolve the hold. A
+A credential-change or verified credential-renewal notification validates that
+the same account ID, slot, harness and host remain eligible and signed in. If its
+version changed, a renewed structured recovery route records the current version.
+The model remains unchanged. This version refresh is not proof of recovery: a
+fresh successful probe is still required, and old-version results cannot resolve
+the hold. A
 version change without that notification remains uncheckable until the supported
 credential-change/renewal path runs. Disabled, removed or moved accounts are not
 substituted with another login.
