@@ -87,7 +87,7 @@ def source_commit(root):
     raise ValueError('Package has no source commit; supply --source-commit')
 
 
-def finish(report, allowlist, output):
+def finish(report, allowlist, output, redact=lambda value: value):
     entries = json.loads(Path(allowlist).read_text())['entries']
     for entry in entries:
         if not all(entry.get(key) for key in ('file', 'quote', 'reason', 'approved_by')):
@@ -97,7 +97,7 @@ def finish(report, allowlist, output):
                       and entry['quote'] == finding['quote']), None)
         finding['allowlisted'] = entry is not None
         if entry:
-            finding['approval'] = entry
+            finding['approval'] = redact(entry)
     report['clean'] = not report.get('errors') and not any(
         not finding['allowlisted'] for finding in report['findings'])
     Path(output).parent.mkdir(parents=True, exist_ok=True)
