@@ -1812,10 +1812,15 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     %{shared: shared, second: second} = ctx.accounts["codex"]
     {hold_id, route} = compaction_hold!(ctx, second)
 
-    held_pinned = send_message(ctx, "cx-pinned", "HELD_PINNED")
+    # The hold is shared-only (docs/harness-adapter-seam-coverage.md): it fences
+    # the shared login's route and parks no added account's engine. The session
+    # pinned to the added account keeps running there; the shared login's
+    # session waits.
+    ran_pinned = send_message(ctx, "cx-pinned", "PINNED_DURING_HOLD")
+    assert_receive {:turn_terminal, "cx-pinned", ^ran_pinned}, 10_000
+    assert turn(ctx.db, ran_pinned) == ["delivered", nil, second]
     held_free = send_message(ctx, "cx-free", "HELD_FREE")
-    refute_receive {:turn_terminal, "cx-pinned", ^held_pinned}, 500
-    refute_receive {:turn_terminal, "cx-free", ^held_free}, 100
+    refute_receive {:turn_terminal, "cx-free", ^held_free}, 500
 
     # A current usage reading says the account has room. It is not evidence.
     now = System.system_time(:millisecond)
@@ -1840,7 +1845,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       assert recovery_due(ctx, second) == []
     end
 
-    assert prompts(ctx, "HELD_") == []
+    assert prompts(ctx, "HELD_FREE") == []
 
     # The account's own fresh check clears its hold, and the due row the probe
     # request stored for it.
@@ -1855,13 +1860,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert recovery_due(ctx, second) == []
     refute fenced?(ctx, "codex")
 
-    # No other account proved recovery, and both sessions run through ordinary
-    # admission on their own accounts.
+    # No other account proved recovery, and the held session runs through
+    # ordinary admission on its own account.
     assert checked_accounts(ctx, hold_id) == [second]
 
-    for key <- ["cx-pinned", "cx-free"], do: :ok = LaneManager.ensure_lane(ctx.lane_manager, key)
-    assert_receive {:turn_terminal, "cx-pinned", ^held_pinned}, 10_000
-    assert turn(ctx.db, held_pinned) == ["delivered", nil, second]
+    :ok = LaneManager.ensure_lane(ctx.lane_manager, "cx-free")
     assert_receive {:turn_terminal, "cx-free", ^held_free}, 10_000
     assert turn(ctx.db, held_free) == ["delivered", nil, shared]
     assert HarnessHealth.active(ctx.db) == []
@@ -1870,10 +1873,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   test "a compaction hold whose login is signed in again is never cleared by the old login's " <>
          "check; the sign-in renewal's fresh check clears it",
        ctx do
-    %{second: second} = ctx.accounts["codex"]
+    %{shared: shared, second: second} = ctx.accounts["codex"]
     {hold_id, route} = compaction_hold!(ctx, second)
-    held = send_message(ctx, "cx-pinned", "HELD_PINNED")
-    refute_receive {:turn_terminal, "cx-pinned", ^held}, 500
+    # The shared-only hold's waiting session is the shared login's.
+    held = send_message(ctx, "cx-free", "HELD_FREE")
+    refute_receive {:turn_terminal, "cx-free", ^held}, 500
 
     # A check starts on the recorded login version; the login is signed in again
     # before it finishes, and that old check then succeeds.
@@ -1888,7 +1892,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert :ok = finish_checks!(ctx, hold_id, cycle, checks, fn _ -> "succeeded" end)
     assert hold_state(ctx, hold_id) == "open"
     assert fenced?(ctx, "codex")
-    refute_receive {:turn_terminal, "cx-pinned", ^held}, 200
+    refute_receive {:turn_terminal, "cx-free", ^held}, 200
 
     # The supported return path is the sign-in renewal notification (sent in
     # production by the capacity service and model catalog). It renews the same
@@ -1920,9 +1924,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
              end)
 
     assert hold_state(ctx, hold_id) == "resolved"
-    :ok = LaneManager.ensure_lane(ctx.lane_manager, "cx-pinned")
-    assert_receive {:turn_terminal, "cx-pinned", ^held}, 10_000
-    assert turn(ctx.db, held) == ["delivered", nil, second]
+    :ok = LaneManager.ensure_lane(ctx.lane_manager, "cx-free")
+    assert_receive {:turn_terminal, "cx-free", ^held}, 10_000
+    assert turn(ctx.db, held) == ["delivered", nil, shared]
   end
 
   # The gateway's own onboarding of the managed shared Codex login: the admin
@@ -2548,7 +2552,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         onboarding_lease_ms: 1_800_000
       })["onboard"]
 
-    params = %{provider: "openai", kind: "subscription", source: "nativeCli", machine: @host}
+    # Codex's subscription is the interactive staged sign-in (its device-code
+    # login writes auth.json into the staged home), so no source is named.
+    params = %{provider: "openai", kind: "subscription", machine: @host}
     call = %{
       origin: "user:synthetic-admin",
       principal: nil,
@@ -2607,6 +2613,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   # Asks for a probe of `account` and runs due cycles with the real scheduler
   # and Pi's recovery launch. Returns the outcomes of the checks it added.
   defp scheduled_pi_check!(ctx, hold_id, account) do
+    # A check already running (the reset's, or an earlier request's) finishes
+    # first, so its outcome is not read as this one's.
+    wait_until(fn -> not pi_check_running?(ctx, hold_id) end, 1_500)
     before = length(pi_check_outcomes(ctx, hold_id))
 
     now = System.system_time(:millisecond)
@@ -2615,8 +2624,25 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       DB.transaction(ctx.db, &Tightbeam.AccountSelection.request_probe_in_txn(&1, account, now))
 
     :ok = RecoveryCheck.resume_due(ctx.db, ctx.base, Tightbeam.TurnTaskSupervisor)
-    wait_until(fn -> length(pi_check_outcomes(ctx, hold_id)) > before end, 1_500)
+    wait_until(
+      fn ->
+        length(pi_check_outcomes(ctx, hold_id)) > before and not pi_check_running?(ctx, hold_id)
+      end,
+      1_500
+    )
+
     Enum.drop(pi_check_outcomes(ctx, hold_id), before)
+  end
+
+  defp pi_check_running?(ctx, hold_id) do
+    {:ok, rows} =
+      DB.query(
+        ctx.db,
+        "SELECT 1 FROM harness_health_recovery_checks WHERE holdId=?1 AND harness='pi' AND outcome='running'",
+        [hold_id]
+      )
+
+    rows != []
   end
 
   defp pointer_conversations(ctx, key) do
