@@ -6,8 +6,6 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
   # runs in a throwaway workspace that is removed afterwards, refuses every
   # permission request so no tool runs, and closes its conversation.
 
-  require Logger
-
   alias Tightbeam.Acp.Conn
   alias Tightbeam.ErrorDiagnostic
   alias Tightbeam.Harness.Antigravity
@@ -80,7 +78,7 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
             )} do
       try do
         with :ok <- select_model(conn, sid, session, model, deadline) do
-          prompt(conn, sid, deadline)
+          prompt(conn, sid, model, deadline)
         end
       after
         Conn.request(conn, "session/close", %{sessionId: sid}, timeout: @close_timeout)
@@ -117,7 +115,7 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
                %{sessionId: sid, configId: "model", value: model},
                timeout: step(deadline)
              ) do
-          {:ok, result} -> confirm_model(result, model)
+          {:ok, result} -> confirm_model(sid, result, model)
           {:error, %{"code" => -32_602}} -> {:uncheckable, not_offered(model)}
           {:error, reason} -> {:inconclusive, "model selection failed: #{describe(reason)}"}
         end
@@ -127,16 +125,42 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
     end
   end
 
-  # A reply that reports the selection must report the held model.
-  defp confirm_model(result, model) do
-    case model_option(result) do
-      %{"currentValue" => ^model} -> :ok
-      %{"currentValue" => other} -> {:uncheckable, "Antigravity selected #{other}, not #{model}"}
-      _ -> :ok
+  # The selection counts only when Antigravity reads back the held model as the
+  # current one: in the reply's configOptions, as a session reads it, or, since
+  # ACP leaves those optional in the reply, in the config_option_update the
+  # agent sent before it. No readback leaves the hold; another model cannot be
+  # checked.
+  defp confirm_model(sid, result, model) do
+    case current_model(model_option(result)) || reported_model(sid) do
+      ^model ->
+        :ok
+
+      nil ->
+        {:inconclusive, "Antigravity did not confirm #{model} as the selected model"}
+
+      other ->
+        {:uncheckable, "Antigravity selected #{other}, not #{model}"}
     end
   end
 
-  defp not_offered(model), do:"the held login does not offer #{model}"
+  defp current_model(%{"currentValue" => value}) when is_binary(value), do: value
+  defp current_model(_option), do: nil
+
+  # The latest model a config_option_update already delivered here reports.
+  defp reported_model(sid, reported \\ nil) do
+    receive do
+      {:acp_notification, "session/update",
+       %{
+         "sessionId" => ^sid,
+         "update" => %{"sessionUpdate" => "config_option_update"} = update
+       }} ->
+        reported_model(sid, current_model(model_option(update)) || reported)
+    after
+      0 -> reported
+    end
+  end
+
+  defp not_offered(model), do: "the held login does not offer #{model}"
 
   defp model_option(%{"configOptions" => options}) when is_list(options),
     do: Enum.find(options, &((&1["id"] || &1["configId"]) == "model"))
@@ -152,7 +176,7 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
 
   defp offered(_option), do: []
 
-  defp prompt(conn, sid, deadline) do
+  defp prompt(conn, sid, model, deadline) do
     case remaining(deadline) do
       timeout when timeout > 0 ->
         result =
@@ -163,11 +187,26 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
             timeout: timeout
           )
 
-        outcome(result, updates(sid))
+        updates = updates(sid)
+
+        # A model change reported during the request means the answer may not
+        # have come from the held model.
+        case model_changes(updates) -- [model] do
+          [] -> outcome(result, updates)
+          [other | _] -> {:inconclusive, "Antigravity switched to #{other} during the request"}
+        end
 
       _ ->
         {:inconclusive, "recovery check timed out before the route request"}
     end
+  end
+
+  defp model_changes(updates) do
+    for %{"sessionUpdate" => "config_option_update"} = update <- updates,
+        value = current_model(model_option(update)),
+        is_binary(value),
+        uniq: true,
+        do: value
   end
 
   # The updates the adapter sent this process before its reply.
