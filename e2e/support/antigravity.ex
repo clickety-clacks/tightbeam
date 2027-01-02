@@ -96,6 +96,123 @@ defmodule Tightbeam.E2E.Antigravity do
     """)
 
     File.chmod!(path, 0o700)
+    pin_env(path, release)
+  end
+
+  @doc """
+  Writes an `agy` to `path` that runs the real pinned agy unchanged and records
+  what Tightbeam and agy say to each other, and returns the gateway environment
+  that pins it, as `stand_in_sign_in!/2` does. Nothing is stood in.
+
+  Every start of agy is recorded: its home in `path <> ".launches"`
+  (`launch_home/2`), the checksums of the sign-in and settings it starts with
+  in `path <> ".profile.<pid>"` (`launch_profile/2`) and its arguments in
+  `path <> ".argv.<pid>"` (`runs/1`). A headless (`-p`) run also has its exit
+  status, standard output and standard error kept (`runs/1`). A start as a
+  session engine also has its ACP traffic in `path <> ".acp.<pid>.in"` and
+  `".out"` (`acp_messages/1`).
+  """
+  def recording!(path) do
+    release = release!()
+    File.mkdir_p!(Path.dirname(path))
+    tee = System.find_executable("tee") || flunk("no tee on PATH")
+    cksum = System.find_executable("cksum") || flunk("no cksum on PATH")
+    agy = install!()
+
+    File.write!(path, """
+    #!/bin/sh
+    echo "$$ $HOME" >> '#{path}.launches'
+    for file in antigravity-oauth-token settings.json; do
+      sum=$('#{cksum}' 2>/dev/null < "$HOME/.gemini/antigravity-cli/$file") || sum=
+      echo "$file $sum" >> '#{path}.profile.'"$$"
+    done
+    printf '%s\\n' "$@" > '#{path}.argv.'"$$"
+    case " $* " in
+      " acp "*)
+        '#{tee}' -a '#{path}.acp.'"$$"'.in' | '#{agy}' "$@" | '#{tee}' -a '#{path}.acp.'"$$"'.out'
+        exit 0
+        ;;
+      *" -p "*)
+        # A headless run: keep what it printed and how it exited.
+        '#{agy}' "$@" > '#{path}.stdout.'"$$" 2> '#{path}.stderr.'"$$"
+        status=$?
+        echo "$status" > '#{path}.exit.'"$$"
+        cat '#{path}.stdout.'"$$"
+        cat '#{path}.stderr.'"$$" >&2
+        exit "$status"
+        ;;
+    esac
+    exec '#{agy}' "$@"
+    """)
+
+    File.chmod!(path, 0o700)
+    pin_env(path, release)
+  end
+
+  @doc """
+  Every start of the `recording!/1` agy at `path`, as `%{pid:, args:}`.
+  """
+  def runs(path) do
+    prefix = Path.basename(path) <> ".argv."
+    dir = Path.dirname(path)
+    read = fn kind, pid -> File.read(Path.join(dir, "#{Path.basename(path)}.#{kind}.#{pid}")) end
+
+    for file <- Enum.sort(File.ls!(dir)), String.starts_with?(file, prefix) do
+      pid = String.replace_prefix(file, prefix, "")
+      args = dir |> Path.join(file) |> File.read!() |> String.split("\n") |> Enum.drop(-1)
+
+      headless =
+        case read.("exit", pid) do
+          {:ok, status} ->
+            %{
+              exit: status |> String.trim() |> String.to_integer(),
+              stdout: elem(read.("stdout", pid), 1),
+              stderr: elem(read.("stderr", pid), 1)
+            }
+
+          {:error, _} ->
+            nil
+        end
+
+      %{pid: pid, args: args, headless: headless}
+    end
+  end
+
+  @doc """
+  The checksums of the sign-in token and settings the `recording!/1` agy at
+  `path` found when launch `pid` started, or nil for a file it did not have.
+  """
+  def launch_profile(path, pid) do
+    lines = File.read!("#{path}.profile.#{pid}") |> String.split("\n", trim: true)
+
+    for line <- lines, into: %{} do
+      case String.split(line, " ", parts: 2) do
+        [file, sum] when sum != "" -> {file, sum}
+        [file | _] -> {file, nil}
+      end
+    end
+  end
+
+  @doc """
+  The ACP messages a `recording!/1` agy at `path` has exchanged, as
+  `%{pid: launch, direction: "in" | "out", message: map}`, in order within
+  each launch and direction.
+  """
+  def acp_messages(path) do
+    prefix = Path.basename(path) <> ".acp."
+    dir = Path.dirname(path)
+
+    for file <- Enum.sort(File.ls!(dir)),
+        String.starts_with?(file, prefix),
+        [pid, direction] = file |> String.replace_prefix(prefix, "") |> String.split("."),
+        line <- dir |> Path.join(file) |> File.read!() |> String.split("\n", trim: true),
+        {:ok, message} <- [JSON.decode(line)],
+        do: %{pid: pid, direction: direction, message: message}
+  end
+
+  # Pins the agy at `path` under the real release's version, through the
+  # setting the gateway has for that.
+  defp pin_env(path, release) do
     pin = Map.take(release, ~w(platform version args))
     # Written without quotes or spaces, which ERL_FLAGS would split on.
     pins =
@@ -154,7 +271,10 @@ defmodule Tightbeam.E2E.Antigravity do
   end
 
   @doc "A Gemini model the CLI lists itself. `cli!` runs the packaged CLI."
-  def model(cli!, tries \\ 180) do
+  def model(cli!, tries \\ 180), do: hd(models(cli!, tries))
+
+  @doc "The Gemini models the CLI lists itself, once it lists any."
+  def models(cli!, tries \\ 180) do
     listed = cli!.(["list"])
 
     models =
@@ -166,13 +286,13 @@ defmodule Tightbeam.E2E.Antigravity do
           do: model
 
     case models do
-      [model | _] ->
-        model
+      [_ | _] ->
+        models
 
       [] ->
         assert tries > 0, "agy listed no Gemini model: #{listed}"
         Process.sleep(1_000)
-        model(cli!, tries - 1)
+        models(cli!, tries - 1)
     end
   end
 end

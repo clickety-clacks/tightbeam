@@ -14,7 +14,7 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
     with {:ok, launch} <- Antigravity.prepare_launch(target, sign_in_home(target), []),
          config <- launch[:antigravity_cli],
          workspace <- Path.join(config.home, "catalog-#{Tightbeam.Id.uuid4()}"),
-         :ok <- workspace(config, workspace, "catalog_create") do
+         :ok <- catalog_workspace(config, workspace, "catalog_create") do
       try do
         case Conn.start_link(cmd: launch[:cmd], callback_policy: :refuse_unhandled) do
           {:ok, conn} ->
@@ -29,7 +29,7 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
             unavailable(:adapter_start_failed)
         end
       after
-        workspace(config, workspace, "catalog_remove")
+        catalog_workspace(config, workspace, "catalog_remove")
       end
     else
       {:error, %{code: _}} = refusal -> refusal
@@ -53,17 +53,14 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
 
   defp unavailable(detail), do: {:error, {:antigravity_catalog_unavailable, detail}}
 
-  @doc false
-  # A throwaway workspace in the login home: created before an `agy acp` read
-  # and removed after it.
-  def workspace(%{destination: destination, home: home}, workspace, operation)
-      when is_binary(destination) do
+  defp catalog_workspace(%{destination: destination, home: home}, workspace, operation)
+       when is_binary(destination) do
     with {:ok, _} <- Target.run(destination, operation, %{home: home, workspace: workspace}),
          do: :ok
   end
 
-  def workspace(_config, workspace, "catalog_create"), do: File.mkdir(workspace)
-  def workspace(_config, workspace, "catalog_remove"), do: File.rm_rf(workspace)
+  defp catalog_workspace(_config, workspace, "catalog_create"), do: File.mkdir(workspace)
+  defp catalog_workspace(_config, workspace, "catalog_remove"), do: File.rm_rf(workspace)
 
   @doc false
   def probe(conn, cwd) do

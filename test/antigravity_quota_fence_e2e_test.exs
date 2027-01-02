@@ -20,13 +20,17 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     Wakes
   }
 
+  alias Tightbeam.Harness.Antigravity
+  alias Tightbeam.HarnessHealth.{RecoveryCheck, RecoverySchedule}
+
   alias Tightbeam.Acp.Adapter
   alias Tightbeam.GatewayTurnFixture.CoordinatorStub
   alias Tightbeam.HarnessHealth.AccountLogin
 
   @host "testhost"
   @user "tester"
-  @model "gemini-test"
+  # The model the shared Neon route held in the incident (wi_9a60805c).
+  @model "gemini-4-neon"
   @adapter_key {:antigravity, "shared", @host}
   @quota_chunk "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s.\n"
 
@@ -38,6 +42,8 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
   const capturePath = process.env.CAPTURE_PATH;
   const quotaChunk = process.env.QUOTA_CHUNK;
   const executorError = process.env.EXECUTOR_ERROR;
+  const heldModel = process.env.HELD_MODEL;
+  const providerStatePath = process.env.PROVIDER_STATE_PATH;
   let nextSession = 1;
 
   const send = (obj) => {
@@ -77,8 +83,8 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
           configOptions: [
             {
               id: "model",
-              currentValue: "gemini-test",
-              options: [{ value: "gemini-test", name: "Gemini Test" }]
+              currentValue: heldModel,
+              options: [{ value: heldModel, name: heldModel }]
             }
           ]
         }
@@ -93,8 +99,8 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
           configOptions: [
             {
               id: "model",
-              currentValue: "gemini-test",
-              options: [{ value: "gemini-test", name: "Gemini Test" }]
+              currentValue: heldModel,
+              options: [{ value: heldModel, name: heldModel }]
             }
           ]
         }
@@ -113,6 +119,22 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
         .map((part) => part.text || "")
         .join("\n");
       record({ method: "session/prompt", sessionId: sid, prompt: promptText });
+
+      // One provider account: it answers with its quota notice until the shared
+      // provider state says it has recovered.
+      if (promptText.includes("NEON_PROVIDER_TURN")) {
+        const state = fs.readFileSync(providerStatePath, "utf8").trim();
+        const text = state === "recovered" ? "delivered after recovery" : quotaChunk;
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }
+          }
+        });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
 
       if (promptText.includes("TRIGGER_TOOL_THEN_QUOTA")) {
         send({
@@ -298,6 +320,97 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
   });
   """
 
+  # The Antigravity CLI the recovery check runs, standing in for the pinned agy
+  # on the same provider account as the adapter above. The check runs it twice
+  # through the runtime helper: `--help`, which lists the options the check
+  # needs, then one headless request (`-p PROMPT --model M --output-format
+  # stream-json --disable-telemetry`), answered in one invocation with agy's
+  # documented streaming events as test/antigravity_recovery_check_test.exs
+  # describes them: an `init` event whose `init.model` names the model in use,
+  # an `agent_response` step and one closing `result` event. Each run is
+  # recorded with its arguments, working directory, the HOME it was started in
+  # and the sign-in token and settings it found there. The answer comes from the
+  # shared provider state:
+  #
+  #   * `exhausted`: the held model, answering with the quota notice
+  #   * `unclear`: the held model, with a reply that is not the requested answer
+  #   * `wrong-model`: another model in use, answering exactly {"ok":true}
+  #   * `no-model`: a start that names no model, answering exactly {"ok":true}
+  #   * `agent-error`: an `ERROR` result and agy's exit 3 `AGY_ERROR` line
+  #   * `recovered`: the held model, answering exactly {"ok":true}
+  @recovery_agy ~S"""
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const [capturePath, statePath] = process.argv.slice(2);
+  const args = process.argv.slice(4);
+  const profile = path.join(process.env.HOME, ".gemini", "antigravity-cli");
+  const read = (name) => {
+    const file = path.join(profile, name);
+    return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+  };
+  const quotaNotice =
+    "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s.";
+
+  fs.appendFileSync(
+    capturePath,
+    JSON.stringify({
+      args,
+      cwd: process.cwd(),
+      home: process.env.HOME,
+      token: read("antigravity-oauth-token"),
+      settings: read("settings.json")
+    }) + "\n"
+  );
+
+  if (args[0] === "--help") {
+    process.stdout.write(
+      "Usage: agy [options]\n" +
+        "  -p, --print <prompt>      Run one prompt headlessly and exit\n" +
+        "  --model <model>           Model to use\n" +
+        "  --output-format <format>  text, json or stream-json\n" +
+        "  --disable-telemetry       Send no telemetry\n"
+    );
+    process.exit(0);
+  }
+
+  if (args[0] === "-p") {
+    const state = fs.readFileSync(statePath, "utf8").trim();
+    const requested = args[args.indexOf("--model") + 1];
+    const conversation = "agy-recovery-" + process.pid;
+    const write = (event) => process.stdout.write(JSON.stringify(event) + "\n");
+    const emit = (event, body) =>
+      write({ event, [event]: { conversation_id: conversation, ...body } });
+    const init = { cwd: process.cwd(), tools: ["view_file"], permission_mode: "request-review" };
+    if (state === "wrong-model") init.model = "gemini-4-default";
+    else if (state !== "no-model") init.model = requested;
+    write({ event: "init", conversation_id: conversation, init });
+
+    if (state === "agent-error") {
+      emit("result", { status: "ERROR", error: "model unavailable" });
+      process.stderr.write('AGY_ERROR: {"status":"UNAVAILABLE","code":503,"retryable":true}\n');
+      process.exit(3);
+    }
+
+    const response =
+      state === "exhausted"
+        ? quotaNotice
+        : state === "unclear"
+          ? "I cannot do that right now."
+          : '{"ok":true}';
+    emit("step_update", {
+      step_index: 1,
+      step_type: "agent_response",
+      state: "DONE",
+      text_delta: response
+    });
+    emit("result", { status: "SUCCESS", response });
+    process.exit(0);
+  }
+
+  process.stderr.write("unexpected arguments: " + JSON.stringify(args) + "\n");
+  process.exit(2);
+  """
+
   defmodule CatalogStub do
     use GenServer
 
@@ -318,7 +431,8 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
             :local_host_name,
             :antigravity_interactive,
             :antigravity_cli,
-            :antigravity_native_home
+            :antigravity_native_home,
+            :antigravity_cli_pins
           ],
           into: %{} do
         {key, Application.fetch_env(:tightbeam, key)}
@@ -367,6 +481,8 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
 
     fake_script = Path.join(base, "fake_antigravity_acp.js")
     capture_path = Path.join(base, "captured_prompts.jsonl")
+    provider_state = Path.join(base, "provider_state")
+    File.write!(provider_state, "exhausted")
     File.write!(fake_script, @fake_acp)
 
     Application.put_env(:tightbeam, :base_dir, base)
@@ -390,7 +506,9 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
          env: [
            {"CAPTURE_PATH", capture_path},
            {"QUOTA_CHUNK", @quota_chunk},
-           {"EXECUTOR_ERROR", @executor_error}
+           {"EXECUTOR_ERROR", @executor_error},
+           {"HELD_MODEL", @model},
+           {"PROVIDER_STATE_PATH", provider_state}
          ],
          cwd: base,
          db: db}
@@ -406,8 +524,8 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
              %{
                family: @model,
                context: nil,
-               display_name: "Gemini Test",
-               name: "Gemini Test",
+               display_name: "Gemini 4 Neon",
+               name: "Gemini 4 Neon",
                efforts: [],
                max_input_tokens: 200_000,
                capabilities: %{},
@@ -477,6 +595,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
       db: db,
       base: base,
       capture_path: capture_path,
+      provider_state: provider_state,
       lane_manager: lane_manager
     }
   end
@@ -573,8 +692,9 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
 
     assert length(captured_prompts(ctx.capture_path)) == prompt_count_before_hold
 
-    # Marking the login signed in, after a usage read or a new sign-in, must not
-    # take the hold off its timer: Antigravity has no recovery check to end it.
+    # Marking the login signed in, after a usage read or a new sign-in, does not
+    # lift the hold by itself: only a recovery check that reaches the provider
+    # (covered below) or the scheduled reset ends it.
     assert {:ok, :ok} =
              ProviderAccounts.record_existing_shared(
                ctx.db,
@@ -630,6 +750,280 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
            )
 
     assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+  end
+
+  # Incident regression (wi_4286991d), synthetic: the provider, the Antigravity
+  # CLI and the reset clock are stand-ins and no credential is used. This is not
+  # a live canary; it proves what Tightbeam does with each answer, not that the
+  # provider answers this way. A quota-shaped refusal on an ordinary Neon turn
+  # fences the exact Antigravity route. While the provider is still out, or its
+  # answer is unclear, the operator's retry (the harness-health-retry path)
+  # really asks the provider through the pinned CLI and keeps the same fence and
+  # the same scheduled reset. So does the requested answer from a run whose
+  # start event names another model or no model, and an agent error. Once the
+  # held model answers the check, the fence lifts before the reset and ordinary
+  # Neon turns run again, as Codex and Claude holds do.
+  test "a recovery check that reaches the recovered provider lifts the Antigravity fence before its reset, and a quota or unclear answer keeps it",
+       ctx do
+    # 1. An ordinary Neon turn gets the provider's quota notice: the turn fails,
+    # the exact route is fenced and the provider's reset is scheduled.
+    held_seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "NEON_PROVIDER_TURN held")
+    assert_receive {:turn_terminal, "agy-1", ^held_seq}, 10_000
+
+    assert {:ok, [["failed", error]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [held_seq])
+
+    assert error =~ "Individual quota reached"
+
+    assert [[incident_id, "antigravity", @host, "rate-limit-dead", "open"]] =
+             open_incidents(ctx.db)
+
+    assert {:ok, [[observed_at]]} =
+             DB.query(
+               ctx.db,
+               "SELECT observedAt FROM harness_health_observations WHERE incidentId=?1",
+               [incident_id]
+             )
+
+    reset_at = observed_at + (27 * 60 + 52) * 1_000
+    assert HarnessProcess.parked?(ctx.db, @adapter_key)
+    assert [[reset_wake, "pending", ^reset_at]] = rate_limit_reset_wakes(ctx.db)
+
+    # The hold's recovery is scheduled, as a Codex or Claude hold's is.
+    assert {:ok, [[_cycle, _due_at]]} =
+             DB.query(
+               ctx.db,
+               "SELECT cycleId,dueAt FROM harness_health_recovery_schedules WHERE holdId=?1",
+               [incident_id]
+             )
+
+    # Another Neon session's message waits behind the fence.
+    queued_seq =
+      enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-2", "NEON_PROVIDER_TURN queued")
+
+    [{lane_pid, _}] = Registry.lookup(Tightbeam.LaneRegistry, "agy-2")
+    _ = :sys.get_state(lane_pid)
+
+    assert {:ok, [["queued"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [queued_seq])
+
+    adapter_prompts = length(captured_prompts(ctx.capture_path))
+    recovery = configure_recovery_agy!(ctx.base)
+    task_sup = start_supervised!(Task.Supervisor)
+
+    # 2. Still exhausted: the check reaches the provider and gets the quota
+    # notice. The check fails; the fence and the reset stay exactly as they were.
+    assert [{route, "failed", excerpt}] = retry_cycle!(ctx, task_sup, incident_id)
+    assert excerpt =~ "Individual quota reached"
+    assert_held_route(ctx, route, incident_id, reset_wake, reset_at, queued_seq)
+    assert_checked_provider(recovery, 1)
+
+    # 3. An unclear answer is not room: the check is inconclusive and the fence
+    # and the reset stay as they were.
+    File.write!(ctx.provider_state, "unclear")
+    assert [{route, "inconclusive", excerpt}] = retry_cycle!(ctx, task_sup, incident_id)
+    assert excerpt =~ "not the requested answer"
+    assert_held_route(ctx, route, incident_id, reset_wake, reset_at, queued_seq)
+    assert_checked_provider(recovery, 2)
+
+    # 4. The requested answer is not room unless the run's start event names
+    # the held model. Another model in use cannot be checked, and a start that
+    # names no model is inconclusive; an agent error fails the check. Each
+    # leaves the fence and the reset as they were.
+    for {state, outcome, expected, count} <- [
+          {"wrong-model", "uncheckable", "Antigravity ran gemini-4-default, not #{@model}", 3},
+          {"no-model", "inconclusive", "did not report #{@model} as the model in use", 4},
+          {"agent-error", "failed", ~s(AGY_ERROR: {"status":"UNAVAILABLE"), 5}
+        ] do
+      File.write!(ctx.provider_state, state)
+      assert [{route, ^outcome, excerpt}] = retry_cycle!(ctx, task_sup, incident_id)
+      assert excerpt =~ expected, state
+      assert_held_route(ctx, route, incident_id, reset_wake, reset_at, queued_seq)
+      assert_checked_provider(recovery, count)
+    end
+
+    # Nothing reached the fenced adapter while the route was held.
+    assert length(captured_prompts(ctx.capture_path)) == adapter_prompts
+
+    # 5. The provider has room again, well before the scheduled reset. The check
+    # gets exactly {"ok":true}, the hold resolves and the exact fence lifts.
+    File.write!(ctx.provider_state, "recovered")
+    assert [{route, "succeeded", nil}] = retry_cycle!(ctx, task_sup, incident_id)
+    assert_route(route)
+    assert_checked_provider(recovery, 6)
+
+    released_at = System.system_time(:millisecond)
+    assert released_at < reset_at
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    refute HarnessProcess.parked?(ctx.db, @adapter_key)
+
+    # The reset did not lift it: its wake has not fired.
+    refute Enum.any?(rate_limit_reset_wakes(ctx.db), &match?([^reset_wake, "fired", _], &1))
+
+    # 6. The message that waited runs, and a new ordinary Neon turn succeeds.
+    assert_receive {:turn_terminal, "agy-2", ^queued_seq}, 15_000
+
+    assert {:ok, [["delivered", nil]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [queued_seq])
+
+    assert "delivered after recovery" in delivered_replies(ctx.db, "agy-2")
+
+    after_seq =
+      enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "NEON_PROVIDER_TURN after recovery")
+
+    assert_receive {:turn_terminal, "agy-1", ^after_seq}, 15_000
+
+    assert {:ok, [["delivered", nil]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [after_seq])
+
+    assert "delivered after recovery" in delivered_replies(ctx.db, "agy-1")
+    assert open_incidents(ctx.db) == []
+    refute HarnessProcess.parked?(ctx.db, @adapter_key)
+  end
+
+  # Runs one operator retry cycle to its end and returns each route check as
+  # {route, outcome, errorExcerpt}.
+  defp retry_cycle!(ctx, task_sup, incident_id) do
+    assert {:ok, cycle_id} = RecoverySchedule.retry_now(ctx.db, incident_id)
+
+    assert Enum.any?(
+             RecoverySchedule.fire_due(ctx.db, System.system_time(:millisecond)),
+             &(&1["cycle_id"] == cycle_id)
+           )
+
+    assert :ok = RecoveryCheck.start_cycle(ctx.db, ctx.base, task_sup, incident_id, cycle_id)
+
+    # The check records its outcome before its task exits.
+    for check <- Task.Supervisor.children(task_sup) do
+      ref = Process.monitor(check)
+      assert_receive {:DOWN, ^ref, :process, ^check, _reason}, 60_000
+    end
+
+    {:ok, rows} =
+      DB.query(
+        ctx.db,
+        """
+        SELECT routeJson, outcome, errorExcerpt FROM harness_health_recovery_checks
+        WHERE holdId=?1 AND cycleId=?2 ORDER BY routeKey
+        """,
+        [incident_id, cycle_id]
+      )
+
+    for [route_json, outcome, excerpt] <- rows, do: {JSON.decode!(route_json), outcome, excerpt}
+  end
+
+  # The check asked about the exact route the incident fenced.
+  defp assert_route(route) do
+    assert %{
+             "harness" => "antigravity",
+             "host" => @host,
+             "sharedAccount" => "shared",
+             "model" => @model
+           } = route
+  end
+
+  defp assert_held_route(ctx, route, incident_id, reset_wake, reset_at, queued_seq) do
+    assert_route(route)
+
+    assert [[^incident_id, "antigravity", @host, "rate-limit-dead", "open"]] =
+             open_incidents(ctx.db)
+
+    assert HarnessProcess.parked?(ctx.db, @adapter_key)
+    assert [[^reset_wake, "pending", ^reset_at]] = rate_limit_reset_wakes(ctx.db)
+
+    assert {:ok, [["queued"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [queued_seq])
+  end
+
+  # The `count`th check really reached the provider: the pinned CLI ran from a
+  # private home of its own holding copies of the held login's sign-in and
+  # settings, not from the login's profile. It listed its options, then sent one
+  # headless request for the held model from a throwaway workspace there. The
+  # private home is gone afterwards, and every check had a fresh one.
+  defp assert_checked_provider(recovery, count) do
+    runs = recovery_requests(recovery.capture)
+    assert Enum.all?(runs, &(&1["token"] == recovery.token))
+    assert Enum.all?(runs, &(&1["settings"] == recovery.settings))
+
+    requests = Enum.filter(runs, &(List.first(&1["args"]) == "-p"))
+    assert length(requests) == count
+    homes = Enum.map(requests, & &1["home"])
+    assert length(Enum.uniq(homes)) == count
+
+    %{"args" => args, "home" => home, "cwd" => workspace} = List.last(requests)
+
+    assert args == [
+             "-p",
+             ~s(Reply with exactly {"ok":true}.),
+             "--model",
+             @model,
+             "--output-format",
+             "stream-json",
+             "--disable-telemetry"
+           ]
+
+    # It read the options first, from the same private home.
+    assert Enum.any?(runs, &(&1["args"] == ["--help"] and &1["home"] == home))
+
+    assert ["antigravity", "home", _digest, "sandboxes" | _] = Enum.reverse(Path.split(home))
+    refute home == recovery.native
+    assert Path.dirname(workspace) == home
+    assert Path.basename(workspace) =~ ~r/\Acatalog-recovery-/
+    refute File.exists?(home |> Path.dirname() |> Path.dirname())
+  end
+
+  # Pins a stand-in `agy` for the recovery check, as the verified release the
+  # gateway accepts, with a private native profile signed in with a placeholder.
+  defp configure_recovery_agy!(base) do
+    native = Path.join(base, "antigravity-native")
+    profile = Path.join([native, ".gemini", "antigravity-cli"])
+    File.mkdir_p!(profile)
+    for dir <- [native, Path.join(native, ".gemini"), profile], do: File.chmod!(dir, 0o700)
+    token = ~s({"access_token":"placeholder-#{System.unique_integer([:positive])}"})
+    token_path = Path.join(profile, "antigravity-oauth-token")
+    File.write!(token_path, token)
+    File.chmod!(token_path, 0o600)
+    # The profile's settings, as Tightbeam writes them before a launch.
+    :ok = Antigravity.prepare_cli_home(native)
+    settings = File.read!(Path.join(profile, "settings.json"))
+
+    script = Path.join(base, "recovery_agy.js")
+    capture = Path.join(base, "recovery_requests.jsonl")
+    File.write!(script, @recovery_agy)
+
+    agy = Path.join(base, "agy")
+
+    # The launch clears the environment, so the stand-in names everything itself.
+    File.write!(agy, """
+    #!/bin/sh
+    exec '#{System.find_executable("node")}' '#{script}' '#{capture}' '#{Path.join(base, "provider_state")}' "$@"
+    """)
+
+    File.chmod!(agy, 0o755)
+
+    platform =
+      Antigravity.runtime_platform(
+        :os.type(),
+        to_string(:erlang.system_info(:system_architecture))
+      )
+
+    digest = :crypto.hash(:sha256, File.read!(agy)) |> Base.encode16(case: :lower)
+
+    Application.put_env(:tightbeam, :antigravity_cli, agy)
+    Application.put_env(:tightbeam, :antigravity_native_home, native)
+
+    Application.put_env(:tightbeam, :antigravity_cli_pins, %{
+      digest => %{"platform" => Atom.to_string(platform), "version" => "stand-in", "args" => []}
+    })
+
+    %{native: native, capture: capture, token: token, settings: settings}
+  end
+
+  defp recovery_requests(path) do
+    case File.read(path) do
+      {:ok, body} -> body |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+      {:error, :enoent} -> []
+    end
   end
 
   test "executor error message fails the turn without an assistant reply, and prose quoting it is delivered",

@@ -170,7 +170,7 @@ retains the hold; the existing reset path remains available.
 
 Claude and Codex delegate to the existing CLI transport, retaining their capability
 inspection, authentication preflight and supported model fallback. OpenCode uses
-its launcher check. Antigravity uses its ACP recovery conversation. Pi and Cursor
+its launcher check. Antigravity uses its pinned headless CLI check with held-model readback and a private copied login home. Pi and Cursor
 use ordinary placement, credential preflight, home projection and ACP model
 selection in a separate recovery conversation and workspace; permission callbacks
 are refused. Cursor's local-only execution identity applies to checks as to turns.
@@ -181,7 +181,7 @@ A capability-specific exception must be explicit, give its concrete reason and
 actual return-to-service path, and exercise that path in conformance. The existing
 Claude Keychain-only case cannot authenticate the scratch CLI probe: it returns
 uncheckable and a queued ordinary turn trials the login at its recorded reset.
-No adapter-wide schedule-only exception is declared here. Being dormant, optional,
+Antigravity retains its reviewed automatic reset fallback alongside positive early probing; `RecoveryProbe.reset_lifts?/1` carries that policy. No other adapter-wide schedule-only exception is declared here. Being dormant, optional,
 or lacking a quota usage API does not imply that an adapter cannot enter a hold.
 
 ### Recoverable quota-hold producers

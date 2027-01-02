@@ -521,6 +521,33 @@ defmodule Tightbeam.Harness.Antigravity do
   def recovery_check(target, home, model, timeout_ms),
     do: Tightbeam.Harness.Antigravity.Recovery.check(target, home, model, timeout_ms)
 
+  @doc false
+  # One bounded run of the pinned agy for the recovery check, through the
+  # runtime helper on the launch's host: `"recovery_help"` reads `agy --help`;
+  # `"recovery_prompt"` sends one headless request. `config` is a prepared
+  # launch's `:antigravity_cli`; `fields` adds the operation's own inputs.
+  def recovery_run(target, config, operation, fields, timeout_ms)
+      when operation in ["recovery_help", "recovery_prompt"] do
+    request =
+      config
+      |> target_request()
+      |> Map.merge(fields)
+      |> Map.merge(%{
+        environment:
+          Map.new(launch_environment(config.home, config.cli_bin, launch_env_opts(config))),
+        # The helper stops agy a little before the gateway stops the helper.
+        timeout_s: max(div(timeout_ms - 3_000, 1_000), 1)
+      })
+
+    Target.run(
+      Map.get(config, :destination),
+      operation,
+      request,
+      Map.get(target, :sh, &Support.system_cmd_out/1),
+      timeout_ms
+    )
+  end
+
   @impl true
   def conformance_vectors do
     disabled =

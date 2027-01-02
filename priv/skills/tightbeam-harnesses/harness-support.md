@@ -59,13 +59,14 @@ All Cursor support above is local-only and subject to the Cursor adapter.
 
 Every registered harness implements `recovery_check/4`, including dormant
 adapters. Codex and Claude retain their CLI checks; OpenCode uses its launcher,
-Antigravity its held-model ACP check, and Pi and Cursor use temporary tracked ACP
+Antigravity its pinned headless held-model CLI check, and Pi and Cursor use temporary tracked ACP
 recovery processes. Cursor retains its dedicated local execution identity and
 rails checks. A fresh successful response is required: cached capacity cannot
 prove recovery. Quota refusals, unknown responses, failed cleanup and timeouts
 retain the hold.
 
-For probe-capable parked routes, reaching a reset schedules a recovery probe;
+Antigravity retains automatic reset recovery alongside its positive early check.
+For other probe-capable parked routes, reaching a reset schedules a recovery probe;
 it does not by itself lift the hold. This also applies to an assumed Pi reset.
 A positive check enables ordinary admission. Existing explicitly supported
 reset-trial behavior, including Claude's Keychain-only scratch-probe limitation,

@@ -4,6 +4,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Harness, Placement, ProviderAccounts}
   alias Tightbeam.Harness.{Claude, ClaudeCli, Codex, Support}
 
+  @reset_lift_harnesses ~w(antigravity)
   @error_limit 512
   @help_output_limit 65_536
   @selection_output_limit 4_096
@@ -171,6 +172,16 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         {:uncheckable, reason}
     end
   end
+
+  @doc """
+  Whether a provider reset still lifts this harness's holds the way it lifts a
+  harness with no check: resets scheduled from usage readings, an all-accounts
+  hold lifted at the earliest reset, a failed reset trial resuming the queue.
+  Antigravity keeps these alongside its own check, which can lift a hold
+  earlier.
+  """
+  def reset_lifts?(harness),
+    do: not supported_harness?(harness) or harness in @reset_lift_harnesses
 
   @doc "Whether this harness has a recovery check at all."
   def supported_harness?(harness),
