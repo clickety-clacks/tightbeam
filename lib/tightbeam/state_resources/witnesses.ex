@@ -75,8 +75,45 @@ defmodule Tightbeam.StateResources.Witnesses do
     {observation, %{"access" => "visible", "items" => []}}
   end
 
+  # The producer, the head selection and the verdict have separate readers.
+  # Use the historical fact reference. Never substitute today's pull head.
+  defp evidence(txn, %{"declaration" => %{"kind" => "review.pull"}} = result, principal) do
+    id = result["coverageFactId"] || result["factId"]
+
+    with true <- is_integer(id),
+         %{} = fact <- StateResources.query_condition_fact(txn, id),
+         true <- StateVisibility.core_detail_visible?(txn, "condition facts", fact, principal) do
+      source =
+        case observation(txn, result["attestId"], principal) do
+          nil ->
+            reading = %{
+              "access" => "visible",
+              "authority" => "sentinel",
+              "factId" => to_string(id),
+              "at" => result["coverageAt"] || result["headAt"]
+            }
+
+            if result["state"] in ["awaiting", "stale"] and is_binary(result["binding"]),
+              do: Map.put(reading, "head", result["binding"]),
+              else: reading
+
+          %{"access" => "visible"} = row ->
+            Map.merge(row, %{"headFactId" => to_string(id), "headAt" => result["headAt"]})
+
+          other ->
+            other
+        end
+
+      {source, %{"access" => "visible", "items" => []}}
+    else
+      missing ->
+        block = %{"access" => if(is_nil(missing), do: "unavailable", else: "withheld")}
+        {if(id, do: block), block}
+    end
+  end
+
   defp evidence(_, %{"declaration" => %{"kind" => kind}} = result, _)
-       when kind in ["review.pull", "adapter.tool", "command.receipt"] do
+       when kind in ["adapter.tool", "command.receipt"] do
     block = %{"access" => "withheld"}
     {if(result["state"] != "awaiting", do: block), block}
   end

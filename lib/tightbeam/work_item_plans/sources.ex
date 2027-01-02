@@ -1,7 +1,7 @@
 defmodule Tightbeam.WorkItemPlans.Sources do
   @moduledoc false
 
-  alias Tightbeam.{Assignments, SentinelEvidence}
+  alias Tightbeam.{Assignments, SentinelEvidence, SentinelLaunches}
   alias Tightbeam.CommandExecutions.Witness, as: CommandWitness
   alias Tightbeam.DB.Txn
   alias Tightbeam.WorkItemPlans.FixedReview
@@ -33,6 +33,32 @@ defmodule Tightbeam.WorkItemPlans.Sources do
   defp sentinel_key(%{event: event, scope: scope}), do: JSON.encode!(["sentinel", event, scope])
   defp tool_key(session, turn, call), do: JSON.encode!(["adapter", session, turn, call])
   defp runner_key(id), do: JSON.encode!(["runner", id])
+
+  # An active plan needs a sample even if nobody subscribed to notifications.
+  # Keep the scope with the launch responsible for observing that selection.
+  def demand_in_txn(txn, %{principal: {:process, _} = principal, params: %{launch: launch}}) do
+    rows =
+      Txn.q(
+        txn,
+        """
+        SELECT json_extract(document,'$.sourceKey') AS source,
+               MAX(json_extract(document,'$.afterFact') IS NOT NULL)
+        FROM work_item_plan_history
+        WHERE supersededAtVersion IS NULL AND json_extract(document,'$.sourceKey') IS NOT NULL
+          AND json_extract(json_extract(document,'$.sourceKey'),'$[0]')='sentinel'
+        GROUP BY source
+        """
+      )
+
+    for [key, fresh] <- rows,
+        ["sentinel", event, scope] = JSON.decode!(key),
+        SentinelLaunches.resolve_in_txn(txn, launch, principal, event) do
+      entry = %{kind: event, filter: %{"scope" => [scope]}}
+      if fresh == 1, do: Map.put(entry, :resample, true), else: entry
+    end
+  end
+
+  def demand_in_txn(_, _), do: []
 
   # Look up the active declarations on the assigned item, including calls
   # absent from the snapshot. Multiple turns may belong to the same plan.
@@ -107,10 +133,25 @@ defmodule Tightbeam.WorkItemPlans.Sources do
     end
   end
 
+  # A subscription can keep a watcher polling across a gap in plan demand.
+  # Require an ordered sample filed after this declaration became active.
+  def resolve(txn, _, %{"kind" => "review.pull"}, nil, _) do
+    [[cursor]] = Txn.q(txn, "SELECT COALESCE(MAX(id),0) FROM condition_facts")
+    Map.put(awaiting(), "afterFact", cursor)
+  end
+
   def resolve(txn, item, %{"kind" => "review.pull"} = entry, previous, actors) do
     target = entry["subject"]["target"]
+    cursor = previous["afterFact"]
+    {answer, sample} = SentinelEvidence.current_with_sample(txn, selection(target))
 
-    case SentinelEvidence.current(txn, selection(target)) do
+    case answer do
+      _
+      when is_integer(cursor) and
+             (is_nil(sample) or sample.witness != "github.pull.head/v1" or
+                sample.fact_id <= cursor) ->
+        previous
+
       {:ok, %{witness: "github.pull.head/v1"} = obs, %{coverage: "live"}} ->
         oid = obs.result["head"]
         commits = [%{"repo" => target["repo"], "commit" => oid}]
@@ -124,10 +165,19 @@ defmodule Tightbeam.WorkItemPlans.Sources do
 
         review
         |> compare_binding(previous, oid)
-        |> Map.merge(%{"binding" => oid, "factId" => obs.fact_id, "headAt" => obs.observed_at})
+        |> Map.merge(%{
+          "binding" => oid,
+          "factId" => obs.fact_id,
+          "headAt" => obs.observed_at,
+          "asOf" => review["asOf"] || obs.observed_at
+        })
+
+      {:unknown, "read-unavailable", _last} when sample.witness == "github.pull.head/v1" ->
+        previous
+        |> coverage_lost("read-unavailable")
+        |> Map.merge(%{"coverageFactId" => sample.fact_id, "coverageAt" => sample.observed_at})
 
       {:unknown, reason, _last} ->
-        reason = if reason in ["withdrawn", "conflicting"], do: reason, else: "unavailable"
         coverage_lost(previous, reason)
 
       :awaiting ->
@@ -214,9 +264,13 @@ defmodule Tightbeam.WorkItemPlans.Sources do
 
   defp compare_binding(result, _, _), do: result
 
-  defp coverage_lost(previous, reason) do
-    retained = Map.take(previous || %{}, ~w(binding factId headAt matched))
-    Map.merge(unknown(reason), Map.put(retained, "asOf", retained["headAt"]))
+  defp coverage_lost(previous, cause) do
+    reason = if cause in ["withdrawn", "conflicting"], do: cause, else: "unavailable"
+
+    previous
+    |> Map.take(~w(binding factId headAt matched))
+    |> Map.merge(unknown(reason))
+    |> Map.merge(%{"asOf" => previous["headAt"], "coverageReason" => cause})
   end
 
   # A committed tool.ended always takes precedence, even if it arrived
