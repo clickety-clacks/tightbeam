@@ -110,7 +110,8 @@ defmodule Tightbeam.Harness.AcpRecovery do
           Adapter.request_close(adapter)
         end
 
-      {:error, reason} -> {:inconclusive, describe(reason)}
+      {:error, reason} ->
+        {:inconclusive, describe(reason)}
     end
   end
 
