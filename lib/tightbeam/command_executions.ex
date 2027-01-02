@@ -175,9 +175,13 @@ defmodule Tightbeam.CommandExecutions do
     get!(db, execution_id)
   end
 
-  @doc "Reconcile every prepared or non-terminal execution at gateway boot."
-  @spec reconcile(DB.server()) :: :ok
-  def reconcile(db \\ DB) do
+  @doc """
+  Reconcile every prepared or non-terminal execution at gateway boot.
+  `:on_witness_change` is passed to each witnessed receipt it settles; see
+  `Tightbeam.CommandExecutions.Witness`.
+  """
+  @spec reconcile(DB.server(), keyword()) :: :ok
+  def reconcile(db \\ DB, opts \\ []) do
     unresolved(db)
     |> Enum.each(fn [id] ->
       try do
@@ -194,7 +198,7 @@ defmodule Tightbeam.CommandExecutions do
 
     # Witnessed runs keep no receipt files; their launch channel did not
     # survive the restart, so they are settled from their own record.
-    :ok = Tightbeam.CommandExecutions.Witness.reconcile(db)
+    :ok = Tightbeam.CommandExecutions.Witness.reconcile(db, Keyword.get(opts, :on_witness_change))
   end
 
   defp unresolved(db) do

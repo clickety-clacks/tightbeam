@@ -362,9 +362,10 @@ paths = [
 # forms, attest --assignment and artifact-get agents commonly type, and a plan
 # step's fixed and moving-pull review and file digest with scoped history, a hand-confirmed
 # approval withdrawn by another reviewer of the same build, `run --witness`
-# command receipts with their working-tree observations, and a named person's
-# exact choice on a published operator question carried by a fixture people
-# relay (e2e/work_item_trace_test.exs).
+# command receipts with their working-tree observations, a bound run left
+# unknown by a gateway restart and the unchanged plan of a receipt no step can
+# declare yet, and a named person's exact choice on a published operator
+# question carried by a fixture people relay (e2e/work_item_trace_test.exs).
 paths = [
   "lib/tightbeam/sentinel_evidence.ex",
   "lib/tightbeam/sentinel_launches.ex",
@@ -379,6 +380,7 @@ paths = [
   "e2e/work_item_trace_test.exs",
   "lib/tightbeam/work_item_plans.ex",
   "lib/tightbeam/work_item_plans/**",
+  "lib/tightbeam/command_executions.ex",
   "lib/tightbeam/command_executions/witness.ex",
   "lib/tightbeam/command_executions/witness_launch.ex",
   "cli/src/witness.rs",

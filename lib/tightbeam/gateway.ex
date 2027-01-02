@@ -2352,7 +2352,13 @@ defmodule Tightbeam.Gateway do
         not is_nil(StateResources.query_assignment(txn, assignment_id, call))
       end,
       launcher:
-        Map.get(config, :witness_launcher, &Tightbeam.CommandExecutions.WitnessLaunch.start/2)
+        Map.get(config, :witness_launcher, fn db, launch ->
+          # A work item's plan may read this receipt; it is re-read in the
+          # transaction that settles the receipt.
+          Tightbeam.CommandExecutions.WitnessLaunch.start(db, launch,
+            on_change: &Tightbeam.WorkItemSummary.source_changed_in_txn/2
+          )
+        end)
     }
   end
 
