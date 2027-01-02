@@ -814,16 +814,9 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     {notice, feed} = witnessed(feed, "satisfied")
     assert notice == approved["witness"]
 
-    # Source evaluators do not admit new declarations before their writers
-    # are connected. Rejected replacements must leave the existing review,
-    # report and scoped history intact, including its committed row version.
+    # Command receipts still cannot be declared. A rejected replacement keeps
+    # the existing review, report, history and row version intact.
     internal = [
-      %{
-        "kind" => "adapter.tool",
-        "mode" => "occurrence",
-        "subject" => %{"sessionKey" => worker, "turnSeq" => 1, "harnessToolCallId" => "check"},
-        "want" => %{"reportedStatus" => "completed"}
-      },
       %{
         "kind" => "command.receipt",
         "mode" => "occurrence",
@@ -839,7 +832,7 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
       replacement = %{"steps" => [Map.put(ready, "expects", [entry])]}
 
       assert refused!(ctx, claimant, ["work-item-plan", item, "--plan", JSON.encode!(replacement)]) =~
-               "expects requires review.verdict, review.pull, artifact.digest or decision.choice"
+               "expects requires review.verdict, review.pull, artifact.digest, decision.choice or adapter.tool"
 
       assert read.() == approved
       assert witnesses.([{"stepId", "ready"}]) == before_rejection
@@ -1808,6 +1801,23 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
       value
     end
 
+    assignment =
+      cli!(
+        ctx,
+        ctx.sandbox.dir,
+        [
+          "assign",
+          "--session",
+          session,
+          "--work-item",
+          item,
+          "--subject",
+          "Tool report",
+          "--effect-kind",
+          "evidence"
+        ] ++ user
+      )["id"]
+
     prior = read_item.(ctx)
     client = SimClient.disconnect(ctx.client)
     db = Path.join(ctx.base_dir, "state.db")
@@ -1832,9 +1842,9 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
                  (sessionKey,messageId,origin,prompt,status,createdAt,endedAt,publishedAt)
                VALUES ('#{session}','e2e-old-tool-turn','user:#{ctx.client.user_id}','old','canceled',1,1,1);
                INSERT INTO turns
-                 (sessionKey,messageId,origin,prompt,status,createdAt,startedAt,owner,harness,jobRef)
+                 (sessionKey,messageId,origin,prompt,status,createdAt,startedAt,owner,harness,jobRef,assignmentId)
                VALUES ('#{session}','e2e-open-tool-turn','user:#{ctx.client.user_id}','interrupted','running',2,2,
-                       'e2e-abandoned-owner','claude','#{item}');
+                       'e2e-abandoned-owner','claude','#{item}','#{assignment}');
                INSERT INTO tool_calls
                  (id,sessionKey,turnSeq,afterMessageSeq,harnessToolCallId,title,kind,
                   status,truncated,startedAt,endedAt,rowVersion)
@@ -1848,6 +1858,16 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
                SELECT 'e2e-ended-call',sessionKey,seq,
                       (SELECT seq FROM messages WHERE id='e2e-open-tool-turn'),'e2e-ended','Finished command','execute',
                       'completed','[]',2,3,3
+               FROM turns WHERE messageId='e2e-open-tool-turn';
+               INSERT INTO turn_events
+                 (id,sessionKey,turnSeq,turnEventSeq,kind,toolCallId,toolCall,rowVersion,activity)
+               SELECT 'te_00000000-0000-0000-0000-000000000001',sessionKey,seq,1,
+                 'tool.ended','e2e-ended-call',
+                 json_object('id','e2e-ended-call','sessionKey',sessionKey,'turnSeq',seq,
+                   'harnessToolCallId','e2e-ended','title','exit 99 secret output'),1,
+                 '{"v":1,"mapping":"claude-agent-acp@0.120.1/tool","phase":"ended",
+                   "reportedStatus":"completed","termination":null,"covers":["reportedStatus"],
+                   "omitted":[],"observedAt":3}'
                FROM turns WHERE messageId='e2e-open-tool-turn';
                COMMIT;
                """)
@@ -1890,7 +1910,8 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
     assert call["activity"] == nil
     refute Map.has_key?(call, "toolCoverage")
     assert {200, events} = SimClient.get(ctx.client, path <> "/turn-events", turnSeq: seq)
-    refute Enum.any?(events["items"], &(&1["kind"] == "tool.ended"))
+    assert [event] = Enum.filter(events["items"], &(&1["kind"] == "tool.ended"))
+    assert event["toolCall"]["harnessToolCallId"] == "e2e-ended"
 
     # Recovery crosses the real terminal publication boundary for the linked
     # item. Its public running summary changes without inventing a tool result.
@@ -1906,6 +1927,73 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
 
     assert ended["status"] == "completed"
     assert ended["endedAt"] == 3
+
+    # Public declarations bind the real assignment, turn and case-sensitive
+    # harness call ID. The event is a stored adapter report, never an OS receipt.
+    entry = fn id, call, want ->
+      %{
+        "id" => id,
+        "v" => 1,
+        "kind" => "adapter.tool",
+        "mode" => "occurrence",
+        "subject" => %{"sessionKey" => session, "turnSeq" => seq, "harnessToolCallId" => call},
+        "want" => want
+      }
+    end
+
+    completed = %{"reportedStatus" => "completed"}
+
+    entries = [
+      entry.("report", "e2e-ended", completed),
+      entry.("different", "e2e-ended", %{"reportedStatus" => "failed"}),
+      entry.("exit", "e2e-ended", Map.put(completed, "exitCode", 99)),
+      entry.("open", "e2e-open", completed),
+      entry.("absent", "E2E-ended", completed)
+    ]
+
+    plan = %{
+      "steps" => [
+        %{
+          "id" => "check",
+          "title" => "What did this tool report?",
+          "status" => "done",
+          "expects" => entries
+        }
+      ]
+    }
+
+    cli!(ctx, ctx.sandbox.dir, ["work-item-plan", item, "--plan", JSON.encode!(plan)] ++ user)
+    recovered = read_item.(ctx)
+    [step] = recovered["plan"]["steps"]
+    assert step["status"] == "done"
+    assert step["confirmations"] == []
+    results = Map.new(step["witness"]["results"], &{&1["id"], &1})
+    assert results["report"]["state"] == "satisfied"
+    assert results["report"]["authority"] == "adapter"
+    assert results["different"]["state"] == "contradicted"
+
+    for id <- ~w(exit open) do
+      assert results[id]["state"] == "unknown"
+      assert results[id]["reason"] == "incomplete"
+    end
+
+    assert results["absent"]["state"] == "unknown"
+    assert results["absent"]["reason"] == "unavailable"
+    history_path = "/api/work-items/#{item}/witnesses"
+    assert {200, history} = SimClient.get(ctx.client, history_path)
+    report = Enum.find(history["items"], &(&1["expectationId"] == "report"))
+    assert report["declaration"]["access"] == "visible"
+    assert report["observation"]["authority"] == "adapter"
+    assert report["observation"]["eventId"] == event["id"]
+    assert report["observation"]["reportedStatus"] == "completed"
+    assert report["observation"]["termination"] == nil
+    refute JSON.encode!(history) =~ "exit 99 secret output"
+    refute JSON.encode!(history) =~ "executionId"
+
+    for id <- ~w(open absent) do
+      gap = Enum.find(history["items"], &(&1["expectationId"] == id))
+      assert gap["observation"] == nil
+    end
 
     before = coverage.()
     client = SimClient.disconnect(ctx.client)
@@ -1925,12 +2013,11 @@ defmodule Tightbeam.E2E.WorkItemTraceTest do
              SimClient.get(ctx.client, path <> "/tool-calls/e2e-open-call")
 
     assert {200, events} = SimClient.get(ctx.client, path <> "/turn-events", turnSeq: seq)
-    refute Enum.any?(events["items"], &(&1["kind"] == "tool.ended"))
+    assert [event] = Enum.filter(events["items"], &(&1["kind"] == "tool.ended"))
+    assert event["toolCall"]["harnessToolCallId"] == "e2e-ended"
 
-    # The existing fixed-review journey still refuses adapter.tool admission.
-    # Plan gap states, combined wait/evidence notice deduplication and late
-    # exact tool.ended precedence remain REST integration coverage until a
-    # public writer admits those declarations; do not fabricate one here.
+    assert {200, ^history} = SimClient.get(ctx.client, history_path)
+    # No replay or recovery manufactures an event or a stronger execution proof.
     ctx
   end
 

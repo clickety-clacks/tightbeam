@@ -89,6 +89,9 @@ With `review.pull`, the watcher selects the current pull request head.
 The reviewer's `--commit-refs` must match that repository and full commit.
 `step.witness` shows current approval alongside the report in `step.status`.
 An applicable request for changes removes approval while retaining history.
+Use `adapter.tool` when the question is what a tool reported on one
+assigned turn. Match the exact session, turn and harness call ID.
+Even a reported exit code gives no independent proof of command execution.
 For a file, `artifact.digest` compares the requested SHA-256 with a gateway
 read of the artifact. Changed or unavailable bytes remove the mark.
 With a configured people relay, `decision.choice` records whether the named

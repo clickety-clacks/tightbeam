@@ -390,9 +390,14 @@ paths = [
 # unknown by a gateway restart and the unchanged plan of a receipt no step can
 # declare yet, and a named person's exact choice on a published operator
 # question carried by a fixture people relay. Interrupted-turn recovery
-# refreshes the linked item without inferring a terminal tool result
+# checks exact adapter.tool reports and stable incomplete/unavailable gaps
+# without inferring process execution
 # (e2e/work_item_trace_test.exs).
 paths = [
+  "lib/tightbeam/tool_activity.ex",
+  "lib/tightbeam/tool_calls.ex",
+  "lib/tightbeam/turn_events.ex",
+  "lib/tightbeam/turn_lifecycle.ex",
   "lib/tightbeam/sentinel_evidence.ex",
   "lib/tightbeam/sentinel_launches.ex",
   "lib/tightbeam/sentinel_subscriptions.ex",

@@ -22,6 +22,27 @@ defmodule Tightbeam.WorkItemPlans.Witness do
 
   def normalize(_), do: :error
 
+  defp normalize_entry(
+         %{
+           "id" => id,
+           "v" => 1,
+           "kind" => "adapter.tool",
+           "mode" => "occurrence",
+           "subject" =>
+             %{"sessionKey" => session, "turnSeq" => turn, "harnessToolCallId" => call} = subject,
+           "want" => %{"reportedStatus" => status} = want
+         } = entry
+       )
+       when map_size(entry) == 6 and map_size(subject) == 3 and is_integer(turn) and turn > 0 and
+              status in ["completed", "failed"] do
+    with true <- Enum.all?([id, session, call], &(is_binary(&1) and String.trim(&1) != "")),
+         true <- map_size(want) == 1 or (map_size(want) == 2 and is_integer(want["exitCode"])) do
+      {:ok, entry}
+    else
+      _ -> :error
+    end
+  end
+
   defp normalize_entry(%{"kind" => "decision.choice"} = entry),
     do: DecisionChoice.normalize_entry(entry)
 

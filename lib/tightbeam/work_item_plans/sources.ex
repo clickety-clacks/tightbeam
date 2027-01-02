@@ -273,19 +273,28 @@ defmodule Tightbeam.WorkItemPlans.Sources do
     |> Map.merge(%{"asOf" => previous["headAt"], "coverageReason" => cause})
   end
 
-  # A committed tool.ended always takes precedence, even if it arrived
-  # after the snapshot. No coverage record can prove a tool result.
-  defp tool_gap(txn, item, subject) do
+  # The turn must already belong to this item. Its call may not have started yet.
+  def tool_linked?(txn, item, entry), do: assigned_turn(txn, item, entry["subject"]) != nil
+
+  defp assigned_turn(txn, item, subject) do
     sql = "SELECT assignmentId,status,toolCoverage FROM turns WHERE sessionKey=?1 AND seq=?2"
 
     with [[card, status, coverage]] when is_binary(card) <-
            Txn.q(txn, sql, [subject["sessionKey"], subject["turnSeq"]]),
          ^item <- Assignments.resolved_work_item_id_in_txn(txn, card) do
-      if status in ["queued", "running"],
-        do: awaiting(),
-        else: missing_tool(coverage, subject["harnessToolCallId"])
+      {status, coverage}
     else
-      _ -> unknown("unavailable")
+      _ -> nil
+    end
+  end
+
+  # A committed tool.ended always takes precedence, even if it arrived
+  # after the snapshot. No coverage record can prove a tool result.
+  defp tool_gap(txn, item, subject) do
+    case assigned_turn(txn, item, subject) do
+      nil -> unknown("unavailable")
+      {status, _} when status in ["queued", "running"] -> awaiting()
+      {_, coverage} -> missing_tool(coverage, subject["harnessToolCallId"])
     end
   end
 

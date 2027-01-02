@@ -277,7 +277,7 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     item
   end
 
-  # Adapter and command declarations remain internal until their writers are connected.
+  # Only tests that need the still-internal command.receipt kind seed history directly.
   defp seed_sources(ctx, item, entries) do
     witness =
       Tightbeam.WorkItemPlans.Witness.reconcile(nil, entries, fn _ ->
@@ -308,6 +308,10 @@ defmodule Tightbeam.WorkItemTraceRestTest do
                Tightbeam.WorkItemPlans.History.record_in_txn(txn, item, nil, plan)
              end)
 
+    read_results(ctx)
+  end
+
+  defp read_results(ctx) do
     fn ->
       row = JSON.decode!(get(ctx, "/api/work-items/widget").resp_body)["item"]
       {row["rowVersion"], hd(row["plan"]["steps"])["witness"]["results"]}
@@ -632,6 +636,130 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     }
   end
 
+  defp edit_tools(ctx, item, params) do
+    WorkItems.__handle__(ctx.db, "work-item-update", %{
+      verb: "work-item-update",
+      principal: {:session, ctx.owner_session.session_key},
+      origin: "agent:#{ctx.owner_session.session_key}",
+      session_key: nil,
+      params: Map.put(params, :work_item_id, item)
+    })
+  end
+
+  defp declare_tools(ctx, item, entries) do
+    step = %{"id" => "ready", "title" => "Ready", "status" => "done", "expects" => entries}
+    assert %{plan: _} = edit_tools(ctx, item, %{plan: %{"steps" => [step]}})
+    read_results(ctx)
+  end
+
+  test "adapter declarations select only an exact assigned turn and typed report", ctx do
+    alias Tightbeam.{ToolActivity, ToolCalls}
+
+    item = seed_item(ctx)
+    session = ctx.other_session.session_key
+
+    build =
+      insert_assignment!(ctx.db, "remote",
+        holder: session,
+        opener_user: "owner",
+        work_item_id: item,
+        opened_at: 102
+      )
+
+    turn = insert_turn_for_session!(ctx, session, "task", nil, build)
+    other = insert_turn_for_session!(ctx, session, "personal", nil)
+    unrelated = insert_work_item!(ctx.db, "unrelated", "other", 103)
+
+    foreign =
+      insert_assignment!(ctx.db, "foreign",
+        holder: session,
+        opener_user: "other",
+        work_item_id: unrelated,
+        opened_at: 104
+      )
+
+    outside = insert_turn_for_session!(ctx, session, "elsewhere", nil, foreign)
+    call = "Check-A"
+
+    update = %{
+      "toolCallId" => call,
+      "kind" => "execute",
+      "status" => "failed",
+      "title" => "completed with exit 0",
+      "_meta" => %{"terminal_exit" => %{"exit_code" => 2}}
+    }
+
+    fields =
+      ToolCalls.normalize_notification(update)
+      |> Map.put(:activity_input, ToolActivity.input("codex-acp@2.18.0", update))
+
+    assert {:ok, :ended} = ToolCalls.observe(ctx.db, session, turn, call, fields, %{}, nil)
+    entry = %{tool_entry(session, turn, call) | "id" => "check"}
+    want = %{"reportedStatus" => "failed", "exitCode" => 2}
+    read = declare_tools(ctx, item, [entry])
+    assert {version, [%{"state" => "contradicted", "authority" => "adapter"}]} = read.()
+
+    patch = fn value ->
+      edit_tools(ctx, item, %{plan_patch: %{"stepId" => "ready", "expects" => [value]}})
+    end
+
+    for invalid <- [
+          %{entry | "mode" => "current"},
+          %{entry | "v" => 2},
+          %{entry | "want" => %{"reportedStatus" => "pending"}},
+          %{entry | "want" => %{"exitCode" => 2}},
+          %{entry | "want" => %{want | "exitCode" => "2"}},
+          %{entry | "want" => Map.put(want, "command", "example")},
+          put_in(entry, ["subject", "turnSeq"], to_string(turn)),
+          put_in(entry, ["subject", "turnSeq"], other),
+          put_in(entry, ["subject", "turnSeq"], outside),
+          put_in(entry, ["subject", "sessionKey"], ctx.owner_session.session_key),
+          put_in(entry, ["subject", "harnessToolCallId"], 1),
+          put_in(entry, ["subject", "executionId"], "example"),
+          %{entry | "kind" => "command.receipt"}
+        ] do
+      assert %{code: "invalid_plan"} = patch.(invalid)
+    end
+
+    assert {^version, _} = read.()
+    exact = %{entry | "want" => want}
+    assert %{plan: _} = patch.(exact)
+    assert {matched, [%{"state" => "satisfied", "asOf" => at, "generation" => 2}]} = read.()
+    assert matched > version
+    progress = %{"stepId" => "ready", "status" => "done"}
+    assert %{plan: _} = edit_tools(ctx, item, %{plan_patch: progress})
+    assert {^matched, _} = read.()
+
+    path = "/api/work-items/widget/witnesses?expectationId=check"
+    [restricted | _] = JSON.decode!(get(ctx, path).resp_body)["items"]
+    assert restricted["declaration"] == %{"access" => "withheld"}
+    assert restricted["observation"] == %{"access" => "withheld"}
+    refute JSON.encode!(restricted) =~ call
+    admin = approved_device(ctx.db, "tool-admin", "Admin", "admin")
+    [current, former] = JSON.decode!(get(ctx, path, admin.token).resp_body)["items"]
+    assert current["declaration"] == Map.put(exact, "access", "visible")
+    assert former["observation"] == current["observation"]
+    refute former["current"]
+
+    assert %{
+             "authority" => "adapter",
+             "at" => ^at,
+             "reportedStatus" => "failed",
+             "termination" => %{"kind" => "exit", "exitCode" => 2}
+           } = current["observation"]
+
+    refute JSON.encode!(current) =~ update["title"]
+    assert %{plan: _} = patch.(put_in(exact, ["want", "exitCode"], 0))
+    assert {_, [%{"state" => "contradicted", "bindingVersion" => 1}]} = read.()
+    assert %{plan: _} = patch.(put_in(exact, ["subject", "harnessToolCallId"], "check-a"))
+    assert {_, [%{"state" => "awaiting", "bindingVersion" => 2}]} = read.()
+
+    unmapped = ToolCalls.normalize_notification(%{update | "toolCallId" => "raw"})
+    assert {:ok, :ended} = ToolCalls.observe(ctx.db, session, turn, "raw", unmapped, %{}, nil)
+    assert %{plan: _} = patch.(put_in(exact, ["subject", "harnessToolCallId"], "raw"))
+    assert {_, [%{"state" => "unknown", "reason" => "unavailable"}]} = read.()
+  end
+
   test "turn end records missing tool evidence atomically and a late event can answer", ctx do
     alias Tightbeam.{ToolActivity, ToolCalls, WorkItemSummary}
     alias Tightbeam.WorkItemPlans.Sources
@@ -644,7 +772,7 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     open = Map.put(tool_entry(session, turn, "pending-call"), "id", "open")
     missing = tool_entry(session, turn, "absent-call")
     done = tool_entry(session, turn, "finished-call")
-    read = seed_sources(ctx, item, [open, missing, done])
+    read = declare_tools(ctx, item, [open, missing, done])
 
     observe = fn id, status ->
       update = %{"toolCallId" => id, "kind" => "execute", "status" => status}
@@ -702,6 +830,17 @@ defmodule Tightbeam.WorkItemTraceRestTest do
 
     assert :already_terminal = Ledger.finish(ctx.db, turn, "delivered", nil, opts)
     assert {^late, ^corrected} = read.()
+
+    path = "/api/work-items/widget/witnesses?expectationId=open"
+    [answer, gap, waiting] = JSON.decode!(get(ctx, path).resp_body)["items"]
+    assert answer["atVersion"] == late
+    assert answer["observation"]["reportedStatus"] == "completed"
+    assert gap["reason"] == "incomplete" and is_nil(gap["observation"])
+    assert waiting["state"] == "awaiting" and is_nil(waiting["observation"])
+
+    exit = put_in(open, ["want", "exitCode"], 0)
+    read = declare_tools(ctx, item, [exit])
+    assert {_, [%{"state" => "unknown", "reason" => "incomplete"}]} = read.()
   end
 
   test "a batch of canceled turns updates both gaps at one work item version", ctx do
@@ -710,7 +849,7 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     first = insert_turn!(ctx, "first", assignment_id: "build")
     second = insert_turn!(ctx, "second", assignment_id: "build")
     entries = [tool_entry(session, first, "a"), tool_entry(session, second, "b")]
-    read = seed_sources(ctx, item, entries)
+    read = declare_tools(ctx, item, entries)
     {prior, _} = read.()
     :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "owner", is_admin: false})
 
@@ -739,7 +878,7 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     session = ctx.owner_session.session_key
     turn = insert_turn!(ctx, "interrupted", assignment_id: "build")
     assert {:ok, %{seq: ^turn}} = Ledger.claim_next(ctx.db, session, "tool-owner")
-    read = seed_sources(ctx, item, [tool_entry(session, turn, "open")])
+    read = declare_tools(ctx, item, [tool_entry(session, turn, "open")])
     fields = ToolCalls.normalize_notification(%{"kind" => "execute", "status" => "pending"})
     assert {:ok, :started} = ToolCalls.observe(ctx.db, session, turn, "open", fields, %{}, nil)
 

@@ -1596,6 +1596,9 @@ COMMANDS:
     A step's expects array can request a linked review.verdict on a fixed commit set.
     For review.pull, subject.target names a pull head event, repo and pull number.
     The linked verdict must name that exact repository and current full head commit.
+    For adapter.tool in occurrence mode, use the assigned turn's subject.sessionKey,
+    subject.turnSeq and subject.harnessToolCallId. Set want.reportedStatus to completed
+    or failed. Optional integer want.exitCode checks only the adapter's report.
     For artifact.digest use subject.producerAssignment, subject.artifactId and want.sha256.
     After declaring it, artifact-content-fetch <artifactId> checks the stored bytes.
     With a configured people relay, decision.choice in occurrence mode uses

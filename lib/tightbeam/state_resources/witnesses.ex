@@ -1,7 +1,7 @@
 defmodule Tightbeam.StateResources.Witnesses do
   @moduledoc false
 
-  alias Tightbeam.{Artifacts, Assignments, DB, StateResources, StateVisibility}
+  alias Tightbeam.{Artifacts, Assignments, DB, StateResources, StateVisibility, TurnEvents}
   alias Tightbeam.DB.Txn
   alias Tightbeam.WorkItemPlans.History
 
@@ -112,8 +112,20 @@ defmodule Tightbeam.StateResources.Witnesses do
     end
   end
 
-  defp evidence(_, %{"declaration" => %{"kind" => kind}} = result, _)
-       when kind in ["adapter.tool", "command.receipt"] do
+  defp evidence(txn, %{"declaration" => %{"kind" => "adapter.tool"}} = result, principal) do
+    session = result["declaration"]["subject"]["sessionKey"]
+
+    row = %{session_key: session}
+
+    if StateVisibility.core_detail_visible?(txn, "transcript messages", row, principal) do
+      {tool_observation(txn, session, result["eventId"]), %{"access" => "visible", "items" => []}}
+    else
+      block = %{"access" => "withheld"}
+      {if(result["eventId"], do: block), block}
+    end
+  end
+
+  defp evidence(_, %{"declaration" => %{"kind" => "command.receipt"}} = result, _) do
     block = %{"access" => "withheld"}
     {if(result["state"] != "awaiting", do: block), block}
   end
@@ -122,7 +134,30 @@ defmodule Tightbeam.StateResources.Witnesses do
     {observation(txn, result["attestId"], principal), %{"access" => "visible", "items" => []}}
   end
 
+  # Follow the historical reference only. A late event must never fill an earlier gap.
+  defp tool_observation(_, _, nil), do: nil
+
+  defp tool_observation(txn, session, id) do
+    case TurnEvents.query_by_id_in_txn(txn, session, id) do
+      %{kind: "tool.ended", activity: %{"v" => 1, "phase" => "ended"} = activity} ->
+        activity
+        |> Map.take(~w(mapping reportedStatus termination covers omitted))
+        |> Map.merge(%{
+          "authority" => "adapter",
+          "eventId" => id,
+          "at" => activity["observedAt"],
+          "access" => "visible"
+        })
+
+      _ ->
+        %{"access" => "unavailable"}
+    end
+  end
+
   defp declaration(_, _, access, _) when access != "visible", do: %{"access" => access}
+
+  defp declaration(_, %{"kind" => "adapter.tool"} = entry, "visible", _),
+    do: Map.put(entry, "access", "visible")
 
   defp declaration(txn, %{"kind" => "decision.choice"} = entry, "visible", principal) do
     ref = %{

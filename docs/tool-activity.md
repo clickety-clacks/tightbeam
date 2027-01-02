@@ -68,7 +68,7 @@ the adapter's first notification is already terminal and when a started call
 ends. Started, buffered and repeated notifications do not re-evaluate plans.
 
 When a turn ends, the gateway records which tool calls were still pending
-or in progress. The internal plan evaluator checks affected calls in the
+or in progress. The plan evaluator checks affected calls in the
 same transaction, including during cancellation, retirement and restart
 recovery. A batch of turns ending together produces one update per affected
 work item.
@@ -80,8 +80,9 @@ event can remain `awaiting`. Once the turn ends, that call's result is
 written have no snapshot. Neither reason establishes how the tool finished.
 
 A matching `tool.ended` event takes precedence, even if it arrives later.
-The snapshot stays unchanged. It remains internal to the gateway, and
-public plans cannot yet declare `adapter.tool`.
+The snapshot stays unchanged and remains internal to the gateway.
+Use [an `adapter.tool` expectation](work-item-plans.md#check-what-a-tool-reported)
+to check a single report by session, turn and `toolCall.harnessToolCallId`.
 
 A tool's report and an operating-system receipt for a command are separate
 evidence. They are joined only by an execution identifier both records bind;
