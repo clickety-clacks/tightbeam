@@ -218,7 +218,9 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
     do: {:failed, if(quota?(error), do: message, else: describe(error))}
 
   def outcome({:error, reason}, _updates) when reason in [:timeout, :closed],
-    do: {:inconclusive, "the recovery request #{if reason == :timeout, do: "timed out", else: "was cut off"}"}
+    do:
+      {:inconclusive,
+       "the recovery request #{if reason == :timeout, do: "timed out", else: "was cut off"}"}
 
   def outcome({:error, reason}, _updates), do: {:inconclusive, describe(reason)}
 
@@ -252,8 +254,13 @@ defmodule Tightbeam.Harness.Antigravity.Recovery do
 
     messages =
       case groups do
-        [] -> [%{text: ""}]
-        groups -> groups |> Enum.reverse() |> Enum.map(&%{text: &1.chunks |> Enum.reverse() |> Enum.join()})
+        [] ->
+          [%{text: ""}]
+
+        groups ->
+          groups
+          |> Enum.reverse()
+          |> Enum.map(&%{text: &1.chunks |> Enum.reverse() |> Enum.join()})
       end
 
     {messages, non_text?}
