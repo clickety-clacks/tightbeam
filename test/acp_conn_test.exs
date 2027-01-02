@@ -252,7 +252,7 @@ defmodule Tightbeam.Acp.ConnTest do
       callback.(%{"kind" => "edit", "name" => "write_file"})
     ]
 
-    assert {:ok, %{"answers" => answers}} =
+    assert {:ok, %{"answers" => answers, :permission_refused => true}} =
              Conn.request(
                conn,
                "session/prompt",
@@ -271,6 +271,13 @@ defmodule Tightbeam.Acp.ConnTest do
              "allow-once",
              "cancelled"
            ]
+
+    assert {:ok, result} =
+             Conn.request(conn, "session/prompt",
+               %{sessionId: "resident", prompt: [], permissionFixtures: [fixture.("true")]},
+               owner: self(), prompt_deadline: :infinity, permission_workspace: root)
+    assert result["answers"] == ["allow-once"]
+    refute Map.has_key?(result, :permission_refused)
 
     for {tool, predicate} <- [{"Read", "blocked_read"}, {"Grep", "blocked_search"}] do
       File.write!(Path.join(rails, "#{tool}.toml"), """
@@ -423,6 +430,12 @@ defmodule Tightbeam.Acp.ConnTest do
 
       assert {:error, ^cause} = Task.await(prompt)
       send(owner, :stop)
+
+      assert {:ok, result} =
+               Conn.request(conn, "session/prompt",
+                 %{sessionId: "resident", prompt: [], permissionFixtures: []},
+                 owner: self(), prompt_deadline: :infinity, permission_workspace: root)
+      refute Map.has_key?(result, :permission_refused)
     end
   end
 

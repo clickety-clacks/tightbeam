@@ -4845,7 +4845,10 @@ defmodule Tightbeam.Gateway do
           end
         else
           {:error, failure} ->
-            {failed_stage, reason, active_session} = turn_failure_context(failure, session)
+            {failed_stage, reason, active_session, partial_reply} =
+              turn_failure_context(failure, session)
+
+            attention_tier = elected_attention(db, turn.seq)
 
             # A FAILED TURN FAILS. It does not freeze the session behind a
             # ruling. Adjudication — episodes, holds, an escalation ladder, a
@@ -4921,6 +4924,16 @@ defmodule Tightbeam.Gateway do
             # fault and a prompt-dispatch fault all read identically after the
             # fact.
             record_in_txn = fn txn ->
+              if partial_reply do
+                append_assistant_messages_in_txn(
+                  txn,
+                  turn,
+                  echo,
+                  partial_reply,
+                  attention_tier
+                )
+              end
+
               detail =
                 try do
                   JSON.encode!(
@@ -5060,11 +5073,17 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  defp turn_failure_context(
+         {:prompt, {:prompt_incomplete, reason, reply}, session},
+         _fallback
+       ),
+       do: {:prompt, reason, session, reply}
+
   defp turn_failure_context({failed_stage, reason, session}, _fallback),
-    do: {failed_stage, reason, session}
+    do: {failed_stage, reason, session, nil}
 
   defp turn_failure_context({failed_stage, reason}, fallback),
-    do: {failed_stage, reason, fallback}
+    do: {failed_stage, reason, fallback, nil}
 
   @doc false
   def adapter_key(%{harness: harness} = session, slot \\ "shared") do

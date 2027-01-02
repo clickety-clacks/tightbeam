@@ -2081,9 +2081,20 @@ defmodule Tightbeam.Acp.Adapter do
           prompt_meta = Map.put(reply, :non_text_work?, state.prompts[sid][:non_text_work] == true)
 
           error =
-            if stop_reason == "cancelled" and Tightbeam.Application.draining?(),
-              do: {:error, {:interrupted_outcome_unknown, :shutdown_cancelled}},
-              else: prompt_result_error(state.harness, prompt_meta)
+            cond do
+              stop_reason == "cancelled" and Tightbeam.Application.draining?() ->
+                {:error, {:interrupted_outcome_unknown, :shutdown_cancelled}}
+
+              state.harness == :antigravity and stop_reason == "cancelled" ->
+                incomplete_prompt(:antigravity_prompt_cancelled, reply)
+
+              state.harness == :antigravity and response[:permission_refused] == true and
+                  String.trim(text) == "" ->
+                incomplete_prompt(:antigravity_permission_refused, reply)
+
+              true ->
+                prompt_result_error(state.harness, prompt_meta)
+            end
 
           case error do
             {:error, reason} ->
@@ -2110,6 +2121,19 @@ defmodule Tightbeam.Acp.Adapter do
     }
 
     next_prompt(state, sid)
+  end
+
+  # Cancellation confirms the prompt stopped, not that its earlier effects were
+  # undone. Keep useful replies for the terminal transaction without declaring
+  # the promised work complete or replaying it.
+  defp incomplete_prompt(cause, reply) do
+    reason = {:interrupted_outcome_unknown, cause}
+
+    if String.trim(reply.text) == "" do
+      {:error, reason}
+    else
+      {:error, {:prompt_incomplete, reason, reply}}
+    end
   end
 
   defp prompt_result_error(harness, reply) do

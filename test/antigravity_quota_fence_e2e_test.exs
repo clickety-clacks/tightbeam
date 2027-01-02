@@ -115,7 +115,40 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
       record({ method: "session/prompt", sessionId: sid, prompt: promptText });
 
       if (promptText.includes("TRIGGER_ORDINARY_CANCEL")) {
+        if (promptText.includes("WITH_WORK")) {
+          send({method: "session/update", params: {sessionId: sid, update: {
+            sessionUpdate: "tool_call", toolCallId: "completed-before-cancel",
+            title: "shell", status: "completed"
+          }}});
+          send({method: "session/update", params: {sessionId: sid, update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {type: "text", text: "Useful partial report before cancellation."}
+          }}});
+        }
         send({ id: msg.id, result: { stopReason: "cancelled" } });
+        return;
+      }
+
+      if (promptText.includes("TRIGGER_PERMISSION_REFUSED")) {
+        send({id: 900, method: "session/request_permission", params: {
+          sessionId: sid,
+          toolCall: {kind: "execute", rawInput: {CommandLine: "true"}},
+          options: [{optionId: "allow-once", kind: "allow_once"}]
+        }});
+        const permissionReply = (line) => {
+          const response = JSON.parse(line);
+          if (response.id !== 900 || !response.result?.outcome) return;
+          rl.off("line", permissionReply);
+          record({permissionOutcome: response.result.outcome});
+          if (promptText.includes("WITH_REPLY")) {
+            send({method: "session/update", params: {sessionId: sid, update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {type: "text", text: "The command was refused. Here is the source review."}
+            }}});
+          }
+          send({id: msg.id, result: {stopReason: "end_turn"}});
+        };
+        rl.on("line", permissionReply);
         return;
       }
 
@@ -498,6 +531,36 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     messages = Projection.list_after(ctx.db, "agy-1", nil, 50)
     refute Enum.any?(messages, &(&1.role == "assistant" and &1.content == ""))
     assert Enum.any?(messages, &String.starts_with?(&1.content, "[turn failed]"))
+  end
+
+  test "cancellation retains useful output and preceding work without claiming delivery", ctx do
+    seq =
+      enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "TRIGGER_ORDINARY_CANCEL_WITH_WORK")
+
+    assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+    assert {:ok, [["failed_unknown"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    messages = Projection.list_after(ctx.db, "agy-1", nil, 50)
+    assert Enum.any?(messages, &(&1.content == "Useful partial report before cancellation."))
+    assert Enum.any?(messages, &String.starts_with?(&1.content, "[turn failed]"))
+  end
+
+  test "refused permission followed by an empty end_turn fails, while a useful reply survives", ctx do
+    seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "TRIGGER_PERMISSION_REFUSED")
+    assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+    assert {:ok, [["failed_unknown", error]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [seq])
+    assert error =~ "permission_refused"
+
+    seq =
+      enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-2", "TRIGGER_PERMISSION_REFUSED_WITH_REPLY")
+
+    assert_receive {:turn_terminal, "agy-2", ^seq}, 10_000
+    assert {:ok, [["delivered"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+    assert Enum.any?(Projection.list_after(ctx.db, "agy-2", nil, 50),
+             &(&1.content == "The command was refused. Here is the source review."))
   end
 
   test "quota warning chunk fails the turn, fences Antigravity until reset, and normal prose mentioning quota delivers without fencing",
