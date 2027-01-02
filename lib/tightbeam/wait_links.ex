@@ -360,6 +360,18 @@ defmodule Tightbeam.WaitLinks do
     end)
   end
 
+  # A single terminal batch may change both running status and the evidence
+  # for several calls. Publish each item's final projection only once.
+  @doc false
+  def publish_turns_ended_in_txn(txn, turns) do
+    items =
+      for turn <- turns,
+          [id] <- source_items_in_txn(txn, turn.job_ref, turn.assignment_id),
+          do: id
+
+    Tightbeam.WorkItemSummary.publish_turns_ended_in_txn(txn, turns, items)
+  end
+
   # Superseding an operator question can change two waits on the same item.
   # Resolve the final plan and publish its wait summary at a single version.
   @doc false

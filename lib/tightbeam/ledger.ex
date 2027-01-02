@@ -2155,7 +2155,7 @@ defmodule Tightbeam.Ledger do
         []
 
       :publish ->
-        Enum.each(seqs, &Publisher.turn_in_txn(txn, "turn.ended", &1))
+        Publisher.turns_ended_in_txn(txn, seqs)
         []
 
       :session_status ->

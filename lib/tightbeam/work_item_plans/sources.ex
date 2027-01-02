@@ -34,6 +34,18 @@ defmodule Tightbeam.WorkItemPlans.Sources do
   defp tool_key(session, turn, call), do: JSON.encode!(["adapter", session, turn, call])
   defp runner_key(id), do: JSON.encode!(["runner", id])
 
+  # Look up the active declarations on the assigned item, including calls
+  # absent from the snapshot. Multiple turns may belong to the same plan.
+  def turn_selections(txn, turns) do
+    for turn <- turns,
+        is_binary(turn.assignment_id),
+        item = Assignments.resolved_work_item_id_in_txn(txn, turn.assignment_id),
+        [key] <- turn_keys(txn, item, turn.session_key, turn.seq),
+        reduce: %{} do
+      selected -> Map.update(selected, item, MapSet.new([key]), &MapSet.put(&1, key))
+    end
+  end
+
   def affected(txn, change) do
     keys = changed_keys(txn, change)
 
@@ -49,6 +61,21 @@ defmodule Tightbeam.WorkItemPlans.Sources do
       )
 
     {MapSet.new(keys), items}
+  end
+
+  defp turn_keys(txn, item, session, seq) do
+    Txn.q(
+      txn,
+      """
+      SELECT json_extract(document,'$.sourceKey') FROM work_item_plan_history
+      WHERE workItemId=?1 AND supersededAtVersion IS NULL
+        AND json_extract(document,'$.sourceKey') IS NOT NULL
+        AND json_extract(document,'$.declaration.kind')='adapter.tool'
+        AND json_extract(document,'$.declaration.subject.sessionKey')=?2
+        AND json_extract(document,'$.declaration.subject.turnSeq')=?3
+      """,
+      [item, session, seq]
+    )
   end
 
   defp changed_keys(_, {:sentinel, obs}), do: [sentinel_key(obs.selection)]
@@ -128,7 +155,7 @@ defmodule Tightbeam.WorkItemPlans.Sources do
 
     case rows do
       [] ->
-        awaiting()
+        tool_gap(txn, item, subject)
 
       [[id, card, encoded]] ->
         if card && Assignments.resolved_work_item_id_in_txn(txn, card) == item do
@@ -190,6 +217,32 @@ defmodule Tightbeam.WorkItemPlans.Sources do
   defp coverage_lost(previous, reason) do
     retained = Map.take(previous || %{}, ~w(binding factId headAt matched))
     Map.merge(unknown(reason), Map.put(retained, "asOf", retained["headAt"]))
+  end
+
+  # A committed tool.ended always takes precedence, even if it arrived
+  # after the snapshot. No coverage record can prove a tool result.
+  defp tool_gap(txn, item, subject) do
+    sql = "SELECT assignmentId,status,toolCoverage FROM turns WHERE sessionKey=?1 AND seq=?2"
+
+    with [[card, status, coverage]] when is_binary(card) <-
+           Txn.q(txn, sql, [subject["sessionKey"], subject["turnSeq"]]),
+         ^item <- Assignments.resolved_work_item_id_in_txn(txn, card) do
+      if status in ["queued", "running"],
+        do: awaiting(),
+        else: missing_tool(coverage, subject["harnessToolCallId"])
+    else
+      _ -> unknown("unavailable")
+    end
+  end
+
+  defp missing_tool(coverage, call) do
+    with true <- is_binary(coverage),
+         {:ok, %{"v" => 1, "openCalls" => calls}} when is_list(calls) <- JSON.decode(coverage),
+         true <- call in calls do
+      unknown("incomplete")
+    else
+      _ -> unknown("unavailable")
+    end
   end
 
   defp compare_tool(%{"v" => 1, "phase" => "ended"} = activity, want) do

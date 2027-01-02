@@ -231,6 +231,33 @@ defmodule Tightbeam.WorkItemSummary do
   end
 
   @doc false
+  def publish_turns_ended_in_txn(txn, turns, wait_items) do
+    selected = WorkItemPlans.Sources.turn_selections(txn, turns)
+    waits = MapSet.new(wait_items)
+
+    for id <- Enum.uniq(wait_items ++ Map.keys(selected)) do
+      versioned? = MapSet.member?(waits, id)
+      if versioned?, do: WorkItems.touch_version_in_txn(txn, id)
+
+      # An inherited assignment may select a plan without changing its wait.
+      changed =
+        if keys = selected[id] do
+          version = if versioned?, do: :reuse, else: :advance
+          WorkItemPlans.refresh_in_txn(txn, id, {:selected, keys}, version)
+        end
+
+      if versioned? || changed do
+        publish_projection(txn, id, %{
+          principal: {:process, "tightbeam"},
+          firehose_work_item_summary: true
+        })
+      end
+    end
+
+    :ok
+  end
+
+  @doc false
   def publish_decisions_in_txn(txn, id, requests) do
     WorkItems.touch_version_in_txn(txn, id)
     WorkItemPlans.refresh_in_txn(txn, id, {:decisions, requests}, :reuse)

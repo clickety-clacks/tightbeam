@@ -453,6 +453,164 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     assert Enum.all?(history, &(&1["declaration"] == %{"access" => "withheld"}))
   end
 
+  defp tool_entry(session, turn, call) do
+    %{
+      "v" => 1,
+      "id" => call,
+      "mode" => "occurrence",
+      "kind" => "adapter.tool",
+      "subject" => %{"sessionKey" => session, "turnSeq" => turn, "harnessToolCallId" => call},
+      "want" => %{"reportedStatus" => "completed"}
+    }
+  end
+
+  test "turn end records missing tool evidence atomically and a late event can answer", ctx do
+    alias Tightbeam.{ToolActivity, ToolCalls, WorkItemSummary}
+    alias Tightbeam.WorkItemPlans.Sources
+
+    item = seed_item(ctx)
+    session = ctx.owner_session.session_key
+    turn = insert_turn!(ctx, "tool-gaps", assignment_id: "build")
+    assert {:ok, %{seq: ^turn} = claimed} = Ledger.claim_next(ctx.db, session, "tool-owner")
+    opts = [owner_lease: claimed.owner_lease]
+    open = Map.put(tool_entry(session, turn, "pending-call"), "id", "open")
+    missing = tool_entry(session, turn, "absent-call")
+    done = tool_entry(session, turn, "finished-call")
+    read = seed_sources(ctx, item, [open, missing, done])
+
+    observe = fn id, status ->
+      update = %{"toolCallId" => id, "kind" => "execute", "status" => status}
+
+      fields =
+        ToolCalls.normalize_notification(update)
+        |> Map.put(:activity_input, ToolActivity.input("claude-agent-acp@0.120.1", update))
+
+      ToolCalls.observe(ctx.db, session, turn, id, fields, %{}, nil, fn txn, event ->
+        WorkItemSummary.source_changed_in_txn(txn, {:adapter_activity, event})
+      end)
+    end
+
+    assert {:ok, :started} = observe.("pending-call", "in_progress")
+    assert {:ok, :ended} = observe.("finished-call", "completed")
+    {before_end, live} = read.()
+    assert Enum.map(live, & &1["state"]) == ~w(awaiting awaiting satisfied)
+
+    assert {:ok, %{"state" => "awaiting"}} =
+             DB.transaction(ctx.db, &Sources.resolve(&1, item, open, nil, []))
+
+    assert {:error, %RuntimeError{message: "rollback turn"}} =
+             DB.transaction(ctx.db, fn txn ->
+               assert Ledger.finish_in_txn(txn, turn, "delivered", nil, opts)
+
+               assert [[2]] =
+                        DB.Txn.q(txn, """
+                        SELECT COUNT(*) FROM work_item_plan_history
+                        WHERE supersededAtVersion IS NULL
+                          AND json_extract(document,'$.state')='unknown'
+                        """)
+
+               raise "rollback turn"
+             end)
+
+    assert {^before_end, ^live} = read.()
+    assert :ok = Ledger.finish(ctx.db, turn, "delivered", nil, opts)
+    {ended, results} = read.()
+    assert ended > before_end
+    assert Enum.map(results, & &1["state"]) == ~w(unknown unknown satisfied)
+    assert Enum.map(results, & &1["reason"]) == ["incomplete", "unavailable", nil]
+    refute JSON.encode!(results) =~ "pending-call"
+    refute JSON.encode!(results) =~ "openCalls"
+
+    assert {:ok, %{"state" => "unknown", "reason" => "unavailable"}} =
+             DB.transaction(ctx.db, &Sources.resolve(&1, "another-item", open, nil, []))
+
+    assert :already_terminal = Ledger.finish(ctx.db, turn, "failed", nil, opts)
+    assert {^ended, ^results} = read.()
+    assert {:ok, :ended} = observe.("pending-call", "completed")
+    {late, corrected} = read.()
+    assert late > ended
+    assert Enum.map(corrected, & &1["state"]) == ~w(satisfied unknown satisfied)
+    assert {:ok, :unchanged} = observe.("pending-call", "completed")
+
+    assert :already_terminal = Ledger.finish(ctx.db, turn, "delivered", nil, opts)
+    assert {^late, ^corrected} = read.()
+  end
+
+  test "a batch of canceled turns updates both gaps at one work item version", ctx do
+    item = seed_item(ctx)
+    session = ctx.owner_session.session_key
+    first = insert_turn!(ctx, "first", assignment_id: "build")
+    second = insert_turn!(ctx, "second", assignment_id: "build")
+    entries = [tool_entry(session, first, "a"), tool_entry(session, second, "b")]
+    read = seed_sources(ctx, item, entries)
+    {prior, _} = read.()
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "owner", is_admin: false})
+
+    assert {:ok, [^first, ^second]} =
+             DB.transaction(ctx.db, &Ledger.drain_queued_for_retire_in_txn(&1, session, "done"))
+
+    {version, results} = read.()
+    assert version > prior
+    assert Enum.map(results, & &1["state"]) == ~w(unknown unknown)
+    assert Enum.map(results, & &1["reason"]) == ~w(unavailable unavailable)
+    assert_receive {:firehose_notice, %{"class" => "work_item.updated", "payload" => payload}}
+    assert payload["rowVersion"] == version
+    refute_receive {:firehose_notice, %{"class" => "work_item.updated"}}
+
+    assert {:ok, [[^version, 2]]} =
+             DB.query(ctx.db, """
+             SELECT atVersion,COUNT(*) FROM work_item_plan_history
+             WHERE supersededAtVersion IS NULL GROUP BY atVersion
+             """)
+  end
+
+  test "interrupted turn with a failed coverage snapshot leaves an unavailable result", ctx do
+    alias Tightbeam.ToolCalls
+
+    item = seed_item(ctx)
+    session = ctx.owner_session.session_key
+    turn = insert_turn!(ctx, "interrupted", assignment_id: "build")
+    assert {:ok, %{seq: ^turn}} = Ledger.claim_next(ctx.db, session, "tool-owner")
+    read = seed_sources(ctx, item, [tool_entry(session, turn, "open")])
+    fields = ToolCalls.normalize_notification(%{"kind" => "execute", "status" => "pending"})
+    assert {:ok, :started} = ToolCalls.observe(ctx.db, session, turn, "open", fields, %{}, nil)
+
+    :ok =
+      DB.execute(ctx.db, """
+      CREATE TEMP TRIGGER refuse_snapshot BEFORE UPDATE OF toolCoverage ON turns
+      BEGIN SELECT RAISE(ABORT, 'snapshot unavailable'); END
+      """)
+
+    assert [^turn] = Ledger.recover_running(ctx.db)
+
+    assert {:ok, [["failed_unknown", nil]]} =
+             DB.query(ctx.db, "SELECT status,toolCoverage FROM turns WHERE seq=?1", [turn])
+
+    assert {version, [%{"state" => "unknown", "reason" => "unavailable"}]} = read.()
+    assert [] = Ledger.recover_running(ctx.db)
+    assert {^version, _} = read.()
+  end
+
+  test "legacy and unrecognized terminal coverage cannot identify an open call", ctx do
+    alias Tightbeam.WorkItemPlans.Sources
+    item = seed_item(ctx)
+
+    for {key, coverage} <- [{"legacy", nil}, {"future", ~s({"v":2,"openCalls":["check"]})}] do
+      turn = insert_turn!(ctx, key, assignment_id: "build")
+      entry = tool_entry(ctx.owner_session.session_key, turn, "check")
+
+      assert {:ok, _} =
+               DB.query(
+                 ctx.db,
+                 "UPDATE turns SET status='failed_unknown',endedAt=1,toolCoverage=?2 WHERE seq=?1",
+                 [turn, coverage]
+               )
+
+      assert {:ok, %{"state" => "unknown", "reason" => "unavailable"}} =
+               DB.transaction(ctx.db, &Sources.resolve(&1, item, entry, nil, []))
+    end
+  end
+
   test "tool activity cannot supply missing exit evidence or answer for an execution", ctx do
     alias Tightbeam.{ToolActivity, ToolCalls, TurnEvents, WorkItemSummary}
 
