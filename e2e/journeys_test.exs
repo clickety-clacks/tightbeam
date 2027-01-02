@@ -71,7 +71,8 @@ defmodule Tightbeam.E2E.SlashCommandsTest do
 
   test "J6 slash text, model change and harness switches", context do
     ctx = journey_ctx(context)
-    {ctx, rows} = walk(ctx, ["J0", "J6"])
+    probes = %{"earlier-reply" => "the heron is number 41"}
+    {ctx, rows} = walk(ctx, ["J0", "J6"], %{"probes" => probes})
     assert_rows(ctx, rows)
 
     # Each switched turn's model request came from the other harness's CLI.
@@ -81,6 +82,14 @@ defmodule Tightbeam.E2E.SlashCommandsTest do
     served = fn rule -> for(r <- requests, r["rule"] == rule, uniq: true, do: r["api"]) end
     assert served.("J6 after tune") == [other]
     assert served.("J6 after Chat switch") == [own]
+
+    to_claude = if own == "anthropic", do: "J6 after Chat switch", else: "J6 after tune"
+
+    assert Enum.any?(
+             requests,
+             &(&1["rule"] == to_claude and "earlier-reply" in (&1["probes"] || []))
+           ),
+           "#{to_claude}: the new harness was not given the agent's earlier reply"
   end
 end
 
