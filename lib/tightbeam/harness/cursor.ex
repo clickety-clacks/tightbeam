@@ -602,7 +602,8 @@ defmodule Tightbeam.Harness.Cursor do
   def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
 
   @impl true
-  def credential_auth_dir(base_dir, _home), do: Tightbeam.Credentials.store_dir(base_dir, credential_provider())
+  def credential_auth_dir(base_dir, _home),
+    do: Tightbeam.Credentials.store_dir(base_dir, credential_provider())
 
   # Cursor's pinned loader merges defaults into this version-only seed,
   # validates the completed document, and replaces the file atomically. Seed
@@ -979,17 +980,10 @@ defmodule Tightbeam.Harness.Cursor do
       end)
     end
 
-    credential_vectors =
-      Enum.map(vectors["credential_ready?/harvest_credential"], fn vector ->
-        vector
-        |> Map.update!(:expected, &Map.put(&1, :harvested, nil))
-      end)
-
     vectors
     |> Map.put("prepare_launch", launch_vectors)
     |> Map.put("owned_home_entries", home_vectors.("owned_home_entries"))
     |> Map.put("reconcile_home", home_vectors.("reconcile_home"))
-    |> Map.put("credential_ready?/harvest_credential", credential_vectors)
   end
 
   defp api_key_path(base_dir),

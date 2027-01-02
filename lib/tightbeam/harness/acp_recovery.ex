@@ -111,14 +111,17 @@ defmodule Tightbeam.Harness.AcpRecovery do
     case Adapter.start_link(opts) do
       {:ok, adapter} ->
         try do
-          with {:ok, sid} <- Adapter.new_compactor_session(adapter, model, workspace, "", deadline) do
+          with {:ok, sid} <-
+                 Adapter.new_compactor_session(adapter, model, workspace, "", deadline) do
             try do
               case remaining(deadline) do
                 0 ->
                   {:inconclusive, "recovery check timed out before the route request"}
 
                 timeout ->
-                  outcome(Adapter.prompt(adapter, sid, @prompt, timeout: timeout, cancel_grace: 0))
+                  outcome(
+                    Adapter.prompt(adapter, sid, @prompt, timeout: timeout, cancel_grace: 0)
+                  )
               end
             after
               Adapter.close_session(adapter, sid, request_timeout: max(remaining(deadline), 1))
@@ -142,7 +145,9 @@ defmodule Tightbeam.Harness.AcpRecovery do
       else: {:inconclusive, "the recovery reply was not the requested answer"}
   end
 
-  def outcome({:ok, _reply}), do: {:inconclusive, "the recovery request did not complete normally"}
+  def outcome({:ok, _reply}),
+    do: {:inconclusive, "the recovery request did not complete normally"}
+
   def outcome({:error, reason}) when reason in [:timeout, :closed, :transport_closed],
     do: {:inconclusive, describe(reason)}
 
@@ -154,6 +159,7 @@ defmodule Tightbeam.Harness.AcpRecovery do
   defp setup_error(error), do: "recovery setup failed: #{inspect(error.__struct__)}"
 
   defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
+
   defp describe(reason),
     do: reason |> inspect() |> ErrorDiagnostic.redact_text() |> String.slice(0, 512)
 end

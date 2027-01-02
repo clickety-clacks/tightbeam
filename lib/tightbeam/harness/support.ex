@@ -1090,10 +1090,16 @@ defmodule Tightbeam.Harness.Support do
   defp expected_adapter(_module, %{provisioning: :shim}, _locality, presence) do
     result =
       case presence do
-        :present -> {:ok, "Cursor execution launcher present"}
+        :present ->
+          {:ok, "Cursor execution launcher present"}
+
         :absent ->
           {:error,
-           %{code: "cursor_cli_integrity_mismatch", message: "Cursor CLI integrity check failed", reason: :not_found}}
+           %{
+             code: "cursor_cli_integrity_mismatch",
+             message: "Cursor CLI integrity check failed",
+             reason: :not_found
+           }}
       end
 
     %{result: result, install_contribution: ""}
@@ -1273,7 +1279,8 @@ defmodule Tightbeam.Harness.Support do
       File.mkdir_p!(home)
 
       if case_name in ["present", "rotated"] do
-        path = Path.join(home, profile.credential_file)
+        auth_dir = module.credential_auth_dir(base, home) || home
+        path = Path.join(auth_dir, profile.credential_file)
         File.mkdir_p!(Path.dirname(path))
         File.write!(path, "credential-bytes")
       end
