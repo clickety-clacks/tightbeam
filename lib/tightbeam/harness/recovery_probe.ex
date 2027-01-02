@@ -4,7 +4,6 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Harness, Placement, ProviderAccounts}
   alias Tightbeam.Harness.{Claude, ClaudeCli, Codex, Support}
 
-  @supported_harnesses ~w(claude codex)
   @error_limit 512
   @help_output_limit 65_536
   @selection_output_limit 4_096
@@ -56,25 +55,15 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   def credential_changed(_db, _provider, _host), do: :ok
 
   def run_route(base_dir, db, route, timeout_ms) do
-    case supported_route?(route) and own_check(route["harness"]) do
-      module when is_atom(module) and module not in [false, nil] ->
-        run_own_check(module, base_dir, db, route, timeout_ms)
-
-      _ ->
-        run_shared_check(base_dir, db, route, timeout_ms)
+    if supported_route?(route) do
+      run_own_check(Harness.known_module(route["harness"]), base_dir, db, route, timeout_ms)
+    else
+      {:uncheckable, "the constituent route cannot be resolved"}
     end
   rescue
     error -> {:inconclusive, diagnostic(error)}
   catch
     kind, reason -> {:inconclusive, diagnostic({kind, reason})}
-  end
-
-  # The module of a harness that brings its own check.
-  defp own_check(harness) do
-    Enum.find(Harness.known(), fn module ->
-      module.wire_name() == harness and Code.ensure_loaded?(module) and
-        function_exported?(module, :recovery_check, 4)
-    end)
   end
 
   defp run_own_check(module, base_dir, db, route, timeout_ms) do
@@ -88,11 +77,17 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     case Placement.account_target(config, route["host"]) do
       {:ok, target} ->
         home = Credentials.resolved_home(config, target, module.id(), route["sharedAccount"])
+        target = Map.put(target, :recovery_context, %{base_dir: base_dir, db: db, route: route})
         module.recovery_check(target, home, route["model"], timeout_ms)
 
       {:error, _reason} ->
         {:uncheckable, "the constituent route cannot be resolved"}
     end
+  end
+
+  @doc false
+  def run_cli_check(%{recovery_context: context}, timeout_ms) do
+    run_shared_check(context.base_dir, context.db, context.route, timeout_ms)
   end
 
   defp run_shared_check(base_dir, db, route, timeout_ms) do
@@ -155,7 +150,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   @doc "Whether this harness has a recovery check at all."
   def supported_harness?(harness),
-    do: harness in @supported_harnesses or own_check(harness) != nil
+    do: Harness.known_module(harness) != nil
 
   defp recover_with_model(module, context, catalog, model, run) do
     case run.(model) do

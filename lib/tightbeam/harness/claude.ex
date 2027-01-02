@@ -1,6 +1,11 @@
 defmodule Tightbeam.Harness.Claude do
   @moduledoc false
   @behaviour Tightbeam.Harness
+
+  @impl true
+  def recovery_check(target, _home, _model, timeout_ms),
+    do: Tightbeam.Harness.RecoveryProbe.run_cli_check(target, timeout_ms)
+
   require Logger
 
   @credential_file ".credentials.json"
