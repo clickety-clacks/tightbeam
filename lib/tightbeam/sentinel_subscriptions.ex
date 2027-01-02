@@ -128,11 +128,13 @@ defmodule Tightbeam.SentinelSubscriptions do
     end)
   end
 
-  def demand(db, prefixes \\ []) do
+  def demand(db, prefixes \\ []), do: demand(db, prefixes, nil, nil)
+
+  def demand(db, prefixes, call, events) do
     kind = WakeTriggers.field_sql("w", "t", "conditionKind")
     scope = WakeTriggers.field_sql("w", "t", "conditionScope")
 
-    {:ok, result} =
+    {:ok, {plans, ordinary}} =
       DB.transaction(db, fn txn ->
         subscriptions =
           Txn.q(
@@ -157,15 +159,27 @@ defmodule Tightbeam.SentinelSubscriptions do
             %{kind: kind, filter: if(is_nil(scope), do: %{}, else: %{"scope" => [scope]})}
           end)
 
-        (subscriptions ++ legacy)
-        |> Enum.filter(fn %{kind: kind} ->
-          prefixes == [] or Enum.any?(prefixes, &String.starts_with?(kind, &1))
-        end)
-        |> Enum.uniq()
-        |> Enum.sort_by(&{&1.kind, &1.filter})
+        {Tightbeam.WorkItemPlans.Sources.demand_in_txn(txn, call), subscriptions ++ legacy}
       end)
 
+    # Consult the installed event types outside the database transaction. A
+    # replacement event of another type must not receive the plan's selection.
+    result =
+      (declared_heads(plans, events) ++ ordinary)
+      |> Enum.filter(fn %{kind: kind} ->
+        prefixes == [] or Enum.any?(prefixes, &String.starts_with?(kind, &1))
+      end)
+      |> Enum.uniq_by(&{&1.kind, &1.filter})
+      |> Enum.sort_by(&{&1.kind, &1.filter})
+
     %{demand: result}
+  end
+
+  defp declared_heads([], _), do: []
+
+  defp declared_heads(plans, events) do
+    heads = for %{qualified: kind, witness: "github.pull.head/v1"} <- events.(), do: kind
+    Enum.filter(plans, &(&1.kind in heads))
   end
 
   def event_kind(event), do: event

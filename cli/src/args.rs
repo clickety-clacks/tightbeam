@@ -1594,6 +1594,8 @@ COMMANDS:
     Replace the ordered plan. Steps have stable id, title, status (pending/done/failed),
     optional failureReason, confirmations, expects, sessionKeys and assignmentIds.
     A step's expects array can request a linked review.verdict on a fixed commit set.
+    For review.pull, subject.target names a pull head event, repo and pull number.
+    The linked verdict must name that exact repository and current full head commit.
     For artifact.digest use subject.producerAssignment, subject.artifactId and want.sha256.
     After declaring it, artifact-content-fetch <artifactId> checks the stored bytes.
     With a configured people relay, decision.choice in occurrence mode uses
@@ -1852,6 +1854,8 @@ COMMANDS:
       Omitted mode means standing; standing subscriptions do not accept fallback.
   sentinel demand [--kind-prefix <prefix>]...
       List distinct open kind/filter interests without subscriber information.
+      A supervised sentinel also sees its plan selections. A resample flag
+      requests a fresh reading even when the value is unchanged.
   sentinel subscriptions
       List this session's active event subscriptions.
   sentinel unsubscribe <id>

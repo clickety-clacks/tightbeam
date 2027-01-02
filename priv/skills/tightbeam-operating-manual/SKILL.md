@@ -197,6 +197,12 @@ match, pass the complete `subject.target.commits` array to `--commit-refs`,
 including every repository and full commit ID. Repository strings are compared
 exactly. The CLI skill shows the declaration and matching verdict command.
 
+For a moving target, `review.pull` in current mode names the producer and
+the watcher's qualified pull head event, repository and pull number. After
+a fresh reading, the linked verdict must cover that exact repository and
+full head commit in `--commit-refs`. A new head can make the approval stale.
+Lost coverage leaves the result unknown until a fresh reading arrives.
+
 For a file, `artifact.digest` in current mode names the artifact and its
 producing assignment on this work item. Set `want.sha256` to the expected
 digest. After declaring it, `tightbeam artifact-content-fetch <artifactId>`
