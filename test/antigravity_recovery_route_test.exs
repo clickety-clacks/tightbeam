@@ -1,11 +1,12 @@
 defmodule Tightbeam.AntigravityRecoveryRouteTest do
   # An account's Antigravity route reaches the harness's own recovery check only
   # while the route still names that account as it is: enabled, signed in, and
-  # at the slot and version the route recorded. Antigravity is enabled, so its
-  # adapter and own check are registered, but its CLI path is set to a relative
-  # path the launch refuses as unverified. The check therefore ends in the
-  # launch's refusal, which shows the route got through to the adapter without
-  # running, provisioning or downloading any CLI or contacting a provider.
+  # at the slot and version the route recorded. Antigravity is enabled with
+  # absolute CLI and native-home paths, so its adapter and own check are
+  # registered, but no CLI exists at that path: the launch's runtime
+  # verification refuses it. The check therefore ends in the launch's refusal,
+  # which shows the route got through to the adapter without running,
+  # provisioning or downloading any CLI or contacting a provider.
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{DB, Homes, Placement, ProviderAccounts, Schema}
@@ -19,7 +20,8 @@ defmodule Tightbeam.AntigravityRecoveryRouteTest do
     for {key, value} <- [
           provider_accounts_enabled: true,
           antigravity_interactive: true,
-          antigravity_cli: "unverified-agy"
+          antigravity_cli: "/nonexistent/tightbeam-route-fixture/agy",
+          antigravity_native_home: "/nonexistent/tightbeam-route-fixture/home"
         ] do
       previous = Application.fetch_env(:tightbeam, key)
       Application.put_env(:tightbeam, key, value)
