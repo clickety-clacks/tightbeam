@@ -477,20 +477,24 @@ defmodule Tightbeam.Acp.Conn do
   end
 
   def handle_info({:antigravity_gate_result, callback_id, prompt_id, token, option_id}, state) do
-    unless state.closed do
-      outcome =
+    if state.closed do
+      {:noreply, state}
+    else
+      {outcome, state} =
         with %{token: ^token} = entry <- state.pending[prompt_id],
-             true <- active_permission_prompt?(entry),
-             true <- is_binary(option_id) do
-          %{outcome: "selected", optionId: option_id}
+             true <- active_permission_prompt?(entry) do
+          if is_binary(option_id) do
+            {%{outcome: "selected", optionId: option_id}, state}
+          else
+            {%{outcome: "cancelled"}, put_in(state.pending[prompt_id][:permission_refused], true)}
+          end
         else
-          _ -> %{outcome: "cancelled"}
+          _ -> {%{outcome: "cancelled"}, state}
         end
 
       reply_permission(state, callback_id, outcome)
+      {:noreply, state}
     end
-
-    {:noreply, state}
   end
 
   defp cancel_prompt(state, id, reason) do
@@ -574,11 +578,11 @@ defmodule Tightbeam.Acp.Conn do
          %{callback_policy: :antigravity_managed} = state
        ) do
     managed_antigravity_permission(id, msg["params"], state)
-    state
   end
 
   defp route(%{"id" => id, "method" => method}, %{callback_policy: policy} = state)
-       when is_binary(method) and policy in [:antigravity, :antigravity_managed, :refuse_unhandled] do
+       when is_binary(method) and
+              policy in [:antigravity, :antigravity_managed, :refuse_unhandled] do
     reply =
       case method do
         "session/request_permission" -> %{result: %{outcome: %{outcome: "cancelled"}}}
@@ -616,7 +620,7 @@ defmodule Tightbeam.Acp.Conn do
       case {reason, msg} do
         {reason, _} when not is_nil(reason) -> {:error, reason}
         {nil, %{"error" => err}} -> {:error, err}
-        {nil, _} -> {:ok, msg["result"]}
+        {nil, _} -> {:ok, permission_prompt_result(entry, msg["result"])}
       end
 
     cond do
@@ -642,6 +646,12 @@ defmodule Tightbeam.Acp.Conn do
   end
 
   defp route(_msg, state), do: state
+
+  # Internal atom key: provider JSON cannot forge local permission provenance.
+  defp permission_prompt_result(%{permission_refused: true}, result) when is_map(result),
+    do: Map.put(result, :permission_refused, true)
+
+  defp permission_prompt_result(_entry, result), do: result
 
   ## Helpers
 
@@ -792,7 +802,7 @@ defmodule Tightbeam.Acp.Conn do
       state = update_in(state.pending[id].permission_grants, &List.delete(&1, grant))
       {%{outcome: "selected", optionId: option_id}, state}
     else
-      _ -> {%{outcome: "cancelled"}, state}
+      _ -> {%{outcome: "cancelled"}, remember_permission_refusal(state, sid)}
     end
   end
 
@@ -845,13 +855,28 @@ defmodule Tightbeam.Acp.Conn do
 
         send(conn, {:antigravity_gate_result, callback_id, prompt_id, token, option_id})
       end)
+
+      state
     else
-      _ -> reply_permission(state, callback_id, %{outcome: "cancelled"})
+      _ ->
+        reply_permission(state, callback_id, %{outcome: "cancelled"})
+        remember_permission_refusal(state, sid)
     end
   end
 
-  defp managed_antigravity_permission(callback_id, _params, state),
-    do: reply_permission(state, callback_id, %{outcome: "cancelled"})
+  defp managed_antigravity_permission(callback_id, _params, state) do
+    reply_permission(state, callback_id, %{outcome: "cancelled"})
+    state
+  end
+
+  defp remember_permission_refusal(state, sid) do
+    with [{id, entry}] <- active_permission_entries(state, sid),
+         true <- active_permission_prompt?(entry) do
+      put_in(state.pending[id][:permission_refused], true)
+    else
+      _ -> state
+    end
+  end
 
   defp reply_permission(state, callback_id, outcome) do
     send_request_json(state.port, %{jsonrpc: "2.0", id: callback_id, result: %{outcome: outcome}})

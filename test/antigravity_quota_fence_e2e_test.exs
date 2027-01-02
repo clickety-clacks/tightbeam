@@ -114,6 +114,44 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
         .join("\n");
       record({ method: "session/prompt", sessionId: sid, prompt: promptText });
 
+      if (promptText.includes("TRIGGER_ORDINARY_CANCEL")) {
+        if (promptText.includes("WITH_WORK")) {
+          send({method: "session/update", params: {sessionId: sid, update: {
+            sessionUpdate: "tool_call", toolCallId: "completed-before-cancel",
+            title: "shell", status: "completed"
+          }}});
+          send({method: "session/update", params: {sessionId: sid, update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {type: "text", text: "Useful partial report before cancellation."}
+          }}});
+        }
+        send({ id: msg.id, result: { stopReason: "cancelled" } });
+        return;
+      }
+
+      if (promptText.includes("TRIGGER_PERMISSION_REFUSED")) {
+        send({id: 900, method: "session/request_permission", params: {
+          sessionId: sid,
+          toolCall: {kind: "execute", rawInput: {CommandLine: "true"}},
+          options: [{optionId: "allow-once", kind: "allow_once"}]
+        }});
+        const permissionReply = (line) => {
+          const response = JSON.parse(line);
+          if (response.id !== 900 || !response.result?.outcome) return;
+          rl.off("line", permissionReply);
+          record({permissionOutcome: response.result.outcome});
+          if (promptText.includes("WITH_REPLY")) {
+            send({method: "session/update", params: {sessionId: sid, update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {type: "text", text: "The command was refused. Here is the source review."}
+            }}});
+          }
+          send({id: msg.id, result: {stopReason: "end_turn"}});
+        };
+        rl.on("line", permissionReply);
+        return;
+      }
+
       if (promptText.includes("TRIGGER_TOOL_THEN_QUOTA")) {
         send({
           method: "session/update",
@@ -481,6 +519,71 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     }
   end
 
+  # This scripted peer checks only Tightbeam's settlement/recovery contract.
+  # It is not evidence of a provider's permission semantics or incident frames.
+  test "ordinary Antigravity cancellation cannot settle as an empty delivered turn", ctx do
+    {seq, assignment} = dispatch_review(ctx, "TRIGGER_ORDINARY_CANCEL")
+    assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+
+    assert {:ok, [["failed_unknown", error]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [seq])
+
+    assert is_binary(error)
+    assert error =~ "cancel"
+    messages = Projection.list_after(ctx.db, "agy-1", nil, 50)
+    refute Enum.any?(messages, &(&1.role == "assistant" and &1.content == ""))
+    assert Enum.any?(messages, &String.starts_with?(&1.content, "[turn failed]"))
+    assert_recovery_and_no_replay(ctx, seq, assignment, "TRIGGER_ORDINARY_CANCEL")
+  end
+
+  test "cancellation retains useful output and preceding work without claiming delivery", ctx do
+    {seq, assignment} = dispatch_review(ctx, "TRIGGER_ORDINARY_CANCEL_WITH_WORK")
+
+    assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+
+    assert {:ok, [["failed_unknown"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    messages = Projection.list_after(ctx.db, "agy-1", nil, 50)
+    assert Enum.any?(messages, &(&1.content == "Useful partial report before cancellation."))
+    assert Enum.any?(messages, &String.starts_with?(&1.content, "[turn failed]"))
+    assert_recovery_and_no_replay(ctx, seq, assignment, "TRIGGER_ORDINARY_CANCEL_WITH_WORK")
+  end
+
+  test "refused permission followed by an empty end_turn fails, while a useful reply survives",
+       ctx do
+    {seq, assignment} = dispatch_review(ctx, "TRIGGER_PERMISSION_REFUSED")
+    assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+
+    assert {:ok, [["failed_unknown", error]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [seq])
+
+    assert error =~ "permission_refused"
+    assert_recovery_and_no_replay(ctx, seq, assignment, "TRIGGER_PERMISSION_REFUSED")
+
+    assert Enum.any?(captured_prompts(ctx.capture_path), fn entry ->
+             entry["permissionOutcome"] == %{"outcome" => "cancelled"}
+           end)
+
+    seq =
+      enqueue_and_dispatch(
+        ctx.db,
+        ctx.lane_manager,
+        "agy-2",
+        "TRIGGER_PERMISSION_REFUSED_WITH_REPLY"
+      )
+
+    assert_receive {:turn_terminal, "agy-2", ^seq}, 10_000
+
+    assert {:ok, [["delivered"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    assert Enum.any?(
+             Projection.list_after(ctx.db, "agy-2", nil, 50),
+             &(&1.content == "The command was refused. Here is the source review.")
+           )
+  end
+
   test "quota warning chunk fails the turn, fences Antigravity until reset, and normal prose mentioning quota delivers without fencing",
        ctx do
     # 1. Negative case: normal assistant prose discussing "Individual quota reached"
@@ -736,7 +839,77 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     assert rate_limit_reset_wakes(ctx.db) == []
   end
 
-  defp enqueue_and_dispatch(db, lane_manager, session_key, content) do
+  defp dispatch_review(ctx, prompt) do
+    assignment = "review-#{System.unique_integer([:positive])}"
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               """
+               INSERT INTO assignments
+                 (id, subject, holderKey, openedBySession, openedAt, state, holderHarness, holderProvider)
+               VALUES (?1, 'Independent source review', 'agy-1', 'agy-2', 1, 'open',
+                       'antigravity', 'antigravity')
+               """,
+               [assignment]
+             )
+
+    seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", prompt, assignment)
+    {seq, assignment}
+  end
+
+  defp assert_recovery_and_no_replay(ctx, seq, assignment, prompt) do
+    notice = fn ->
+      DB.query(
+        ctx.db,
+        """
+        SELECT sessionKey, assignmentId, prompt FROM wakes
+        WHERE origin='health-redelivery-parent' AND prompt LIKE ?1
+        """,
+        ["%Source turn: #{seq};%"]
+      )
+    end
+
+    assert {:ok, [["agy-2", ^assignment, recovery]]} = notice.()
+    assert recovery =~ "No automatic retry was queued"
+    assert recovery =~ "Should the original message be redelivered?"
+    assert recovery =~ prompt
+
+    # A successful later turn must neither erase custody nor release a replay.
+    control = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "COMPLETED_CONTROL")
+    assert_receive {:turn_terminal, "agy-1", ^control}, 10_000
+
+    assert {:ok, [["delivered"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [control])
+
+    assert {:ok, [["open", "agy-1", "agy-2"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT state, holderKey, openedBySession FROM assignments WHERE id=?1",
+               [assignment]
+             )
+
+    assert {:ok, [["failed_unknown"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    assert {:ok, [["agy-2", nil]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT parentSessionKey, redeliveryTurnSeq FROM health_redelivery_attempts
+               WHERE sourceTurnSeq=?1
+               """,
+               [seq]
+             )
+
+    assert {:ok, [["agy-2", ^assignment, ^recovery]]} = notice.()
+
+    assert Enum.count(captured_prompts(ctx.capture_path), fn entry ->
+             String.contains?(entry["prompt"] || "", prompt)
+           end) == 1
+  end
+
+  defp enqueue_and_dispatch(db, lane_manager, session_key, content, assignment \\ nil) do
     {:appended, message} =
       Projection.append(db, %{
         session_key: session_key,
@@ -751,7 +924,8 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
         session_key: session_key,
         message_id: message.id,
         origin: "user:#{@user}",
-        prompt: content
+        prompt: content,
+        assignment_id: assignment
       })
 
     :ok = LaneManager.ensure_lane(lane_manager, session_key)
