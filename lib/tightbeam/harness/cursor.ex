@@ -407,6 +407,17 @@ defmodule Tightbeam.Harness.Cursor do
   end
 
   @doc false
+  def prepare_recovery_workspace!(workspace) do
+    with {:ok, gid} <- workspace_gid(),
+         :ok <- :file.change_group(workspace, gid),
+         :ok <- File.chmod(workspace, 0o2770) do
+      :ok
+    else
+      reason -> raise "Cursor recovery workspace could not be prepared: #{inspect(reason)}"
+    end
+  end
+
+  @doc false
   def prepare_projection_runtime!(home) do
     # Cursor 2026.12.04 writes ACP session state beneath CURSOR_CONFIG_DIR.
     # The dedicated execution account reaches this operator-owned projection

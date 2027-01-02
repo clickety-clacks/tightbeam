@@ -55,6 +55,23 @@ The behavior below is documented for OpenCode 1.19.6; other versions may behave 
 
 All Cursor support above is local-only and subject to the Cursor adapter.
 
+## Recovery after quota holds
+
+Every registered harness implements `recovery_check/4`, including dormant
+adapters. Codex and Claude retain their CLI checks; OpenCode uses its launcher,
+Antigravity its held-model ACP check, and Pi and Cursor use temporary tracked ACP
+recovery processes. Cursor retains its dedicated local execution identity and
+rails checks. A fresh successful response is required: cached capacity cannot
+prove recovery. Quota refusals, unknown responses, failed cleanup and timeouts
+retain the hold.
+
+For probe-capable parked routes, reaching a reset schedules a recovery probe;
+it does not by itself lift the hold. This also applies to an assumed Pi reset.
+A positive check enables ordinary admission. Existing explicitly supported
+reset-trial behavior, including Claude's Keychain-only scratch-probe limitation,
+remains available. A check names its held model and login; it must not silently
+use another login or reconstruct a model from diagnostic text.
+
 ## Interrupted prompts during gateway shutdown
 
 A typed prompt shutdown or shutdown cancellation is recorded as `failed_unknown`.

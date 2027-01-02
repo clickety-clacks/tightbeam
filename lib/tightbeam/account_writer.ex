@@ -21,6 +21,12 @@ defmodule Tightbeam.AccountWriter do
         do: Tightbeam.Placement.placement_adapter_key(key),
         else: key
 
+    slot =
+      case String.split(to_string(slot), ":", parts: 3) do
+        ["recovery", account_slot, _nonce] -> account_slot
+        _ -> slot
+      end
+
     "#{harness}:#{slot}@#{host}"
   end
 
