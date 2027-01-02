@@ -310,7 +310,12 @@ defmodule Tightbeam.AdapterCoordinator do
 
     db = Keyword.get(opts, :db, Tightbeam.DB)
     :ok = Tightbeam.HarnessProcess.reconcile(db)
-    :ok = Tightbeam.CommandExecutions.reconcile(db)
+    # A work item's plan may read a witnessed receipt settled here.
+    :ok =
+      Tightbeam.CommandExecutions.reconcile(db,
+        on_witness_change: &Tightbeam.WorkItemSummary.source_changed_in_txn/2
+      )
+
     {:ok, close_supervisor} = Task.Supervisor.start_link()
 
     state = %{

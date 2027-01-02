@@ -15,8 +15,11 @@ defmodule Tightbeam.CommandExecutions.Witness do
   returns it without relaunching, whatever its state.
   """
 
-  alias Tightbeam.{DB, Id}
+  alias Tightbeam.{DB, Id, Wakes}
   alias Tightbeam.DB.Txn
+
+  @typedoc "Called with `(txn, {:runner, execution_id})` when a receipt changes."
+  @type on_change :: (Txn.t(), {:runner, String.t()} -> :ok) | nil
 
   @argv_encoding "tightbeam-argv-v1"
   @operation "run-witness"
@@ -262,10 +265,10 @@ defmodule Tightbeam.CommandExecutions.Witness do
   Apply one supervisor frame from the launch channel. Frames after a terminal
   never replace it; a later `streams` frame only completes stream coverage.
   """
-  @spec apply_frame(DB.server(), String.t(), map()) :: :ok
-  def apply_frame(db, execution_id, frame) when is_map(frame) do
+  @spec apply_frame(DB.server(), String.t(), map(), on_change()) :: :ok
+  def apply_frame(db, execution_id, frame, on_change \\ nil) when is_map(frame) do
     {:ok, _} =
-      DB.transaction(db, fn txn ->
+      receipt_transaction(db, on_change, fn txn ->
         with [row] <-
                Txn.q(
                  txn,
@@ -274,6 +277,9 @@ defmodule Tightbeam.CommandExecutions.Witness do
                ) do
           row = decode(row)
           apply_in_txn(txn, row, frame["frame"], frame)
+
+          if frame["frame"] in ~w(not_started exit streams),
+            do: changed(txn, on_change, execution_id)
         end
       end)
 
@@ -402,10 +408,10 @@ defmodule Tightbeam.CommandExecutions.Witness do
   The launch channel ended. Anything not yet terminal stays without a
   trustworthy terminal: `started_unknown`, never `finished`.
   """
-  @spec channel_closed(DB.server(), String.t(), String.t()) :: :ok
-  def channel_closed(db, execution_id, reason) do
+  @spec channel_closed(DB.server(), String.t(), String.t(), on_change()) :: :ok
+  def channel_closed(db, execution_id, reason, on_change \\ nil) do
     {:ok, _} =
-      DB.transaction(db, fn txn ->
+      receipt_transaction(db, on_change, fn txn ->
         case Txn.q(
                txn,
                "SELECT #{@columns} FROM command_executions WHERE executionId = ?1",
@@ -425,6 +431,8 @@ defmodule Tightbeam.CommandExecutions.Witness do
                 :ok
             end
 
+            changed(txn, on_change, execution_id)
+
           [] ->
             :ok
         end
@@ -437,10 +445,10 @@ defmodule Tightbeam.CommandExecutions.Witness do
   The launch channel provably never started the supervisor (its task or its
   port could not start), so a prepared execution did not start.
   """
-  @spec never_launched(DB.server(), String.t(), String.t()) :: :ok
-  def never_launched(db, execution_id, reason) do
+  @spec never_launched(DB.server(), String.t(), String.t(), on_change()) :: :ok
+  def never_launched(db, execution_id, reason, on_change \\ nil) do
     {:ok, _} =
-      DB.transaction(db, fn txn ->
+      receipt_transaction(db, on_change, fn txn ->
         Txn.q(
           txn,
           """
@@ -449,9 +457,33 @@ defmodule Tightbeam.CommandExecutions.Witness do
           """,
           [execution_id, now(), reason]
         )
+
+        changed(txn, on_change, execution_id)
       end)
 
     :ok
+  end
+
+  # `on_change`, when given, receives `(txn, {:runner, execution_id})` in the
+  # transaction that changes a receipt's terminal state or stream coverage, so a
+  # higher layer can re-read what depends on it. It must return `:ok`. With a
+  # callback the write also carries the row-commit follow-up, so a rule notice
+  # the callback's writes record is delivered.
+  defp changed(_txn, nil, _execution_id), do: :ok
+  defp changed(txn, on_change, execution_id), do: :ok = on_change.(txn, {:runner, execution_id})
+
+  defp receipt_transaction(db, nil, write), do: DB.transaction(db, write)
+
+  defp receipt_transaction(db, _on_change, write) do
+    DB.transaction_then(
+      db,
+      write,
+      fn txn, result ->
+        Wakes.row_commit_in_txn(txn, [])
+        result
+      end,
+      data_kind: "row-commit-effects"
+    )
   end
 
   # A partial stream whose channel closed can no longer complete.
@@ -487,8 +519,8 @@ defmodule Tightbeam.CommandExecutions.Witness do
   channel this same gateway still owns (for example across a coordinator
   restart) is left to finish. Nothing is relaunched.
   """
-  @spec reconcile(DB.server()) :: :ok
-  def reconcile(db) do
+  @spec reconcile(DB.server(), on_change()) :: :ok
+  def reconcile(db, on_change \\ nil) do
     {:ok, rows} =
       DB.query(
         db,
@@ -506,7 +538,12 @@ defmodule Tightbeam.CommandExecutions.Witness do
       )
 
     Enum.each(rows, fn [id] ->
-      channel_closed(db, id, "launch channel ended with the gateway before a terminal result")
+      channel_closed(
+        db,
+        id,
+        "launch channel ended with the gateway before a terminal result",
+        on_change
+      )
     end)
   end
 
