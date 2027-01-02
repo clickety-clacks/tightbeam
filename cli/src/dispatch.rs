@@ -170,6 +170,14 @@ fn filter_params(filters: &crate::args::ToplineFilters) -> Vec<String> {
     params
 }
 
+fn sentinel_fields(mut fields: Vec<String>) -> Vec<String> {
+    // The gateway can match the demand reader and the event writer to its launch.
+    if let Some(launch) = env_setting("TIGHTBEAM_SENTINEL_LAUNCH").filter(|v| !v.is_empty()) {
+        fields.push(string_field("launch", &launch));
+    }
+    fields
+}
+
 fn params_field(fields: Vec<String>) -> String {
     format!("\"params\":{}", object(fields))
 }
@@ -2414,24 +2422,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             key,
             details,
         } => {
-            let mut fields = vec![
+            let fields = sentinel_fields(vec![
                 string_field("event", event),
                 string_field("key", key),
                 string_list_field("detail", details),
-            ];
-            // Only the gateway's supervisor sets this, for the child it launched.
-            if let Some(launch) =
-                env_setting("TIGHTBEAM_SENTINEL_LAUNCH").filter(|value| !value.is_empty())
-            {
-                fields.push(string_field("launch", &launch));
-            }
+            ]);
             Ok(request(identity, "sentinel-post", vec![], fields))
         }
         Command::SentinelDemand { identity, prefixes } => Ok(request(
             identity,
             "sentinel-demand",
             vec![],
-            vec![string_list_field("kindPrefixes", prefixes)],
+            sentinel_fields(vec![string_list_field("kindPrefixes", prefixes)]),
         )),
         Command::SentinelSubscribe {
             identity,
