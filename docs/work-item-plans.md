@@ -87,6 +87,45 @@ read `witness` for its result. All entries must be satisfied. The projected
 that echoes that empty list keeps those references. Use `--step <id> --confirm '[]'`
 to clear them explicitly.
 
+## Follow a pull request through review
+
+Use `review.pull` for a review that follows the head of a pull request.
+The head is the latest commit on the proposed change. Choose the qualified
+event name from `tightbeam sentinel events` for an installed watcher that
+reports `github.pull.head/v1`. For example, this entry follows pull request
+7 through a watcher named `example/watcher`.
+
+```json
+{
+  "id": "review", "v": 1, "kind": "review.pull", "mode": "current",
+  "subject": {
+    "producerAssignment": "example-build",
+    "target": {"event": "example/watcher/head", "repo": "github.com/example/widget", "pull": 7}
+  },
+  "want": {"verdict": "reviewed-clean"}
+}
+```
+
+The plan requests a fresh reading when it starts following a target.
+The linked reviewer uses the same `--commit-refs` command as above with
+one entry for the exact repository string and the full commit they reviewed.
+The gateway can match an existing verdict once the watcher confirms that
+commit is the head. A new head without a matching verdict makes the old
+approval stale. A failed read or loss of coverage makes the result unknown.
+The report stays intact. Changing the target starts a new reading, even if
+you switch back before the watcher polls.
+
+In scoped history, a visible review includes `headFactId` and `headAt`, the
+reference and observation time of the reading used for that review.
+`observation.at` remains the verdict time. When only a watcher reading is
+available, its observation has authority `sentinel`, a `factId` and the
+reading time `at`. While waiting for a review of a confirmed head, the
+observation includes that exact commit as `head`. A failed read has its
+own reference and time, without a commit. The step
+stays unknown with `asOf` set to the last confirmed head reading, if any.
+The pull request selection requires access to the condition fact, and the
+verdict has its own access check.
+
 ## Check a delivered file
 
 For a file recorded with `--produced-by-assignment` on this work item, add

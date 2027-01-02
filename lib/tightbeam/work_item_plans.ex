@@ -310,6 +310,19 @@ defmodule Tightbeam.WorkItemPlans do
             %{"kind" => "artifact.digest"} = entry ->
               ArtifactDigest.resolve(entry, prior[entry["id"]], nil)
 
+            %{"kind" => "review.pull"} = entry ->
+              previous = prior[entry["id"]]
+              subject = entry["subject"]
+
+              active =
+                case previous do
+                  %{"declaration" => ^entry} -> previous
+                  %{"declaration" => %{"subject" => ^subject}} -> Map.delete(previous, "matched")
+                  _ -> nil
+                end
+
+              Sources.resolve(txn, item_id, entry, active, actors)
+
             entry ->
               resolve_review(txn, item_id, entry, actors)
           end)
@@ -347,7 +360,7 @@ defmodule Tightbeam.WorkItemPlans do
     else
       _ ->
         invalid(
-          "expects requires review.verdict, artifact.digest or decision.choice entries on this work item"
+          "expects requires review.verdict, review.pull, artifact.digest or decision.choice entries on this work item"
         )
     end
   end

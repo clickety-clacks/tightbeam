@@ -1615,9 +1615,13 @@ defmodule Tightbeam.Gateway do
       {"sentinel-demand", []} => fn call ->
         prefixes = call.params[:kind_prefixes] || []
 
-        if is_list(prefixes) and Enum.all?(prefixes, &(is_binary(&1) and &1 != "")),
-          do: SentinelSubscriptions.demand(db, prefixes),
-          else: %{code: "invalid", message: "--kind-prefix requires nonempty strings"}
+        if is_list(prefixes) and Enum.all?(prefixes, &(is_binary(&1) and &1 != "")) do
+          SentinelSubscriptions.demand(db, prefixes, call, fn ->
+            Sentinels.learned_events(config.base_dir)
+          end)
+        else
+          %{code: "invalid", message: "--kind-prefix requires nonempty strings"}
+        end
       end,
       {"sentinel-events", []} => fn _call ->
         %{events: Sentinels.learned_events(config.base_dir)}
