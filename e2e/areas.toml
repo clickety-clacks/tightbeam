@@ -85,6 +85,23 @@ paths = [
   "e2e/keychain_free_recovery_test.exs",
 ]
 
+[area.harness-recovery-contract]
+# A usage-limit hold through ordinary admission, checked by the real scheduler
+# and dispatcher through each adapter's required recovery_check: exact route,
+# refused and unanswered checks keep the hold despite room in cached usage, a
+# fresh answer or the scheduled recovery returns turns
+# (e2e/harness_recovery_contract_test.exs), and the package check that every
+# known harness ships the operation.
+paths = [
+  "lib/tightbeam/harness.ex",
+  "lib/tightbeam/harness/recovery_probe.ex",
+  "lib/tightbeam/harness/acp_recovery.ex",
+  "lib/tightbeam/harness_health/recovery_check.ex",
+  "lib/tightbeam/harness_health/recovery_schedule.ex",
+  "e2e/harness_recovery_contract_test.exs",
+  "e2e/support/recovery_contract_fixture.exs",
+]
+
 [area.cancel]
 paths = [
   "lib/tightbeam/harness/**",
@@ -464,6 +481,7 @@ manual = true
 registry_entry = "pi"
 paths = [
   "lib/tightbeam/harness/pi.ex",
+  "lib/tightbeam/harness/acp_recovery.ex",
   "lib/tightbeam/pi_provider.ex",
   "lib/tightbeam/pi_provider/**",
   "priv/pi-launcher.cjs",
@@ -475,6 +493,7 @@ manual = true
 registry_entry = "cursor"
 paths = [
   "lib/tightbeam/harness/cursor.ex",
+  "lib/tightbeam/harness/acp_recovery.ex",
   "lib/tightbeam/harness/cursor_rails.ex",
   "cli/src/cursor_*.rs",
   "priv/harness_registry.json",
