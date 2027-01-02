@@ -993,8 +993,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     end
   end
 
-  # Pi and Antigravity have no recovery check, so only a reset can lift a hold
-  # on them. Claude's and Codex's check does it when the reset is not enough.
+  # Pi has no recovery check, and Antigravity's resets still lift its holds
+  # alongside its own check, so a reset lifts a hold on either. Claude's and
+  # Codex's check does it when the reset is not enough.
   for harness <- ["pi", "antigravity"] do
     test "with every #{harness} account out, the hold lifts at the earliest reset", ctx do
       harness = unquote(harness)

@@ -288,6 +288,51 @@ def read_usage(request):
     }
 
 
+def bounded_run(argv, request, cwd):
+    # One agy run for the recovery check: no input, its own process group
+    # killed at the check's deadline, both streams returned to be classified.
+    process = subprocess.Popen(
+        argv,
+        env=resolve_environment(request["environment"]),
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        output, error = process.communicate(timeout=request["timeout_s"])
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, 9)
+        process.communicate()
+        return {"timeout": True}
+    return {
+        "exit": process.returncode,
+        "output": output.decode("utf-8", "replace"),
+        "error": error.decode("utf-8", "replace"),
+    }
+
+
+def recovery_help(request):
+    return bounded_run([request["binary"], "--help"], request, request["home"])
+
+
+def recovery_prompt(config, request):
+    # One headless request to the held model, under the same verified settings
+    # as a launch, in a throwaway workspace inside the check's private home.
+    verified_settings(config, request["settings"])
+    workspace = Path(tempfile.mkdtemp(prefix="catalog-recovery-", dir=request["home"]))
+    try:
+        return bounded_run(
+            [request["binary"], "-p", request["prompt"], "--model", request["model"],
+             "--output-format", "stream-json", "--disable-telemetry"],
+            request,
+            workspace,
+        )
+    finally:
+        subprocess.run(["rm", "-rf", "--", str(workspace)], check=False)
+
+
 def main(action, request):
     if action == "provision":
         provision(request)
@@ -325,6 +370,10 @@ def main(action, request):
             return {}
         if action == "usage":
             return read_usage(request)
+        if action == "recovery_help":
+            return recovery_help(request)
+        if action == "recovery_prompt":
+            return recovery_prompt(config, request)
         if action == "launch":
             verified_settings(config, request["settings"])
             os.execve(request["binary"],

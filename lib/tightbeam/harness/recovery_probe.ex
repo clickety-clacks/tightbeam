@@ -5,6 +5,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   alias Tightbeam.Harness.{Claude, ClaudeCli, Codex, Support}
 
   @supported_harnesses ~w(claude codex)
+  @reset_lift_harnesses ~w(antigravity)
   @error_limit 512
   @help_output_limit 65_536
   @selection_output_limit 4_096
@@ -85,13 +86,29 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       provider_accounts_enabled: ProviderAccounts.enabled?()
     }
 
-    case Placement.account_target(config, route["host"]) do
-      {:ok, target} ->
-        home = Credentials.resolved_home(config, target, module.id(), route["sharedAccount"])
+    case own_check_home(config, module, route) do
+      {:ok, target, home} ->
         module.recovery_check(target, home, route["model"], timeout_ms)
 
-      {:error, _reason} ->
+      _unresolved ->
         {:uncheckable, "the constituent route cannot be resolved"}
+    end
+  end
+
+  # An account's route is checked only with that account as the route names it,
+  # under the same rules as the shared check.
+  defp own_check_home(config, _module, %{"accountId" => _id} = route) do
+    with {:ok, account} <- routed_account(config, route),
+         {:ok, %{target: target, home: home}} <-
+           Credentials.account_target(Map.put(config, :provider_accounts_enabled, true), account) do
+      {:ok, target, home}
+    end
+  end
+
+  defp own_check_home(config, module, route) do
+    with {:ok, target} <- Placement.account_target(config, route["host"]) do
+      {:ok, target,
+       Credentials.resolved_home(config, target, module.id(), route["sharedAccount"])}
     end
   end
 
@@ -152,6 +169,16 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         {:uncheckable, reason}
     end
   end
+
+  @doc """
+  Whether a provider reset still lifts this harness's holds the way it lifts a
+  harness with no check: resets scheduled from usage readings, an all-accounts
+  hold lifted at the earliest reset, a failed reset trial resuming the queue.
+  Antigravity keeps these alongside its own check, which can lift a hold
+  earlier.
+  """
+  def reset_lifts?(harness),
+    do: not supported_harness?(harness) or harness in @reset_lift_harnesses
 
   @doc "Whether this harness has a recovery check at all."
   def supported_harness?(harness),
@@ -239,9 +266,27 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     end
   end
 
-  defp credential_context(config, host_config, %{"accountId" => id} = route) do
+  defp credential_context(config, host_config, %{"accountId" => _id} = route) do
     config = Map.put(config, :provider_accounts_enabled, true)
 
+    with {:ok, %{"kind" => kind} = account} <- routed_account(config, route),
+         {:ok, %{home: home}} <- Credentials.account_target(config, account) do
+      context = Map.put(host_config, :recovery_account, {config, account})
+      {:ok, context, home, if(kind == "api_key", do: :api_key, else: :subscription)}
+    end
+  end
+
+  defp credential_context(config, host_config, %{"harness" => harness, "host" => host}) do
+    with {:ok, kind} <- selected_credential_kind(harness, host),
+         {:ok, target} <- Placement.account_target(config, host) do
+      home = Credentials.resolved_home(config, target, harness_atom(harness), "shared")
+      {:ok, host_config, home, kind}
+    end
+  end
+
+  # The account a route names, while it is still the enabled, signed-in login at
+  # the host, harness, slot and version the route recorded.
+  defp routed_account(config, %{"accountId" => id} = route) do
     case ProviderAccounts.get(config.db, id) do
       %{
         "host" => host,
@@ -253,27 +298,21 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         "kind" => kind
       } = account
       when kind == "subscription" or (kind == "api_key" and slot == "shared") ->
-        with %{
-               "host" => ^host,
-               "harness" => ^harness,
-               "sharedAccount" => ^slot,
-               "accountVersion" => ^version
-             } <- route,
-             {:ok, %{home: home}} <- Credentials.account_target(config, account) do
-          context = Map.put(host_config, :recovery_account, {config, account})
-          {:ok, context, home, if(kind == "api_key", do: :api_key, else: :subscription)}
+        case route do
+          %{
+            "host" => ^host,
+            "harness" => ^harness,
+            "sharedAccount" => ^slot,
+            "accountVersion" => ^version
+          } ->
+            {:ok, account}
+
+          _ ->
+            :account_unavailable
         end
 
       _ ->
         :account_unavailable
-    end
-  end
-
-  defp credential_context(config, host_config, %{"harness" => harness, "host" => host}) do
-    with {:ok, kind} <- selected_credential_kind(harness, host),
-         {:ok, target} <- Placement.account_target(config, host) do
-      home = Credentials.resolved_home(config, target, harness_atom(harness), "shared")
-      {:ok, host_config, home, kind}
     end
   end
 
