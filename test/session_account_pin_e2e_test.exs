@@ -1024,13 +1024,169 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     end
   end
 
-  # Pi and Antigravity now have a recovery check, like every harness. A reset
+  # Antigravity's reset variants, kept as its reset fallback stands (its recovery
+  # semantics belong to the Antigravity incident work). Claude's and Codex's
+  # check lifts a hold when the reset is not enough.
+  for harness <- ["antigravity"] do
+    test "with every #{harness} account out, the hold lifts at the earliest reset", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+
+      # The account that runs out first has room again first.
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "12min", "12m"))
+      run_out!(ctx, login_of(ctx, harness, second), account_out(harness, "3 days", "72h"))
+      held = hold!(ctx, harness, one, two)
+      assert [first, later] = Enum.map([shared, second], &standing_limit(ctx, &1))
+      assert first["resetAt"] < later["resetAt"]
+
+      has_room!(ctx, harness, shared)
+      reach_reset!(ctx, first)
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, shared]
+      assert_delivered(ctx, one, shared)
+      refute fenced?(ctx, harness)
+    end
+
+    test "a #{harness} account read as out, and so never tried, lifts the hold at its reset",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      reset_at = System.system_time(:millisecond) + 12 * 60_000
+      read_as_out!(ctx, second, reset_at)
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "3 days", "72h"))
+      held = hold!(ctx, harness, one, two)
+      assert prompted_by(ctx, "LIMITED") == [login_of(ctx, harness, shared)]
+
+      assert %{"resetAt" => ^reset_at} = limit = standing_limit(ctx, second)
+      reach_reset!(ctx, limit)
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, second]
+      assert_delivered(ctx, one, second)
+      refute fenced?(ctx, harness)
+    end
+
+    test "a #{harness} hold with no stated reset lifts at the one Tightbeam assumed", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, nil, nil))
+      held = hold!(ctx, harness, one, two)
+
+      assert %{"resetSource" => "assumed"} = limit = standing_limit(ctx, shared)
+      has_room!(ctx, harness, shared)
+      reach_reset!(ctx, limit)
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, shared]
+      refute fenced?(ctx, harness)
+    end
+
+    test "a #{harness} turn that fails for another reason after the reset does not hold the rest",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "12min", "12m"))
+      held = hold!(ctx, harness, one, two)
+
+      run_out!(ctx, login_of(ctx, harness, shared), %{code: -32_603, message: "boom", data: %{}})
+      reach_reset!(ctx, standing_limit(ctx, shared))
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert ["failed", _error, ^shared] = turn(ctx.db, held)
+      refute fenced?(ctx, harness)
+
+      has_room!(ctx, harness, shared)
+      next = send_message(ctx, two, "NEXT")
+      assert_receive {:turn_terminal, ^two, ^next}, 10_000
+      assert turn(ctx.db, next) == ["delivered", nil, shared]
+    end
+
+    test "with switching off, another #{harness} account's reset does not lift the hold", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two, pinned] = sessions!(ctx, harness, 3)
+      assert %{ok: true} = tune_account(ctx, pinned, second)
+      run_out!(ctx, login_of(ctx, harness, second), account_out(harness, "12min", "12m"))
+      out = send_message(ctx, pinned, "PINNED_LIMITED")
+      assert_receive {:turn_terminal, ^pinned, ^out}, 10_000
+      limit = standing_limit(ctx, second)
+
+      # The serving account's own hold: its provider's answer, met by two sessions.
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "3 days", "72h"))
+      for key <- [one, two], do: send_message(ctx, key, "LIMITED")
+      wait_until(fn -> fenced?(ctx, harness) end)
+
+      has_room!(ctx, harness, second)
+      reach_reset!(ctx, limit)
+      assert fenced?(ctx, harness)
+      assert %{"accountId" => ^shared} = ProviderAccounts.serving(ctx.db, harness, @host)
+    end
+
+    test "a #{harness} hold outlives switching being turned off, until its own account's reset",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "12min", "12m"))
+      run_out!(ctx, login_of(ctx, harness, second), account_out(harness, nil, nil))
+      held = hold!(ctx, harness, one, two)
+      [first, later] = Enum.map([shared, second], &standing_limit(ctx, &1))
+      assert %{value: %{^harness => "off"}} = set_switching(ctx, harness, "off")
+
+      reach_reset!(ctx, first)
+      assert fenced?(ctx, harness)
+      has_room!(ctx, harness, second)
+      reach_reset!(ctx, later)
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, second]
+    end
+
+    test "a #{harness} hold whose engines are still closing at the reset lifts once they have",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "12min", "12m"))
+      held = hold!(ctx, harness, one, two)
+      has_room!(ctx, harness, shared)
+
+      closing = fn pending ->
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            "INSERT INTO harness_park_fence_owners(adapterKey,closePending) VALUES (?1,?2) " <>
+              "ON CONFLICT(adapterKey) DO UPDATE SET closePending=excluded.closePending",
+            ["#{harness}:shared@#{@host}", pending]
+          )
+      end
+
+      closing.(1)
+      wake_id = reach_reset!(ctx, standing_limit(ctx, shared), :retry)
+      assert fenced?(ctx, harness)
+      closing.(0)
+      assert {:ok, :ok} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: wake_id})
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, shared]
+    end
+  end
+
+  # Pi now has a recovery check, like every harness. A reset
   # lifts a hold only through a trial on the serving account at a reset the
   # provider stated; any other reset asks for the check, and the check's result
   # lifts the hold. Here the check's transport is replaced by its recorded
   # outcome, committed through the real scheduler and result path (Pi's real
   # recovery launch is covered further down).
-  for harness <- ["pi", "antigravity"] do
+  for harness <- ["pi"] do
     test "with every #{harness} account out, the first reset or the recovery check it asks " <>
            "for puts the held message on the account with room",
          ctx do
@@ -1769,6 +1925,58 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert turn(ctx.db, held) == ["delivered", nil, second]
   end
 
+  # The gateway's own onboarding of the managed shared Codex login: the admin
+  # "onboard" call's begin and finish phases on the real Credentials server. The
+  # vendor's device-code sign-in is replaced by writing its auth.json into the
+  # login home the ceremony hands out, and the host identity helper is answered
+  # by a stub. Distinct from the background renewal the test above notifies.
+  test "signing the managed shared Codex login in again through onboarding renews its " <>
+         "compaction hold's route; the old check never lifts it and the fresh one admits",
+       ctx do
+    %{shared: shared} = ctx.accounts["codex"]
+    {hold_id, route} = compaction_hold!(ctx, shared)
+    held = send_message(ctx, "cx-free", "HELD_FREE")
+    refute_receive {:turn_terminal, "cx-free", ^held}, 500
+
+    # A check starts on the recorded login version.
+    cycle = due_cycle!(ctx, hold_id, shared)
+    checks = start_checks!(ctx, hold_id, cycle)
+    assert Enum.map(checks, &elem(&1, 1)) == [route]
+
+    # The shared login is signed in again through the gateway.
+    assert %{status: "onboarded"} = onboard_shared_codex!(ctx)
+    %{"rowVersion" => newer} = ProviderAccounts.get(ctx.db, shared)
+    assert newer > route["accountVersion"]
+
+    # Onboarding itself renewed the same account's route at the new version.
+    {:ok, %{"routes" => [renewed]}} =
+      DB.transaction(ctx.db, &Snapshot.harness_health_hold(&1, hold_id))
+
+    assert Map.drop(renewed, ["accountVersion", "servingRevision"]) ==
+             Map.drop(route, ["accountVersion", "servingRevision"])
+
+    assert renewed["accountVersion"] == newer
+
+    # The check that started before the sign-in succeeds, and is not accepted.
+    finish_checks!(ctx, hold_id, cycle, checks, fn _ -> "succeeded" end)
+    assert hold_state(ctx, hold_id) == "open"
+    assert fenced?(ctx, "codex")
+    refute_receive {:turn_terminal, "cx-free", ^held}, 200
+
+    # The renewed route's fresh check lifts the hold, and the held turn runs
+    # through ordinary admission on the shared login.
+    assert {:released, %{harness: "codex"}} =
+             run_cycle!(ctx, hold_id, shared, fn checked ->
+               assert checked["accountVersion"] == newer
+               "succeeded"
+             end)
+
+    assert hold_state(ctx, hold_id) == "resolved"
+    :ok = LaneManager.ensure_lane(ctx.lane_manager, "cx-free")
+    assert_receive {:turn_terminal, "cx-free", ^held}, 10_000
+    assert turn(ctx.db, held) == ["delivered", nil, shared]
+  end
+
   # Pi now has a recovery check, so its assumed reset does not lift the hold; it
   # asks for the check. The check below is the real scheduler launching Pi's
   # recovery adapter through ordinary placement (AcpRecovery); the adapter is
@@ -2271,6 +2479,54 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   end
 
   defp hold_open?(ctx), do: HarnessHealth.active(ctx.db) != []
+
+  # The admin onboarding call for the managed shared Codex login, begin and
+  # finish, on a real Credentials server for this host. Returns the finish reply.
+  defp onboard_shared_codex!(ctx) do
+    Tightbeam.Devices.add_user(ctx.db, "synthetic-admin", true)
+
+    # The host's identity helper for the staged auth.json; nothing else runs.
+    helper = fn argv ->
+      if Enum.any?(argv, &String.contains?(&1, "account-identity")),
+        do: {~s({"identityReason":"not_checked"}), 0},
+        else: {"", 1}
+    end
+
+    start_supervised!(
+      {Tightbeam.Credentials,
+       name: Tightbeam.Credentials,
+       base_dir: ctx.base,
+       machine: @host,
+       provider_accounts_db: ctx.db,
+       sh: helper,
+       sh_out: helper},
+      id: :shared_codex_onboarding
+    )
+
+    onboard =
+      Tightbeam.Gateway.handlers(%{
+        base_dir: ctx.base,
+        db: ctx.db,
+        provider_accounts_enabled: true,
+        onboarding_lease_ms: 1_800_000
+      })["onboard"]
+
+    params = %{provider: "openai", kind: "subscription", source: "nativeCli", machine: @host}
+    call = %{
+      origin: "user:synthetic-admin",
+      principal: nil,
+      params: Map.put(params, :phase, "begin")
+    }
+
+    assert %{status: "ready", staging_path: home, lease_id: lease} = onboard.(call)
+
+    File.write!(
+      Path.join(home, "auth.json"),
+      JSON.encode!(%{tokens: %{account_id: "synthetic-shared", access_token: "synthetic"}})
+    )
+
+    onboard.(%{call | params: Map.merge(params, %{phase: "finish", lease_id: lease})})
+  end
 
   # When the hold is still open, the check it asked for runs through the real
   # scheduler and result path: routes `fresh?` accepts answer, the rest stay

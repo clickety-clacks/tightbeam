@@ -292,9 +292,11 @@ paths = [
 # A Pi agent starts and answers a turn when the gateway's base directory is
 # under a package.json that says "type": "module" (e2e/pi_launch_test.exs).
 # It brings its own fake model on the local-model provider, so it runs
-# without a harness leg or credential. It also runs Pi on a satellite over ssh.
+# without a harness leg or credential. It also runs Pi on a satellite over ssh,
+# and Pi's recovery check lifts a hold with every account out.
 paths = [
   "lib/tightbeam/harness/pi.ex",
+  "lib/tightbeam/harness/acp_recovery.ex",
   "lib/tightbeam/harness_process.ex",
   "lib/tightbeam/account_writer.ex",
   "priv/pi-launcher.cjs",
