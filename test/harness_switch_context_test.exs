@@ -588,6 +588,18 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     assert incident.harness == "codex"
     assert [%{id: ^observation_id, session_key: nil, assignment_id: nil}] = incident.observations
 
+    assert {:ok, %{"routesComplete" => true, "routes" => [route]}} =
+             Tightbeam.DB.transaction(db, fn txn ->
+               Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, incident_id)
+             end)
+
+    assert route == %{
+             "harness" => "codex",
+             "host" => host,
+             "sharedAccount" => "shared",
+             "model" => "gpt-6-luna"
+           }
+
     assert %{status: "recorded"} =
              HarnessHealth.observe_compactor_failure(db, %{
                context_id: "other-switch",

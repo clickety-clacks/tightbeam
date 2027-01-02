@@ -1721,6 +1721,7 @@ defmodule Tightbeam.HarnessHealth do
               evidence_kind: "authoritative-provider",
               observed_at: observed_at,
               cause: "compactor #{model}: account quota exhausted",
+              recovery_route: compactor_recovery_route(input),
               principal: "process:tightbeam"
             })
 
@@ -1760,6 +1761,28 @@ defmodule Tightbeam.HarnessHealth do
 
           Map.put(observation, :model_rate_limit, model_rate_limit)
         end
+    end
+  end
+
+  # The model is the actual selected compactor model, never diagnostic text.
+  # A named account remains bound to the login version used for the attempt.
+  defp compactor_recovery_route(input) do
+    route = %{
+      "harness" => input.harness,
+      "host" => input.host,
+      "model" => input.model,
+      "sharedAccount" => "shared"
+    }
+
+    if input[:account_id] do
+      Map.merge(route, %{
+        "accountId" => input.account_id,
+        "sharedAccount" => input[:account_slot],
+        "accountVersion" => input[:account_version],
+        "servingRevision" => input[:serving_revision]
+      })
+    else
+      route
     end
   end
 
@@ -1836,6 +1859,13 @@ defmodule Tightbeam.HarnessHealth do
             case witness do
               :legacy ->
                 {input, "shared"}
+
+              :bound_compaction ->
+                {%{
+                   input
+                   | cause:
+                       "exact bound compaction routes succeeded in recovery cycle #{cycle_id}"
+                 }, "shared"}
 
               {:account, account_id, slot, true} ->
                 :ok =
@@ -4286,6 +4316,12 @@ defmodule Tightbeam.HarnessHealth do
       correlationId: input.correlation_id,
       principal: input.principal
     }
+
+    base =
+      case Map.get(input, :recovery_route) do
+        %{} = route -> Map.put(base, :recoveryRoute, route)
+        _ -> base
+      end
 
     if input.failure_class == @other_failure_class do
       JSON.encode!(Map.put(base, :causeClass, "evidence"))

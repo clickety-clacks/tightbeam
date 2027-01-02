@@ -7,7 +7,18 @@ defmodule Tightbeam.HarnessConformanceTest do
   @external_resource @manifest_path
   @manifest @manifest_path |> File.read!() |> JSON.decode!()
   @contract @manifest["vector_contract"]
-  @harnesses Enum.uniq(Harness.all() ++ [Harness.Fixture, Harness.Antigravity])
+  @harnesses Enum.uniq(Harness.known() ++ [Harness.Fixture])
+
+  test "every registered adapter implements the required recovery operation" do
+    assert {:recovery_check, 4} in Harness.behaviour_info(:callbacks)
+    refute {:recovery_check, 4} in Harness.behaviour_info(:optional_callbacks)
+
+    for harness <- @harnesses do
+      Code.ensure_loaded!(harness)
+      assert function_exported?(harness, :recovery_check, 4), inspect(harness)
+      assert Harness.RecoveryProbe.supported_harness?(harness.wire_name())
+    end
+  end
 
   for harness <- @harnesses do
     test "#{inspect(harness)} satisfies every manifest conformance vector" do

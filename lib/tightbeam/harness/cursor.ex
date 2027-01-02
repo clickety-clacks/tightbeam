@@ -7,6 +7,10 @@ defmodule Tightbeam.Harness.Cursor do
   """
   @behaviour Tightbeam.Harness
 
+  @impl true
+  def recovery_check(target, home, model, timeout_ms),
+    do: Tightbeam.Harness.AcpRecovery.check(__MODULE__, target, home, model, timeout_ms)
+
   require Logger
 
   alias Tightbeam.Harness.{CursorRails, Support}
@@ -403,6 +407,17 @@ defmodule Tightbeam.Harness.Cursor do
   end
 
   @doc false
+  def prepare_recovery_workspace!(workspace) do
+    with {:ok, gid} <- workspace_gid(),
+         :ok <- :file.change_group(workspace, gid),
+         :ok <- File.chmod(workspace, 0o2770) do
+      :ok
+    else
+      reason -> raise "Cursor recovery workspace could not be prepared: #{inspect(reason)}"
+    end
+  end
+
+  @doc false
   def prepare_projection_runtime!(home) do
     # Cursor 2026.12.04 writes ACP session state beneath CURSOR_CONFIG_DIR.
     # The dedicated execution account reaches this operator-owned projection
@@ -587,7 +602,8 @@ defmodule Tightbeam.Harness.Cursor do
   def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
 
   @impl true
-  def credential_auth_dir(base_dir, _home), do: Tightbeam.Credentials.store_dir(base_dir, credential_provider())
+  def credential_auth_dir(base_dir, _home),
+    do: Tightbeam.Credentials.store_dir(base_dir, credential_provider())
 
   # Cursor's pinned loader merges defaults into this version-only seed,
   # validates the completed document, and replaces the file atomically. Seed
@@ -964,17 +980,10 @@ defmodule Tightbeam.Harness.Cursor do
       end)
     end
 
-    credential_vectors =
-      Enum.map(vectors["credential_ready?/harvest_credential"], fn vector ->
-        vector
-        |> Map.update!(:expected, &Map.put(&1, :harvested, nil))
-      end)
-
     vectors
     |> Map.put("prepare_launch", launch_vectors)
     |> Map.put("owned_home_entries", home_vectors.("owned_home_entries"))
     |> Map.put("reconcile_home", home_vectors.("reconcile_home"))
-    |> Map.put("credential_ready?/harvest_credential", credential_vectors)
   end
 
   defp api_key_path(base_dir),

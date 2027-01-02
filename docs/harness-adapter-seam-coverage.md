@@ -160,8 +160,71 @@ and signed in. A row in `priv/harness_registry.json` may say:
   goes to the owner. A host without its program shows no readiness row or warning.
 - `"spawn_probe_rails": true`: it runs rails whose check is `spawn-probe`.
 
-`recovery_check/4` is optional. A harness that has it runs its own check when a
-usage-limit hold is retried, instead of the shared Claude and Codex check.
+`recovery_check(target, home, model, timeout_ms)` is required for every registered
+adapter, including dormant entries. The common recovery dispatcher resolves the
+held login, validates account identity and version, then calls the adapter. The
+result is `{:succeeded, nil}` or `{:failed | :inconclusive | :uncheckable, reason}`.
+Only a fresh successful provider request can establish recovery. Cached usage is
+never positive recovery evidence. A negative, unavailable or inconclusive check
+retains the hold; the existing reset path remains available.
+
+Claude and Codex delegate to the existing CLI transport, retaining their capability
+inspection, authentication preflight and supported model fallback. OpenCode uses
+its launcher check. Antigravity uses its pinned headless CLI check with held-model readback and a private copied login home. Pi and Cursor
+use ordinary placement, credential preflight, home projection and ACP model
+selection in a separate recovery conversation and workspace; permission callbacks
+are refused. Cursor's local-only execution identity applies to checks as to turns.
+The conditional fixture adapter exercises the same ACP transport with synthetic
+input; fixture replies are not evidence about a real provider.
+
+A capability-specific exception must be explicit, give its concrete reason and
+actual return-to-service path, and exercise that path in conformance. The existing
+Claude Keychain-only case cannot authenticate the scratch CLI probe: it returns
+uncheckable and a queued ordinary turn trials the login at its recorded reset.
+Antigravity retains its reviewed automatic reset fallback alongside positive early probing; `RecoveryProbe.reset_lifts?/1` carries that policy. No other adapter-wide schedule-only exception is declared here. Being dormant, optional,
+or lacking a quota usage API does not imply that an adapter cannot enter a hold.
+
+### Recoverable quota-hold producers
+
+The following is source evidence, not new real-provider evidence. All six
+registered harnesses use the shared turn failure assessment and observation path;
+adapter-specific evidence can refine its classification and scope.
+
+| Producer | Model and route evidence | Recovery behavior |
+| --- | --- | --- |
+| Ordinary failed turns (`observe_turn_failure_in_txn/6`) | Exact `harness-turn:<seq>:<class>` correlation joins the persisted turn model; account outage tracking retains the failed turn's account. | Existing account-selection recovery and shared-route recovery remain in use. |
+| Terminal turn observations (`observe_terminal_in_txn/5`) | Same exact turn correlation and persisted model. | Same snapshot and recovery scheduler. |
+| Codex/Claude switch compaction (`observe_compactor_failure/2`) | The selected compactor model and resolved account slot/version and serving revision are carried as structured `recoveryRoute` in the observation's lifecycle event, before the hold reaction. | Snapshot consumes that exact route. A named account is probed only at its captured identity/version; its serving revision is refreshed at cycle construction after validating the same account, host, harness, slot, version and signed-in state. Mixed ordinary routes retain ordinary account-selection expansion. It is never replaced with the current serving account. |
+| Provider sign-in invalidation and confirmed unusable logins | These explicitly produce `auth-dead`, not quota holds. | Existing authentication restoration behavior; they do not enter the quota recovery scheduler. |
+| Model-specific compactor limits | `ModelRateLimit.record_compactor_attempt/2` retains model and account evidence. | These steer the affected model; they do not create a harness-wide quota hold. |
+
+A shared-only hold attributable entirely to bound compaction observations can
+resolve after every exact bound route succeeds at the current login and serving
+versions. This does not select a new serving account or release an aggregate
+account-route park. Ordinary and mixed holds retain their existing witness rules.
+
+Successful managed shared-login re-onboarding uses the existing sign-in renewal
+notification after the login commit. A credential-change or verified
+credential-renewal notification validates that
+the same account ID, slot, harness and host remain eligible and signed in. If its
+version changed, a renewed structured recovery route records the current version.
+The model remains unchanged. This version refresh is not proof of recovery: a
+fresh successful probe is still required, and old-version results cannot resolve
+the hold. A
+version change without that notification remains uncheckable until the supported
+credential-change/renewal path runs. Disabled, removed or moved accounts are not
+substituted with another login.
+
+Historical compactor incidents without structured route evidence remain
+uncheckable unless another exact constituent route exists; the model is never
+reconstructed from their human-readable cause. Normal scheduled-reset behavior
+is unchanged. No live impact is claimed from this source audit.
+
+HB-07 iterates `Harness.known()` plus the fixture, rather than enabled entries
+alone. Consequently dormant Cursor runs the full existing manifest vector suite
+in addition to the required callback assertion. This is source/fixture coverage;
+actual provider recovery and dedicated execution-identity behavior still require
+the separately recorded boundary and lifecycle evidence.
 
 ## Findings
 

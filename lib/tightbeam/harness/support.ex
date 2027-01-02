@@ -955,6 +955,25 @@ defmodule Tightbeam.Harness.Support do
     end
   end
 
+  defp observe_adapter(module, %{provisioning: :shim} = profile, locality, presence) do
+    launcher = Path.join("/vector", profile.pinned_cli_path)
+
+    result =
+      Tightbeam.Harness.ensure_adapter(module, %{
+        base_dir: "/vector",
+        host_name: "vector",
+        host_config: %{
+          base_dir: "/vector",
+          ssh: if(locality == :local, do: nil, else: "vector@remote")
+        },
+        find_executable: fn _ -> if presence == :present, do: launcher end,
+        realpath: fn path -> {:ok, path} end,
+        sha256: &cursor_vector_sha256/1
+      })
+
+    %{result: result, install_contribution: ""}
+  end
+
   defp observe_adapter(module, %{path_adapter: _}, locality, presence) do
     Tightbeam.Harness.ensure_adapter(module, %{
       base_dir: "/vector",
@@ -1068,6 +1087,24 @@ defmodule Tightbeam.Harness.Support do
     end)
   end
 
+  defp expected_adapter(_module, %{provisioning: :shim}, _locality, presence) do
+    result =
+      case presence do
+        :present ->
+          {:ok, "Cursor execution launcher present"}
+
+        :absent ->
+          {:error,
+           %{
+             code: "cursor_cli_integrity_mismatch",
+             message: "Cursor CLI integrity check failed",
+             reason: :not_found
+           }}
+      end
+
+    %{result: result, install_contribution: ""}
+  end
+
   defp expected_adapter(_module, %{native_disabled: true} = profile, _locality, _presence) do
     %{
       result: disabled_native_refusal(),
@@ -1165,6 +1202,16 @@ defmodule Tightbeam.Harness.Support do
         File.write!(path, bytes)
       end)
 
+      # Banking can seed projected preferences as well as the credential.
+      # Exercise the adapter's actual banking contribution before comparing
+      # reconciliation's write set with its declared owned entries.
+      auth_dir = module.credential_auth_dir(base, home)
+
+      if is_binary(auth_dir) and auth_dir != home do
+        File.mkdir_p!(auth_dir)
+        Tightbeam.Harness.credential_banked(module, auth_dir)
+      end
+
       before = leaf_snapshot(home)
 
       target = %{
@@ -1242,7 +1289,8 @@ defmodule Tightbeam.Harness.Support do
       File.mkdir_p!(home)
 
       if case_name in ["present", "rotated"] do
-        path = Path.join(home, profile.credential_file)
+        auth_dir = module.credential_auth_dir(base, home) || home
+        path = Path.join(auth_dir, profile.credential_file)
         File.mkdir_p!(Path.dirname(path))
         File.write!(path, "credential-bytes")
       end

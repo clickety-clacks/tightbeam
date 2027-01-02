@@ -1,6 +1,11 @@
 defmodule Tightbeam.Harness.Codex do
   @moduledoc false
   @behaviour Tightbeam.Harness
+
+  @impl true
+  def recovery_check(target, _home, _model, timeout_ms),
+    do: Tightbeam.Harness.RecoveryProbe.run_cli_check(target, timeout_ms)
+
   require Logger
 
   alias Tightbeam.Harness.{AdapterPatch, Support}

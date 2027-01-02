@@ -973,10 +973,12 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     File.write!(script, working)
   end
 
-  # Pi has no recovery check, so a hold on it can lift only at a reset. The
-  # account that resets first here is not the one the waiting messages were on.
+  # Pi has a recovery check: a hold with every account out is lifted by Pi's own
+  # check (its recovery launch answering the scripted model), which runs on the
+  # scheduler's cycle and is asked for again at the earliest reset. The account
+  # that resets first here is not the one the waiting messages were on.
   @tag stands_in: "OpenCode Go's answer for a used-up plan, by the scripted model server"
-  test "with every pi account out, the hold lifts at the earliest reset", context do
+  test "with every pi account out, pi's recovery check lifts the hold", context do
     keys = Path.join([E2E.config().run_root, "tests", "pi-keys-out"])
     File.mkdir_p!(keys)
     File.chmod!(keys, 0o700)
@@ -1042,17 +1044,34 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
     wake.(pinned, "ADDED-OUT")
     assert await(fn -> limit.(added) != [] end, 120_000), "the added account did not run out"
-    [%{"resetAt" => reset_at}] = limit.(added)
+    assert [%{"resetAt" => reset_at}] = limit.(added)
+    assert reset_at > System.system_time(:millisecond), "the added account's reset is not ahead"
     wake.(one, "Say PI-LAUNCH-CHECK")
     assert await(held?, 100_000), "no hold with every account out"
     wake.(two, "Say PI-LAUNCH-CHECK")
-    File.write!(script, working)
+
+    # Room again, and the recovery check's requested answer.
+    recovered = %{
+      "id" => "pi-recovery-answered",
+      "when" => %{"text" => ~s(Reply with exactly {"ok":true}.)},
+      "reply" => %{"text" => ~s({"ok":true})}
+    }
+
+    rules = Map.update(JSON.decode!(working), "rules", [recovered], &[recovered | &1])
+    File.write!(script, JSON.encode!(rules))
 
     assert await(fn -> not held?.() end, 300_000),
-           "the hold did not lift at the earliest reset:\n" <>
+           "pi's recovery check did not lift the hold:\n" <>
              File.read!(sandbox.gateway.log_path)
 
-    assert System.system_time(:millisecond) >= reset_at
+    # The lift is Pi's own fresh answer, not the reset alone.
+    assert [_ | _] =
+             Substrate.query(
+               sandbox.base,
+               "SELECT outcome FROM harness_health_recovery_checks " <>
+                 "WHERE harness='pi' AND outcome='succeeded'"
+             ),
+           "the hold lifted without a successful pi recovery check"
 
     for session <- [one, two] do
       assert await(fn -> answers(sandbox.base, session) > before[session] end, 120_000),

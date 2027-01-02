@@ -597,7 +597,25 @@ defmodule Tightbeam.AccountSelectionTest do
                           now
                         )
 
-               record_probe!(txn, incident_id, "cycle", account, now)
+               bound =
+                 account
+                 |> Map.put("model", "compactor-bound-model")
+                 |> Map.delete("servingRevision")
+
+               bound_hold = Map.put(hold, "routes", [bound])
+               [bound] = RecoveryCheck.cycle_routes_in_txn(txn, bound_hold, "cycle")
+               assert bound["accountId"] == other
+               assert bound["accountVersion"] == account["accountVersion"]
+               assert bound["servingRevision"] == account["servingRevision"]
+               assert bound["model"] == "compactor-bound-model"
+
+               mixed = Map.put(hold, "routes", [legacy, bound])
+               mixed_routes = RecoveryCheck.cycle_routes_in_txn(txn, mixed, "cycle")
+               assert bound in mixed_routes
+               assert account in mixed_routes
+               assert length(mixed_routes) == 2
+
+               record_probe!(txn, incident_id, "cycle", bound, now)
                HarnessHealth.resolve_recovery_cycle_in_txn(txn, incident_id, "cycle", now)
              end)
 

@@ -498,12 +498,15 @@ defmodule Tightbeam.Harness do
   @optional_callbacks recovery_by_reset?: 1
 
   @doc """
-  Run this harness's own recovery check: one small request to `model` with the sign-in in
-  `home`. A harness without it uses the shared check, or has none.
+  Run one small recovery request to `model` with the sign-in in `home`.
+  Every registered adapter must implement this operation, including dormant adapters.
+  Only a fresh successful provider response establishes recovery; cached capacity
+  does not. Negative or inconclusive evidence must retain the hold.
+  `target.recovery_context` preserves the held route and gateway configuration for
+  adapters delegating to the shared CLI transport.
   """
   @callback recovery_check(map(), String.t(), String.t(), pos_integer()) ::
               {:succeeded, nil} | {:failed | :inconclusive | :uncheckable, String.t()}
-  @optional_callbacks recovery_check: 4
 
   @callback records_tool_calls?() :: boolean()
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
