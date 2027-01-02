@@ -339,6 +339,32 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
+  @doc false
+  # One headless `agy -p` request to `model` from `home`, through the pinned
+  # runtime helper, bounded by `timeout_ms`.
+  def recovery_prompt(target, home, model, prompt, timeout_ms) do
+    config = %{target_configuration(target) | home: home}
+
+    request =
+      config
+      |> target_request()
+      |> Map.merge(%{
+        environment:
+          Map.new(launch_environment(config.home, config.cli_bin, launch_env_opts(config))),
+        model: model,
+        prompt: prompt,
+        timeout_s: max(div(timeout_ms - 5_000, 1_000), 1)
+      })
+
+    Target.run(
+      config.destination,
+      "recovery_prompt",
+      request,
+      Map.get(target, :sh, &Support.system_cmd_out/1),
+      timeout_ms
+    )
+  end
+
   defp usage_error_code("target helper exited with status 255"), do: "HOST_UNREACHABLE"
   defp usage_error_code("target helper timed out" <> _), do: "UPSTREAM_TIMEOUT"
   defp usage_error_code("could not stat binary" <> _), do: "CLI_MISSING"

@@ -288,6 +288,37 @@ def read_usage(request):
     }
 
 
+def recovery_prompt(request):
+    # One headless request (`agy -p`) to the held model from a private home, in
+    # a throwaway workspace. The process group is killed at the deadline.
+    home = Path(request["home"])
+    workspace = Path(tempfile.mkdtemp(prefix="catalog-recovery-", dir=home))
+    try:
+        process = subprocess.Popen(
+            [request["binary"], "-p", request["prompt"], "--model", request["model"],
+             "--output-format", "text", "--disable-telemetry"],
+            env=resolve_environment(request["environment"]),
+            cwd=workspace,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            output, error = process.communicate(timeout=request["timeout_s"])
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, 9)
+            process.communicate()
+            return {"timeout": True}
+        return {
+            "exit": process.returncode,
+            "output": output.decode("utf-8", "replace"),
+            "error": error.decode("utf-8", "replace"),
+        }
+    finally:
+        subprocess.run(["rm", "-rf", "--", str(workspace)], check=False)
+
+
 def main(action, request):
     if action == "provision":
         provision(request)
@@ -325,6 +356,8 @@ def main(action, request):
             return {}
         if action == "usage":
             return read_usage(request)
+        if action == "recovery_prompt":
+            return recovery_prompt(request)
         if action == "launch":
             verified_settings(config, request["settings"])
             os.execve(request["binary"],
