@@ -31,4 +31,15 @@ missing =
 
 if missing != [], do: raise("harnesses without a recovery check: #{inspect(missing)}")
 
+# Cursor is registered and supported (it runs the shared conformance suite and
+# the recovery dispatcher accepts it) but stays dormant at runtime unless an
+# operator enables it: a new route cannot resolve it.
+cursor = Harness.known_module("cursor")
+
+unless cursor == Tightbeam.Harness.Cursor and RecoveryProbe.supported_harness?("cursor"),
+  do: raise("Cursor is not a registered, supported harness in the package")
+
+if Harness.enabled_module("cursor") != nil or cursor in Harness.all(),
+  do: raise("Cursor is enabled at runtime in the package's default configuration")
+
 IO.puts("recovery-contract: verified #{Enum.join(Enum.sort(names), ",")}")
