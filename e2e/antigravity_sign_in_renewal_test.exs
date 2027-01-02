@@ -454,12 +454,13 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   # not a live canary. The agent holds a Gemini model the pinned agy lists in
   # this sandbox but does not make current in a new conversation, so every check
   # must select it and have agy read it back before its request; the recorded
-  # ACP traffic shows that it did. That model need not be the Neon model of the
-  # incident; the exact Neon route is covered from source in
-  # test/antigravity_quota_fence_e2e_test.exs. The operator's retry first meets
-  # a provider still out and then an unclear answer: the hold and its reset
-  # stay. Then the provider answers the check, the hold lifts, the message that
-  # waited is answered and a new one runs.
+  # ACP traffic shows that it did. Each check runs from a private home of its
+  # own, removed afterwards, and leaves the login's conversation store as it
+  # was. The held model need not be the Neon model of the incident; the exact
+  # Neon route is covered from source in test/antigravity_quota_fence_e2e_test.exs.
+  # The operator's retry first meets a provider still out and then an unclear
+  # answer: the hold and its reset stay. Then the provider answers the check,
+  # the hold lifts, the message that waited is answered and a new one runs.
   @tag stands_in:
          "Gemini's API, by the scripted model server; a turn here needs no Google sign-in. " <>
            "agy is the real pinned release, run through a wrapper that records its ACP traffic"
@@ -558,6 +559,8 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
                File.read!(ctx.gateway.log_path)
 
       assert_selected_and_asked!(agy, launched, current, model, login)
+      # The check's conversation stayed in its private home.
+      assert conversation_store(login) == store_before
 
       assert [%{"routeJson" => route} | _] = checks(ctx, hold, outcome)
 
@@ -603,13 +606,6 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert System.system_time(:millisecond) < reset_at
     assert [_ | _] = checks(ctx, hold, "succeeded")
     assert_selected_and_asked!(agy, launched, current, model, login)
-
-    # What the checks left in the login's conversation store (review of
-    # wi_4286991d, finding 3): reported for the owner, not judged here.
-    IO.puts(
-      "antigravity recovery checks: conversation store #{inspect(store_before)} -> " <>
-        inspect(conversation_store(login))
-    )
 
     assert usage_holds(ctx, machine) == []
     refute Enum.any?(reset_wake_states(ctx, session), &(&1 == "fired"))
@@ -678,16 +674,24 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     end)
   end
 
-  # Every check launched since `before` ran on the held login and, in a new
-  # conversation whose current model was `current`, selected `model` and had
-  # agy read it back before it sent its request.
+  # Every check launched since `before` ran from a private home of its own, not
+  # the held login's, which is gone afterwards, and, in a new conversation whose
+  # current model was `current`, selected `model` and had agy read it back
+  # before it sent its request.
   defp assert_selected_and_asked!(agy, before, current, model, login) do
     new = Map.drop(check_launches(agy), Map.keys(before))
     assert map_size(new) > 0, "no agy launch sent the check request"
 
     for {pid, messages} <- new do
-      assert Antigravity.launch_home(agy, pid) == login,
-             "the check did not run on the held login: #{inspect(File.read(agy <> ".launches"))}"
+      home = Antigravity.launch_home(agy, pid)
+      launched = inspect(File.read(agy <> ".launches"))
+      assert is_binary(home) and home != login, "the check ran on the login: #{launched}"
+
+      assert ["antigravity", "home", _digest, "sandboxes" | _] = Enum.reverse(Path.split(home)),
+             "the check did not run from a private home: #{launched}"
+
+      refute File.exists?(home |> Path.dirname() |> Path.dirname()),
+             "the check's private home was left behind"
 
       sent = for %{direction: "in", message: message} <- messages, do: message
       answers = for %{direction: "out", message: message} <- messages, do: message
@@ -720,7 +724,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     end
   end
 
-  # The entries of the two folders agy keeps conversations in.
+  # How many entries the two folders agy keeps conversations in hold.
   defp conversation_store(home) do
     for folder <- ["conversations", "brain"], into: %{} do
       case File.ls(Path.join([home, ".gemini", "antigravity-cli", folder])) do

@@ -325,12 +325,20 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
   # initialize, session/new, session/set_config_option (reading the selected
   # model back), session/prompt and session/close shapes of
   # test/antigravity_recovery_check_test.exs. It records every request with the
-  # HOME it was started in, and answers the check from the shared provider
-  # state: `exhausted` gives the quota notice, `unclear` gives a reply that is
-  # not the requested answer, and `recovered` gives exactly {"ok":true}.
+  # HOME it was started in and the sign-in token it found there, and answers the
+  # check from the shared provider state: `exhausted` gives the quota notice,
+  # `unclear` gives a reply that is not the requested answer, and `recovered`
+  # gives exactly {"ok":true}.
   @recovery_acp ~S"""
   const fs = require("node:fs");
   const [capturePath, statePath, heldModel] = process.argv.slice(2);
+  const tokenPath = require("node:path").join(
+    process.env.HOME,
+    ".gemini",
+    "antigravity-cli",
+    "antigravity-oauth-token"
+  );
+  const token = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, "utf8") : null;
   const rl = require("node:readline").createInterface({ input: process.stdin });
   const quotaNotice =
     "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s.\n";
@@ -342,6 +350,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
         method: msg.method,
         params: msg.params,
         home: process.env.HOME,
+        token,
         args: process.argv.slice(5)
       }) + "\n"
     );
@@ -930,27 +939,34 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [queued_seq])
   end
 
-  # The `count`th check really reached the provider: the pinned CLI started in
-  # the held login's home, opened a conversation in a throwaway workspace,
-  # selected the held model, sent the check's request and closed the
-  # conversation. The workspace is gone afterwards.
+  # The `count`th check really reached the provider: the pinned CLI started in a
+  # private home of its own holding the held login's sign-in, not in the login's
+  # profile, opened a conversation in a throwaway workspace there, selected the
+  # held model, sent the check's request and closed the conversation. The
+  # private home is gone afterwards, and every check had a fresh one.
   defp assert_checked_provider(recovery, count) do
     requests = recovery_requests(recovery.capture)
-    assert Enum.all?(requests, &(&1["home"] == recovery.native))
     assert Enum.all?(requests, &(&1["args"] == ["--disable-telemetry"]))
+    assert Enum.all?(requests, &(&1["token"] == recovery.token))
 
     launched = launches(requests)
     assert length(launched) == count
+    homes = Enum.map(launched, fn [%{"home" => home} | _] -> home end)
+    assert length(Enum.uniq(homes)) == count
     check = List.last(launched)
+    home = List.last(homes)
+    assert Enum.all?(check, &(&1["home"] == home))
+    assert ["antigravity", "home", _digest, "sandboxes" | _] = Enum.reverse(Path.split(home))
+    refute home == recovery.native
+    refute File.exists?(home |> Path.dirname() |> Path.dirname())
     steps = ~w(session/new session/set_config_option session/prompt session/close)
     assert check |> Enum.map(& &1["method"]) |> Enum.filter(&(&1 in steps)) == steps
 
     assert [%{"params" => %{"cwd" => workspace}}] =
              Enum.filter(check, &(&1["method"] == "session/new"))
 
-    assert Path.dirname(workspace) == recovery.native
+    assert Path.dirname(workspace) == home
     assert Path.basename(workspace) =~ ~r/\Acatalog-recovery-/
-    refute File.exists?(workspace)
 
     assert [%{"params" => %{"configId" => "model", "value" => @model}}] =
              Enum.filter(check, &(&1["method"] == "session/set_config_option"))
@@ -973,12 +989,16 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
   end
 
   # Pins a stand-in `agy` for the recovery check, as the verified release the
-  # gateway accepts, in a private native profile.
+  # gateway accepts, with a private native profile signed in with a placeholder.
   defp configure_recovery_agy!(base) do
     native = Path.join(base, "antigravity-native")
     profile = Path.join([native, ".gemini", "antigravity-cli"])
     File.mkdir_p!(profile)
     for dir <- [native, Path.join(native, ".gemini"), profile], do: File.chmod!(dir, 0o700)
+    token = ~s({"access_token":"placeholder-#{System.unique_integer([:positive])}"})
+    token_path = Path.join(profile, "antigravity-oauth-token")
+    File.write!(token_path, token)
+    File.chmod!(token_path, 0o600)
 
     script = Path.join(base, "recovery_acp.js")
     capture = Path.join(base, "recovery_requests.jsonl")
@@ -1009,7 +1029,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
       digest => %{"platform" => Atom.to_string(platform), "version" => "stand-in", "args" => []}
     })
 
-    %{native: native, capture: capture}
+    %{native: native, capture: capture, token: token}
   end
 
   defp recovery_requests(path) do
