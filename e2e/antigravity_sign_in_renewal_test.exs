@@ -446,6 +446,176 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     end
   end
 
+  # Incident regression (wi_4286991d): an Antigravity usage hold ends when a
+  # recovery check reaches the provider and finds room, before the reset the
+  # provider gave, as a Codex or Claude hold does. The packaged gateway runs the
+  # real pinned agy for both the turns and the check; only Gemini's API is stood
+  # in for, by the scripted model server, so this is synthetic verification and
+  # not a live canary. The check runs on the Gemini model the pinned agy lists in
+  # this sandbox, which need not be the Neon model of the incident; the exact
+  # Neon route is covered from source in test/antigravity_quota_fence_e2e_test.exs.
+  # The operator's retry first meets a provider still out and then an unclear
+  # answer: the hold and its reset stay. Then the provider answers the check,
+  # the hold lifts, the message that waited is answered and a new one runs.
+  @tag stands_in:
+         "Gemini's API, by the scripted model server; a turn here needs no Google sign-in"
+  test "an Antigravity usage hold lifts before its reset once a recovery check finds the provider has room",
+       context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    machine = E2E.machine()
+
+    agy = Antigravity.install!()
+    native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
+    profile = Path.join([native, ".gemini", "antigravity-cli"])
+
+    for dir <- [native, Path.join(native, ".gemini"), profile] do
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o700)
+    end
+
+    token = Path.join(profile, "antigravity-oauth-token")
+    File.write!(token, @placeholder)
+    File.chmod!(token, 0o600)
+
+    quota =
+      "⚠ Individual quota reached. Please upgrade your subscription to increase your " <>
+        "limits. Resets in 45m0s."
+
+    Scripted.script!(ctx.sandbox.scripted, %{"rules" => [], "default" => %{"text" => quota}})
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn -> :ok end, [
+        {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
+        {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
+        {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+      ])
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    spawn = ["spawn", "--display", "Antigravity recovery", "--name", "e2e:antigravity-recovery"]
+    model = Antigravity.model(&cli!(ctx, &1))
+    agy_args = ["--harness", "antigravity", "--model", model, "--key", "agy-recovery"]
+    spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
+    session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+    # The provider's reset is 45 minutes after the limit is met, which is after
+    # this message is sent, so the reset Tightbeam records is no earlier.
+    reset_floor = System.system_time(:millisecond) + 45 * 60_000
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer HELD-BY-LIMIT"])
+
+    assert await(fn -> held?(ctx, machine) end),
+           "the usage limit did not hold Antigravity: #{inspect(turns(ctx, session))}\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    assert [%{"dueAt" => reset_at}] = reset_wakes(ctx, session)
+    assert reset_at >= reset_floor, "the recorded reset is earlier than the provider's"
+    assert [%{"id" => hold}] = usage_holds(ctx, machine)
+
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer QUEUED-DURING-HOLD"])
+    assert await(fn -> match?([_], asked(ctx, session, "QUEUED-DURING-HOLD")) end)
+    assert [queued] = asked(ctx, session, "QUEUED-DURING-HOLD")
+    assert turn_status(ctx, session, "QUEUED-DURING-HOLD") == ["queued"]
+
+    # The provider is still out, then answers unclearly: each retry's check
+    # reaches it through agy, and the hold and its reset stay as they were.
+    unclear = "I cannot do that right now."
+
+    for {answer, outcome} <- [{quota, "failed"}, {unclear, "inconclusive"}] do
+      Scripted.script!(ctx.sandbox.scripted, %{"rules" => [], "default" => %{"text" => answer}})
+      checked = length(checks(ctx, hold, outcome))
+      cli!(ctx, ["harness-health-retry", hold])
+
+      assert await(fn -> length(checks(ctx, hold, outcome)) > checked end),
+             "the retry did not record a #{outcome} check: #{inspect(checks(ctx, hold))}\n" <>
+               File.read!(ctx.gateway.log_path)
+
+      assert [%{"routeJson" => route} | _] = checks(ctx, hold, outcome)
+
+      assert %{"harness" => "antigravity", "host" => ^machine, "model" => ^model} =
+               JSON.decode!(route)
+
+      assert held?(ctx, machine), "a #{outcome} check lifted the hold"
+      assert [%{"id" => ^hold}] = usage_holds(ctx, machine)
+      assert [%{"dueAt" => ^reset_at}] = reset_wakes(ctx, session)
+      assert turn_status(ctx, session, "QUEUED-DURING-HOLD") == ["queued"]
+      assert replies(ctx, session, queued) == []
+    end
+
+    # The provider has room again: the check gets exactly {"ok":true}.
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "rules" => [
+        %{
+          "id" => "recovery-check",
+          "when" => %{"text" => "Reply with exactly"},
+          "reply" => %{"text" => ~s({"ok":true})}
+        },
+        %{
+          "id" => "queued",
+          "when" => %{"text" => "QUEUED-DURING-HOLD"},
+          "reply" => %{"text" => "ANSWERED-QUEUED"}
+        },
+        %{
+          "id" => "new",
+          "when" => %{"text" => "NEW-AFTER-RECOVERY"},
+          "reply" => %{"text" => "ANSWERED-NEW"}
+        }
+      ],
+      "default" => %{"text" => "ANSWERED-AFTER-RECOVERY"}
+    })
+
+    cli!(ctx, ["harness-health-retry", hold])
+
+    assert await(fn -> not held?(ctx, machine) end),
+           "a check that found room did not lift the hold: #{inspect(checks(ctx, hold))}\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    assert System.system_time(:millisecond) < reset_at
+    assert [_ | _] = checks(ctx, hold, "succeeded")
+    assert usage_holds(ctx, machine) == []
+    refute Enum.any?(reset_wake_states(ctx, session), &(&1 == "fired"))
+
+    assert await(fn -> replies(ctx, session, queued) != [] end),
+           "the message queued during the hold was not answered: " <>
+             "#{inspect(turns(ctx, session))}\n" <> File.read!(ctx.gateway.log_path)
+
+    assert [reply | _] = replies(ctx, session, queued)
+    assert to_string(reply["content"]) =~ "ANSWERED-QUEUED"
+
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer NEW-AFTER-RECOVERY"])
+
+    assert await(fn -> answered(ctx, session, "ANSWERED-NEW") != [] end),
+           "a new message after recovery was not answered: #{inspect(turns(ctx, session))}\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    refute held?(ctx, machine)
+    assert_rows(ctx, rows)
+  end
+
+  defp usage_holds(ctx, machine) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT id FROM harness_health_incidents WHERE harness='antigravity' " <>
+        "AND host='#{machine}' AND failureClass='rate-limit-dead' AND state='open'"
+    )
+  end
+
+  defp checks(ctx, hold, outcome \\ nil) do
+    ctx.base_dir
+    |> Substrate.query(
+      "SELECT outcome, routeJson, errorExcerpt FROM harness_health_recovery_checks " <>
+        "WHERE holdId='#{hold}' ORDER BY finishedAt DESC"
+    )
+    |> Enum.filter(&(is_nil(outcome) or &1["outcome"] == outcome))
+  end
+
+  defp reset_wake_states(ctx, session) do
+    ctx.base_dir
+    |> Substrate.query(
+      "SELECT state FROM wakes WHERE consumer='rate_limit_reset' AND sessionKey='#{session}'"
+    )
+    |> Enum.map(& &1["state"])
+  end
+
   defp messages(ctx, session), do: Substrate.messages(ctx.base_dir, session)
 
   # The agent's messages that ask `marker`.

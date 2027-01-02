@@ -65,6 +65,11 @@ defmodule Tightbeam.GatewayTurnFixture do
       {:reply, :ok, state}
     end
 
+    # A recovery cycle that releases a hold closes the coordinator's in-memory
+    # adapter circuit. The stub keeps no circuit, so there is nothing to close.
+    def handle_call({:release_recovered_circuit, _key}, _from, state),
+      do: {:reply, :ok, state}
+
     def handle_call(:harness_processes, _from, {_adapter, parent} = state) do
       if is_pid(parent), do: send(parent, :harness_processes)
       {:reply, [%{launch_id: "launch-1", state: "kill_failed"}], state}
