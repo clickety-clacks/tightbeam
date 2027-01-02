@@ -5713,7 +5713,7 @@ defmodule Tightbeam.Wire.Router do
     "sentinel-enable" => ~w(name)a,
     "sentinel-list" => ~w()a,
     "sentinel-events" => ~w()a,
-    "sentinel-demand" => ~w(kind_prefixes)a,
+    "sentinel-demand" => ~w(kind_prefixes launch)a,
     "sentinel-post" => ~w(detail event key launch)a,
     "sentinel-subscribe" => ~w(event where mode fallback_ms)a,
     "sentinel-subscriptions" => ~w()a,

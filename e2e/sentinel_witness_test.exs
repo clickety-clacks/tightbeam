@@ -29,16 +29,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
   # closed, and each watcher's new launch reports a fresh sample of what it
   # watches, the current one even though nothing changed.
   #
-  # Deferred to the slice that lets a work-item plan declare a `review.pull`
-  # expectation through `work-item-plan` (today refused: "expects requires
-  # review.verdict, artifact.digest or decision.choice entries"): a step
-  # expecting head A of pull 7 reads the new typed observation's result in its
-  # step.witness; a launch close or replacement changes that reading in the
-  # same commit; a retried or reread post and a close that ends nothing leave
-  # the plan's version alone; and a demand entry the plan marks
-  # `resample: true` makes github-watch and build-watch post an unchanged
-  # sample again on each poll. No gateway path sets `resample` yet, so the
-  # journey does not fabricate one.
+  # Moving-head review and resampling are covered in work_item_trace_test.exs.
   use Tightbeam.E2E.Case, area: "sentinel-evidence", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.{SimClient, Substrate}
@@ -607,40 +598,7 @@ defmodule Tightbeam.E2E.SentinelWitnessTest do
   # Answers `gh api <path>` from github.json, a map of path to response. A
   # response written as {"__reads__": [...]} gives the nth read the nth answer,
   # then the last. Each read is logged; a path with no answer fails as gh does.
-  defp gh_stand_in(dir) do
-    """
-    #!/usr/bin/env python3
-    import json, os, sys
-    root = #{JSON.encode!(dir)}
-    args = sys.argv[1:]
-    if len(args) < 2 or args[0] != "api":
-        sys.stderr.write("unsupported gh call: " + " ".join(args) + "\\n")
-        sys.exit(2)
-    path = args[1].split("?")[0]
-    with open(os.path.join(root, "github.json")) as handle:
-        answers = json.load(handle)
-    counts_path = os.path.join(root, "github-reads.json")
-    try:
-        with open(counts_path) as handle:
-            counts = json.load(handle)
-    except (OSError, ValueError):
-        counts = {}
-    n = counts.get(path, 0)
-    counts[path] = n + 1
-    with open(counts_path + ".tmp", "w") as handle:
-        json.dump(counts, handle)
-    os.replace(counts_path + ".tmp", counts_path)
-    with open(os.path.join(root, "github.log"), "a") as log:
-        log.write(path + "\\n")
-    if path not in answers:
-        sys.stderr.write("gh: Not Found (HTTP 404)\\n")
-        sys.exit(1)
-    answer = answers[path]
-    if isinstance(answer, dict) and list(answer) == ["__reads__"]:
-        answer = answer["__reads__"][min(n, len(answer["__reads__"]) - 1)]
-    print(json.dumps(answer))
-    """
-  end
+  defp gh_stand_in(dir), do: Tightbeam.E2E.GithubSimulator.script(dir)
 
   # build-watch's `tightbeam`: runs the packaged CLI, logging each call first.
   # With the marker present, a route post's reply is dropped after the gateway

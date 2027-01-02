@@ -467,6 +467,18 @@ tightbeam attest example-review --kind verdict --verdict reviewed-clean \
 
 You can also request `verified` for a review.
 
+For a review that follows a pull request, use an installed sentinel event
+of type `github.pull.head/v1` from `tightbeam sentinel events`. For example,
+this entry follows pull request 7.
+
+```json
+{"id":"review","v":1,"kind":"review.pull","mode":"current","subject":{"producerAssignment":"example-build","target":{"event":"example/watcher/head","repo":"github.com/example/widget","pull":7}},"want":{"verdict":"reviewed-clean"}}
+```
+
+The linked reviewer uses the command above with one `--commit-refs` entry
+for the identical repository string and full head commit they reviewed.
+A fresh reading selects the head. A change can make the review stale.
+
 For a file, include an entry like this in `expects`. Substitute the artifact
 ID, its `--produced-by-assignment` value and the expected SHA-256.
 

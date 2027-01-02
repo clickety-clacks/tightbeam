@@ -360,12 +360,18 @@ paths = [
 # A work item's history through the packaged CLI, including the decision
 # requests filed on it and their concise asks, with the short ids, session key
 # forms, attest --assignment and artifact-get agents commonly type, and a plan
-# step's fixed review and file digest with scoped history, a hand-confirmed
+# step's fixed and moving-pull review and file digest with scoped history, a hand-confirmed
 # approval withdrawn by another reviewer of the same build, `run --witness`
 # command receipts with their working-tree observations, and a named person's
 # exact choice on a published operator question carried by a fixture people
 # relay (e2e/work_item_trace_test.exs).
 paths = [
+  "lib/tightbeam/sentinel_evidence.ex",
+  "lib/tightbeam/sentinel_launches.ex",
+  "lib/tightbeam/sentinel_subscriptions.ex",
+  "lib/tightbeam/sentinel_supervisor.ex",
+  "priv/kungfu/uncle-enzo/sentinels/github-watch",
+  "e2e/support/github_simulator.ex",
   "lib/tightbeam/job_trace.ex",
   "lib/tightbeam/escalation.ex",
   "lib/tightbeam/artifacts.ex",
@@ -417,6 +423,7 @@ paths = [
 # watchers' typed readings, including across a gateway restart
 # (e2e/sentinel_witness_test.exs).
 paths = [
+  "e2e/support/github_simulator.ex",
   "lib/tightbeam/sentinel_evidence.ex",
   "lib/tightbeam/sentinel_launches.ex",
   "lib/tightbeam/condition_facts.ex",

@@ -264,8 +264,6 @@ defmodule Tightbeam.WorkItemTraceRestTest do
              """)
   end
 
-  # Install the gateway's private representation directly until the source
-  # writers are connected. No new public declaration is accepted yet.
   defp seed_item(ctx) do
     item = insert_work_item!(ctx.db, "widget", "owner", 100)
 
@@ -279,6 +277,7 @@ defmodule Tightbeam.WorkItemTraceRestTest do
     item
   end
 
+  # Adapter and command declarations remain internal until their writers are connected.
   defp seed_sources(ctx, item, entries) do
     witness =
       Tightbeam.WorkItemPlans.Witness.reconcile(nil, entries, fn _ ->
@@ -316,13 +315,15 @@ defmodule Tightbeam.WorkItemTraceRestTest do
   end
 
   test "one head refresh changes both bindings once and coverage loss withdraws the seal", ctx do
-    alias Tightbeam.{SentinelEvidence, SentinelLaunches, WorkItemSummary}
+    alias Tightbeam.{SentinelEvidence, SentinelLaunches}
 
-    repo = "github.com/example/widget"
+    handlers = pull_handlers(ctx)
+    repo = "github.com/Example/Widget"
     a = String.duplicate("a", 40)
     b = String.duplicate("b", 40)
     event = "example/watcher/head"
     pull = %{"repo" => repo, "pull" => 7}
+    scope = SentinelEvidence.selection(pull)
     target = Map.put(pull, "event", event)
 
     entry = %{
@@ -334,8 +335,8 @@ defmodule Tightbeam.WorkItemTraceRestTest do
       "want" => %{"verdict" => "reviewed-clean"}
     }
 
-    assert :error = Tightbeam.WorkItemPlans.Witness.normalize([entry])
-    read = seed_sources(ctx, seed_item(ctx), [entry, %{entry | "id" => "second"}])
+    assert {:ok, [^entry]} = Tightbeam.WorkItemPlans.Witness.normalize([entry])
+    item = seed_item(ctx)
     reviewer = ctx.other_session.session_key
 
     insert_assignment!(ctx.db, "review",
@@ -347,7 +348,7 @@ defmodule Tightbeam.WorkItemTraceRestTest do
 
     observe_review_edges(ctx, ctx.owner_session.session_key)
 
-    verdict = fn kind, oid ->
+    verdict = fn kind, repository, oid ->
       assert %{attest: _} =
                Tightbeam.Assignments.__handle__(ctx.db, "attest", %{
                  verb: "attest",
@@ -358,73 +359,178 @@ defmodule Tightbeam.WorkItemTraceRestTest do
                    assignment_id: "review",
                    kind: "verdict",
                    verdict_kind: kind,
-                   commit_refs: [%{"repo" => repo, "commit" => oid}]
+                   commit_refs: [%{"repo" => repository, "commit" => oid}]
                  }
                })
     end
 
-    {launch, _} =
-      SentinelLaunches.open(ctx.db, %{
-        host: "example",
+    host = Tightbeam.Placement.local_host_name()
+    coverage = &Tightbeam.SentinelSupervisor.coverage_changed_in_txn/2
+
+    launch_watcher = fn started_at ->
+      attrs = %{
+        host: host,
         sentinel: "example/watcher",
         revision: nil,
         command_sha256: String.duplicate("0", 64),
-        started_at: 1
-      })
+        started_at: started_at
+      }
 
-    sample = fn seq, oid ->
+      SentinelLaunches.open(ctx.db, attrs, coverage)
+    end
+
+    post = fn credential, seq, oid ->
+      result =
+        if oid,
+          do: %{"head" => oid, "state" => "open", "base" => "refs/heads/main"},
+          else: %{"state" => "unavailable", "reason" => "read failed"}
+
       observation = %{
+        "v" => 1,
         "type" => "github.pull.head/v1",
-        "event" => event,
         "subject" => pull,
         "order" => %{"basis" => "serialized", "value" => seq},
         "occurrence" => "sample-#{seq}",
         "observedAt" => seq,
-        "result" => %{"head" => oid, "state" => "open", "base" => "refs/heads/main"}
+        "providerAt" => nil,
+        "corrects" => nil,
+        "result" => result
       }
 
-      assert {:ok, :ok} =
-               DB.transaction_then(
-                 ctx.db,
-                 fn txn ->
-                   [[id]] =
-                     DB.Txn.q(
-                       txn,
-                       """
-                       INSERT INTO condition_facts(ts,kind,scope,origin)
-                       VALUES (?1,?2,?3,'process:sentinel:example/watcher') RETURNING id
-                       """,
-                       [seq, event, SentinelEvidence.selection(pull)]
-                     )
+      assert %{event: %{fact_id: id}} =
+               handlers["sentinel-post"].(%{
+                 verb: "sentinel-post",
+                 origin: "process:sentinel:example/watcher",
+                 principal: {:process, "sentinel:example/watcher"},
+                 params: %{
+                   event: event,
+                   launch: credential,
+                   key: observation["occurrence"],
+                   detail: ["scope=" <> scope, "witness=" <> JSON.encode!(observation)]
+                 }
+               })
 
-                   SentinelLaunches.bind_in_txn(txn, id, launch)
-                   obs = SentinelEvidence.record_in_txn(txn, id, launch, observation)
-                   WorkItemSummary.source_changed_in_txn(txn, {:sentinel, obs}, nil)
-                 end,
-                 fn txn, result ->
-                   Tightbeam.Wakes.row_commit_in_txn(txn, [])
-                   result
-                 end,
-                 data_kind: "row-commit-effects"
-               )
+      id
     end
 
-    verdict.("reviewed-clean", a)
+    # An old sample from the same live launch predates both declarations.
+    {launch, credential} = launch_watcher.(1)
+    sample = fn seq, oid -> post.(credential, seq, oid) end
+    sample.(2, a)
+
+    edit = fn params ->
+      WorkItems.__handle__(ctx.db, "work-item-update", %{
+        verb: "work-item-update",
+        principal: {:session, ctx.owner_session.session_key},
+        origin: "agent:#{ctx.owner_session.session_key}",
+        session_key: nil,
+        params: Map.put(params, :work_item_id, item)
+      })
+    end
+
+    read = fn ->
+      row = JSON.decode!(get(ctx, "/api/work-items/widget").resp_body)["item"]
+      {row["rowVersion"], hd(row["plan"]["steps"])["witness"]["results"]}
+    end
+
+    step = %{"id" => "ready", "title" => "Ready", "status" => "done"}
+    assert %{plan: _} = edit.(%{plan: %{"steps" => [step]}})
+    declare = fn entries -> edit.(%{plan_patch: %{"stepId" => "ready", "expects" => entries}}) end
+
+    for wrong <- [
+          %{target | "repo" => "widget"},
+          %{target | "event" => "head"},
+          %{target | "pull" => 0},
+          Map.put(target, "head", a)
+        ] do
+      assert %{code: "invalid_plan"} = declare.([put_in(entry, ["subject", "target"], wrong)])
+    end
+
+    assert %{code: "invalid_plan"} = declare.([%{entry | "mode" => "occurrence"}])
+    assert %{plan: _} = declare.([entry, %{entry | "id" => "second"}])
+    verdict.("reviewed-clean", repo, a)
     assert {_, [%{"state" => "awaiting"}, _]} = read.()
+
+    demand = handlers["sentinel-demand"]
+
+    params =
+      Router.atomize_params_for_test("sentinel-demand", %{
+        "kindPrefixes" => ["example/"],
+        "launch" => credential
+      })
+
+    call = %{principal: {:process, "sentinel:example/watcher"}, params: params}
+    ordinary = %{kind: event, filter: %{"scope" => [scope]}}
+    fresh = Map.put(ordinary, :resample, true)
+    assert demand.(call).demand == [fresh]
+    assert scope == ~s({"pull":7,"repo":"github.com/Example/Widget"})
+    wrong_type = fn -> [%{qualified: event, witness: "github.pull.merge/v1"}] end
+    assert %{demand: []} = Tightbeam.SentinelSubscriptions.demand(ctx.db, [], call, wrong_type)
+    assert demand.(%{call | principal: {:process, "sentinel:example/other"}}).demand == []
+    assert demand.(%{call | params: Map.delete(params, :launch)}).demand == []
+    assert demand.(%{call | params: %{params | kind_prefixes: ["other/"]}}).demand == []
+    assert Tightbeam.FactProducers.demand(ctx.db, ["example/"]).demand == []
+
+    # An overlapping standing subscription keeps its ordinary demand.
+    assert {:ok, %{id: _}} =
+             DB.transaction(ctx.db, fn txn ->
+               Tightbeam.SentinelSubscriptions.subscribe_in_txn(
+                 txn,
+                 reviewer,
+                 %{qualified: event, details: [%{name: "scope"}]},
+                 [{"scope", scope}]
+               )
+             end)
+
+    assert Tightbeam.SentinelSubscriptions.demand(ctx.db, ["example/"]).demand == [ordinary]
+    sample.(1, b)
+    assert demand.(call).demand == [fresh]
+    assert {_, [%{"state" => "awaiting"}, _]} = read.()
+    sample.(3, nil)
+    assert demand.(call).demand == [ordinary]
+    assert {_, [%{"state" => "unknown"}, _]} = read.()
+
     :ok = Hub.register(Hub, self(), %{mode: :all, db: ctx.db, user_id: "owner", is_admin: false})
-    sample.(1, a)
+    head_fact = sample.(4, a)
     assert {version, [%{"state" => "satisfied", "bindingVersion" => 1}, _]} = read.()
     assert_receive {:firehose_notice, %{"class" => "work_item.updated", "payload" => payload}}
     assert payload["rowVersion"] == version
     refute JSON.encode!(payload["plan"]) =~ repo
     refute JSON.encode!(payload["plan"]) =~ a
+    assert ^head_fact = sample.(4, a)
+    assert {^version, [%{"state" => "satisfied"}, _]} = read.()
 
-    sample.(3, b)
+    path = "/api/work-items/widget/witnesses?stepId=ready&expectationId=review"
+    admin = approved_device(ctx.db, "review-admin", "Admin", "admin")
+    visible = fn -> JSON.decode!(get(ctx, path, admin.token).resp_body)["items"] end
+    [approved | _] = visible.()
+    assert approved["declaration"] == Map.put(entry, "access", "visible")
+    assert approved["observation"]["commits"] == [%{"repo" => repo, "commit" => a}]
+    assert approved["observation"]["headAt"] == 4
+    assert approved["observation"]["headFactId"] == to_string(head_fact)
+    [restricted | _] = JSON.decode!(get(ctx, path).resp_body)["items"]
+    assert restricted["state"] == "satisfied"
+    assert restricted["observation"] == %{"access" => "withheld"}
+
+    # A legacy editor does not redeclare the selection or reset the cursor.
+    assert %{plan: _} = edit.(%{plan: %{"steps" => [step]}})
+    assert {^version, [%{"state" => "satisfied"}, _]} = read.()
+    assert demand.(call).demand == [ordinary]
+    sample.(6, b)
     assert {moved, results} = read.()
     assert moved > version
     assert Enum.all?(results, &(&1["state"] == "stale" and &1["bindingVersion"] == 2))
-    sample.(2, a)
+    sample.(5, a)
     assert {^moved, ^results} = read.()
+    [changed, original | _] = visible.()
+    assert changed["state"] == "stale" and changed["current"]
+    assert %{"authority" => "sentinel", "at" => 6, "head" => ^b} = changed["observation"]
+    assert Enum.all?(results, &(&1["asOf"] == 6))
+    refute JSON.encode!(results) =~ b
+    [restricted_change | _] = JSON.decode!(get(ctx, path).resp_body)["items"]
+    assert restricted_change["observation"] == %{"access" => "withheld"}
+    refute original["current"]
+    assert original["observation"] == approved["observation"]
 
     assert {:ok, [["remedy:review-gained", 1], ["remedy:review-lost", 1]]} =
              DB.query(ctx.db, """
@@ -432,25 +538,87 @@ defmodule Tightbeam.WorkItemTraceRestTest do
              GROUP BY origin ORDER BY origin
              """)
 
-    verdict.("reviewed-clean", b)
+    verdict.("reviewed-clean", String.downcase(repo), b)
+    assert {_, ^results} = read.()
+    verdict.("reviewed-clean", repo, b)
     assert {_, [%{"state" => "satisfied", "bindingVersion" => 2}, _]} = read.()
-    verdict.("changes-requested", b)
+    verdict.("changes-requested", repo, b)
     assert {_, [%{"state" => "contradicted"}, _]} = read.()
-    sample.(4, a)
+    sample.(7, a)
     assert {_, [%{"state" => "satisfied", "bindingVersion" => 3}, _]} = read.()
 
-    assert {:ok, :ok} =
-             DB.transaction(ctx.db, fn txn ->
-               DB.Txn.q(txn, "UPDATE sentinel_launches SET endedAt=5 WHERE launchId=?1", [launch])
-               closed = SentinelLaunches.get(txn, launch)
-               WorkItemSummary.source_changed_in_txn(txn, {:sentinel_coverage, [closed, closed]})
-             end)
+    # Demand never falls out of the watcher's poll, even as we retarget twice.
+    other = put_in(entry, ["subject", "target", "pull"], 8)
+    replacement = Map.put(step, "expects", [other])
+    assert %{plan: _} = edit.(%{plan: %{"steps" => [replacement]}})
+    assert {_, [%{"state" => "awaiting", "bindingVersion" => 4, "generation" => 2}]} = read.()
+    assert %{plan: _} = declare.([entry])
+    assert {_, [%{"state" => "awaiting", "bindingVersion" => 5, "generation" => 3}]} = read.()
+    assert demand.(call).demand == [fresh]
+    sample.(8, a)
+    assert {_, [%{"state" => "satisfied", "bindingVersion" => 5}]} = read.()
+    assert demand.(call).demand == [ordinary]
 
-    assert {_, [%{"state" => "unknown", "bindingVersion" => 3}, _]} = read.()
-    path = "/api/work-items/widget/witnesses?stepId=ready"
+    # A failed read has its own fact without moving or re-approving the last head.
+    sample.(11, nil)
+    assert {failed, [%{"state" => "unknown", "bindingVersion" => 5, "asOf" => 8}]} = read.()
+    [lost, prior | _] = visible.()
+    assert lost["reason"] == "unavailable"
+    assert prior["observation"]["headAt"] == 8
+    selection = %{event: event, scope: scope}
+    failure = SentinelEvidence.occurrence(ctx.db, selection, "sample-11")
+
+    assert lost["observation"] == %{
+             "access" => "visible",
+             "authority" => "sentinel",
+             "factId" => to_string(failure.fact_id),
+             "at" => 11
+           }
+
+    [hidden | _] = JSON.decode!(get(ctx, path).resp_body)["items"]
+    assert hidden["observation"] == %{"access" => "withheld"}
+    assert demand.(call).demand == [ordinary]
+    sample.(10, b)
+    assert {^failed, [%{"state" => "unknown"}]} = read.()
+    sample.(12, a)
+    assert {_, [%{"state" => "satisfied", "bindingVersion" => 5}]} = read.()
+
+    losses = fn ->
+      sql = "SELECT count(*) FROM wakes WHERE origin='remedy:review-lost'"
+      {:ok, [[n]]} = DB.query(ctx.db, sql)
+      n
+    end
+
+    # Replacement, exit and supervisor restart each withdraw a live reading once.
+    before_loss = losses.()
+    {second, next} = launch_watcher.(13)
+    assert {replaced, [%{"state" => "unknown", "bindingVersion" => 5, "asOf" => 12}]} = read.()
+    :ok = SentinelLaunches.close(ctx.db, launch, "exited", coverage)
+    assert {^replaced, [%{"state" => "unknown"}]} = read.()
+    assert losses.() == before_loss + 1
+
+    post.(next, 14, a)
+    assert {_, [%{"state" => "satisfied", "bindingVersion" => 5}]} = read.()
+    :ok = SentinelLaunches.close(ctx.db, second, "exited", coverage)
+    assert {closed, [%{"state" => "unknown", "bindingVersion" => 5, "asOf" => 14}]} = read.()
+    :ok = SentinelLaunches.close(ctx.db, second, "exited", coverage)
+    assert {^closed, [%{"state" => "unknown"}]} = read.()
+    assert losses.() == before_loss + 2
+
+    {_, last} = launch_watcher.(15)
+    post.(last, 16, a)
+    assert {_, [%{"state" => "satisfied", "bindingVersion" => 5}]} = read.()
+    :ok = SentinelLaunches.close_host(ctx.db, host, "supervisor-restart", coverage)
+    assert {ended, [%{"state" => "unknown", "bindingVersion" => 5, "asOf" => 16}]} = read.()
+    :ok = SentinelLaunches.close_host(ctx.db, host, "supervisor-restart", coverage)
+    assert {^ended, [%{"state" => "unknown"}]} = read.()
+    assert losses.() == before_loss + 3
+
     history = JSON.decode!(get(ctx, path).resp_body)["items"]
-    assert Enum.count(history, & &1["current"]) == 2
+    assert Enum.count(history, & &1["current"]) == 1
     assert Enum.all?(history, &(&1["declaration"] == %{"access" => "withheld"}))
+    assert %{plan: _} = declare.([])
+    refute Enum.any?(visible.(), & &1["current"])
   end
 
   test "tool activity cannot supply missing exit evidence or answer for an execution", ctx do
@@ -758,6 +926,39 @@ defmodule Tightbeam.WorkItemTraceRestTest do
              WHERE origin IN ('remedy:review-gained','remedy:review-lost')
              GROUP BY origin ORDER BY origin
              """)
+  end
+
+  defp pull_handlers(ctx) do
+    base = ctx.opts[:base_dir]
+    bundles = Path.join(base, "bundles")
+    dir = Path.join(bundles, "example")
+    File.mkdir_p!(Path.join(dir, "sentinels"))
+    File.write!(Path.join(dir, "sentinels/watcher"), "#!/bin/sh\nexit 0\n")
+    File.chmod!(Path.join(dir, "sentinels/watcher"), 0o755)
+
+    File.write!(Path.join(dir, "manifest.toml"), """
+    purpose = "Observe a synthetic pull request."
+    root_archetype = "default"
+
+    [[sentinels]]
+    name = "watcher"
+    command = "sentinels/watcher"
+    requires = []
+
+    [[sentinels.events]]
+    name = "head"
+    description = "Current pull request head."
+    witness = "github.pull.head/v1"
+    details = [
+      { name = "scope", description = "Canonical selection." },
+      { name = "witness", description = "Typed observation JSON." },
+    ]
+    """)
+
+    Application.put_env(:tightbeam, :kungfu_bundle_root_dir, bundles)
+    {:ok, candidate} = Identity.learn!(base, "example", "test")
+    {:ok, _} = Identity.publish_live!(base, candidate)
+    Tightbeam.Gateway.handlers(%{db: ctx.db, base_dir: base, wake_scheduler: :review_scheduler})
   end
 
   defp observe_review_edges(ctx, target) do
