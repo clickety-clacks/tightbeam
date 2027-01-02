@@ -184,6 +184,31 @@ uncheckable and a queued ordinary turn trials the login at its recorded reset.
 No adapter-wide schedule-only exception is declared here. Being dormant, optional,
 or lacking a quota usage API does not imply that an adapter cannot enter a hold.
 
+### Recoverable quota-hold producers
+
+The following is source evidence, not new real-provider evidence. All six
+registered harnesses use the shared turn failure assessment and observation path;
+adapter-specific evidence can refine its classification and scope.
+
+| Producer | Model and route evidence | Recovery behavior |
+| --- | --- | --- |
+| Ordinary failed turns (`observe_turn_failure_in_txn/6`) | Exact `harness-turn:<seq>:<class>` correlation joins the persisted turn model; account outage tracking retains the failed turn's account. | Existing account-selection recovery and shared-route recovery remain in use. |
+| Terminal turn observations (`observe_terminal_in_txn/5`) | Same exact turn correlation and persisted model. | Same snapshot and recovery scheduler. |
+| Codex/Claude switch compaction (`observe_compactor_failure/2`) | The selected compactor model and resolved account slot/version are carried as structured `recoveryRoute` in the observation's lifecycle event, before the hold reaction. | Snapshot consumes that exact route. A named account is probed only at its captured identity/version; it is never replaced with the current serving account. |
+| Provider sign-in invalidation and confirmed unusable logins | These explicitly produce `auth-dead`, not quota holds. | Existing authentication restoration behavior; they do not enter the quota recovery scheduler. |
+| Model-specific compactor limits | `ModelRateLimit.record_compactor_attempt/2` retains model and account evidence. | These steer the affected model; they do not create a harness-wide quota hold. |
+
+Historical compactor incidents without structured route evidence remain
+uncheckable unless another exact constituent route exists; the model is never
+reconstructed from their human-readable cause. Normal scheduled-reset behavior
+is unchanged. No live impact is claimed from this source audit.
+
+HB-07 iterates `Harness.known()` plus the fixture, rather than enabled entries
+alone. Consequently dormant Cursor runs the full existing manifest vector suite
+in addition to the required callback assertion. This is source/fixture coverage;
+actual provider recovery and dedicated execution-identity behavior still require
+the separately recorded boundary and lifecycle evidence.
+
 ## Findings
 
 Every discovered production coupling maps to a required seam operation,

@@ -458,7 +458,11 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         %{"routesComplete" => true, "routes" => [primary | _]} = hold,
         cycle_id
       ) do
-    if Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) do
+    # Explicit producer routes stay on the account that actually failed.
+    # Ordinary turn holds retain the established account-selection recovery.
+    account_bound? = Enum.any?(hold["routes"], &is_binary(&1["accountId"]))
+
+    if not account_bound? and Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) do
       route_parked? = route_parked?(txn, hold)
       switching? = Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"])
 

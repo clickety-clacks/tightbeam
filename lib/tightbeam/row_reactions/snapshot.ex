@@ -105,6 +105,26 @@ defmodule Tightbeam.RowReactions.Snapshot do
             [incident_id]
           )
 
+        compactor_routes =
+          Txn.q(
+            txn,
+            """
+            SELECT json_extract(event.detail,'$.recoveryRoute')
+            FROM lifecycle_events event
+            JOIN harness_health_observations observation
+              ON observation.id=json_extract(event.detail,'$.observationId')
+             AND observation.incidentId=event.subject
+            WHERE event.subject=?1
+              AND event.kind IN ('harness_health_incident_opened','harness_health_evidence_attached')
+              AND observation.evidenceKind='authoritative-provider'
+              AND observation.correlationId LIKE 'switch-compaction:%'
+              AND json_type(event.detail,'$.recoveryRoute')='object'
+            ORDER BY event.id
+            """,
+            [incident_id]
+          )
+          |> Enum.map(fn [json] -> JSON.decode!(json) end)
+
         routes =
           route_rows
           |> Enum.map(fn [_correlation, route_harness, route_host, model] ->
@@ -115,6 +135,7 @@ defmodule Tightbeam.RowReactions.Snapshot do
               "model" => model
             }
           end)
+          |> Kernel.++(compactor_routes)
           |> Enum.uniq()
           |> Enum.sort_by(&{&1["harness"], &1["host"], &1["sharedAccount"], &1["model"] || ""})
 
@@ -132,7 +153,7 @@ defmodule Tightbeam.RowReactions.Snapshot do
           "ownerUserId" => owner,
           "routes" => routes,
           "routesComplete" =>
-            route_rows != [] and
+            routes != [] and
               Enum.all?(routes, fn route ->
                 is_binary(route["model"]) and route["model"] != ""
               end),
