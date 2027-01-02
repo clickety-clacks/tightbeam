@@ -96,6 +96,60 @@ defmodule Tightbeam.E2E.Antigravity do
     """)
 
     File.chmod!(path, 0o700)
+    pin_env(path, release)
+  end
+
+  @doc """
+  Writes an `agy` to `path` that runs the real pinned agy unchanged and records
+  what Tightbeam and agy say to each other, and returns the gateway environment
+  that pins it, as `stand_in_sign_in!/2` does. Nothing is stood in.
+
+  Each start of agy as a session engine is recorded in `path <> ".launches"`
+  (`launch_home/2`), and its ACP traffic in `path <> ".acp.<pid>.in"` and
+  `".out"` (`acp_messages/1`).
+  """
+  def recording!(path) do
+    release = release!()
+    File.mkdir_p!(Path.dirname(path))
+    tee = System.find_executable("tee") || flunk("no tee on PATH")
+    agy = install!()
+
+    File.write!(path, """
+    #!/bin/sh
+    case " $* " in
+      " acp "*)
+        echo "$$ $HOME" >> '#{path}.launches'
+        '#{tee}' -a '#{path}.acp.'"$$"'.in' | '#{agy}' "$@" | '#{tee}' -a '#{path}.acp.'"$$"'.out'
+        exit 0
+        ;;
+    esac
+    exec '#{agy}' "$@"
+    """)
+
+    File.chmod!(path, 0o700)
+    pin_env(path, release)
+  end
+
+  @doc """
+  The ACP messages a `recording!/1` agy at `path` has exchanged, as
+  `%{pid: launch, direction: "in" | "out", message: map}`, in order within
+  each launch and direction.
+  """
+  def acp_messages(path) do
+    prefix = Path.basename(path) <> ".acp."
+    dir = Path.dirname(path)
+
+    for file <- Enum.sort(File.ls!(dir)),
+        String.starts_with?(file, prefix),
+        [pid, direction] = file |> String.replace_prefix(prefix, "") |> String.split("."),
+        line <- dir |> Path.join(file) |> File.read!() |> String.split("\n", trim: true),
+        {:ok, message} <- [JSON.decode(line)],
+        do: %{pid: pid, direction: direction, message: message}
+  end
+
+  # Pins the agy at `path` under the real release's version, through the
+  # setting the gateway has for that.
+  defp pin_env(path, release) do
     pin = Map.take(release, ~w(platform version args))
     # Written without quotes or spaces, which ERL_FLAGS would split on.
     pins =
@@ -154,7 +208,10 @@ defmodule Tightbeam.E2E.Antigravity do
   end
 
   @doc "A Gemini model the CLI lists itself. `cli!` runs the packaged CLI."
-  def model(cli!, tries \\ 180) do
+  def model(cli!, tries \\ 180), do: hd(models(cli!, tries))
+
+  @doc "The Gemini models the CLI lists itself, once it lists any."
+  def models(cli!, tries \\ 180) do
     listed = cli!.(["list"])
 
     models =
@@ -166,13 +223,13 @@ defmodule Tightbeam.E2E.Antigravity do
           do: model
 
     case models do
-      [model | _] ->
-        model
+      [_ | _] ->
+        models
 
       [] ->
         assert tries > 0, "agy listed no Gemini model: #{listed}"
         Process.sleep(1_000)
-        model(cli!, tries - 1)
+        models(cli!, tries - 1)
     end
   end
 end

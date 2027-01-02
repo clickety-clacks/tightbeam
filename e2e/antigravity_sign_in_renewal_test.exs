@@ -451,22 +451,27 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   # provider gave, as a Codex or Claude hold does. The packaged gateway runs the
   # real pinned agy for both the turns and the check; only Gemini's API is stood
   # in for, by the scripted model server, so this is synthetic verification and
-  # not a live canary. The check runs on the Gemini model the pinned agy lists in
-  # this sandbox, which need not be the Neon model of the incident; the exact
-  # Neon route is covered from source in test/antigravity_quota_fence_e2e_test.exs.
-  # The operator's retry first meets a provider still out and then an unclear
-  # answer: the hold and its reset stay. Then the provider answers the check,
-  # the hold lifts, the message that waited is answered and a new one runs.
+  # not a live canary. The agent holds a Gemini model the pinned agy lists in
+  # this sandbox but does not make current in a new conversation, so every check
+  # must select it and have agy read it back before its request; the recorded
+  # ACP traffic shows that it did. That model need not be the Neon model of the
+  # incident; the exact Neon route is covered from source in
+  # test/antigravity_quota_fence_e2e_test.exs. The operator's retry first meets
+  # a provider still out and then an unclear answer: the hold and its reset
+  # stay. Then the provider answers the check, the hold lifts, the message that
+  # waited is answered and a new one runs.
   @tag stands_in:
-         "Gemini's API, by the scripted model server; a turn here needs no Google sign-in"
+         "Gemini's API, by the scripted model server; a turn here needs no Google sign-in. " <>
+           "agy is the real pinned release, run through a wrapper that records its ACP traffic"
   test "an Antigravity usage hold lifts before its reset once a recovery check finds the provider has room",
        context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
     machine = E2E.machine()
 
-    agy = Antigravity.install!()
-    native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
+    agy = Path.expand(Path.join([ctx.sandbox.dir, "agy-recorded", "agy"]))
+    pinned = Antigravity.recording!(agy)
+    native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-recovery-home"))
     profile = Path.join([native, ".gemini", "antigravity-cli"])
 
     for dir <- [native, Path.join(native, ".gemini"), profile] do
@@ -485,16 +490,34 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     Scripted.script!(ctx.sandbox.scripted, %{"rules" => [], "default" => %{"text" => quota}})
 
     {:ok, sandbox} =
-      Sandbox.restart(ctx.sandbox, fn -> :ok end, [
-        {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
-        {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
-        {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
-        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
-      ])
+      Sandbox.restart(
+        ctx.sandbox,
+        fn -> :ok end,
+        [
+          {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
+          {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
+          {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
+          {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+        ] ++ pinned
+      )
 
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
     spawn = ["spawn", "--display", "Antigravity recovery", "--name", "e2e:antigravity-recovery"]
-    model = Antigravity.model(&cli!(ctx, &1))
+    listed = Antigravity.models(&cli!(ctx, &1))
+
+    # The model list is read from a new agy conversation, so the recording
+    # already shows the model agy makes current in one.
+    current =
+      new_conversation_model(agy) ||
+        flunk("agy reported no current model for a new conversation: #{inspect(listed)}")
+
+    model =
+      Enum.find(listed, &(&1 != current)) ||
+        flunk(
+          "fixture blocker: agy lists only #{current}, the model a new conversation already " <>
+            "has, so no held model needs selecting: #{inspect(listed)}"
+        )
+
     agy_args = ["--harness", "antigravity", "--model", model, "--key", "agy-recovery"]
     spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
     session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
@@ -510,6 +533,10 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert [%{"dueAt" => reset_at}] = reset_wakes(ctx, session)
     assert reset_at >= reset_floor, "the recorded reset is earlier than the provider's"
     assert [%{"id" => hold}] = usage_holds(ctx, machine)
+    # The login the agent's turns ran on: the home of the engine that was asked.
+    login = prompted_home(agy, "HELD-BY-LIMIT")
+    assert is_binary(login), "the engine's home was not recorded"
+    store_before = conversation_store(login)
 
     cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer QUEUED-DURING-HOLD"])
     assert await(fn -> match?([_], asked(ctx, session, "QUEUED-DURING-HOLD")) end)
@@ -523,11 +550,14 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     for {answer, outcome} <- [{quota, "failed"}, {unclear, "inconclusive"}] do
       Scripted.script!(ctx.sandbox.scripted, %{"rules" => [], "default" => %{"text" => answer}})
       checked = length(checks(ctx, hold, outcome))
+      launched = check_launches(agy)
       cli!(ctx, ["harness-health-retry", hold])
 
       assert await(fn -> length(checks(ctx, hold, outcome)) > checked end),
              "the retry did not record a #{outcome} check: #{inspect(checks(ctx, hold))}\n" <>
                File.read!(ctx.gateway.log_path)
+
+      assert_selected_and_asked!(agy, launched, current, model, login)
 
       assert [%{"routeJson" => route} | _] = checks(ctx, hold, outcome)
 
@@ -563,6 +593,7 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
       "default" => %{"text" => "ANSWERED-AFTER-RECOVERY"}
     })
 
+    launched = check_launches(agy)
     cli!(ctx, ["harness-health-retry", hold])
 
     assert await(fn -> not held?(ctx, machine) end),
@@ -571,6 +602,15 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
     assert System.system_time(:millisecond) < reset_at
     assert [_ | _] = checks(ctx, hold, "succeeded")
+    assert_selected_and_asked!(agy, launched, current, model, login)
+
+    # What the checks left in the login's conversation store (review of
+    # wi_4286991d, finding 3): reported for the owner, not judged here.
+    IO.puts(
+      "antigravity recovery checks: conversation store #{inspect(store_before)} -> " <>
+        inspect(conversation_store(login))
+    )
+
     assert usage_holds(ctx, machine) == []
     refute Enum.any?(reset_wake_states(ctx, session), &(&1 == "fired"))
 
@@ -589,6 +629,105 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
 
     refute held?(ctx, machine)
     assert_rows(ctx, rows)
+  end
+
+  @check_request ~s(Reply with exactly {"ok":true}.)
+
+  # The model agy made current in the first new conversation it opened.
+  defp new_conversation_model(agy) do
+    Enum.find_value(Antigravity.acp_messages(agy), fn
+      %{direction: "out", message: %{"result" => %{"sessionId" => _} = result}} ->
+        current_model(result)
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp current_model(%{"configOptions" => options}) when is_list(options) do
+    Enum.find_value(options, fn option ->
+      if (option["id"] || option["configId"]) == "model", do: option["currentValue"]
+    end)
+  end
+
+  defp current_model(_result), do: nil
+
+  defp prompted_home(agy, marker) do
+    agy
+    |> Antigravity.acp_messages()
+    |> Enum.find(&(&1.direction == "in" and prompt_text(&1.message) =~ marker))
+    |> case do
+      %{pid: pid} -> Antigravity.launch_home(agy, pid)
+      nil -> nil
+    end
+  end
+
+  # The text of a session/prompt request, or "" for any other message.
+  defp prompt_text(%{"method" => "session/prompt", "params" => %{"prompt" => prompt}}),
+    do: prompt |> List.wrap() |> Enum.map_join("\n", &to_string(&1["text"]))
+
+  defp prompt_text(_message), do: ""
+
+  # The agy launches that sent the recovery check's request, by launch.
+  defp check_launches(agy) do
+    agy
+    |> Antigravity.acp_messages()
+    |> Enum.group_by(& &1.pid)
+    |> Map.filter(fn {_pid, messages} ->
+      Enum.any?(messages, &(&1.direction == "in" and prompt_text(&1.message) == @check_request))
+    end)
+  end
+
+  # Every check launched since `before` ran on the held login and, in a new
+  # conversation whose current model was `current`, selected `model` and had
+  # agy read it back before it sent its request.
+  defp assert_selected_and_asked!(agy, before, current, model, login) do
+    new = Map.drop(check_launches(agy), Map.keys(before))
+    assert map_size(new) > 0, "no agy launch sent the check request"
+
+    for {pid, messages} <- new do
+      assert Antigravity.launch_home(agy, pid) == login,
+             "the check did not run on the held login: #{inspect(File.read(agy <> ".launches"))}"
+
+      sent = for %{direction: "in", message: message} <- messages, do: message
+      answers = for %{direction: "out", message: message} <- messages, do: message
+      reply? = fn id -> &(&1["id"] == id and not Map.has_key?(&1, "method")) end
+      reply = fn id -> Enum.find(answers, reply?.(id)) end
+
+      assert [%{"id" => new_id}] = Enum.filter(sent, &(&1["method"] == "session/new"))
+      assert current_model(reply.(new_id)["result"]) == current
+
+      assert [%{"id" => set_id}] =
+               Enum.filter(
+                 sent,
+                 &(&1["method"] == "session/set_config_option" and
+                     &1["params"]["configId"] == "model" and &1["params"]["value"] == model)
+               ),
+             "the check did not select #{model}: #{inspect(sent)}"
+
+      # The readback: in the selection's reply, or in a config update sent
+      # before it.
+      {earlier, _} = Enum.split_while(answers, &(not reply?.(set_id).(&1)))
+
+      updated =
+        for %{"method" => "session/update", "params" => %{"update" => update}} <- earlier,
+            update["sessionUpdate"] == "config_option_update",
+            value = current_model(update),
+            do: value
+
+      readback = current_model(reply.(set_id)["result"]) || List.last(updated)
+      assert readback == model, "agy did not read back #{model}: #{inspect(answers)}"
+    end
+  end
+
+  # The entries of the two folders agy keeps conversations in.
+  defp conversation_store(home) do
+    for folder <- ["conversations", "brain"], into: %{} do
+      case File.ls(Path.join([home, ".gemini", "antigravity-cli", folder])) do
+        {:ok, entries} -> {folder, length(entries)}
+        {:error, reason} -> {folder, reason}
+      end
+    end
   end
 
   defp usage_holds(ctx, machine) do
