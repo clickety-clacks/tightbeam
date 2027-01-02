@@ -1764,6 +1764,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     # A fresh requested answer on the held model lifts the hold, and the held
     # message runs through ordinary admission on the account.
     File.rm!(Path.join(ctx.store_dir, "recovery-reply"))
+    assert fence_owner(ctx, pi_fence_key()) == [0]
     assert "succeeded" in scheduled_pi_check!(ctx, hold_id, shared)
     wait_until(fn -> not hold_open?(ctx) end)
     :ok = LaneManager.ensure_lane(ctx.lane_manager, two)
@@ -1788,51 +1789,87 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert_recovery_cleaned!(ctx)
   end
 
-  test "Pi's recovery launch refuses a model it does not offer, and a stalled check times out " <>
-         "with its owned process and workspace cleaned up",
+  # Pi's recovery launch (AcpRecovery) run directly on the routes the scheduler
+  # starts for an open Pi hold. A recovery process is admitted only for a
+  # running check on its exact route, through the hold's own quota fence.
+  test "Pi's recovery launch under its hold: an unoffered model is never prompted, a fence " <>
+         "whose close is pending refuses it, a stalled check times out cleaned up, and a fresh " <>
+         "answer passes the ordinary quota fence and lifts the hold",
        ctx do
-    %{shared: shared} = ctx.accounts["pi"]
+    %{shared: shared, second: second} = ctx.accounts["pi"]
     login = login_of(ctx, "pi", shared)
     pi_recovery_adapter!(ctx)
-    %{"rowVersion" => version} = ProviderAccounts.get(ctx.db, shared)
-    %{"revision" => revision} = ProviderAccounts.serving(ctx.db, "pi", @host)
+    [one, two] = sessions!(ctx, "pi", 2)
+    assert %{value: %{"pi" => "on"}} = set_switching(ctx, "pi", "on")
+    {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+    run_out!(ctx, login, account_out("pi", nil, nil))
+    held = hold!(ctx, "pi", one, two)
+    [%{id: hold_id}] = HarnessHealth.active(ctx.db)
+    has_room!(ctx, "pi", shared)
 
-    route = %{
-      "harness" => "pi",
-      "host" => @host,
-      "sharedAccount" => "shared",
-      "model" => @harnesses["pi"].model,
-      "accountId" => shared,
-      "accountVersion" => version,
-      "servingRevision" => revision
-    }
+    # The hold's fence is an ordinary quota fence: owned, with no close pending.
+    fence = pi_fence_key()
+    assert fence_owner(ctx, fence) == [0]
 
-    # The requested answer on the offered model succeeds.
-    assert {:succeeded, nil} = Tightbeam.Harness.RecoveryProbe.run_route(ctx.base, ctx.db, route, 15_000)
-    assert_recovery_cleaned!(ctx)
+    recovery = ~s(Reply with exactly {"ok":true}.)
+    asked = fn -> length(prompts(ctx, recovery)) end
+    probe = &Tightbeam.Harness.RecoveryProbe.run_route(ctx.base, ctx.db, &1, &2)
 
-    # A model the engine does not offer is never prompted.
-    before = length(prompts(ctx, ~s(Reply with exactly {"ok":true}.)))
+    cycle = due_cycle!(ctx, hold_id, shared)
+    [{_key, route}] = checks = start_checks!(ctx, hold_id, cycle)
+    assert route["model"] == @harnesses["pi"].model
+
+    # A model the engine does not offer, under its own running check: never prompted.
     unoffered = Map.put(route, "model", "opencode-go/not-offered")
-
-    assert {outcome, _} =
-             Tightbeam.Harness.RecoveryProbe.run_route(ctx.base, ctx.db, unoffered, 15_000)
-
+    unoffered_key = running_check!(ctx, hold_id, cycle, unoffered)
+    before = asked.()
+    assert {outcome, _} = probe.(unoffered, 15_000)
     assert outcome in [:inconclusive, :failed]
-    assert length(prompts(ctx, ~s(Reply with exactly {"ok":true}.))) == before
+    assert asked.() == before
+    assert_recovery_cleaned!(ctx)
+    finish_checks!(ctx, hold_id, cycle, [{unoffered_key, unoffered}], fn _ -> to_string(outcome) end)
+    assert hold_open?(ctx)
+
+    # While a close is pending on the fence, the recovery launch is refused.
+    set_close_pending!(ctx, fence, 1)
+    assert {refused, _} = probe.(route, 15_000)
+    refute refused == :succeeded
+    assert asked.() == before
+    set_close_pending!(ctx, fence, 0)
     assert_recovery_cleaned!(ctx)
 
-    # A stalled engine: the check ends at its deadline, inconclusive.
+    # A stalled engine: the check ends at its deadline, inconclusive, with its
+    # owned process and workspace cleaned up. The hold stays.
     File.write!(Path.join(ctx.store_dir, "recovery-hang"), "")
     started = System.monotonic_time(:millisecond)
-
-    assert {:inconclusive, _} =
-             Tightbeam.Harness.RecoveryProbe.run_route(ctx.base, ctx.db, route, 3_000)
-
+    assert {:inconclusive, _} = probe.(route, 3_000)
     assert System.monotonic_time(:millisecond) - started < 15_000
-    assert length(prompts(ctx, ~s(Reply with exactly {"ok":true}.))) == before + 1
-    assert Enum.any?(calls(ctx, "session/prompt", login))
+    assert asked.() == before + 1
     assert_recovery_cleaned!(ctx)
+    File.rm!(Path.join(ctx.store_dir, "recovery-hang"))
+    assert :ok = finish_checks!(ctx, hold_id, cycle, checks, fn _ -> "inconclusive" end)
+    assert hold_open?(ctx)
+    assert fence_owner(ctx, fence) == [0]
+
+    # A fresh answer on the held model passes the ordinary quota fence, and its
+    # result lifts the hold; the held message runs through ordinary admission.
+    cycle = due_cycle!(ctx, hold_id, shared)
+    [{_key, route}] = checks = start_checks!(ctx, hold_id, cycle)
+    assert {:succeeded, nil} = probe.(route, 15_000)
+    assert asked.() == before + 2
+    assert_recovery_cleaned!(ctx)
+
+    assert {:released, %{harness: "pi"}} =
+             finish_checks!(ctx, hold_id, cycle, checks, fn _ -> "succeeded" end)
+
+    refute hold_open?(ctx)
+    :ok = LaneManager.ensure_lane(ctx.lane_manager, two)
+    assert_receive {:turn_terminal, ^two, ^held}, 10_000
+    assert turn(ctx.db, held) == ["delivered", nil, shared]
+
+    for call <- calls(ctx, "session/set_config_option", login),
+        call["configId"] == "model",
+        do: assert(call["value"] in [@harnesses["pi"].model, "opencode-go/not-offered"])
   end
 
   @route_fields ~w(harness host sharedAccount model accountId accountVersion servingRevision)
@@ -2019,37 +2056,81 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
           )
 
         for route <- RecoveryCheck.cycle_routes_in_txn(txn, hold, cycle_id) do
-          key = RecoveryCheck.route_key(route)
-
-          DB.Txn.q(
-            txn,
-            """
-            INSERT INTO harness_health_recovery_checks
-              (holdId,cycleId,routeKey,routeJson,harness,host,sharedAccount,model,startedAt,
-               finishedAt,outcome,errorExcerpt,eventId,org)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,'running',NULL,?10,?11)
-            """,
-            [
-              hold_id,
-              cycle_id,
-              key,
-              JSON.encode!(Map.take(route, @route_fields)),
-              route["harness"],
-              route["host"],
-              route["sharedAccount"],
-              route["model"],
-              schedule.started_at,
-              "fixture-check:#{cycle_id}:#{key}",
-              hold["ownerUserId"] || "system"
-            ]
-          )
-
-          {key, Map.take(route, @route_fields)}
+          route = Map.take(route, @route_fields)
+          org = hold["ownerUserId"] || "system"
+          {insert_running!(txn, hold_id, cycle_id, schedule.started_at, org, route), route}
         end
       end)
 
     assert checks != []
     checks
+  end
+
+  # A running check row for `route` in the cycle, as the scheduler writes one.
+  defp running_check!(ctx, hold_id, cycle_id, route) do
+    {:ok, key} =
+      DB.transaction(ctx.db, fn txn ->
+        org = Snapshot.harness_health_hold(txn, hold_id)["ownerUserId"] || "system"
+        insert_running!(txn, hold_id, cycle_id, System.system_time(:millisecond), org, route)
+      end)
+
+    key
+  end
+
+  defp insert_running!(txn, hold_id, cycle_id, started_at, org, route) do
+    key = RecoveryCheck.route_key(route)
+
+    DB.Txn.q(
+      txn,
+      """
+      INSERT INTO harness_health_recovery_checks
+        (holdId,cycleId,routeKey,routeJson,harness,host,sharedAccount,model,startedAt,
+         finishedAt,outcome,errorExcerpt,eventId,org)
+      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,'running',NULL,?10,?11)
+      """,
+      [
+        hold_id,
+        cycle_id,
+        key,
+        JSON.encode!(route),
+        route["harness"],
+        route["host"],
+        route["sharedAccount"],
+        route["model"],
+        started_at,
+        "fixture-check:#{cycle_id}:#{key}",
+        org
+      ]
+    )
+
+    key
+  end
+
+  # The harness-wide quota fence a Pi hold puts on the shared login.
+  defp pi_fence_key, do: "#{@harnesses["pi"].atom}:shared@#{@host}"
+
+  defp fence_owner(ctx, fence) do
+    {:ok, rows} =
+      DB.query(
+        ctx.db,
+        "SELECT owner.closePending FROM harness_park_fences fence " <>
+          "JOIN harness_park_fence_owners owner ON owner.adapterKey=fence.adapterKey " <>
+          "WHERE fence.adapterKey=?1",
+        [fence]
+      )
+
+    List.flatten(rows)
+  end
+
+  defp set_close_pending!(ctx, fence, value) do
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        "UPDATE harness_park_fence_owners SET closePending=?2 WHERE adapterKey=?1",
+        [fence, value]
+      )
+
+    assert fence_owner(ctx, fence) == [value]
   end
 
   # Commits each check's outcome through the real result path, and delivers a

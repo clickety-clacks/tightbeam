@@ -79,8 +79,13 @@ defmodule Tightbeam.E2E.SwitchCompactionRecoveryTest do
            failure(ctx, "the moved conversation never answered")
   end
 
-  test "a compactor hold on a login whose version changed stays held and is not checked " <>
-         "on the new login",
+  # Old proof never clears the hold. Signing the managed shared login in again
+  # through onboarding sends no renewal notification (only the capacity and
+  # model-catalog credential renewals call RecoverySchedule.sign_in_renewed), so
+  # the route keeps its old version here; the renewal and its fresh check are
+  # covered in test/session_account_pin_e2e_test.exs.
+  test "a compactor hold on a login whose version changed is never cleared by a check on " <>
+         "the old version",
        context do
     {ctx, _source, other} = held_by_compactor!(context)
     shared_id = ctx.accounts[shared()]
@@ -97,7 +102,8 @@ defmodule Tightbeam.E2E.SwitchCompactionRecoveryTest do
 
     check!(ctx, incident, since, fn check ->
       route = JSON.decode!(check["routeJson"])
-      check["outcome"] == "uncheckable" and route["accountVersion"] == version
+      check["outcome"] in ["uncheckable", "inconclusive", "failed"] and
+        route["accountVersion"] == version
     end)
 
     assert Enum.all?(checks_since(ctx, since), &(&1["outcome"] != "succeeded"))
