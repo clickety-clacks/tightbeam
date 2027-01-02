@@ -76,10 +76,6 @@ account by its account id, a Claude one by its access token, which starts with
 their usage reads 100 percent. "used_percent" maps other accounts, named the
 same way, to the percent their usage reads; any other reads 1 percent.
 
-"model_input_tokens" maps a model to the max_input_tokens its model list
-entries report (both /v1/models and the ChatGPT account list); any other
-model reports 200000.
-
 "usage_unavailable" lists ChatGPT account ids whose usage read answers 503,
 as a provider outage does. "usage_barrier" is {"account", "entered",
 "release"}: a usage read for that account id decides its answer when it
@@ -832,9 +828,6 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(data))).encode())
         self.wfile.flush()
 
-    def _input_tokens(self, model):
-        return self.script.get("model_input_tokens", {}).get(model, 200000)
-
     def models_for_client(self):
         models = self.script["models"]
         if isinstance(models, dict):
@@ -861,7 +854,7 @@ class Handler(BaseHTTPRequestHandler):
         models = [
             {"id": m, "type": "model", "display_name": m, "created_at": "2026-01-01T00:00:00Z",
              "object": "model", "created": 1767225600, "owned_by": "e2e",
-             "max_input_tokens": self._input_tokens(m), "max_tokens": 32000, "capabilities": {"effort": effort}}
+             "max_input_tokens": 200000, "max_tokens": 32000, "capabilities": {"effort": effort}}
             for m in self.models_for_client()
         ]
         if path == "/v1/models":
@@ -961,8 +954,7 @@ class Handler(BaseHTTPRequestHandler):
         account = self.headers.get("chatgpt-account-id")
         models = self.script.get("account_models", {}).get(account, self.models_for_client())
         return self._json(200, {"models": [
-            {"slug": m, "display_name": m, "supported_reasoning_levels": levels,
-             "max_input_tokens": self._input_tokens(m)}
+            {"slug": m, "display_name": m, "supported_reasoning_levels": levels, "max_input_tokens": 200000}
             for m in models
         ]})
 
