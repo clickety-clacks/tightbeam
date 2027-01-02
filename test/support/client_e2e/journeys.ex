@@ -395,6 +395,11 @@ defmodule Tightbeam.ClientE2E.Journeys do
         "id" => "J6 after tune",
         "when" => %{"text" => "say exactly: SWITCHED BY TUNE"},
         "reply" => %{"text" => "SWITCHED BY TUNE"}
+      },
+      %{
+        "id" => "J6 before the switch",
+        "when" => %{"text" => "say exactly: MODEL OK"},
+        "reply" => %{"text" => "MODEL OK, and the heron is number 41"}
       }
     ],
     "J7" => [
@@ -2003,7 +2008,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       Enum.reduce_while(targets, {:refused, []}, fn {harness, model}, {:refused, refused} ->
         case change.(ctx, harness, model) do
           {:ok, %{"ok" => true}} ->
-            {:halt, {:ok, harness}}
+            {:halt, {:ok, harness, tune_effort(model)}}
 
           {:ok, %{"code" => code}} when code in ~w(credential_unavailable host_unready) ->
             {:cont, {:refused, ["#{harness}: #{code}" | refused]}}
@@ -2014,8 +2019,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
       end)
 
     case outcome do
-      {:ok, harness} ->
-        j6_after_switch(ctx, step, harness, before, assignment, prompt)
+      {:ok, harness, effort} ->
+        j6_after_switch(ctx, step, harness, effort, before, assignment, prompt)
 
       {:error, reason} ->
         {ctx, j6_switch_fail(step, reason)}
@@ -2031,9 +2036,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
     end
   end
 
-  defp j6_after_switch(ctx, step, harness, before, assignment, prompt) do
+  defp j6_after_switch(ctx, step, harness, effort, before, assignment, prompt) do
     status = await_status_harness(ctx, harness, System.monotonic_time(:millisecond) + 30_000)
-    stored = Substrate.session(ctx.base_dir, ctx.main_key)["harness"]
+    session = Substrate.session(ctx.base_dir, ctx.main_key)
+    stored = session["harness"]
     {:ok, kept} = SimClient.history(ctx.client, ctx.main_key)
     {ctx, result} = observe_turn(ctx, ctx.main_key, prompt)
     {:ok, later} = SimClient.history(ctx.client, ctx.main_key)
@@ -2048,6 +2054,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
         stored != harness ->
           "sessions.harness is #{inspect(stored)}, not #{harness}"
+
+        effort && session["thinkingLevel"] != effort ->
+          "the session's effort is #{inspect(session["thinkingLevel"])}, not #{effort}"
 
         (lost = lost_messages(before, kept) ++ lost_messages(before, later)) != [] ->
           "history lost or changed messages from before the switch: #{inspect(Enum.uniq(lost))}"
