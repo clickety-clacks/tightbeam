@@ -1110,8 +1110,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       refute fenced?(ctx, harness)
     end
 
-    test "a #{harness} reset trial that fails for another reason parks the route for its check, " <>
-           "which then admits the next message",
+    test "a #{harness} reset trial that fails for another reason parks the route; " <>
+           "its check then admits the next message",
          ctx do
       harness = unquote(harness)
       %{shared: shared, second: second} = ctx.accounts[harness]
@@ -1650,8 +1650,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   # `cycle_routes_in_txn`, and each outcome is committed through
   # `record_result_in_txn`. Only the Codex probe transport (its CLI) is replaced
   # by the recorded outcome; that transport is covered elsewhere.
-  test "a compactor's quota refusal on a pinned added account holds Codex on that exact route; " <>
-         "limited and inconclusive checks keep it despite room, and its own fresh check clears it",
+  test "a compactor's quota refusal on a pinned added account holds Codex on that route; " <>
+         "limited and inconclusive checks keep it despite room; its own fresh check clears it",
        ctx do
     %{shared: shared, second: second} = ctx.accounts["codex"]
     {hold_id, route} = compaction_hold!(ctx, second)
@@ -1724,7 +1724,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     cycle = due_cycle!(ctx, hold_id, second)
     checks = start_checks!(ctx, hold_id, cycle)
     assert Enum.map(checks, &elem(&1, 1)) == [route]
-    {:ok, :ok} = ProviderAccounts.mark_signed_in(ctx.db, second, %{"identityReason" => "not_checked"})
+    {:ok, :ok} =
+      ProviderAccounts.mark_signed_in(ctx.db, second, %{"identityReason" => "not_checked"})
     %{"rowVersion" => renewed_version} = ProviderAccounts.get(ctx.db, second)
     assert renewed_version > route["accountVersion"]
 
@@ -1741,8 +1742,11 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     {:ok, %{"routes" => [renewed]}} =
       DB.transaction(ctx.db, &Snapshot.harness_health_hold(&1, hold_id))
 
-    assert %{"accountId" => ^second, "model" => "gpt-6-luna", "accountVersion" => ^renewed_version} =
-             renewed
+    assert %{
+             "accountId" => ^second,
+             "model" => "gpt-6-luna",
+             "accountVersion" => ^renewed_version
+           } = renewed
 
     assert renewed["sharedAccount"] == route["sharedAccount"]
 
@@ -1817,7 +1821,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     _ = held
 
     model = @harnesses["pi"].model
-    recovery_prompts = Enum.filter(prompts(ctx, ~s(Reply with exactly {"ok":true}.)), &(&1["login"] == login))
+    recovery_prompts =
+      Enum.filter(prompts(ctx, ~s(Reply with exactly {"ok":true}.)), &(&1["login"] == login))
     assert recovery_prompts != []
 
     # The recovery conversation is its own and selects only the held model.
@@ -1832,9 +1837,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   # Pi's recovery launch (AcpRecovery) run directly on the routes the scheduler
   # starts for an open Pi hold. A recovery process is admitted only for a
   # running check on its exact route, through the hold's own quota fence.
-  test "Pi's recovery launch under its hold: an unoffered model is never prompted, a fence " <>
-         "whose close is pending refuses it, a stalled check times out cleaned up, and a fresh " <>
-         "answer passes the ordinary quota fence and lifts the hold",
+  test "Pi's recovery launch under its hold: an unoffered model is never prompted, " <>
+         "a fence whose close is pending refuses it, a stalled check times out cleaned up, " <>
+         "and a fresh answer passes the ordinary quota fence and lifts the hold",
        ctx do
     %{shared: shared, second: second} = ctx.accounts["pi"]
     login = login_of(ctx, "pi", shared)
@@ -1867,7 +1872,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert outcome in [:inconclusive, :failed]
     assert asked.() == before
     assert_recovery_cleaned!(ctx)
-    finish_checks!(ctx, hold_id, cycle, [{unoffered_key, unoffered}], fn _ -> to_string(outcome) end)
+    finish_checks!(ctx, hold_id, cycle, [{unoffered_key, unoffered}], fn _ ->
+      to_string(outcome)
+    end)
     assert hold_open?(ctx)
 
     # While a close is pending on the fence, the recovery launch is refused.
@@ -1963,7 +1970,10 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     }
 
     plan =
-      HarnessSwitchContext.compactor_plan(ctx.db, config, %{host: @host, session_key: "cx-pinned"})
+      HarnessSwitchContext.compactor_plan(ctx.db, config, %{
+        host: @host,
+        session_key: "cx-pinned"
+      })
 
     result =
       HarnessSwitchContext.build_handoff(
@@ -1986,7 +1996,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
     assert_received {:compactor_called, "gpt-6-luna", ^account}
     assert result.outcome == "fallback"
-    assert [%{harness: "codex", health: %{incident_id: hold_id}}] = result.compaction_evidence.attempts
+    assert [%{harness: "codex", health: %{incident_id: hold_id}}] =
+             result.compaction_evidence.attempts
 
     %{"slot" => slot, "rowVersion" => version} = ProviderAccounts.get(ctx.db, account)
 
@@ -2194,8 +2205,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
           )
         )
 
-      with {:released, release} <- result,
-           do: Wakes.redeliver_cycle_release(ctx.db, release.correlation, release.harness, release.host)
+      with {:released, release} <- result do
+        Wakes.redeliver_cycle_release(ctx.db, release.correlation, release.harness, release.host)
+      end
 
       result
     end)
@@ -2304,11 +2316,10 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   defp scheduled_pi_check!(ctx, hold_id, account) do
     before = length(pi_check_outcomes(ctx, hold_id))
 
+    now = System.system_time(:millisecond)
+
     {:ok, :ok} =
-      DB.transaction(
-        ctx.db,
-        &Tightbeam.AccountSelection.request_probe_in_txn(&1, account, System.system_time(:millisecond))
-      )
+      DB.transaction(ctx.db, &Tightbeam.AccountSelection.request_probe_in_txn(&1, account, now))
 
     :ok = RecoveryCheck.resume_due(ctx.db, ctx.base, Tightbeam.TurnTaskSupervisor)
     wait_until(fn -> length(pi_check_outcomes(ctx, hold_id)) > before end, 1_500)

@@ -79,37 +79,52 @@ defmodule Tightbeam.E2E.SwitchCompactionRecoveryTest do
            failure(ctx, "the moved conversation never answered")
   end
 
-  # Old proof never clears the hold. Signing the managed shared login in again
-  # through onboarding sends no renewal notification (only the capacity and
-  # model-catalog credential renewals call RecoverySchedule.sign_in_renewed), so
-  # the route keeps its old version here; the renewal and its fresh check are
-  # covered in test/session_account_pin_e2e_test.exs.
-  test "a compactor hold on a login whose version changed is never cleared by a check on " <>
-         "the old version",
+  # Signing the managed shared login in again through onboarding renews the
+  # hold's route at the new login version and asks for a fresh check right away
+  # (Gateway.recheck_rate_limit_after_onboard -> RecoverySchedule.sign_in_renewed).
+  # No check on the old version ever succeeds; only the renewed route's fresh
+  # answer lifts the hold. A plain retry does not renew, so a check on the new
+  # version shows onboarding renewed the route.
+  test "a compactor hold on a login signed in again is checked only at its new version; " <>
+         "the fresh answer lifts the hold and ordinary turns run there",
        context do
     {ctx, _source, other} = held_by_compactor!(context)
     shared_id = ctx.accounts[shared()]
     [incident] = open_holds(ctx)
     [%{"rowVersion" => version}] = account_row(ctx, shared_id)
 
-    # The shared login is signed in again; the hold's recorded version is stale.
+    # Still limited when onboarding's own check runs.
+    since = now_ms()
+    cscript!(ctx, [], [rule("recovery-still-limited", %{"usage_limit" => true})])
     onboard!(ctx, shared())
     assert [%{"rowVersion" => newer}] = account_row(ctx, shared_id)
     assert newer > version, "signing in again did not change the login version"
 
-    since = now_ms()
-    cscript!(ctx, [], [rule("recovery-answered", %{"text" => ~s({"ok":true})})])
+    renewed? = &(JSON.decode!(&1["routeJson"])["accountVersion"] == newer)
+    check!(ctx, incident, since, renewed?)
 
-    check!(ctx, incident, since, fn check ->
-      route = JSON.decode!(check["routeJson"])
-      check["outcome"] in ["uncheckable", "inconclusive", "failed"] and
-        route["accountVersion"] == version
-    end)
+    for check <- checks_since(ctx, since),
+        JSON.decode!(check["routeJson"])["accountVersion"] == version,
+        do: refute(check["outcome"] == "succeeded", "old login proof was accepted")
 
-    assert Enum.all?(checks_since(ctx, since), &(&1["outcome"] != "succeeded"))
-    refute recovery_request?(ctx, "recovery-answered"), "the stale route was checked"
-    assert holds(ctx) == ["open"], failure(ctx, "a stale login version lifted the hold")
-    assert answers(ctx, other, "K") == []
+    # A fresh answer on the renewed route lifts the hold.
+    if holds(ctx) == ["open"] do
+      assert answers(ctx, other, "K") == []
+      answered_since = now_ms()
+      cscript!(ctx, [], [rule("recovery-answered", %{"text" => ~s({"ok":true})})])
+      check!(ctx, incident, answered_since, &(renewed?.(&1) and &1["outcome"] == "succeeded"))
+    end
+
+    assert await(fn -> holds(ctx) == ["resolved"] end), failure(ctx, "still on hold")
+
+    [lifted | _] =
+      for %{"outcome" => "succeeded"} = check <- checks_since(ctx, since), do: check
+
+    assert %{"accountId" => ^shared_id, "accountVersion" => ^newer, "model" => @compactor} =
+             JSON.decode!(lifted["routeJson"])
+
+    answered!(ctx, other, "K")
+    assert answered_by(ctx, "K") == [shared()]
   end
 
   # Signs in on both logins with the compaction models offered, builds a
